@@ -56,6 +56,49 @@ export function killSharedPtyServer(challengeCode: string): void {
   }
 }
 
+export interface SharedPtyInfo {
+  name: string;
+  command: string;
+  preview: string;
+}
+
+/**
+ * 零 Worker 记账的活隧道/立足点探测：由 L0 直接查询当前题目的 `scope="shared"` tmux 服务，
+ * 列出所有仍在运行的共享会话、当前前台进程与最后一行输出摘要，供跨波次快照直接呈现复用。
+ * 若该题未开启任何共享 PTY（绝大多数单旗题），快速返回空数组且零副作用。
+ */
+export function listSharedPtySessions(challengeCode: string): SharedPtyInfo[] {
+  const socket = sharedTmuxSocketName(challengeCode);
+  let raw = "";
+  try {
+    raw = runTmux(socket, ["list-sessions", "-F", "#{session_name}\t#{pane_current_command}"], 2_000).trim();
+  } catch {
+    return [];
+  }
+  if (!raw) return [];
+
+  const sessions: SharedPtyInfo[] = [];
+  for (const line of raw.split("\n").slice(0, 8)) {
+    const [nameRaw, cmdRaw] = line.split("\t");
+    const name = (nameRaw ?? "").trim();
+    if (!name) continue;
+    const command = (cmdRaw ?? "").trim() || "sh";
+    let preview = "";
+    try {
+      const pane = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", name, "-S", "-8"], 1_500));
+      const nonEmpty = pane
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      preview = nonEmpty.slice(-2).join(" | ").slice(0, 120);
+    } catch {
+      // Ignore capture errors for transient sessions
+    }
+    sessions.push({ name, command, preview });
+  }
+  return sessions;
+}
+
 export interface PtyActionParams {
   action: "open" | "send" | "read" | "close" | "list";
   session?: string;

@@ -6,7 +6,9 @@ const WIDE_FLAG_RE = /(?:flag|tsec|ctf|pace|xbow)\{[^}\s\x00-\x1f]{4,128}\}/gi;
 const FAKE_FLAG_RE = /\{(?:test|example|placeholder|dummy|fake|your[_-]?flag|xxx+|\.\.\.)\}/i;
 const B64_CANDIDATE_RE = /(?:ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rmew|Q1RGew)[A-Za-z0-9+/=]{6,220}/g;
 const HEX_CANDIDATE_RE = /(?:666c61677b|464c41477b)[0-9a-fA-F]{8,256}/g;
-const PRIVATE_IP_RE = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})\b/g;
+// 仅被动嗅探默认路由网关以自动加入反作弊禁区；不再对终端输出做无差别私网 IP 正则抓取（避免把扫描超时/本机 ps 噪点灌入 internal_hosts）
+const DEFAULT_ROUTE_GW_RE =
+  /\bdefault\s+via\s+((?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}))\b/g;
 
 const RCE_UID_RE = /\buid=\d+\([^)\s]+\)\s+gid=\d+\([^)\s]+\)/;
 const PASSWD_LEAK_RE = /\broot:[^:\n]*:0:0:/;
@@ -209,16 +211,15 @@ export default function flagSniffer(pi: ExtensionAPI): void {
   const handleOutput = async (toolName: string, text: string, toolCallId?: string): Promise<string | null> => {
     if (!cfg || !text) return null;
 
-    // Passive hard-asset sniffing for private IPs
-    for (const m of text.matchAll(PRIVATE_IP_RE)) {
-      const ip = m[0];
-      if (!reportedIps.has(ip)) {
-        reportedIps.add(ip);
-        const source = text.includes(`default via ${ip}`) ? `default via ${ip}` : `sniffer:${toolName}`;
+    // 仅将明确观测到的默认路由网关上报给 L0 纳入 forbidden_hosts；真实存活内网主机由 Conclude 带端口/服务证据提纯入库
+    for (const m of text.matchAll(DEFAULT_ROUTE_GW_RE)) {
+      const gwIp = m[1];
+      if (gwIp && !reportedIps.has(gwIp)) {
+        reportedIps.add(gwIp);
         void callInternal(cfg, "/internal/asset", "POST", {
           kind: "internal_host",
-          ip,
-          source,
+          ip: gwIp,
+          source: `default via ${gwIp}`,
         });
       }
     }

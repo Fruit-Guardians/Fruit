@@ -3,6 +3,7 @@ import {
   replay,
   type PinwhyNode,
 } from "../../vendor/pinwhy-core/lib/core.js";
+import type { SharedPtyInfo } from "./pty_tool.js";
 import type { AssetRegistry } from "./types.js";
 
 export interface HotColdPartition {
@@ -92,6 +93,7 @@ export interface SnapshotRenderInput {
   focusIntentId?: string;
   reusableWorkerFiles: string[];
   staleToActiveIpMap: Map<string, string>;
+  liveSharedPtys?: SharedPtyInfo[];
 }
 
 /**
@@ -107,6 +109,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     focusIntentId,
     reusableWorkerFiles,
     staleToActiveIpMap,
+    liveSharedPtys,
   } = input;
 
   const g = replay(challengeDir);
@@ -194,11 +197,41 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const activeInternal = assets.internal_hosts.filter((h) => h.epoch === assets.instance_epoch);
+  const activePivots = (assets.pivots ?? []).filter((p) => p.epoch === assets.instance_epoch);
+  if (activePivots.length) {
+    lines.push(`\n## Pivot & Foothold Topology (epoch ${assets.instance_epoch})`);
+    for (const p of activePivots.slice(-16)) {
+      const parts = [
+        `${p.host} [${p.access}]`,
+        p.via ? `via=${p.via}` : "",
+        p.pty_session ? `pty=${p.pty_session}` : "",
+        p.reachable_subnets?.length ? `subnets=[${p.reachable_subnets.join(",")}]` : "",
+        p.flags_claimed !== undefined && p.flags_claimed > 0 ? `flags=${p.flags_claimed}` : "",
+        p.note ? `— ${p.note.slice(0, 90)}` : "",
+      ].filter(Boolean);
+      lines.push(`- ${parts.join(" ")}`);
+    }
+  }
+
+  if (liveSharedPtys && liveSharedPtys.length > 0) {
+    lines.push(`\n## Live Shared PTYs (scope='shared' — Reuse Directly)`);
+    for (const s of liveSharedPtys) {
+      lines.push(`- [${s.name}] cmd=${s.command}${s.preview ? ` | tail: "${s.preview}"` : ""}`);
+    }
+  }
+
+  // 内网主机渲染上限（20 条）：优先展示带开放端口信息的活跃主机，超出部分折叠为单行计数防止快照膨胀
+  const activeInternal = assets.internal_hosts
+    .filter((h) => h.epoch === assets.instance_epoch)
+    .sort((a, b) => (b.ports?.length ?? 0) - (a.ports?.length ?? 0) || b.ts - a.ts);
   if (activeInternal.length) {
     lines.push(`\n## Internal Hosts (epoch ${assets.instance_epoch})`);
-    for (const h of activeInternal) {
+    const visibleHosts = activeInternal.slice(0, 20);
+    for (const h of visibleHosts) {
       lines.push(`- ${h.ip}${h.ports?.length ? ` ports=[${h.ports.join(",")}]` : ""} (${h.source})`);
+    }
+    if (activeInternal.length > visibleHosts.length) {
+      lines.push(`- ... [+${activeInternal.length - visibleHosts.length} additional internal host(s) in assets.json]`);
     }
   }
 

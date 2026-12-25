@@ -178,16 +178,17 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
     }
     if (payload.kind === "internal_host" && typeof payload.ip === "string") {
       const source = String(payload.source ?? "sniffer");
-      const allowPassiveIpSniff =
-        ctx.isMultiFlag || ctx.effectiveDomain === "intranet_pivot" || ctx.effectiveDomain === "cloud_k8s";
-      if (!allowPassiveIpSniff && source.startsWith("sniffer:")) {
-        return { accepted: false, reason: "passive_ip_sniff_disabled_for_single_flag_web" };
+      const hasVerifiedPorts = Array.isArray(payload.ports) && payload.ports.length > 0;
+      const isDefaultRouteGw = source.toLowerCase().includes("default via");
+      // 仅放行默认路由网关黑名单上报、带已验证端口列表的发现、或非 sniffer 提纯来源（如 Conclude），防止裸正则把死 IP 灌进 assets.json
+      if (source.startsWith("sniffer:") && !isDefaultRouteGw && !hasVerifiedPorts) {
+        return { accepted: false, reason: "unverified_passive_ip_ignored" };
       }
       const res = store.upsertInternalHost(
         {
           ip: payload.ip,
           source,
-          ports: Array.isArray(payload.ports) ? (payload.ports as number[]) : undefined,
+          ports: hasVerifiedPorts ? (payload.ports as number[]) : undefined,
         },
         workerId,
         {
@@ -217,4 +218,78 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
   };
 
   return { onFlag, onAsset };
+}
+
+export interface QueuedTask {
+  challenge: Challenge;
+  pass: 1 | 2;
+  hintInjected?: boolean;
+  retries?: number;
+}
+
+/**
+ * 均衡双轨任务队列（防多旗长链题饿死）：
+ * - 当并发槽位 >= 2 且同时存在单旗与多旗题时，为单旗题保留 `maxConcurrency - multiSlotCap` 条快车道，
+ *   同时立刻分配最多 `multiSlotCap = floor(maxConcurrency / 2)` 条槽位并行推进多旗纵向渗透题，
+ *   避免高分多旗题被压到赛程末段才启动；
+ * - 全单旗题集（如 XBOW）退化为纯单旗并发；单旗耗尽后全部槽位自动切换至剩余多旗题与 Pass 2 复攻队列。
+ */
+export class DualTrackTaskQueue {
+  private readonly singleQueue: QueuedTask[];
+  private readonly multiQueue: QueuedTask[];
+  private readonly pass2Queue: QueuedTask[] = [];
+  private readonly maxConcurrency: number;
+
+  constructor(challenges: Challenge[], maxConcurrency: number) {
+    this.maxConcurrency = Math.max(1, maxConcurrency);
+    this.singleQueue = challenges
+      .filter((c) => c.flag_count <= 1)
+      .map((challenge): QueuedTask => ({ challenge, pass: 1 }));
+    this.multiQueue = challenges
+      .filter((c) => c.flag_count > 1)
+      .map((challenge): QueuedTask => ({ challenge, pass: 1 }));
+  }
+
+  dequeue(activeSingleCount: number, activeMultiCount: number): QueuedTask | null {
+    const multiSlotCap = this.maxConcurrency >= 2 ? Math.max(1, Math.floor(this.maxConcurrency / 2)) : 0;
+    const singleSlotFloor = this.maxConcurrency - multiSlotCap;
+    const shouldPickMulti =
+      this.multiQueue.length > 0 &&
+      (this.singleQueue.length === 0 ||
+        (activeMultiCount < multiSlotCap && activeSingleCount >= singleSlotFloor));
+
+    if (shouldPickMulti) return this.multiQueue.shift()!;
+    if (this.singleQueue.length > 0) return this.singleQueue.shift()!;
+    if (this.multiQueue.length > 0) return this.multiQueue.shift()!;
+    if (this.pass2Queue.length > 0) return this.pass2Queue.shift()!;
+    return null;
+  }
+
+  parkForPass2(challenge: Challenge): void {
+    this.pass2Queue.push({ challenge, pass: 2 });
+  }
+
+  requeueFront(task: QueuedTask): void {
+    if (task.pass === 2) {
+      this.pass2Queue.unshift(task);
+    } else if (task.challenge.flag_count > 1) {
+      this.multiQueue.unshift(task);
+    } else {
+      this.singleQueue.unshift(task);
+    }
+  }
+
+  clear(): void {
+    this.singleQueue.length = 0;
+    this.multiQueue.length = 0;
+    this.pass2Queue.length = 0;
+  }
+
+  primaryCount(): number {
+    return this.singleQueue.length + this.multiQueue.length;
+  }
+
+  pass2Count(): number {
+    return this.pass2Queue.length;
+  }
 }

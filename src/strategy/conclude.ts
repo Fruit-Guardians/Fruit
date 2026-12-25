@@ -10,13 +10,14 @@ Based strictly on what you directly observed in this session, output ONLY a sing
   "confirmed_facts": [{ "title": "short fact", "detail": "concise specifics", "evidence_artifact": "path to artifact log or verbatim response snippet" }],
   "credentials": [{ "kind": "password|token|jwt|ssh_key|cookie", "principal": "user", "secret": "value", "scope": "target/service" }],
   "internal_hosts": [{ "ip": "172.x.x.x", "source": "how discovered", "ports": [8080] }],
+  "pivots": [{ "host": "172.x.x.x", "access": "unauth|user|root|pivot_only", "via": "direct|socks5://127.0.0.1:10808", "pty_session": "shared pty name if open", "reachable_subnets": ["192.168.10.0/24"], "flags_claimed": 1, "note": "role/service" }],
   "dead_ends": [{ "title": "path ruled out", "detail": "why ruled out", "evidence_artifact": "artifact path or response proof" }],
   "open_leads": [{ "title": "promising next angle", "detail": "concrete next step" }],
   "artifact_refs": ["relative or absolute artifact paths created"]
 }
 Rules:
 - Every confirmed_fact and dead_end MUST include a real evidence_artifact (file path or verbatim response digest). Claims without evidence will be automatically downgraded to hypotheses.
-- Never list Docker bridge default gateways (.1 or .254) as internal_hosts.`;
+- Only list verified live hosts (with open ports/services or foothold) in internal_hosts/pivots; never list Docker bridge default gateways (.1 or .254), unresponsive scan IPs, or anonymous/pre-auth captcha cookies.`;
 
 export function parseConcludeJson(raw: string): ConcludeReport | null {
   const trimmed = raw.trim();
@@ -35,6 +36,7 @@ export function parseConcludeJson(raw: string): ConcludeReport | null {
       confirmed_facts: Array.isArray(obj.confirmed_facts) ? obj.confirmed_facts : [],
       credentials: Array.isArray(obj.credentials) ? obj.credentials : [],
       internal_hosts: Array.isArray(obj.internal_hosts) ? obj.internal_hosts : [],
+      pivots: Array.isArray(obj.pivots) ? obj.pivots : [],
       dead_ends: Array.isArray(obj.dead_ends) ? obj.dead_ends : [],
       open_leads: Array.isArray(obj.open_leads) ? obj.open_leads : [],
       artifact_refs: Array.isArray(obj.artifact_refs) ? obj.artifact_refs : [],
@@ -119,6 +121,23 @@ export function ingestConcludeReport(
         ip: host.ip,
         source: host.source || `conclude:${workerId}`,
         ports: host.ports,
+      },
+      workerId,
+      scopeCtx,
+    );
+  }
+
+  for (const pivot of report.pivots ?? []) {
+    if (!pivot?.host) continue;
+    store.upsertPivot(
+      {
+        host: pivot.host,
+        access: pivot.access,
+        via: pivot.via,
+        pty_session: pivot.pty_session,
+        reachable_subnets: pivot.reachable_subnets,
+        flags_claimed: pivot.flags_claimed,
+        note: pivot.note,
       },
       workerId,
       scopeCtx,

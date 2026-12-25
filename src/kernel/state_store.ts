@@ -11,6 +11,7 @@ import {
   replay,
   type PinwhyNode,
 } from "../../vendor/pinwhy-core/lib/core.js";
+import { listSharedPtySessions } from "./pty_tool.js";
 import {
   partitionHotColdNodes,
   renderChallengeSnapshot,
@@ -26,6 +27,8 @@ import type {
   InternalHostAsset,
   MilestoneAsset,
   PinwhyFrontierMetrics,
+  PivotAccessLevel,
+  PivotAsset,
   PrimitiveAsset,
   ServiceAsset,
 } from "./types.js";
@@ -33,6 +36,44 @@ import { atomicWriteFileSync } from "./utils.js";
 import { isForbiddenTarget, sanitizeBoardWrite, type ScopeCheckContext } from "./verifier_gate.js";
 
 export { partitionHotColdNodes, type HotColdPartition };
+
+const VALID_HOST_ID_RE = /^[a-zA-Z0-9._:[\]-]{2,128}$/;
+const NOISE_COOKIE_RE = /\b(?:anon(?:ymous)?|unauth(?:enticated)?|pre-?auth|captcha|guest|stale|expired)\b/i;
+const STALE_COOKIE_SCOPE_RE = /(?:stale\s+from\s+prior|expired\s+(?:session|cookie)|pre-?auth\s+captcha)/i;
+
+const PIVOT_ACCESS_RANK: Record<PivotAccessLevel, number> = {
+  discovered: 0,
+  unauth: 1,
+  pivot_only: 2,
+  user: 3,
+  root: 4,
+};
+
+function normalizePivotAccess(raw?: string): PivotAccessLevel {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "root" || v === "system" || v === "admin_shell") return "root";
+  if (v === "user" || v === "shell" || v === "ssh" || v === "foothold") return "user";
+  if (v === "pivot_only" || v === "pivot" || v === "tunnel") return "pivot_only";
+  if (v === "unauth" || v === "http" || v === "service") return "unauth";
+  return "discovered";
+}
+
+function isValidHostIdentifier(raw: string): boolean {
+  const h = raw.trim();
+  if (!h || h.toLowerCase().startsWith("unknown")) return false;
+  return VALID_HOST_ID_RE.test(h);
+}
+
+/** 过滤未认证/匿名验证码/过期残留 Cookie 噪点，避免淹没真正打下来的有效凭据 */
+function isNoiseCredential(cred: { kind: string; principal: string; scope: string; source?: string }): boolean {
+  if (cred.kind.trim().toLowerCase() !== "cookie") return false;
+  const principal = cred.principal.trim();
+  const scope = cred.scope.trim();
+  if (NOISE_COOKIE_RE.test(principal)) return true;
+  if ((!principal || principal.toLowerCase() === "unknown") && NOISE_COOKIE_RE.test(scope)) return true;
+  if (STALE_COOKIE_SCOPE_RE.test(`${scope} ${cred.source ?? ""}`)) return true;
+  return false;
+}
 
 /**
  * 单题状态单一事实源（L0 独占写入，Worker 零记账）：
@@ -72,6 +113,7 @@ export class ChallengeStateStore {
       this.assets.milestones ??= [];
       this.assets.attempts ??= [];
       this.assets.primitives ??= [];
+      this.assets.pivots ??= [];
     } else {
       this.assets = {
         unique_code: ch.unique_code,
@@ -82,6 +124,7 @@ export class ChallengeStateStore {
         endpoints: [],
         credentials: [],
         internal_hosts: [],
+        pivots: [],
         forbidden_hosts: [],
         flags: [],
         milestones: [],
@@ -193,23 +236,27 @@ export class ChallengeStateStore {
     cred: Omit<CredentialAsset, "secret_hash" | "ts">,
     workerId: string,
   ): boolean {
+    if (isNoiseCredential(cred)) return false;
+    const normKind = cred.kind.trim().toLowerCase() || "token";
+    const normPrincipal = cred.principal.trim().toLowerCase();
     const secret_hash = crypto.createHash("sha256").update(cred.secret).digest("hex").slice(0, 16);
     const exists = this.assets.credentials.some(
       (c) =>
         c.epoch === this.assets.instance_epoch &&
-        c.kind === cred.kind &&
-        c.principal === cred.principal &&
+        c.kind.trim().toLowerCase() === normKind &&
+        c.principal.trim().toLowerCase() === normPrincipal &&
         c.secret_hash === secret_hash,
     );
     if (exists) return false;
     this.assets.credentials.push({
       ...cred,
+      kind: normKind,
       epoch: this.assets.instance_epoch,
       secret_hash,
       ts: Date.now(),
     });
-    this.pushTeamSync(workerId, `New credential (${cred.kind}) ${cred.principal} @ ${cred.scope}`);
-    this.reopenBlockedDeadEndsOnUnlock(workerId, `credential:${cred.kind}`);
+    this.pushTeamSync(workerId, `New credential (${normKind}) ${cred.principal} @ ${cred.scope}`);
+    this.reopenBlockedDeadEndsOnUnlock(workerId, `credential:${normKind}`);
     this.saveAssets();
     return true;
   }
@@ -309,11 +356,15 @@ export class ChallengeStateStore {
     workerId: string,
     scopeCtx: ScopeCheckContext,
   ): { accepted: boolean; reason?: string } {
+    const cleanIp = host.ip.trim();
+    if (!isValidHostIdentifier(cleanIp)) {
+      return { accepted: false, reason: "invalid_host_identifier" };
+    }
     // 过滤题目自身入口靶机 IP、宿主机/VPN 本机网卡 IP、广播/网络地址以及默认路由网关，避免污染内网资产与误触发里程碑
     const entryIps = new Set(
       this.assets.targets.map((t) => t.addr.replace(/^https?:\/\//i, "").split(":")[0]),
     );
-    if (entryIps.has(host.ip)) {
+    if (entryIps.has(cleanIp)) {
       return { accepted: false, reason: "entry_target_ip_ignored" };
     }
     const localIps = new Set<string>();
@@ -322,38 +373,158 @@ export class ChallengeStateStore {
         if (addr.address) localIps.add(addr.address);
       }
     }
-    if (localIps.has(host.ip)) {
+    if (localIps.has(cleanIp)) {
       return { accepted: false, reason: "local_host_ip_ignored" };
     }
-    if (host.ip.endsWith(".255") || host.ip.endsWith(".0")) {
+    if (cleanIp.endsWith(".255") || cleanIp.endsWith(".0")) {
       return { accepted: false, reason: "broadcast_or_network_ip_ignored" };
     }
     if (host.source.toLowerCase().includes("default via")) {
-      this.addForbiddenHost(host.ip);
-      return { accepted: false, reason: `Rejected default route gateway ${host.ip}` };
+      this.addForbiddenHost(cleanIp);
+      return { accepted: false, reason: `Rejected default route gateway ${cleanIp}` };
     }
-    const verdict = isForbiddenTarget(host.ip, {
+    const verdict = isForbiddenTarget(cleanIp, {
       ...scopeCtx,
       extraForbidden: this.assets.forbidden_hosts,
     });
     if (verdict.forbidden) {
-      this.addForbiddenHost(host.ip);
+      this.addForbiddenHost(cleanIp);
       return { accepted: false, reason: verdict.reason };
     }
 
     const epoch = this.assets.instance_epoch;
-    const exists = this.assets.internal_hosts.find((h) => h.ip === host.ip && h.epoch === epoch);
+    const exists = this.assets.internal_hosts.find((h) => h.ip === cleanIp && h.epoch === epoch);
     if (exists) {
+      let changed = false;
       if (host.ports?.length) {
         exists.ports = Array.from(new Set([...(exists.ports ?? []), ...host.ports]));
-        this.saveAssets();
+        changed = true;
       }
+      if (exists.source.startsWith("sniffer:") && !host.source.startsWith("sniffer:")) {
+        exists.source = host.source;
+        changed = true;
+      }
+      if (changed) this.saveAssets();
       return { accepted: true };
     }
 
-    this.assets.internal_hosts.push({ ...host, epoch, ts: Date.now() });
-    this.pushTeamSync(workerId, `New internal host ${host.ip} (${host.source})`);
-    this.reopenBlockedDeadEndsOnUnlock(workerId, `internal_host:${host.ip}`);
+    this.assets.internal_hosts.push({ ...host, ip: cleanIp, epoch, ts: Date.now() });
+    this.pushTeamSync(workerId, `New internal host ${cleanIp} (${host.source})`);
+    this.reopenBlockedDeadEndsOnUnlock(workerId, `internal_host:${cleanIp}`);
+    this.saveAssets();
+    return { accepted: true };
+  }
+
+  /**
+   * 维护多阶段内网渗透的轻量拓扑/立足点账本（零新增 Worker 工具，由 Conclude 提纯合并）：
+   * - 权限级别单调升级（discovered < unauth < pivot_only < user < root），避免后续波次被低权限记录覆写；
+   * - 汇总经由隧道（via）、共享 PTY 会话名（pty_session）、可达网段与该机已拿旗数，跨波次精准接力。
+   */
+  upsertPivot(
+    input: {
+      host: string;
+      access?: string;
+      via?: string;
+      pty_session?: string;
+      reachable_subnets?: string[];
+      flags_claimed?: number;
+      note?: string;
+    },
+    workerId: string,
+    scopeCtx: ScopeCheckContext,
+  ): { accepted: boolean; reason?: string } {
+    const cleanHost = input.host.trim();
+    if (!isValidHostIdentifier(cleanHost)) {
+      return { accepted: false, reason: "invalid_host_identifier" };
+    }
+    if (cleanHost.endsWith(".255") || cleanHost.endsWith(".0")) {
+      return { accepted: false, reason: "broadcast_or_network_ip_ignored" };
+    }
+    if (!/^target_\d+$/i.test(cleanHost)) {
+      const verdict = isForbiddenTarget(cleanHost, {
+        ...scopeCtx,
+        extraForbidden: this.assets.forbidden_hosts,
+      });
+      if (verdict.forbidden) {
+        this.addForbiddenHost(cleanHost);
+        return { accepted: false, reason: verdict.reason };
+      }
+    }
+
+    const epoch = this.assets.instance_epoch;
+    this.assets.pivots ??= [];
+    const access = normalizePivotAccess(input.access);
+    const cleanSubnets = (input.reachable_subnets ?? [])
+      .map((s) => String(s).trim())
+      .filter((s) => s.length >= 3 && s.length <= 64 && !/\s/.test(s))
+      .slice(0, 8);
+    const cleanVia = input.via?.trim().slice(0, 80) || undefined;
+    const cleanPty = input.pty_session?.trim().slice(0, 40) || undefined;
+    const cleanNote = input.note?.trim().slice(0, 120) || undefined;
+    const cleanFlags =
+      typeof input.flags_claimed === "number" && Number.isFinite(input.flags_claimed) && input.flags_claimed >= 0
+        ? Math.floor(input.flags_claimed)
+        : undefined;
+
+    const existing = this.assets.pivots.find(
+      (p) => p.epoch === epoch && p.host.toLowerCase() === cleanHost.toLowerCase(),
+    );
+    if (existing) {
+      let upgraded = false;
+      if (PIVOT_ACCESS_RANK[access] > PIVOT_ACCESS_RANK[existing.access]) {
+        existing.access = access;
+        upgraded = true;
+      }
+      if (cleanVia && cleanVia !== existing.via) {
+        existing.via = cleanVia;
+        upgraded = true;
+      }
+      if (cleanPty && cleanPty !== existing.pty_session) {
+        existing.pty_session = cleanPty;
+        upgraded = true;
+      }
+      if (cleanSubnets.length > 0) {
+        existing.reachable_subnets = Array.from(
+          new Set([...(existing.reachable_subnets ?? []), ...cleanSubnets]),
+        ).slice(0, 8);
+      }
+      if (cleanFlags !== undefined) {
+        existing.flags_claimed = Math.max(existing.flags_claimed ?? 0, cleanFlags);
+      }
+      if (cleanNote) existing.note = cleanNote;
+      existing.ts = Date.now();
+      if (upgraded) {
+        this.pushTeamSync(
+          workerId,
+          `Pivot updated: ${cleanHost} [${existing.access}]${existing.pty_session ? ` pty=${existing.pty_session}` : ""}${existing.via ? ` via=${existing.via}` : ""}`,
+        );
+        if (existing.access === "user" || existing.access === "root") {
+          this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${existing.access}`);
+        }
+      }
+      this.saveAssets();
+      return { accepted: true };
+    }
+
+    const entry: PivotAsset = {
+      host: cleanHost,
+      access,
+      ...(cleanVia ? { via: cleanVia } : {}),
+      ...(cleanPty ? { pty_session: cleanPty } : {}),
+      ...(cleanSubnets.length ? { reachable_subnets: cleanSubnets } : {}),
+      ...(cleanFlags !== undefined ? { flags_claimed: cleanFlags } : {}),
+      ...(cleanNote ? { note: cleanNote } : {}),
+      epoch,
+      ts: Date.now(),
+    };
+    this.assets.pivots.push(entry);
+    this.pushTeamSync(
+      workerId,
+      `New pivot: ${cleanHost} [${access}]${cleanPty ? ` pty=${cleanPty}` : ""}${cleanVia ? ` via=${cleanVia}` : ""}`,
+    );
+    if (access === "user" || access === "root") {
+      this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${access}`);
+    }
     this.saveAssets();
     return { accepted: true };
   }
@@ -633,6 +804,7 @@ export class ChallengeStateStore {
       verifiedPrimitives,
       this.assets.credentials.filter((c) => c.epoch === epoch).length,
       this.assets.internal_hosts.filter((h) => h.epoch === epoch).length,
+      (this.assets.pivots ?? []).filter((p) => p.epoch === epoch).length,
       discoveredEndpoints,
       openHypotheses,
       openIntents,
@@ -712,6 +884,7 @@ export class ChallengeStateStore {
       focusIntentId,
       reusableWorkerFiles: this.listReusableWorkerFiles(12),
       staleToActiveIpMap: this.getStaleToActiveIpMap(),
+      liveSharedPtys: listSharedPtySessions(this.assets.unique_code),
     });
   }
 

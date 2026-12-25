@@ -119,6 +119,20 @@ export interface InternalHostAsset {
   ts: number;
 }
 
+export type PivotAccessLevel = "discovered" | "unauth" | "pivot_only" | "user" | "root";
+
+export interface PivotAsset {
+  host: string;
+  access: PivotAccessLevel;
+  via?: string;
+  pty_session?: string;
+  reachable_subnets?: string[];
+  flags_claimed?: number;
+  note?: string;
+  epoch: number;
+  ts: number;
+}
+
 export interface FlagAsset {
   flag_value: string;
   status: "accepted" | "duplicate" | "rejected";
@@ -142,6 +156,7 @@ export interface AssetRegistry {
   endpoints: EndpointAsset[];
   credentials: CredentialAsset[];
   internal_hosts: InternalHostAsset[];
+  pivots?: PivotAsset[];
   forbidden_hosts: string[];
   flags: FlagAsset[];
   milestones?: MilestoneAsset[];
@@ -267,6 +282,15 @@ export interface ConcludeReport {
   confirmed_facts: Array<{ title: string; detail: string; evidence_artifact: string }>;
   credentials: Array<{ kind: string; principal: string; secret: string; scope: string }>;
   internal_hosts: Array<{ ip: string; source: string; ports?: number[] }>;
+  pivots?: Array<{
+    host: string;
+    access?: string;
+    via?: string;
+    pty_session?: string;
+    reachable_subnets?: string[];
+    flags_claimed?: number;
+    note?: string;
+  }>;
   dead_ends: Array<{ title: string; detail: string; evidence_artifact: string }>;
   open_leads: Array<{ title: string; detail: string }>;
   artifact_refs: string[];

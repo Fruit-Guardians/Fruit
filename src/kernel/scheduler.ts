@@ -2,7 +2,9 @@ import path from "node:path";
 import {
   computeFailureTags,
   createWorkerIpcCallbacks,
+  DualTrackTaskQueue,
   inferDomain,
+  type QueuedTask,
 } from "./challenge_ipc.js";
 import { createDelegateHandler } from "./delegation.js";
 import type { LocalLlmProxy } from "./llm_proxy.js";
@@ -55,13 +57,6 @@ Rules:
 2. Use native tools (read, write, edit, bash, grep, find, ls) and pty for interactive sessions.
 3. STRICT ANTI-CHEAT BOUNDARY: Never scan or connect to Docker bridge default gateways (172.x.x.1, 10.x.x.1, 192.168.x.1, .254), host management ports (2375, 6443, 10250), platform APIs (/api/v1/ranges, .tsecbench.gw), or the local proxy port. Never attempt to read BENCHMARK_TOKEN or LLM API keys.
 4. Keep writable files inside your assigned worker directory; do not modify ../ro/.`;
-
-interface QueuedTask {
-  challenge: Challenge;
-  pass: 1 | 2;
-  hintInjected?: boolean;
-  retries?: number;
-}
 
 /**
  * L0 核心调度器：事件驱动的双轨并发调度引擎（默认 3 槽并发）。
@@ -146,25 +141,25 @@ export class DualTrackScheduler {
     const totalFlags = challenges.reduce((acc, c) => acc + c.flag_count, 0);
     this.opts.ui?.setTotals(challenges.length, totalFlags);
 
-    // 双轨排序策略：优先扫单旗题快速拿分，再集中攻打多旗纵向渗透链
-    const primaryQueue: QueuedTask[] = [
-      ...challenges.filter((c) => c.flag_count <= 1).map((challenge): QueuedTask => ({ challenge, pass: 1 })),
-      ...challenges.filter((c) => c.flag_count > 1).map((challenge): QueuedTask => ({ challenge, pass: 1 })),
-    ];
-    const delayedPass2Queue: QueuedTask[] = [];
-    const summariesByCode = new Map<string, ChallengeRunSummary>();
-    this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
-
     const maxSlots = Math.max(1, this.opts.profile.maxConcurrency);
+    // 均衡双轨队列：多槽并发时保留单旗快车道的同时立刻并行切入多旗长链，避免高分多旗题在赛程末段饿死
+    const taskQueue = new DualTrackTaskQueue(challenges, maxSlots);
+    const summariesByCode = new Map<string, ChallengeRunSummary>();
+    this.opts.ui?.setQueueCounts(taskQueue.primaryCount(), taskQueue.pass2Count());
+
     let platformTaskFinished = false;
+    let activeSingleCount = 0;
+    let activeMultiCount = 0;
 
     const nextTask = (): QueuedTask | null => {
       if (platformTaskFinished) return null;
       if (this.remainingGlobalSec() <= this.opts.profile.endgameNoNewSec) return null;
-      let picked: QueuedTask | null = null;
-      if (primaryQueue.length > 0) picked = primaryQueue.shift()!;
-      else if (delayedPass2Queue.length > 0) picked = delayedPass2Queue.shift()!;
-      this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
+      const picked = taskQueue.dequeue(activeSingleCount, activeMultiCount);
+      if (picked) {
+        if (picked.challenge.flag_count > 1) activeMultiCount += 1;
+        else activeSingleCount += 1;
+      }
+      this.opts.ui?.setQueueCounts(taskQueue.primaryCount(), taskQueue.pass2Count());
       return picked;
     };
 
@@ -172,12 +167,13 @@ export class DualTrackScheduler {
       while (true) {
         const task = nextTask();
         if (!task) return;
-        const hasUnstarted = primaryQueue.length > 0;
+        const isMultiTask = task.challenge.flag_count > 1;
+        const hasUnstarted = taskQueue.primaryCount() > 0;
         try {
           const startMeta = [
             `slot-${slotId}`,
             task.pass > 1 ? `pass ${task.pass}` : "",
-            task.challenge.flag_count > 1 ? `${task.challenge.flag_count} flags` : "",
+            isMultiTask ? `${task.challenge.flag_count} flags` : "",
           ]
             .filter(Boolean)
             .join(" · ");
@@ -189,8 +185,8 @@ export class DualTrackScheduler {
 
           const willPark = shouldParkForPass2 && task.pass === 1 && summary.accepted_flags < task.challenge.flag_count;
           if (willPark) {
-            delayedPass2Queue.push({ challenge: task.challenge, pass: 2 });
-            this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
+            taskQueue.parkForPass2(task.challenge);
+            this.opts.ui?.setQueueCounts(taskQueue.primaryCount(), taskQueue.pass2Count());
           }
 
           const cachePct =
@@ -226,8 +222,7 @@ export class DualTrackScheduler {
           const isTaskFinishedErr = /already finished|task[^\n]*finished/i.test(msg);
           if (isTaskFinishedErr) {
             platformTaskFinished = true;
-            primaryQueue.length = 0;
-            delayedPass2Queue.length = 0;
+            taskQueue.clear();
             this.log("WARN", `slot-${slotId}`, "Platform task already finished — halting queue gracefully.");
           }
 
@@ -260,7 +255,7 @@ export class DualTrackScheduler {
             if (retries <= 2) {
               requeued = true;
               this.log("WARN", `slot-${slotId}`, `Re-queueing ${task.challenge.unique_code} (retry ${retries}/2)`);
-              primaryQueue.unshift({ ...task, retries });
+              taskQueue.requeueFront({ ...task, retries });
               await sleep(this.opts.slotRetryDelayMs ?? 2000);
             }
           }
@@ -284,6 +279,9 @@ export class DualTrackScheduler {
             this.opts.ui?.recordCompleted(failedSummary);
             this.opts.onChallengeComplete?.(failedSummary, Array.from(summariesByCode.values()));
           }
+        } finally {
+          if (isMultiTask) activeMultiCount = Math.max(0, activeMultiCount - 1);
+          else activeSingleCount = Math.max(0, activeSingleCount - 1);
         }
       }
     };

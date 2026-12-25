@@ -6,6 +6,12 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { parseCliArgs } from "../src/kernel/main.js";
 import {
+  executePtyAction,
+  killSharedPtyServer,
+  listSharedPtySessions,
+  sharedTmuxSocketName,
+} from "../src/kernel/pty_tool.js";
+import {
   appendRunEvent,
   formatChallengeInspectReport,
   reconstructSummariesFromRunDir,
@@ -907,4 +913,146 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   assert.match(webBrief, /python3\.14 \/opt\/tools\/browse\.py/);
   assert.match(webBrief, /cli=ffuf,jq/);
   assert.equal(webBrief.includes("gdb"), false, "Web briefing MUST NOT waste bytes listing binary-only CLI tools");
+});
+
+test("Asset denoising filters anonymous/stale cookies and malformed IPs while tracking monotonic pivot topology and live shared PTYs", async () => {
+  const dir = makeTempDir("fruit-pivot-denoise-");
+  const code = `pivot-test-${Date.now()}`;
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: code,
+      name: "Intranet Pivot Chain",
+      description: "Multi-stage intranet test",
+      flag_count: 4,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.registerContainerEpoch(["10.0.177.73:80"]);
+
+    // 1. Credential denoising: reject anonymous/captcha/stale cookies; keep authenticated cookies & dedup case-insensitively
+    assert.equal(
+      store.upsertCredential(
+        { kind: "cookie", principal: "anonymous", secret: "PHPSESSID=abc", scope: "target_0 captcha" },
+        "w1",
+      ),
+      false,
+    );
+    assert.equal(
+      store.upsertCredential(
+        { kind: "cookie", principal: "unknown", secret: "PHPSESSID=def", scope: "stale from prior worker cj.txt" },
+        "w1",
+      ),
+      false,
+    );
+    assert.equal(
+      store.upsertCredential(
+        { kind: "cookie", principal: "admin", secret: "PHPSESSID=real_admin", scope: "target_0/admin" },
+        "w1",
+      ),
+      true,
+    );
+    assert.equal(
+      store.upsertCredential(
+        { kind: "COOKIE", principal: "Admin", secret: "PHPSESSID=real_admin", scope: "target_0/admin" },
+        "w2",
+      ),
+      false,
+      "Case-insensitive duplicate credential in same epoch MUST be ignored",
+    );
+
+    // 2. Internal host validation: reject prose/unknown strings; snapshot prioritizes hosts with verified ports & caps at 20
+    const badHost = store.upsertInternalHost(
+      { ip: "unknown (Docker alias internal-api)", source: "conclude:w1" },
+      "w1",
+      { proxyPort: 9999 },
+    );
+    assert.equal(badHost.accepted, false);
+    assert.equal(badHost.reason, "invalid_host_identifier");
+
+    for (let i = 2; i <= 25; i++) {
+      store.upsertInternalHost(
+        { ip: `172.19.0.${i}`, source: "conclude:w1", ports: i === 24 ? [80, 22] : undefined },
+        "w1",
+        { proxyPort: 9999 },
+      );
+    }
+
+    // 3. Conclude ingests pivots; monotonic access upgrade (root MUST NOT downgrade back to unauth); gateways rejected
+    ingestConcludeReport(
+      {
+        confirmed_facts: [],
+        credentials: [],
+        internal_hosts: [],
+        pivots: [
+          {
+            host: "172.19.0.24",
+            access: "root",
+            via: "socks5://127.0.0.1:10808",
+            pty_session: "oa_ssh",
+            reachable_subnets: ["192.168.20.0/24"],
+            flags_claimed: 1,
+            note: "OA jump server",
+          },
+          {
+            host: "172.19.0.1",
+            access: "unauth",
+            note: "gateway must be rejected",
+          },
+        ],
+        dead_ends: [],
+        open_leads: [],
+        artifact_refs: [],
+      },
+      store,
+      { proxyPort: 9999 },
+      "w1",
+      "wave_complete",
+    );
+
+    // Subsequent lower-access report MUST NOT downgrade root -> unauth or reduce flags_claimed
+    store.upsertPivot(
+      {
+        host: "172.19.0.24",
+        access: "unauth",
+        reachable_subnets: ["10.10.1.0/24"],
+        flags_claimed: 0,
+      },
+      "w2",
+      { proxyPort: 9999 },
+    );
+
+    const pivots = store.getAssets().pivots ?? [];
+    assert.equal(pivots.length, 1);
+    assert.equal(pivots[0].access, "root");
+    assert.equal(pivots[0].flags_claimed, 1);
+    assert.deepEqual(pivots[0].reachable_subnets, ["192.168.20.0/24", "10.10.1.0/24"]);
+
+    // 4. Live shared PTY inspection surfaces running tmux session directly in snapshot and cleans up on kill
+    const sharedSock = sharedTmuxSocketName(code);
+    await executePtyAction(sharedSock, dir, {
+      action: "open",
+      session: "socks_10808",
+      scope: "shared",
+      cmd: "/bin/sh -c 'echo TUNNEL_READY_10808; sleep 30'",
+      wait_ms: 250,
+    });
+    const live = listSharedPtySessions(code);
+    assert.equal(live.length, 1);
+    assert.equal(live[0].name, "socks_10808");
+    assert.match(live[0].preview, /TUNNEL_READY_10808/);
+
+    const snap = store.renderCompactSnapshot(4000);
+    assert.match(snap, /## Pivot & Foothold Topology/);
+    assert.match(snap, /172\.19\.0\.24 \[root\] via=socks5:\/\/127\.0\.0\.1:10808 pty=oa_ssh/);
+    assert.match(snap, /## Live Shared PTYs/);
+    assert.match(snap, /\[socks_10808\].*TUNNEL_READY_10808/);
+    assert.match(snap, /172\.19\.0\.24 ports=\[80,22\]/);
+    assert.match(snap, /\[\+4 additional internal host\(s\) in assets\.json\]/);
+
+    killSharedPtyServer(code);
+    assert.deepEqual(listSharedPtySessions(code), []);
+  } finally {
+    killSharedPtyServer(code);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
