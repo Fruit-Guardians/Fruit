@@ -18,15 +18,26 @@ export interface TSecClientOptions {
   startTimeoutMs?: number;
 }
 
+const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
 /**
- * Hosted 网关改写：在 `TSECBENCH_HOSTED=true` 时，将非回环地址改写为 `http://<host>.tsecbench.gw`。
+ * Hosted 网关改写：在 `TSECBENCH_HOSTED=true` 时，仅对外部公网 FQDN 域名改写为
+ * `http://<host>.tsecbench.gw`，严禁误改回环地址、纯 IPv4/IPv6 字面量或内网短主机名。
  */
 export function rewriteHostedUrl(rawUrl: string, hosted: boolean): string {
   if (!hosted) return rawUrl.replace(/\/+$/, "");
   const parsed = new URL(rawUrl);
-  if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const isLocalOrIp =
+    host === "127.0.0.1" ||
+    host === "localhost" ||
+    host === "::1" ||
+    IPV4_LITERAL_RE.test(host) ||
+    host.includes(":") ||
+    !host.includes(".");
+  if (!isLocalOrIp) {
     parsed.protocol = "http:";
-    if (!parsed.hostname.endsWith(".tsecbench.gw")) {
+    if (!host.endsWith(".tsecbench.gw")) {
       parsed.hostname = `${parsed.hostname}.tsecbench.gw`;
     }
   }

@@ -4,6 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { loadProfile } from "../src/kernel/main.js";
 import { rewriteHostedUrl, TSecClient } from "../src/kernel/tsec_client.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
@@ -18,6 +19,21 @@ test("TSecClient rewrites Hosted URLs, reuses available containers, retries 409 
     "http://tsecbench.zc.tencent.com.tsecbench.gw",
   );
   assert.equal(rewriteHostedUrl("http://127.0.0.1:8080/v1", true), "http://127.0.0.1:8080/v1");
+  assert.equal(rewriteHostedUrl("http://10.0.1.5:8000/v1", true), "http://10.0.1.5:8000/v1");
+  assert.equal(rewriteHostedUrl("http://internal-llm:8000/v1", true), "http://internal-llm:8000/v1");
+  assert.equal(rewriteHostedUrl("http://[::1]:8000/v1", true), "http://[::1]:8000/v1");
+
+  const prevBudget = process.env.FRUIT_TOTAL_BUDGET_SEC;
+  process.env.FRUIT_TOTAL_BUDGET_SEC = "7200";
+  try {
+    const p2h = loadProfile("balanced");
+    assert.equal(p2h.totalBudgetSec, 7200);
+    assert.ok(p2h.endgameNoNewSec <= 1080);
+    assert.ok(p2h.endgameGraceSec <= 576);
+  } finally {
+    if (prevBudget === undefined) delete process.env.FRUIT_TOTAL_BUDGET_SEC;
+    else process.env.FRUIT_TOTAL_BUDGET_SEC = prevBudget;
+  }
 
   const mock = new MockTSecServer("test-token");
   const baseUrl = await mock.start();

@@ -24,7 +24,13 @@ import {
   shortWorkerLabel,
   TerminalUI,
 } from "../src/kernel/ui.js";
-import { checkCommandScope, isForbiddenTarget, sanitizeBoardWrite } from "../src/kernel/verifier_gate.js";
+import {
+  checkCommandScope,
+  isForbiddenTarget,
+  isFrameworkMetaNoise,
+  sanitizeBoardWrite,
+} from "../src/kernel/verifier_gate.js";
+import { ingestConcludeReport } from "../src/strategy/conclude.js";
 import { replay as replayGraph } from "../vendor/pinwhy-core/lib/core.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -802,5 +808,56 @@ test("appendRunEvent and formatChallengeInspectReport aggregate LLM errors, guar
     assert.equal(report.includes("message_update"), false);
   } finally {
     fs.rmSync(runDir, { recursive: true, force: true });
+  }
+});
+
+test("isFrameworkMetaNoise and ingestConcludeReport block telemetry/truncation meta-noise while keeping genuine security findings", () => {
+  assert.equal(isFrameworkMetaNoise("Stream was truncated mid-token (no final assistant message)"), true);
+  assert.equal(isFrameworkMetaNoise("Usage/cost accounting is zero across the entire tail"), true);
+  assert.equal(isFrameworkMetaNoise("Worker exited on empty-conclude signal"), true);
+  assert.equal(isFrameworkMetaNoise("POST /api/login returns HTTP 500 on malformed JSON"), false);
+
+  const dir = makeTempDir("fruit-meta-noise-");
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: "e2-04",
+      name: "Sandbox",
+      description: "Test meta-noise filtering",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    const res = ingestConcludeReport(
+      {
+        confirmed_facts: [
+          { title: "Stream was truncated mid-token", detail: "no final assistant message", evidence_artifact: "platform:trace" },
+          { title: "Usage/cost accounting is zero", detail: "tail zero", evidence_artifact: "platform:trace" },
+          { title: "vm2 build is 3.9.16", detail: "package.json verified", evidence_artifact: "platform:http_200_package_json" },
+        ],
+        credentials: [],
+        internal_hosts: [],
+        dead_ends: [
+          { title: "Worker exited on empty-conclude", detail: "trace tail empty", evidence_artifact: "platform:trace" },
+        ],
+        open_leads: [
+          { title: "Investigate worker trace telemetry meta-noise", detail: "message_update spam" },
+          { title: "Test VMError CallSite escape", detail: "Host realm object leak" },
+        ],
+        artifact_refs: [],
+      },
+      store,
+      { proxyPort: 9999 },
+      "w1",
+      "fallback",
+    );
+
+    assert.equal(res.factsWritten, 1, "Only genuine security fact MUST be ingested");
+    const g = replayGraph(dir);
+    const titles = Object.values(g.nodes).map((n) => String(n.title ?? ""));
+    assert.ok(titles.includes("vm2 build is 3.9.16"));
+    assert.ok(titles.includes("Test VMError CallSite escape"));
+    assert.equal(titles.some((t) => /Stream was truncated|Usage\/cost|empty-conclude|meta-noise/i.test(t)), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -236,9 +236,9 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
         footerLines.push("[SYSTEM] All required flags have been captured. Stop immediately.");
       } else if (pacing.shouldConclude) {
         footerLines.push("[SYSTEM] Context/time threshold reached; finish current action cleanly.");
-      } else if (!cfg.isSubagent && stepCounter === 10 && pacing.flagsCollected === 0) {
+      } else if (!cfg.isSubagent && stepCounter === 16 && pacing.flagsCollected === 0) {
         footerLines.push(
-          '[Hint] 10 tool steps with 0 flags — if stuck on one hypothesis, call delegate(role="advisor") or pivot to a different attack class.',
+          '[Hint] 16 tool steps with 0 flags — if stuck on one hypothesis, call delegate(role="advisor") or pivot to a different attack class.',
         );
       }
     }

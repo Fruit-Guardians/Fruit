@@ -102,7 +102,7 @@ export function writeIsolatedModelsJson(
       };
 
   const defaultMaxTokens = isDeepSeek ? 16384 : 8192;
-  const envMaxTokens = Number(process.env.FRUIT_MAX_TOKENS ?? process.env.PISEC_MAX_TOKENS ?? "");
+  const envMaxTokens = Number(process.env.FRUIT_MAX_TOKENS ?? "");
   const maxTokens = Number.isFinite(envMaxTokens) && envMaxTokens >= 1024 ? envMaxTokens : defaultMaxTokens;
 
   const modelsConfig = {

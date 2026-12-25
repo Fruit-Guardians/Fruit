@@ -1,6 +1,7 @@
 import { patchNode, replay } from "../../vendor/pinwhy-core/lib/core.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { Challenge, ReasonDecision } from "../kernel/types.js";
+import { sleep } from "../kernel/utils.js";
 
 const REASONER_SYSTEM_PROMPT = `You are an Uncorrelated Security Critic, Graph Consolidator & Investment Decider.
 You see ONLY a freshly consolidated Pinwhy cognitive graph snapshot with zero raw tool noise.
@@ -110,40 +111,47 @@ export async function runReasoner(
       : "Based strictly on the consolidated Pinwhy record above, decide investment ('expand' | 'focus' | 'stop') and action ('hot_fork' | 'continue' | 'park' | 'done').",
   ].join("\n");
 
-  let res: Response;
-  try {
-    res = await fetch(`http://127.0.0.1:${ctx.proxyPort}/v1/chat/completions`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: "Bearer local-proxy",
-        "x-fruit-worker-id": "reasoner",
-        "x-fruit-role": "reasoner",
-        "x-fruit-challenge-code": ch.unique_code,
-      },
-      body: JSON.stringify({
-        model: ctx.modelId,
-        stream: false,
-        messages: [
-          { role: "system", content: REASONER_SYSTEM_PROMPT },
-          { role: "user", content: userPrompt },
-        ],
-      }),
-      signal: AbortSignal.timeout(120_000),
-    });
-  } catch (err) {
-    return {
-      action: isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "park",
-      intents: [],
-      rationale: `Reasoner request error (${err instanceof Error ? err.message : String(err)}); falling back to default action.`,
-    };
+  // 针对 Reasoner 瞬态网络超时或网关 5xx 补 1 次轻量重试，避免单次抖动直接误判为 park
+  let res: Response | null = null;
+  let lastFetchErr = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const candidate = await fetch(`http://127.0.0.1:${ctx.proxyPort}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer local-proxy",
+          "x-fruit-worker-id": "reasoner",
+          "x-fruit-role": "reasoner",
+          "x-fruit-challenge-code": ch.unique_code,
+        },
+        body: JSON.stringify({
+          model: ctx.modelId,
+          stream: false,
+          messages: [
+            { role: "system", content: REASONER_SYSTEM_PROMPT },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(120_000),
+      });
+      if (candidate.ok) {
+        res = candidate;
+        break;
+      }
+      lastFetchErr = `HTTP ${candidate.status}`;
+      await candidate.text().catch(() => undefined);
+    } catch (err) {
+      lastFetchErr = err instanceof Error ? err.message : String(err);
+    }
+    if (attempt === 0) await sleep(1500);
   }
 
-  if (!res.ok) {
+  if (!res) {
     return {
       action: isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "park",
       intents: [],
-      rationale: `Reasoner HTTP ${res.status}; falling back to default action.`,
+      rationale: `Reasoner request failed after retry (${lastFetchErr}); falling back to default action.`,
     };
   }
 

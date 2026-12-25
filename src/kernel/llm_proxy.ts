@@ -339,7 +339,7 @@ export class LocalLlmProxy {
     res: http.ServerResponse,
     urlPath: string,
   ): Promise<void> {
-    const token = String(req.headers["x-fruit-worker-token"] ?? req.headers["x-pisec-worker-token"] ?? "");
+    const token = String(req.headers["x-fruit-worker-token"] ?? "");
     const worker = this.workersByToken.get(token);
     if (!worker) {
       res.writeHead(401, { "Content-Type": "application/json" });
@@ -421,9 +421,9 @@ export class LocalLlmProxy {
   ): Promise<void> {
     const startTs = Date.now();
     const rawBody = await readRequestBody(req);
-    const workerId = String(req.headers["x-fruit-worker-id"] ?? req.headers["x-pisec-worker-id"] ?? "unknown");
-    const role = (String(req.headers["x-fruit-role"] ?? req.headers["x-pisec-role"] ?? "executor") as LlmUsageRecord["role"]);
-    const headerChallengeCode = String(req.headers["x-fruit-challenge-code"] ?? req.headers["x-pisec-challenge-code"] ?? "").trim();
+    const workerId = String(req.headers["x-fruit-worker-id"] ?? "unknown");
+    const role = (String(req.headers["x-fruit-role"] ?? "executor") as LlmUsageRecord["role"]);
+    const headerChallengeCode = String(req.headers["x-fruit-challenge-code"] ?? "").trim();
 
     let bodyToSend = rawBody;
     let modelName = "unknown";

@@ -2,7 +2,7 @@ import type { PiRpcWorker } from "../kernel/pi_runner.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { ConcludeReport } from "../kernel/types.js";
 import { readTailText } from "../kernel/utils.js";
-import type { ScopeCheckContext } from "../kernel/verifier_gate.js";
+import { isFrameworkMetaNoise, type ScopeCheckContext } from "../kernel/verifier_gate.js";
 
 const CONCLUDE_INSTRUCTION = `STOP calling any tools. Do NOT run commands.
 Based strictly on what you directly observed in this session, output ONLY a single valid JSON object (no extra prose) matching this exact schema:
@@ -56,7 +56,7 @@ export function ingestConcludeReport(
   let credsWritten = 0;
 
   for (const f of report.confirmed_facts) {
-    if (!f?.title) continue;
+    if (!f?.title || isFrameworkMetaNoise(`${f.title} ${f.detail ?? ""}`)) continue;
     const res = store.recordValidatedNode({
       type: "fact",
       title: f.title,
@@ -70,7 +70,7 @@ export function ingestConcludeReport(
   }
 
   for (const d of report.dead_ends) {
-    if (!d?.title) continue;
+    if (!d?.title || isFrameworkMetaNoise(`${d.title} ${d.detail ?? ""}`)) continue;
     const res = store.recordValidatedNode({
       type: "hypothesis",
       title: d.title,
@@ -83,7 +83,7 @@ export function ingestConcludeReport(
   }
 
   for (const lead of report.open_leads) {
-    if (!lead?.title) continue;
+    if (!lead?.title || isFrameworkMetaNoise(`${lead.title} ${lead.detail ?? ""}`)) continue;
     store.recordValidatedNode({
       type: "hypothesis",
       title: lead.title,

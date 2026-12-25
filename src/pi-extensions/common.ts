@@ -10,7 +10,7 @@ let cachedConfig: WorkerConfigFile | null | undefined;
 
 export function loadWorkerConfig(): WorkerConfigFile | null {
   if (cachedConfig !== undefined) return cachedConfig;
-  const cfgPath = process.env.FRUIT_WORKER_CONFIG || process.env.PISEC_WORKER_CONFIG;
+  const cfgPath = process.env.FRUIT_WORKER_CONFIG;
   if (!cfgPath || !fs.existsSync(cfgPath)) {
     cachedConfig = null;
     return null;

@@ -179,8 +179,17 @@ export interface SanitizedBoardWrite {
   downgradedReason?: string;
 }
 
-// 过滤 Worker 被外力 SIGTERM/exit 143 终止产生的元噪声，绝不允许把它当作靶机死胡同证据
-const META_CRASH_EVIDENCE_RE = /\b(?:exit\s*(?:code\s*=?\s*)?143|sigterm|worker\s+died|terminated\s+by\s+external|killed\s+by)\b/i;
+// 过滤 Worker 被外力终止、流式截断或 trace/usage 遥测产生的框架元噪声，绝不允许将其当作靶机事实或死胡同写入 Pinwhy
+const FRAMEWORK_META_NOISE_RE =
+  /\b(?:exit\s*(?:code\s*=?\s*)?143|sigterm|worker\s+died|terminated\s+by\s+external|killed\s+by|stream\s+was\s+truncated|mid-token|usage\/cost\s+accounting|empty-conclude|worker\s+trace|telemetry\s+meta-noise|message_update|agent_settled)\b/i;
+
+/**
+ * 判定一段文本是否为 Harness 自身运行期元噪声（进程中断、流截断、Token 遥测等），
+ * 防止 fallbackConclude 从日志尾部误将框架诊断信息写入认知图谱。
+ */
+export function isFrameworkMetaNoise(text: string): boolean {
+  return FRAMEWORK_META_NOISE_RE.test(text);
+}
 const CONCRETE_EVIDENCE_MARKER_RE =
   /(?:platform:|http\s|status\s*[=:]?\s*\d{3}|\b(?:200|201|204|301|302|401|403|404|405|500)\b|flag\{|0x[0-9a-f]+|\bsql\b|\bport\b|\bcookie\b|\bjwt\b|\bheader\b|\bbody\b|\boutput\b|\berror\b|\bline\s+\d+|\bbanner\b|artifacts\/|"[\w-]+"\s*:|\/[a-z0-9._-]+\/[a-z0-9._-]+|\b(?:redirect|token|session|table|column|response|bytes|len=|hash|md5|sha)\b)/i;
 
@@ -228,7 +237,7 @@ export function sanitizeBoardWrite(
   const ev = (op.evidence_artifact ?? "").trim();
   let hasValidEvidence = false;
 
-  if (ev.length > 0 && !META_CRASH_EVIDENCE_RE.test(`${op.title} ${ev}`)) {
+  if (ev.length > 0 && !isFrameworkMetaNoise(`${op.title} ${op.detail ?? ""} ${ev}`)) {
     if (artifactExistsInChallenge(ev, challengeDir)) {
       hasValidEvidence = true;
     } else if (ev.startsWith("platform:")) {

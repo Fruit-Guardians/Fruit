@@ -283,7 +283,7 @@ export class MockLlmServer {
       return;
     }
 
-    const roleHeader = String(req.headers["x-fruit-role"] ?? req.headers["x-pisec-role"] ?? "");
+    const roleHeader = String(req.headers["x-fruit-role"] ?? "");
     const customTurn = this.onRoleRequest?.(roleHeader, body.messages ?? []) ?? null;
     const turn = customTurn ?? this.turns[Math.min(this.turnIndex++, this.turns.length - 1)] ?? { content: "Done." };
     const model = body.model ?? "deepseek-flash";

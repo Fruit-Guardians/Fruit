@@ -386,9 +386,9 @@ test("Single-flag Pass 1 parks cleanly when unstarted challenges remain and inte
           return null;
         },
         reason: async () => ({
-          action: "continue",
+          action: "park",
           intents: [{ title: "Retry another angle", detail: "Check /admin" }],
-          rationale: "Need more investigation",
+          rationale: "Explicitly parking for Pass 2",
         }),
       },
     });
@@ -753,6 +753,96 @@ test("DualTrackScheduler auto-continues premature announced-next-step stops on t
       .map((m) => JSON.stringify(m.content))
       .join("\n");
     assert.match(secondUserMsg, /announcing your next step/i);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("Single-flag Pass 1 honors Reasoner action='continue' (focus K=1) even with zero Web milestones and retries /start on transient fetch failed", async () => {
+  const runsDir = makeTempDir("fruit-continue-retry-");
+  const flag = "flag{e2e_plain_ok_42}";
+  const mockTsec = new MockTSecServer("continue-token");
+  let wave1Started = false;
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages.map((m) => JSON.stringify(m.content)).join("\n");
+      if (joined.includes("Parallel Explorer 1/1, Wave 1")) {
+        wave1Started = true;
+        if (joined.includes("EXPLOIT_OK")) {
+          return { content: "Flag captured.", promptTokens: 1100, cachedTokens: 800, completionTokens: 10 };
+        }
+        return {
+          toolCalls: [{ id: "tc_wave1", name: "bash", arguments: { command: `echo "EXPLOIT_OK ${flag}"` } }],
+          promptTokens: 1000,
+          cachedTokens: 0,
+          completionTokens: 25,
+        };
+      }
+      return { content: "Completed initial recon; ready for focused exploit.", promptTokens: 700, cachedTokens: 0, completionTokens: 20 };
+    },
+  });
+
+  const benchUrl = await mockTsec.start();
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: benchUrl, token: "continue-token", hosted: false });
+  const origEnsureStarted = client.ensureStarted.bind(client);
+  let startAttempts = 0;
+  client.ensureStarted = async (ch) => {
+    startAttempts += 1;
+    if (startAttempts === 1) {
+      throw new TypeError("fetch failed");
+    }
+    return origEnsureStarted(ch);
+  };
+
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    await proxy.start();
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      runsDir,
+      onlyCodes: ["web-01"],
+      slotRetryDelayMs: 20,
+      profile: makeTestProfile({ hotForkWorkers: 2, singleFlagWebTimeoutSec: 120 }),
+      strategy: {
+        preflight: async (_ch, started) => ({
+          domain: "binary_pwn",
+          briefing: `Target: ${started.container_addr.join(", ")}`,
+          downloadedFiles: [],
+        }),
+        warmConclude: async () => ({
+          confirmed_facts: [{ title: "Guard offset mapped", detail: "1024B buffer", evidence_artifact: "platform:test" }],
+          credentials: [],
+          internal_hosts: [],
+          dead_ends: [],
+          open_leads: [],
+          artifact_refs: [],
+        }),
+        reason: async (_ch, store) => {
+          store.createIntent("Execute focused exploit chain", "Break guard then reveal flag");
+          return {
+            action: "continue",
+            investment: "focus",
+            intents: [{ title: "Execute focused exploit chain", detail: "Break guard then reveal flag" }],
+            rationale: "Single unambiguous exploit path ready",
+          };
+        },
+      },
+    });
+
+    const summaries = await scheduler.runAll();
+    assert.equal(startAttempts, 2, "Transient /start 'fetch failed' MUST retry automatically");
+    assert.equal(wave1Started, true, "Reasoner action='continue' MUST execute focused Wave 1 even without Web milestones");
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].accepted_flags, 1);
+    assert.equal(summaries[0].hot_forked, false, "action='continue' + investment='focus' MUST run K=1 without hot-fork");
   } finally {
     await proxy.stop();
     await mockLlm.stop();

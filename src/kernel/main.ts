@@ -134,11 +134,22 @@ export function loadProfile(name: string): ProfileConfig {
       ? Math.floor(envResetTokens)
       : profile.contextResetTokens;
 
+  const envTotalBudget = Number(process.env.FRUIT_TOTAL_BUDGET_SEC ?? "");
+  const totalBudgetSec =
+    Number.isFinite(envTotalBudget) && envTotalBudget >= 600
+      ? Math.floor(envTotalBudget)
+      : profile.totalBudgetSec;
+  const endgameNoNewSec = Math.min(profile.endgameNoNewSec, Math.floor(totalBudgetSec * 0.15));
+  const endgameGraceSec = Math.min(profile.endgameGraceSec, Math.floor(totalBudgetSec * 0.08));
+
   return {
     ...profile,
     model: process.env.DEEPSEEK_MODEL || profile.model,
-    plannerModel: process.env.FRUIT_PLANNER_MODEL || process.env.PISEC_PLANNER_MODEL || profile.plannerModel,
+    plannerModel: process.env.FRUIT_PLANNER_MODEL || profile.plannerModel,
     contextResetTokens,
+    totalBudgetSec,
+    endgameNoNewSec,
+    endgameGraceSec,
     allowHint: (process.env.ALLOW_HINT as ProfileConfig["allowHint"]) || profile.allowHint,
   };
 }
@@ -227,9 +238,9 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
     }
   }
 
-  const plannerBase = process.env.FRUIT_PLANNER_BASE_URL || process.env.PISEC_PLANNER_BASE_URL;
-  const plannerKey = process.env.FRUIT_PLANNER_API_KEY || process.env.PISEC_PLANNER_API_KEY;
-  const plannerMod = process.env.FRUIT_PLANNER_MODEL || process.env.PISEC_PLANNER_MODEL;
+  const plannerBase = process.env.FRUIT_PLANNER_BASE_URL;
+  const plannerKey = process.env.FRUIT_PLANNER_API_KEY;
+  const plannerMod = process.env.FRUIT_PLANNER_MODEL;
   if (plannerBase) {
     ok(
       `Heterogeneous Planner/Advisor: ${plannerBase} (model=${plannerMod || "default"}, key=${maskSecret(plannerKey || key1)})`,
@@ -373,7 +384,7 @@ async function main(): Promise<void> {
   }
 
   const args = parsed.flags;
-  const profileName = args.profile || process.env.FRUIT_PROFILE || process.env.PISEC_PROFILE || "balanced";
+  const profileName = args.profile || process.env.FRUIT_PROFILE || "balanced";
   const profile = loadProfile(profileName);
   if (args["max-concurrency"]) {
     const n = Number(args["max-concurrency"]);
@@ -419,9 +430,9 @@ async function main(): Promise<void> {
   }
 
   const client = new TSecClient({ baseUrl, token });
-  const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || process.env.PISEC_PLANNER_BASE_URL || undefined;
-  const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || process.env.PISEC_PLANNER_API_KEY || undefined;
-  const advisorModel = process.env.FRUIT_ADVISOR_MODEL || process.env.PISEC_ADVISOR_MODEL || profile.plannerModel;
+  const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || undefined;
+  const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || undefined;
+  const advisorModel = process.env.FRUIT_ADVISOR_MODEL || profile.plannerModel;
   const sniperModels = (process.env.FRUIT_SNIPER_MODELS || process.env.FRUIT_SNIPER_MODEL || profile.plannerModel || "")
     .split(",")
     .map((s) => s.trim())

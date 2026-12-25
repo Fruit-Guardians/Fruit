@@ -231,13 +231,22 @@ export class DualTrackScheduler {
             this.log("WARN", `slot-${slotId}`, "Platform task already finished — halting queue gracefully.");
           }
 
-          // 仅对槽位冲突/容器启动瞬态错误触发孤儿回收与原位重试（最多 2 次）；平台任务已结束时立即优雅停队
+          // 对槽位冲突、容器启动中断及瞬态网络/网关抖动（fetch failed / 502 / 503 / 504）触发孤儿回收与原位重试（最多 2 次）；
+          // 平台任务已结束时立即优雅停队
+          const lowerMsg = msg.toLowerCase();
           const isSlotOrStartErr =
             !isTaskFinishedErr &&
             (msg.includes("409") ||
-              msg.toLowerCase().includes("max active") ||
-              msg.toLowerCase().includes("aborted") ||
-              msg.toLowerCase().includes("abort"));
+              msg.includes("502") ||
+              msg.includes("503") ||
+              msg.includes("504") ||
+              lowerMsg.includes("max active") ||
+              lowerMsg.includes("abort") ||
+              lowerMsg.includes("fetch failed") ||
+              lowerMsg.includes("econnreset") ||
+              lowerMsg.includes("etimedout") ||
+              lowerMsg.includes("econnrefused") ||
+              lowerMsg.includes("socket"));
 
           let requeued = false;
           if (isSlotOrStartErr) {
@@ -702,7 +711,7 @@ export class DualTrackScheduler {
       // --- Phase A：Pass 1 首轮快速突击（K=1，基于无里程碑停滞轮次退出，而非死板计时） ---
       if (task.pass === 1) {
         const w1 = await spawnAndRegisterWorker(`s${slotId}-p1-w1`, {
-          stallTurnLimit: this.opts.profile.stage1StallTurns ?? 14,
+          stallTurnLimit: this.opts.profile.stage1StallTurns ?? 22,
           maxTurns: 45,
         });
         try {
@@ -775,25 +784,11 @@ export class DualTrackScheduler {
           break;
         }
 
-        const hasLiveProgress =
-          store.acceptedFlagCount() > 0 ||
-          store.currentEpochMilestoneCount() > 0 ||
-          store.getAssets().credentials.length > 0 ||
-          store.getAssets().internal_hosts.length > 0;
-
-        // 进展驱动的分叉决策：
-        // - hot_fork 且允许并发 >=2 时，直接在活靶机上展开正交多路竞速；
-        // - 有实时突破 / 刚触发 CTX-RESET / 队列已空 / 多旗题时立即续打，否则 Pass 1 单旗题先泊入 Pass 2 避免占槽
+        // 统一指挥权：信任 Reasoner 对 Pinwhy 巩固图谱的战术决策，不再由调度器二次越权否决 `continue`。
+        // 调度器仅负责守住物理底线（maxWaves / staleWaves>=2 / deadlineMs），以及执行 Reasoner 显式返回的 `park`：
+        // 仅当刚触发 CTX-RESET 需要立刻续跑时才覆盖首波 park，其余情况直接尊重 `park` 泊入 Pass 2。
         const isContextResetContinuation = wave === 0 && lastRunHitContextReset;
-        const shouldContinueNow =
-          task.pass === 2 ||
-          (decision.action === "hot_fork" && this.opts.profile.hotForkWorkers >= 2) ||
-          (isMultiFlag && (hasLiveProgress || decision.action === "hot_fork" || decision.action === "continue")) ||
-          (!hasUnstartedChallenges && (decision.action === "hot_fork" || decision.action === "continue")) ||
-          (decision.action === "continue" && hasLiveProgress) ||
-          isContextResetContinuation;
-
-        if (!shouldContinueNow) {
+        if (decision.action === "park" && !isContextResetContinuation) {
           if (task.pass === 1) shouldParkForPass2 = true;
           break;
         }
@@ -802,16 +797,16 @@ export class DualTrackScheduler {
         wave += 1;
         resets += 1;
 
-        // 弹性宽度 K：由巩固后的 Pinwhy 前沿意图数与投资策略动态决定，避免无意义空转槽位
+        // 弹性宽度 K：由 Reasoner 投资策略与 Pinwhy 前沿意图数决定；
+        // `action="continue"` 或 `investment="focus"` 始终走单路聚焦（K=1），避免无意义并行浪费
         const maxK = Math.max(
           1,
           task.pass === 2 ? this.opts.profile.pass2Workers : this.opts.profile.hotForkWorkers,
         );
         const isFocusedSingle =
           decision.investment === "focus" ||
-          (!isMultiFlag &&
-            task.pass === 1 &&
-            (decision.action === "continue" || isContextResetContinuation));
+          decision.action === "continue" ||
+          isContextResetContinuation;
         const frontierWidth = Math.max(decision.intents.length, store.openIntentCount());
         const k = isFocusedSingle
           ? 1
@@ -859,7 +854,7 @@ export class DualTrackScheduler {
             const w = await spawnAndRegisterWorker(wid, {
               role: wantsSniper ? "sniper" : "executor",
               laneIndex: idx,
-              stallTurnLimit: this.opts.profile.waveStallTurns ?? 16,
+              stallTurnLimit: this.opts.profile.waveStallTurns ?? 24,
               maxTurns: 36,
             });
             try {
