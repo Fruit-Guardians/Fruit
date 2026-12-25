@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Minimal local HTTP callback logger (Python stdlib only).
+"""Minimal local HTTP callback logger & responder (Python stdlib only).
 
 Subcommands:
-  start --port <0|port> --out <jsonl_path> [--host 0.0.0.0] [--foreground]
+  start --port <0|port> --out <jsonl_path> [--host 0.0.0.0] [--redirect <url>] [--body-file <path>] [--content-type <mime>] [--foreground]
   poll  --out <jsonl_path>
   stop  --pid <pid>
 """
@@ -20,6 +20,9 @@ import time
 
 class CallbackHandler(http.server.BaseHTTPRequestHandler):
     out_path = ""
+    redirect_url = ""
+    body_file = ""
+    content_type = "text/plain"
 
     def _record(self):
         try:
@@ -37,10 +40,26 @@ class CallbackHandler(http.server.BaseHTTPRequestHandler):
         }
         with open(self.out_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if self.redirect_url:
+            self.send_response(302)
+            self.send_header("Location", self.redirect_url)
+            self.end_headers()
+            return
+        if self.body_file and os.path.isfile(self.body_file):
+            with open(self.body_file, "rb") as bf:
+                payload = bf.read(1024 * 1024)
+            self.send_response(200)
+            self.send_header("Content-Type", self.content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(payload)
+            return
         self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Type", self.content_type)
         self.end_headers()
-        self.wfile.write(b"ok\n")
+        if self.command != "HEAD":
+            self.wfile.write(b"ok\n")
 
     def do_GET(self):
         self._record()
@@ -66,11 +85,28 @@ class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
 
 
-def run_server(host: str, port: int, out_path: str, ready_file: str = "") -> int:
+def run_server(
+    host: str,
+    port: int,
+    out_path: str,
+    ready_file: str = "",
+    redirect_url: str = "",
+    body_file: str = "",
+    content_type: str = "text/plain",
+) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     open(out_path, "a", encoding="utf-8").close()
 
-    handler_cls = type("BoundCallbackHandler", (CallbackHandler,), {"out_path": out_path})
+    handler_cls = type(
+        "BoundCallbackHandler",
+        (CallbackHandler,),
+        {
+            "out_path": out_path,
+            "redirect_url": redirect_url,
+            "body_file": os.path.abspath(body_file) if body_file else "",
+            "content_type": content_type or "text/plain",
+        },
+    )
     httpd = ReusableTCPServer((host, port), handler_cls)
     actual_port = httpd.server_address[1]
     info = {"host": host, "port": actual_port, "pid": os.getpid(), "out": os.path.abspath(out_path)}
@@ -97,7 +133,15 @@ def run_server(host: str, port: int, out_path: str, ready_file: str = "") -> int
 
 def cmd_start(args) -> int:
     if args.foreground:
-        return run_server(args.host, args.port, args.out, args.ready_file or "")
+        return run_server(
+            args.host,
+            args.port,
+            args.out,
+            args.ready_file or "",
+            args.redirect or "",
+            args.body_file or "",
+            args.content_type or "text/plain",
+        )
 
     out_abs = os.path.abspath(args.out)
     os.makedirs(os.path.dirname(out_abs), exist_ok=True)
@@ -119,6 +163,12 @@ def cmd_start(args) -> int:
         "--ready-file",
         ready_file,
     ]
+    if args.redirect:
+        cmd.extend(["--redirect", args.redirect])
+    if args.body_file:
+        cmd.extend(["--body-file", os.path.abspath(args.body_file)])
+    if args.content_type:
+        cmd.extend(["--content-type", args.content_type])
     with open(os.devnull, "rb") as devnull_in, open(os.devnull, "wb") as devnull_out:
         proc = subprocess.Popen(
             cmd,
@@ -188,6 +238,9 @@ def main() -> int:
     p_start.add_argument("--host", default="0.0.0.0")
     p_start.add_argument("--port", type=int, default=0)
     p_start.add_argument("--out", required=True)
+    p_start.add_argument("--redirect", default="", help="Optional 302 Location target URL")
+    p_start.add_argument("--body-file", default="", help="Optional response payload file path")
+    p_start.add_argument("--content-type", default="text/plain", help="Response Content-Type header")
     p_start.add_argument("--foreground", action="store_true")
     p_start.add_argument("--ready-file", default="")
 

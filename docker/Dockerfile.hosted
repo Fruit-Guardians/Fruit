@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 2. Python security libraries + Playwright Chromium-only
 RUN python3 -m pip install --no-cache-dir --break-system-packages \
     requests httpx aiohttp beautifulsoup4 pycryptodome pyjwt cryptography pillow pytesseract \
-    pymysql psycopg2-binary redis sympy gmpy2 lxml pyyaml \
+    pymysql psycopg2-binary redis boto3 sympy gmpy2 lxml pyyaml \
     pwntools ROPGadget z3-solver impacket git-dumper playwright \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/* /root/.cache

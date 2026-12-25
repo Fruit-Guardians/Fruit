@@ -189,6 +189,36 @@ test("Static invariants: 6 SOPs <= 1536B, shell scripts valid, evolve_from_trace
     assert.equal(polled.count, 1);
     assert.equal(polled.hits[0].path, "/cb/test123?k=v");
 
+    // Verify oob.py --redirect mode logs incoming hit AND responds with 302 Location
+    const redirOut = path.join(dir, "oob_redir.jsonl");
+    const redirInfo = JSON.parse(
+      execFileSync(
+        "python3",
+        [
+          path.join(repoRoot, "tools", "oob.py"),
+          "start",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "0",
+          "--out",
+          redirOut,
+          "--redirect",
+          "http://127.0.0.1:9999/internal",
+        ],
+        { encoding: "utf-8", timeout: 10_000 },
+      ),
+    ) as { port: number; pid: number };
+    try {
+      const rRes = await fetch(`http://127.0.0.1:${redirInfo.port}/hop`, { redirect: "manual" });
+      assert.equal(rRes.status, 302);
+      assert.equal(rRes.headers.get("location"), "http://127.0.0.1:9999/internal");
+    } finally {
+      execFileSync("python3", [path.join(repoRoot, "tools", "oob.py"), "stop", "--pid", String(redirInfo.pid)], {
+        timeout: 5000,
+      });
+    }
+
     const fa = path.join(dir, "a.txt");
     const fb = path.join(dir, "b.txt");
     fs.writeFileSync(fa, "line1\nstatus=normal\nline3\n");
