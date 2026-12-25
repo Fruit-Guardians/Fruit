@@ -1,0 +1,204 @@
+import { patchNode, replay } from "../../vendor/pinwhy-core/lib/core.js";
+import type { ChallengeStateStore } from "../kernel/state_store.js";
+import type { Challenge, ReasonDecision } from "../kernel/types.js";
+
+const REASONER_SYSTEM_PROMPT = `You are an Uncorrelated Security Critic, Graph Consolidator & Investment Decider.
+You see ONLY a freshly consolidated Pinwhy cognitive graph snapshot with zero raw tool noise.
+Your 5 mandates:
+1. GRAPH CONSOLIDATION: If any open hypothesis is clearly obsolete or refuted by confirmed facts, list its ID in "consolidate.markDead".
+2. ANTI-PREMATURE FALSIFICATION: Audit Dead Ends. If a path was abandoned after a single 403/500 without alternate vectors/evasion (and has NOT already been reopened once), include its node ID in "reopenedDeadEnds".
+3. EVIDENCE-BASED INVESTMENT DECISION ("investment"):
+   - "focus": 1 clear high-leverage breakthrough path needs concentrated execution (saves parallel cost).
+   - "expand": 2 to 3 genuinely ORTHOGONAL unexplored frontiers exist with concrete evidence ("hot_fork", distinct "category" values, assign "tier": "sniper" to the hardest/highest-leverage lead and "fast" to others).
+   - "stop": ONLY when every independent frontier in Pinwhy is genuinely exhausted with zero evidence-backed leads left (never stop prematurely when concrete unexplored surfaces remain).
+4. FOCUS ON CLEAR BREAKTHROUGH: If Live Milestones or Verified Primitives already show RCE/shell, flag file, or admin session, choose "continue" + "investment": "focus" with 1 focused intent.
+5. REMOTE SHARED-STATE SAFETY: NEVER propose concurrent destructive or state-mutating intents on a shared live container.
+
+Output ONLY a single valid JSON object matching:
+{
+  "action": "hot_fork" | "continue" | "park" | "done",
+  "investment": "stop" | "focus" | "expand",
+  "consolidate": { "markDead": ["hy1"], "mergeSummary": "optional 1-line synthesis" },
+  "intents": [{ "title": "short intent", "detail": "exact non-destructive task", "category": "auth_logic", "tier": "fast" | "sniper", "derivedFrom": ["f1"] }],
+  "reopenedDeadEnds": ["hy2"],
+  "rationale": "1-2 sentence justification"
+}`;
+
+export function parseReasonDecision(raw: string): ReasonDecision | null {
+  const trimmed = raw.trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start === -1 || end === -1 || end <= start) return null;
+
+  try {
+    const obj = JSON.parse(candidate.slice(start, end + 1)) as Partial<ReasonDecision>;
+    const action =
+      obj.action === "hot_fork" ||
+      obj.action === "continue" ||
+      obj.action === "park" ||
+      obj.action === "done"
+        ? obj.action
+        : "continue";
+    const investment =
+      obj.investment === "stop" || obj.investment === "focus" || obj.investment === "expand"
+        ? obj.investment
+        : undefined;
+    const consolidate =
+      obj.consolidate && typeof obj.consolidate === "object"
+        ? {
+            markDead: Array.isArray(obj.consolidate.markDead)
+              ? obj.consolidate.markDead.map(String)
+              : undefined,
+            mergeSummary:
+              typeof obj.consolidate.mergeSummary === "string"
+                ? obj.consolidate.mergeSummary.slice(0, 240)
+                : undefined,
+          }
+        : undefined;
+    return {
+      action,
+      investment,
+      consolidate,
+      intents: Array.isArray(obj.intents) ? obj.intents : [],
+      reopenedDeadEnds: Array.isArray(obj.reopenedDeadEnds) ? obj.reopenedDeadEnds : [],
+      rationale: String(obj.rationale ?? ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface ReasonerContext {
+  proxyPort: number;
+  modelId: string;
+  hasUnstartedChallenges: boolean;
+}
+
+/**
+ * Clean-context Reasoner & Uncorrelated Critic:
+ * Routes via L0 proxy with `x-fruit-role: reasoner` (enabling plannerModel / Reasoning Sandwich),
+ * revives premature dead-ends, and writes native Pinwhy `intent` nodes with `derived-from` edges.
+ */
+export async function runReasoner(
+  ch: Challenge,
+  store: ChallengeStateStore,
+  ctx: ReasonerContext,
+): Promise<ReasonDecision> {
+  const isMultiFlag = ch.flag_count > 1;
+  const flagsCaptured = store.acceptedFlagCount();
+
+  if (flagsCaptured >= ch.flag_count) {
+    return { action: "done", investment: "stop", intents: [], rationale: "All flags captured." };
+  }
+
+  // Step 1: Consolidate & enrich Pinwhy graph BEFORE reading it for investment decision
+  const metrics = store.consolidateGraph("pre_reason");
+  const snapshot = store.renderCompactSnapshot(5500);
+
+  const userPrompt = [
+    `Challenge: ${ch.unique_code} (${ch.name})`,
+    `Progress: ${flagsCaptured}/${ch.flag_count} flags | Multi-flag killchain: ${isMultiFlag} | Unstarted challenges remaining: ${ctx.hasUnstartedChallenges}`,
+    `Consolidated Pinwhy Metrics: facts=${metrics.confirmedFacts} | deadEnds=${metrics.deadEnds} | openHypotheses=${metrics.openHypotheses} | openIntents=${metrics.openIntents} | milestones=${metrics.liveMilestones} | primitives=${metrics.verifiedPrimitives} | endpoints=${metrics.discoveredEndpoints}`,
+    "",
+    snapshot,
+    "",
+    isMultiFlag && flagsCaptured > 0
+      ? "NOTE: This is a multi-flag killchain with live progress. Prefer 'hot_fork' on the live container rather than 'park'."
+      : "Based strictly on the consolidated Pinwhy record above, decide investment ('expand' | 'focus' | 'stop') and action ('hot_fork' | 'continue' | 'park' | 'done').",
+  ].join("\n");
+
+  let res: Response;
+  try {
+    res = await fetch(`http://127.0.0.1:${ctx.proxyPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer local-proxy",
+        "x-fruit-worker-id": "reasoner",
+        "x-fruit-role": "reasoner",
+        "x-fruit-challenge-code": ch.unique_code,
+      },
+      body: JSON.stringify({
+        model: ctx.modelId,
+        stream: false,
+        messages: [
+          { role: "system", content: REASONER_SYSTEM_PROMPT },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+      signal: AbortSignal.timeout(120_000),
+    });
+  } catch (err) {
+    return {
+      action: isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "park",
+      intents: [],
+      rationale: `Reasoner request error (${err instanceof Error ? err.message : String(err)}); falling back to default action.`,
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      action: isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "park",
+      intents: [],
+      rationale: `Reasoner HTTP ${res.status}; falling back to default action.`,
+    };
+  }
+
+  const body = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
+  const content = body.choices?.[0]?.message?.content ?? "";
+  const decision = parseReasonDecision(content) ?? {
+    action: isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "park",
+    intents: [],
+    rationale: "Failed to parse Reasoner JSON; falling back.",
+  };
+
+  // Apply optional graph consolidation cleanup (retire obsolete open hypotheses)
+  const gBefore = replay(store.challengeDir);
+  for (const nodeId of (decision.consolidate?.markDead ?? []).slice(0, 6)) {
+    const existing = gBefore.nodes[nodeId];
+    if (!existing || existing.type !== "hypothesis" || existing.status !== "open") continue;
+    try {
+      patchNode(nodeId, { status: "dead" }, store.challengeDir, { by: "reasoner" });
+    } catch {
+      // Ignore unknown node IDs
+    }
+  }
+
+  // Apply Uncorrelated Critic revivals of premature dead-ends (at most once per node to prevent endless re-opening)
+  for (const nodeId of decision.reopenedDeadEnds ?? []) {
+    const existing = gBefore.nodes[nodeId];
+    if (existing && String(existing.detail ?? "").includes("[reopened-once]")) {
+      continue;
+    }
+    try {
+      const nextDetail = existing?.detail
+        ? `${existing.detail}\n[reopened-once]`
+        : "[reopened-once]";
+      patchNode(nodeId, { status: "open", detail: nextDetail }, store.challengeDir, { by: "reasoner" });
+    } catch {
+      // Ignore unknown node IDs
+    }
+  }
+
+  // Persist new native Pinwhy `intent` nodes with derived-from hyperedges
+  for (const intent of decision.intents.slice(0, 3)) {
+    if (!intent?.title) continue;
+    const prefix = [
+      intent.category ? `[category=${intent.category}]` : "",
+      intent.tier ? `[tier=${intent.tier}]` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const fullDetail = prefix ? `${prefix} ${intent.detail || intent.title}` : intent.detail || intent.title;
+    store.createIntent(intent.title, fullDetail, intent.derivedFrom ?? []);
+  }
+
+  store.addGlobalCheckpoint(
+    `Reasoner action=${decision.action}: created ${decision.intents.length} intent(s), reopened ${(decision.reopenedDeadEnds ?? []).length} dead-end(s). ${decision.rationale}`,
+    "reason",
+  );
+
+  return decision;
+}

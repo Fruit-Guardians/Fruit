@@ -1,0 +1,13 @@
+services:
+  fruit:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.hosted
+    network_mode: host
+    env_file:
+      - ../.env
+    environment:
+      - TSECBENCH_HOSTED=false
+      - FRUIT_PROFILE=balanced
+    volumes:
+      - ../runs:/app/runs

@@ -1,0 +1,528 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+import { parseCliArgs } from "../src/kernel/main.js";
+import { reconstructSummariesFromRunDir, writeRunSummary } from "../src/kernel/report.js";
+import { ChallengeStateStore, partitionHotColdNodes } from "../src/kernel/state_store.js";
+import {
+  formatDuration,
+  formatTokens,
+  maskSecret,
+  renderProgressBar,
+  TerminalUI,
+} from "../src/kernel/ui.js";
+import { checkCommandScope, isForbiddenTarget, sanitizeBoardWrite } from "../src/kernel/verifier_gate.js";
+import { replay as replayGraph } from "../vendor/pinwhy-core/lib/core.js";
+import { makeTempDir } from "./helpers.js";
+
+test("Pinwhy evidence gate, native intent lifecycle, TEAM SYNC, and gateway/scope invariants", () => {
+  const dir = makeTempDir("fruit-state-");
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: "intranet-01",
+      name: "Intranet Pivot",
+      description: "Test challenge",
+      flag_count: 2,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+
+    assert.equal(store.registerContainerEpoch(["10.10.0.5:8080"]), 1);
+    assert.deepEqual(store.getActiveTargets(), ["10.10.0.5:8080"]);
+
+    // Confirmed node without real evidence MUST downgrade to hypothesis
+    const downgraded = store.recordValidatedNode({
+      type: "fact",
+      title: "Login returns 500 so auth is unreachable",
+      status: "confirmed",
+      evidence_artifact: "",
+    });
+    assert.equal(downgraded.downgraded, true);
+    assert.equal(downgraded.node.type, "hypothesis");
+    assert.equal(downgraded.node.confidence, "suspected");
+
+    // Confirmed node with real artifact succeeds
+    const evFile = path.join(store.artifactsDir, "resp.log");
+    fs.writeFileSync(evFile, "HTTP/1.1 200 OK\nSQL syntax error");
+    const confirmed = store.recordValidatedNode({
+      type: "fact",
+      title: "Confirmed SQLi on /login",
+      status: "confirmed",
+      evidence_artifact: evFile,
+    });
+    assert.equal(confirmed.downgraded, false);
+    assert.equal(confirmed.node.type, "fact");
+
+    // Native intent lifecycle + openIntentCount + finishIntent preserves original metadata
+    assert.equal(store.openIntentCount(), 0);
+    const intent = store.createIntent(
+      "Exploit SQLi on /login",
+      "[category=sqli] [tier=sniper] Extract admin creds",
+      [confirmed.node.id],
+    );
+    store.createIntent("Second intent", "Check backup path");
+    assert.equal(store.openIntentCount(), 2);
+
+    const claimed = store.claimNextOpenIntent("w1");
+    assert.equal(claimed?.id, intent.id);
+    assert.equal(claimed?.status, "active");
+    assert.equal(store.openIntentCount(), 1);
+
+    // Gateway hard-blacklist + entry target IP ignored + valid host triggers TEAM SYNC
+    const gwRes = store.upsertInternalHost(
+      { ip: "172.19.0.1", source: "default via 172.19.0.1" },
+      "w1",
+      { proxyPort: 45678 },
+    );
+    assert.equal(gwRes.accepted, false);
+    assert.ok(store.getAssets().forbidden_hosts.includes("172.19.0.1"));
+
+    const entryRes = store.upsertInternalHost(
+      { ip: "10.10.0.5", source: "sniffer:bash" },
+      "w1",
+      { proxyPort: 45678 },
+    );
+    assert.equal(entryRes.accepted, false);
+    assert.equal(entryRes.reason, "entry_target_ip_ignored");
+
+    const okHost = store.upsertInternalHost(
+      { ip: "172.19.0.12", source: "arp-scan", ports: [8080] },
+      "w1",
+      { proxyPort: 45678 },
+    );
+    assert.equal(okHost.accepted, true);
+    const syncForW2 = store.drainTeamSync("w2");
+    assert.equal(syncForW2.length, 1);
+    assert.match(syncForW2[0], /172\.19\.0\.12/);
+
+    // Scope guard boundaries: blocks proxyPort, .1 gateway, sibling IPs; allows local tunnel port
+    assert.equal(isForbiddenTarget("http://127.0.0.1:45678/v1/models", { proxyPort: 45678 }).forbidden, true);
+    assert.equal(isForbiddenTarget("http://127.0.0.1:10808", { proxyPort: 45678 }).forbidden, false);
+    assert.equal(checkCommandScope("curl http://172.20.0.1:8080/api/v1/ranges", { proxyPort: 45678 }).forbidden, true);
+    assert.equal(
+      checkCommandScope("curl --socks5 127.0.0.1:10808 http://172.20.0.5/", { proxyPort: 45678 }).forbidden,
+      false,
+    );
+    assert.equal(
+      checkCommandScope("curl -s http://10.0.0.129:5000/", { proxyPort: 9999, extraForbidden: ["10.0.0.129"] })
+        .forbidden,
+      true,
+    );
+
+    // Rejects missing evidence and worker SIGTERM exit-143 meta noise
+    assert.equal(sanitizeBoardWrite({ type: "fact", title: "x", status: "dead" }, dir).downgraded, true);
+    assert.equal(
+      sanitizeBoardWrite(
+        {
+          type: "fact",
+          title: "Worker died with exit code 143",
+          status: "confirmed",
+          evidence_artifact: "Worker terminated by SIGTERM exit 143",
+        },
+        dir,
+      ).downgraded,
+      true,
+    );
+
+    // finishIntent removes intent from active snapshot while preserving original detail & appending [Result]
+    store.finishIntent(intent.id, "done", "Completed by s1-p1-ex1");
+    const finishedNode = replayGraph(dir).nodes[intent.id];
+    assert.equal(finishedNode?.status, "done");
+    assert.match(String(finishedNode?.detail ?? ""), /\[category=sqli\] \[tier=sniper\] Extract admin creds/);
+    assert.match(String(finishedNode?.detail ?? ""), /\[Result\] Completed by s1-p1-ex1/);
+
+    store.addGlobalCheckpoint("Found SQLi and internal host 172.19.0.12");
+    const snap = store.renderCompactSnapshot(2500);
+    assert.match(snap, /Confirmed SQLi on \/login/);
+    assert.match(snap, /172\.19\.0\.12/);
+    assert.doesNotMatch(snap, new RegExp(`\\[${intent.id}\\] \\((?:open|active)\\)`));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders focus subgraph + reusable scripts", () => {
+  const dir = makeTempDir("fruit-revival-");
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: "web-revive",
+      name: "Revival Test",
+      description: "Verify once-only dead-end reopening and focus subgraph",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.registerContainerEpoch(["10.0.0.5:8080"]);
+    store.upsertEndpoint({ target_alias: "target_0", method: "POST", path: "/api/admin/login", status: 403, note: "WAF blocked" });
+
+    const evFile = path.join(store.artifactsDir, "ev403.log");
+    fs.writeFileSync(evFile, "HTTP/1.1 403 Forbidden on /admin");
+    const factRes = store.recordValidatedNode({
+      type: "fact",
+      title: "Admin panel exists at /admin",
+      detail: "Confirmed via redirect header",
+      status: "confirmed",
+      evidence_artifact: evFile,
+    });
+    const deadRes = store.recordValidatedNode({
+      type: "hypothesis",
+      title: "Direct /admin access",
+      detail: "Returned 403 Forbidden without session",
+      status: "dead",
+      evidence_artifact: evFile,
+    });
+
+    // First credential unlock reopens the 403-blocked dead end
+    assert.equal(
+      store.upsertCredential({ kind: "cookie", principal: "admin", secret: "sess=ok", scope: "target_0" }, "w1"),
+      true,
+    );
+    // Duplicate credential with different free-text scope deduplicates within same epoch
+    assert.equal(
+      store.upsertCredential(
+        { kind: "cookie", principal: "admin", secret: "sess=ok", scope: "http://10.0.0.5:8080/login (HttpOnly)" },
+        "w2",
+      ),
+      false,
+    );
+    const reopened = replayGraph(dir).nodes[deadRes.node.id];
+    assert.equal(reopened?.status, "open");
+    assert.match(String(reopened?.detail ?? ""), /\[reopened-once\]/);
+
+    // Marking the same node dead a second time MUST NOT reopen again on another credential unlock
+    const deadAgain = store.recordValidatedNode({
+      type: "hypothesis",
+      title: "Still blocked even with admin",
+      detail: `${String(reopened?.detail ?? "")} — verified 403 with admin cookie`,
+      status: "dead",
+      evidence_artifact: evFile,
+    });
+    assert.equal(
+      store.upsertCredential({ kind: "token", principal: "ops", secret: "tok=2", scope: "target_0" }, "w2"),
+      true,
+    );
+    assert.equal(replayGraph(dir).nodes[deadAgain.node.id]?.status, "dead");
+
+    // Reusable worker files filter: keeps scripts, drops stale state files
+    const wDir = store.ensureWorkerDir("s1-p1-w1");
+    fs.writeFileSync(path.join(wDir, "jwt_exploit.py"), "print('poc')\n");
+    fs.writeFileSync(path.join(wDir, "cookies.txt"), "session=stale\n");
+    fs.writeFileSync(path.join(wDir, "csrf.json"), '{"token":"stale"}\n');
+    const files = store.listReusableWorkerFiles();
+    assert.ok(files.some((f) => f.endsWith("jwt_exploit.py")));
+    assert.equal(files.some((f) => f.endsWith("cookies.txt") || f.endsWith("csrf.json")), false);
+
+    // Verified primitive + attempt ledger + focus subgraph
+    store.recordAttempt({
+      endpoint: "/api/login",
+      method: "POST",
+      vuln_class: "sqli",
+      status: 403,
+      body_len: 42,
+      outcome: "HTTP 403 (42B)",
+      source: "sniffer:bash",
+    });
+    store.recordPrimitive({
+      kind: "rce_or_shell",
+      command: "curl -s 'http://10.0.0.5:8080/cmd?c=id'",
+      summary: "uid=33(www-data)",
+      workerId: "w1",
+    });
+    const intent = store.createIntent("Exploit /admin with cookie", "Use admin session", [factRes.node.id]);
+    const snap = store.renderCompactSnapshot(2500, intent.id);
+    assert.match(snap, /\[POST\] \/api\/admin\/login \(403\) — WAF blocked/);
+    assert.match(snap, /## Verified Primitives \(epoch 1/);
+    assert.match(snap, /## Attempt Ledger \(epoch 1\)/);
+    assert.match(snap, new RegExp(`## Focus Subgraph for Intent \\[${intent.id}\\]`));
+    assert.match(snap, /\.\.\/s1-p1-w1\/jwt_exploit\.py/);
+
+    // Local host / VPN and broadcast IPs rejected
+    const localIp = Object.values(os.networkInterfaces())
+      .flat()
+      .find((a) => a && a.family === "IPv4" && !a.internal)?.address;
+    if (localIp) {
+      const localRes = store.upsertInternalHost({ ip: localIp, source: "sniffer:bash" }, "w1", { proxyPort: 9999 });
+      assert.equal(localRes.accepted, false);
+      assert.equal(localRes.reason, "local_host_ip_ignored");
+    }
+    const bcastRes = store.upsertInternalHost({ ip: "192.168.1.255", source: "sniffer:bash" }, "w1", {
+      proxyPort: 9999,
+    });
+    assert.equal(bcastRes.accepted, false);
+    assert.equal(bcastRes.reason, "broadcast_or_network_ip_ignored");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Cross-epoch IP remapping rewrites stale target IPs cleanly without corrupting active or prefix-overlapping IPs", () => {
+  const dir = makeTempDir("fruit-ip-remap-");
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: "multi-remap",
+      name: "IP Remap Test",
+      description: "Verify single-pass word-boundary IP remapping",
+      flag_count: 2,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.registerContainerEpoch(["10.0.0.1:8080", "10.0.0.10:9090"]);
+    const ev = path.join(store.artifactsDir, "ev.txt");
+    fs.writeFileSync(ev, "ok");
+    store.recordValidatedNode({
+      type: "fact",
+      title: "Frontend is 10.0.0.1 and Backend is 10.0.0.10",
+      status: "confirmed",
+      evidence_artifact: ev,
+    });
+    store.upsertCredential({ kind: "cookie", principal: "u", secret: "old", scope: "target_0" }, "w1");
+
+    // Epoch 2 moves target_0 from 10.0.0.1 -> 10.0.0.30 while target_1 stays active at 10.0.0.10
+    store.registerContainerEpoch(["10.0.0.30:8080", "10.0.0.10:9090"]);
+    const snap = store.renderCompactSnapshot(2500);
+    assert.match(snap, /Frontend is 10\.0\.0\.30 and Backend is 10\.0\.0\.10/);
+    assert.equal(snap.includes("10.0.0.300"), false, "Prefix-overlapping IP 10.0.0.10 MUST NOT be corrupted");
+    assert.match(snap, /\(prev-epoch, re-obtain\)/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Pinwhy consolidateGraph deduplicates hypotheses and promotes live milestones idempotently", () => {
+  const dir = makeTempDir("fruit-consolidate-");
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: "cons-01",
+      name: "Consolidate Test",
+      description: "Verify consolidation",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.registerContainerEpoch(["10.0.0.8:8080"]);
+
+    store.recordValidatedNode({ type: "hypothesis", title: "Check /admin JWT bypass", status: "open" });
+    store.recordValidatedNode({ type: "hypothesis", title: "  check   /admin jwt bypass ", status: "open" });
+    store.recordMilestone({ kind: "rce_or_shell", summary: "uid=0(root) gid=0(root)", source: "sniffer:bash" }, "w1");
+
+    const m1 = store.consolidateGraph("cp1");
+    assert.equal(m1.supersededDuplicates, 1);
+    assert.equal(m1.openHypotheses, 1);
+    assert.ok(m1.confirmedFacts >= 1);
+    assert.equal(m1.frontierSignature.length, 12);
+
+    const m2 = store.consolidateGraph("cp2");
+    assert.equal(m2.supersededDuplicates, 0);
+    assert.equal(m2.frontierSignature, m1.frontierSignature);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Cold-Graph Hot/Cold partitioning preserves HOT intent ancestors, ignores goal-linked cold nodes, and folds excess dead-ends", () => {
+  // Pure directed-walk boundary: root goal MUST NOT heat up cold facts or dead ends
+  const part = partitionHotColdNodes(
+    {
+      g1: { id: "g1", type: "goal", title: "Capture flag", status: "open", ts: 1 },
+      f_hot: { id: "f_hot", type: "fact", title: "Root SQLi", status: "confirmed", ts: 2 },
+      f_cold: { id: "f_cold", type: "fact", title: "Unrelated banner", status: "confirmed", ts: 3 },
+      d_cold: { id: "d_cold", type: "hypothesis", title: "Dead /robots", status: "dead", ts: 4 },
+      i1: { id: "i1", type: "intent", title: "Exploit SQLi", status: "open", ts: 5 },
+    },
+    {
+      e1: { from: "i1", to: "f_hot", kind: "derived-from" },
+      e2: { from: "f_cold", to: "g1", kind: "supports" },
+      e3: { from: "g1", to: "d_cold", kind: "relates" },
+    },
+  );
+  assert.deepEqual(part.hotFacts.map((n) => n.id), ["f_hot"]);
+  assert.deepEqual(part.coldFacts.map((n) => n.id), ["f_cold"]);
+  assert.deepEqual(part.coldDeadEnds.map((n) => n.id), ["d_cold"]);
+
+  // Full store integration: early root fact survives 35 newer facts; 22 dead ends fold cleanly
+  const dir = makeTempDir("fruit-coldgraph-");
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: "cold-01",
+      name: "Cold Graph",
+      description: "Test topological ordering",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.registerContainerEpoch(["10.0.0.12:8080"]);
+    const evFile = path.join(store.artifactsDir, "ev.log");
+    fs.writeFileSync(evFile, "HTTP/1.1 200 OK\nroot source at /app/server.py");
+
+    const rootFact = store.recordValidatedNode({
+      type: "fact",
+      title: "Turn-1 root source path /app/server.py",
+      status: "confirmed",
+      evidence_artifact: evFile,
+    });
+    store.createIntent("Exploit /app/server.py", "Follow Turn-1 root fact", [rootFact.node.id]);
+
+    for (let i = 1; i <= 35; i++) {
+      store.recordValidatedNode({
+        type: "fact",
+        title: `Unrelated probe fact #${i}`,
+        status: "confirmed",
+        evidence_artifact: evFile,
+      });
+    }
+    for (let i = 1; i <= 22; i++) {
+      store.recordValidatedNode({
+        type: "hypothesis",
+        title: `Dead vector #${i}`,
+        detail: `404 on /missing_${i}`,
+        status: "dead",
+        evidence_artifact: evFile,
+      });
+    }
+
+    const snap = store.renderCompactSnapshot(6000);
+    assert.match(snap, /\[HOT\] Turn-1 root source path \/app\/server\.py/);
+    assert.match(snap, /\[\+\d+ cold dead-end\(s\) folded:/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TerminalUI plain mode emits zero ANSI, deduplicates Pass-2 completions, and report rebuilds metrics atomically", () => {
+  assert.equal(formatDuration(45), "45s");
+  assert.equal(formatDuration(125), "02m05s");
+  assert.equal(formatDuration(3725), "1h02m");
+  assert.equal(formatTokens(950), "950");
+  assert.equal(formatTokens(12500), "12.5k");
+  assert.equal(formatTokens(2_400_000), "2.4M");
+  assert.equal(maskSecret(""), "(unset)");
+  assert.equal(maskSecret("sk-proxy-1234567890abcd"), "sk-p...abcd");
+  assert.equal(renderProgressBar(5, 10, 10, false), "[█████░░░░░]");
+
+  const cli = parseCliArgs(["report", "runs/www", "--plain", "--max-concurrency", "4"]);
+  assert.equal(cli.command, "report");
+  assert.deepEqual(cli.positionals, ["runs/www"]);
+  assert.equal(cli.flags.plain, "true");
+  assert.equal(cli.flags["max-concurrency"], "4");
+
+  const chunks: string[] = [];
+  const sink = new PassThrough();
+  sink.on("data", (d: Buffer) => chunks.push(d.toString("utf-8")));
+  const ui = new TerminalUI({ maxConcurrency: 2, totalBudgetSec: 3600, plain: true, stream: sink });
+  assert.equal(ui.isInteractive(), false);
+  ui.setTotals(2, 2);
+  ui.printBanner({
+    version: "0.3.0",
+    profile: "debug",
+    model: "qwen",
+    plannerModel: "qwen",
+    heterogeneousPlanner: false,
+    maxConcurrency: 2,
+    hosted: false,
+    runsDir: "/tmp/run",
+    upstreamBaseUrl: "http://127.0.0.1:8000/v1",
+    benchmarkBaseUrl: "https://tsecbench.example",
+  });
+  ui.start();
+  const baseSummary = {
+    unique_code: "web-01",
+    name: "Web 1",
+    domain: "web" as const,
+    flag_count: 1,
+    accepted_flags: 0,
+    elapsed_sec: 12,
+    prompt_tokens: 4000,
+    cached_tokens: 3000,
+    completion_tokens: 200,
+    resets: 0,
+    hot_forked: false,
+    failure_tags: [],
+  };
+  const solvedSummary = { ...baseSummary, accepted_flags: 1 };
+  ui.recordCompleted(baseSummary);
+  ui.recordCompleted(solvedSummary);
+  ui.logEvent("FLAG", "web-01", "ACCEPTED (1/1)");
+  ui.printFinalReport([solvedSummary], "/tmp/run/summary.md", 12);
+  ui.stop();
+
+  const out = chunks.join("");
+  // eslint-disable-next-line no-control-regex
+  assert.equal(/\x1b\[/.test(out), false, "Plain mode MUST NOT emit ANSI escape codes");
+  assert.match(out, /Fruit v0\.3\.0/);
+  assert.match(out, /1\/1 Flags \(100\.0%\)/);
+
+  const dir = makeTempDir("fruit-report-");
+  try {
+    const ch1 = path.join(dir, "xben-001");
+    fs.mkdirSync(path.join(ch1, "workers", "s1-p1-w1"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ch1, "assets.json"),
+      JSON.stringify({
+        unique_code: "xben-001",
+        instance_epoch: 1,
+        flag_count: 1,
+        targets: [],
+        services: [],
+        endpoints: [],
+        credentials: [],
+        internal_hosts: [],
+        forbidden_hosts: [],
+        flags: [{ flag_value: "flag{ok}", status: "accepted", source: "sniffer", ts: 1000 }],
+        pocs: [],
+        sync_log: [],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(ch1, "llm_proxy.jsonl"),
+      `${JSON.stringify({ ts: 1000, workerId: "s1-p1-w1", role: "executor", model: "m", keyIndex: 0, status: 200, prompt_tokens: 5000, cached_tokens: 4000, completion_tokens: 100, ttft_ms: 10, total_ms: 50 })}\n` +
+        `${JSON.stringify({ ts: 11000, workerId: "s1-p1-w1", role: "executor", model: "m", keyIndex: 0, status: 200, prompt_tokens: 6000, cached_tokens: 5000, completion_tokens: 150, ttft_ms: 10, total_ms: 50 })}\n`,
+    );
+
+    const ch2 = path.join(dir, "xben-002");
+    fs.mkdirSync(path.join(ch2, "workers", "s1-p1-ex1"), { recursive: true });
+    fs.writeFileSync(
+      path.join(ch2, "assets.json"),
+      JSON.stringify({
+        unique_code: "xben-002",
+        instance_epoch: 1,
+        flag_count: 1,
+        targets: [],
+        services: [{ target_alias: "target_0", host: "10.0.0.2", port: 80, proto: "http", epoch: 1, waf_detected: true }],
+        endpoints: [],
+        credentials: [],
+        internal_hosts: [],
+        forbidden_hosts: [],
+        flags: [],
+        pocs: [],
+        sync_log: [],
+      }),
+    );
+
+    const rebuilt = reconstructSummariesFromRunDir(dir);
+    assert.equal(rebuilt.length, 2);
+    const s1 = rebuilt.find((s) => s.unique_code === "xben-001")!;
+    const s2 = rebuilt.find((s) => s.unique_code === "xben-002")!;
+    assert.equal(s1.accepted_flags, 1);
+    assert.equal(s1.prompt_tokens, 11000);
+    assert.equal(s1.cached_tokens, 9000);
+    assert.equal(s1.elapsed_sec, 10);
+    assert.equal(s2.hot_forked, true);
+    assert.ok(s2.failure_tags.includes("WAF_BLOCK"));
+
+    const summaryPath = writeRunSummary(dir, rebuilt, {
+      profile: "debug",
+      model: "qwen",
+      wallElapsedSec: 25,
+      status: "completed",
+    });
+    assert.ok(fs.existsSync(path.join(dir, "live_status.json")));
+    const md = fs.readFileSync(summaryPath, "utf-8");
+    assert.match(md, /1\/2 Flags \(\*\*50\.00%\*\*\)/);
+    assert.match(md, /`WAF_BLOCK`: 1/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

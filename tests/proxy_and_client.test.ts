@@ -1,0 +1,437 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import test from "node:test";
+import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { rewriteHostedUrl, TSecClient } from "../src/kernel/tsec_client.js";
+import { makeTempDir } from "./helpers.js";
+import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
+
+test("TSecClient rewrites Hosted URLs, reuses available containers, retries 409 stop_pending, and reclaims orphans", async () => {
+  assert.equal(
+    rewriteHostedUrl("https://api.deepseek.com/v1", true),
+    "http://api.deepseek.com.tsecbench.gw/v1",
+  );
+  assert.equal(
+    rewriteHostedUrl("https://tsecbench.zc.tencent.com", true),
+    "http://tsecbench.zc.tencent.com.tsecbench.gw",
+  );
+  assert.equal(rewriteHostedUrl("http://127.0.0.1:8080/v1", true), "http://127.0.0.1:8080/v1");
+
+  const mock = new MockTSecServer("test-token");
+  const baseUrl = await mock.start();
+  try {
+    const client = new TSecClient({ baseUrl, token: "test-token", hosted: false, closeBackoffMs: [20, 40] });
+    await client.checkConnectivity();
+    const list = await client.listChallenges();
+    assert.equal(list.length, 6);
+
+    const bin = list.find((c) => c.unique_code === "bin-01")!;
+    const reused = await client.ensureStarted(bin);
+    assert.equal(reused.reused, true);
+    assert.equal(mock.startCalls.includes("bin-01"), false);
+
+    const web = list.find((c) => c.unique_code === "web-01")!;
+    const started = await client.ensureStarted(web);
+    assert.equal(started.reused, false);
+    assert.equal(mock.startCalls.includes("web-01"), true);
+
+    const sub = await client.submitFlag("web-01", "flag{e2e_plain_ok_42}");
+    assert.equal(sub.correct, true);
+
+    await client.closeWithRetry("web-01");
+    assert.equal(mock.closeCalls.filter((c) => c === "web-01").length, 2);
+
+    const reclaimed = await client.reclaimOrphanContainers(new Set());
+    assert.ok(reclaimed.includes("bin-01"));
+  } finally {
+    await mock.stop();
+  }
+});
+
+test("TSecClient retries idempotent GET and /submit on transient 502/503", async () => {
+  let listHits = 0;
+  let submitHits = 0;
+  const flaky = http.createServer((req, res) => {
+    if (req.url?.includes("/openapi/v1/challenges/submit")) {
+      submitHits++;
+      if (submitHits === 1) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "temporary unavailable" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ correct: true, message: "accepted" }));
+      return;
+    }
+    listHits++;
+    if (listHits === 1) {
+      res.writeHead(502, { "content-type": "text/plain" });
+      res.end("Bad Gateway");
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify([{ unique_code: "retry-01", name: "Retry Test", flag_count: 1, is_completed: false }]));
+  });
+  await new Promise<void>((resolve) => flaky.listen(0, "127.0.0.1", () => resolve()));
+  const port = (flaky.address() as { port: number }).port;
+
+  try {
+    const client = new TSecClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "tok",
+      hosted: false,
+      transientRetryBackoffMs: [10, 20],
+    });
+    const list = await client.listChallenges();
+    assert.equal(list.length, 1);
+    assert.equal(listHits, 2);
+
+    const sub = await client.submitFlag("retry-01", "flag{ok}");
+    assert.equal(sub.correct, true);
+    assert.equal(submitHits, 2);
+  } finally {
+    await new Promise<void>((resolve) => flaky.close(() => resolve()));
+  }
+});
+
+test("LocalLlmProxy enforces /internal auth, rotates dual keys on 429, and logs exact cached_tokens", async () => {
+  const dir = makeTempDir("fruit-proxy-");
+  const mockLlm = new MockLlmServer(
+    [{ content: "ok", promptTokens: 2000, cachedTokens: 1600, completionTokens: 50 }],
+    { failFirstWith429: true },
+  );
+  const upstreamUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: upstreamUrl,
+    apiKeys: ["real-key-1", "real-key-2"],
+    hosted: false,
+    retryBackoffMs: [20, 40],
+  });
+  const port = await proxy.start();
+
+  try {
+    const proxyLogPath = path.join(dir, "llm_proxy.jsonl");
+    proxy.registerWorker({
+      workerId: "w-proxy",
+      workerToken: "secret-worker-tok",
+      challengeCode: "web-01",
+      challengeDir: dir,
+      proxyLogPath,
+      deadlineMs: Date.now() + 120_000,
+      contextResetTokens: 65000,
+      onFlag: async () => ({ accepted: true, completed: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => ["[TEAM SYNC] cred found"],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    const unauth = await fetch(`http://127.0.0.1:${port}/internal/pacing-and-sync`);
+    assert.equal(unauth.status, 401);
+
+    const authRes = await fetch(`http://127.0.0.1:${port}/internal/pacing-and-sync`, {
+      headers: { "x-fruit-worker-token": "secret-worker-tok" },
+    });
+    assert.equal(authRes.status, 200);
+    const pacing = (await authRes.json()) as { budgetLine: string; teamSyncLines: string[] };
+    assert.match(pacing.budgetLine, /\[Budget:/);
+    assert.equal(pacing.teamSyncLines[0], "[TEAM SYNC] cred found");
+
+    const llmRes = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer local-proxy",
+        "x-fruit-worker-id": "w-proxy",
+      },
+      body: JSON.stringify({ model: "deepseek-flash", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(llmRes.status, 200);
+    assert.deepEqual(mockLlm.receivedAuthHeaders, ["Bearer real-key-1", "Bearer real-key-2"]);
+    assert.equal(proxy.getTotalUsage().cached, 1600);
+    assert.equal(proxy.getWorkerContextTokens("w-proxy"), 2000);
+    assert.ok(fs.existsSync(proxyLogPath));
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalLlmProxy routes advisor/sniper/cross-family lanes to planner upstream and isolates context tokens", async () => {
+  const dir = makeTempDir("fruit-hetero-");
+  const mainLlm = new MockLlmServer([
+    { content: "main-ok", promptTokens: 70000, cachedTokens: 10000, completionTokens: 40 },
+  ]);
+  const plannerLlm = new MockLlmServer([
+    { content: "reasoner-reply", promptTokens: 95000, cachedTokens: 0, completionTokens: 20 },
+    { content: "advisor-reply", promptTokens: 500, cachedTokens: 0, completionTokens: 25 },
+    { content: "lane-0", promptTokens: 200, cachedTokens: 0, completionTokens: 10 },
+    { content: "lane-1", promptTokens: 200, cachedTokens: 0, completionTokens: 10 },
+  ]);
+  const mainUrl = await mainLlm.start();
+  const plannerUrl = await plannerLlm.start();
+
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: mainUrl,
+    apiKeys: ["main-key"],
+    plannerBaseUrl: plannerUrl,
+    plannerApiKey: "planner-key",
+    plannerModel: "strong-reasoner",
+    advisorModel: "strong-advisor",
+    sniperModels: ["model-family-a", "model-family-b"],
+    hosted: false,
+  });
+  const port = await proxy.start();
+
+  let thresholdFiredCount = 0;
+  let thresholdTokens = 0;
+  let liveDeadline = Date.now() + 60_000;
+
+  try {
+    assert.equal(proxy.getSniperModelCount(), 2);
+    proxy.registerWorker({
+      workerId: "w-ctx",
+      workerToken: "tok-ctx",
+      challengeCode: "ch-A",
+      challengeDir: dir,
+      proxyLogPath: path.join(dir, "proxy.jsonl"),
+      deadlineMs: liveDeadline,
+      getDeadlineMs: () => liveDeadline,
+      contextResetTokens: 65_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      onContextThreshold: (_wid, tokens) => {
+        thresholdFiredCount += 1;
+        thresholdTokens = tokens;
+      },
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    // 1. High-token Reasoner call MUST NOT pollute w-ctx or fire CTX-RESET
+    await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-fruit-worker-id": "reasoner",
+        "x-fruit-role": "reasoner",
+        "x-fruit-challenge-code": "ch-A",
+      },
+      body: JSON.stringify({ model: "fast-worker", messages: [{ role: "user", content: "decide" }] }),
+    });
+    assert.equal(proxy.getWorkerContextTokens("w-ctx"), 0);
+    assert.equal(thresholdFiredCount, 0);
+
+    // 2. Dynamic deadline extension reflects immediately via live getDeadlineMs
+    liveDeadline = Date.now() + 600_000;
+    const pRes = await fetch(`http://127.0.0.1:${port}/internal/pacing-and-sync`, {
+      headers: { "x-fruit-worker-token": "tok-ctx" },
+    });
+    const pacing = (await pRes.json()) as { budgetLine: string };
+    assert.match(pacing.budgetLine, /\[Budget: (?:9|10)m/);
+
+    // 3. Executor call on w-ctx DOES fire 65k threshold callback
+    await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w-ctx", "x-fruit-role": "executor" },
+      body: JSON.stringify({ model: "fast-worker", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(thresholdFiredCount, 1);
+    assert.equal(thresholdTokens, 70000);
+    assert.equal(mainLlm.receivedAuthHeaders[0], "Bearer main-key");
+
+    // 4. Advisor + cross-family sniper lanes route to planner upstream with expected models
+    await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w-ctx-adv", "x-fruit-role": "advisor" },
+      body: JSON.stringify({ model: "fast-worker", messages: [{ role: "user", content: "help" }] }),
+    });
+    for (const lane of [0, 1]) {
+      await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fruit-worker-id": `ex-${lane}`,
+          "x-fruit-role": "sniper",
+          "x-fruit-lane-index": String(lane),
+        },
+        body: JSON.stringify({ model: "fast-worker", messages: [{ role: "user", content: "go" }] }),
+      });
+    }
+    assert.deepEqual(plannerLlm.receivedModels, [
+      "strong-reasoner",
+      "strong-advisor",
+      "model-family-a",
+      "model-family-b",
+    ]);
+    assert.equal(proxy.getChallengeUsage("ch-B").prompt, 0);
+  } finally {
+    proxy.unregisterWorker("tok-ctx");
+    await proxy.stop();
+    await mainLlm.stop();
+    await plannerLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalLlmProxy pre-first-byte failover handles 402 quota errors and stalled upstream headers", async () => {
+  let quotaHits = 0;
+  const quotaPrimary = http.createServer((_req, res) => {
+    quotaHits++;
+    res.writeHead(402, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "quota_exceeded" } }));
+  });
+  await new Promise<void>((r) => quotaPrimary.listen(0, "127.0.0.1", () => r()));
+  const quotaPort = (quotaPrimary.address() as { port: number }).port;
+
+  const stalledPrimary = http.createServer((_req, _res) => {
+    // Intentionally stall before writing response headers
+  });
+  await new Promise<void>((r) => stalledPrimary.listen(0, "127.0.0.1", () => r()));
+  const stalledPort = (stalledPrimary.address() as { port: number }).port;
+
+  const fallback = new MockLlmServer([
+    { content: "rescued-402", promptTokens: 200, cachedTokens: 0, completionTokens: 10 },
+    { content: "rescued-timeout", promptTokens: 200, cachedTokens: 0, completionTokens: 10 },
+  ]);
+  const fallbackUrl = await fallback.start();
+
+  const proxy402 = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${quotaPort}/v1`,
+    apiKeys: ["k-402"],
+    fallbackBaseUrl: fallbackUrl,
+    fallbackApiKey: "fb-key",
+    fallbackModel: "fb-model",
+    retryBackoffMs: [5],
+    hosted: false,
+  });
+  const proxyTimeout = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${stalledPort}/v1`,
+    apiKeys: ["k-stall"],
+    fallbackBaseUrl: fallbackUrl,
+    fallbackApiKey: "fb-key",
+    fallbackModel: "fb-model",
+    upstreamHeadersTimeoutMs: 120,
+    retryBackoffMs: [10],
+    hosted: false,
+  });
+
+  const p1 = await proxy402.start();
+  const p2 = await proxyTimeout.start();
+
+  try {
+    const r1 = await fetch(`http://127.0.0.1:${p1}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "primary", messages: [{ role: "user", content: "ping" }] }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(((await r1.json()) as { choices: Array<{ message: { content: string } }> }).choices[0].message.content, "rescued-402");
+    assert.equal(quotaHits, 1, "Single-key 402 MUST skip futile same-key retries when fallback exists");
+
+    const r2 = await fetch(`http://127.0.0.1:${p2}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "primary", messages: [{ role: "user", content: "ping" }] }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(((await r2.json()) as { choices: Array<{ message: { content: string } }> }).choices[0].message.content, "rescued-timeout");
+    assert.deepEqual(fallback.receivedAuthHeaders, ["Bearer fb-key", "Bearer fb-key"]);
+    assert.deepEqual(fallback.receivedModels, ["fb-model", "fb-model"]);
+  } finally {
+    await proxy402.stop();
+    await proxyTimeout.stop();
+    await fallback.stop();
+    quotaPrimary.closeAllConnections?.();
+    stalledPrimary.closeAllConnections?.();
+    await new Promise<void>((r) => quotaPrimary.close(() => r()));
+    await new Promise<void>((r) => stalledPrimary.close(() => r()));
+  }
+});
+
+test("Sticky watermark observation masking compacts old tool outputs while keeping warm Conclude prefix identical", async () => {
+  const dir = makeTempDir("fruit-mask-");
+  const bigNoise = `${"x".repeat(900)}\narchived at /tmp/a.log\n[TEAM SYNC] New cred`;
+  const highSignal = `${"y".repeat(900)}\nuid=0(root) gid=0(root)`;
+
+  const m = applyObservationMasking(
+    [
+      { role: "system", content: "sys" },
+      { role: "tool", content: bigNoise },
+      { role: "tool", content: highSignal },
+      { role: "tool", content: bigNoise },
+    ],
+    3,
+    600,
+  );
+  assert.equal(m.maskedCount, 1);
+  assert.match(String(m.messages[1].content), /\[masked-observation:.*full output at \/tmp\/a\.log\]/);
+  assert.match(String(m.messages[1].content), /\[TEAM SYNC\] New cred/);
+  assert.equal(m.messages[2].content, highSignal, "High-signal uid= output MUST NOT be masked");
+  assert.equal(m.messages[3].content, bigNoise);
+
+  const mockLlm = new MockLlmServer([
+    { content: "t1", promptTokens: 1200, cachedTokens: 0, completionTokens: 10 },
+    { content: "t2", promptTokens: 800, cachedTokens: 600, completionTokens: 10 },
+    { content: "t3", promptTokens: 850, cachedTokens: 700, completionTokens: 10 },
+  ]);
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: llmUrl,
+    apiKeys: ["k1"],
+    observationMaskWatermarkTokens: 1000,
+    hosted: false,
+  });
+  const port = await proxy.start();
+
+  try {
+    proxy.registerWorker({
+      workerId: "w-mask",
+      workerToken: "tok-mask",
+      challengeCode: "ch-mask",
+      challengeDir: dir,
+      proxyLogPath: path.join(dir, "proxy.jsonl"),
+      deadlineMs: Date.now() + 60_000,
+      contextResetTokens: 200_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    const buildHistory = () => [
+      { role: "system", content: "sys" },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        role: "tool",
+        content: `${"z".repeat(700)} #${i} archived at /tmp/s${i}.log`,
+      })),
+    ];
+
+    const sendReq = (role: string) =>
+      fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fruit-worker-id": "w-mask", "x-fruit-role": role },
+        body: JSON.stringify({ model: "fast", messages: buildHistory() }),
+      });
+
+    await sendReq("executor");
+    assert.equal(String(mockLlm.receivedMessages[0][1].content).startsWith("[masked-observation:"), false);
+
+    await sendReq("executor");
+    assert.equal(String(mockLlm.receivedMessages[1][1].content).startsWith("[masked-observation:"), true);
+    assert.equal(String(mockLlm.receivedMessages[1][2].content).startsWith("[masked-observation:"), true);
+    assert.equal(String(mockLlm.receivedMessages[1][3].content).startsWith("[masked-observation:"), false);
+
+    await sendReq("conclude");
+    assert.equal(mockLlm.receivedMessages[2][1].content, mockLlm.receivedMessages[1][1].content);
+    assert.equal(mockLlm.receivedMessages[2][2].content, mockLlm.receivedMessages[1][2].content);
+    assert.equal(mockLlm.receivedMessages[2][3].content, mockLlm.receivedMessages[1][3].content);
+  } finally {
+    proxy.unregisterWorker("tok-mask");
+    await proxy.stop();
+    await mockLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

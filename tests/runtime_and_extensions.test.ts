@@ -1,0 +1,416 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { PiRpcWorker } from "../src/kernel/pi_runner.js";
+import {
+  executePtyAction,
+  killPtyServer,
+  killSharedPtyServer,
+  sharedTmuxSocketName,
+  tmuxSocketName,
+} from "../src/kernel/pty_tool.js";
+import { ChallengeStateStore } from "../src/kernel/state_store.js";
+import { TSecClient } from "../src/kernel/tsec_client.js";
+import { isSensitiveEnvKey, stripSensitiveEnv } from "../src/kernel/utils.js";
+import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
+import {
+  extractFlagsFromText,
+  extractHttpObservations,
+  extractMilestonesFromText,
+} from "../src/pi-extensions/flag-sniffer.js";
+import { shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
+import { makeTempDir } from "./helpers.js";
+import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
+
+test("stripSensitiveEnv strips all benchmark, provider, fallback, sniper, and worker credentials while keeping safe vars", () => {
+  const dirty: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin:/bin",
+    HOME: "/home/fruit",
+    FRUIT_PROFILE: "balanced",
+    BENCHMARK_TOKEN: "bench-secret",
+    DEEPSEEK_API_KEY: "sk-1",
+    DEEPSEEK_API_KEY_2: "sk-2",
+    OPENAI_API_KEY: "sk-oa",
+    ANTHROPIC_API_KEY: "sk-ant",
+    ANTHROPIC_AUTH_TOKEN: "tok-ant",
+    FRUIT_PLANNER_API_KEY: "sk-plan",
+    FRUIT_FALLBACK_API_KEY: "sk-fb",
+    FRUIT_SNIPER_API_KEY: "sk-snip",
+    FRUIT_CUSTOM_VENDOR_API_KEY: "sk-custom",
+    FRUIT_WORKER_TOKEN: "wtok",
+    FRUIT_WORKER_CONFIG: "/tmp/cfg.json",
+  };
+  const clean = stripSensitiveEnv(dirty);
+  assert.equal(clean.PATH, "/usr/bin:/bin");
+  assert.equal(clean.HOME, "/home/fruit");
+  assert.equal(clean.FRUIT_PROFILE, "balanced");
+  for (const key of Object.keys(dirty)) {
+    if (isSensitiveEnvKey(key)) {
+      assert.equal(clean[key], undefined, `Sensitive env key ${key} MUST be stripped`);
+    }
+  }
+});
+
+test("pty_tool preserves >150-char unwrapped lines (-x 220 -J) and persists shared sessions across worker teardown", async () => {
+  const dir = makeTempDir("fruit-pty-");
+  const code = "pty-e2e-99";
+  const workerSock = tmuxSocketName(code, "w1");
+  const sharedSock = sharedTmuxSocketName(code);
+  try {
+    const longToken = `LONG_${"A".repeat(160)}_END`;
+    await executePtyAction(workerSock, dir, { action: "open", session: "s1", cmd: "/bin/sh", wait_ms: 200 });
+    const out = await executePtyAction(workerSock, dir, {
+      action: "send",
+      session: "s1",
+      input: `echo ${longToken}`,
+      wait_ms: 300,
+    });
+    assert.ok(out.includes(longToken), "Unwrapped 170-char token must survive tmux capture");
+
+    await executePtyAction(sharedSock, dir, {
+      action: "open",
+      session: "tunnel1",
+      scope: "shared",
+      cmd: "/bin/sh",
+      wait_ms: 150,
+    });
+    await executePtyAction(sharedSock, dir, {
+      action: "send",
+      session: "tunnel1",
+      scope: "shared",
+      input: "echo SHARED_TUNNEL_ALIVE_42",
+      wait_ms: 200,
+    });
+
+    // Worker teardown MUST NOT kill shared PTY session
+    killPtyServer(code, "w1");
+    const listed = await executePtyAction(sharedSock, dir, { action: "list", scope: "shared" });
+    assert.match(listed, /tunnel1/);
+    const readOut = await executePtyAction(sharedSock, dir, {
+      action: "read",
+      session: "tunnel1",
+      scope: "shared",
+    });
+    assert.match(readOut, /SHARED_TUNNEL_ALIVE_42/);
+  } finally {
+    killPtyServer(code, "w1");
+    killSharedPtyServer(code);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detects milestones and HTTP observations", () => {
+  const b64 = Buffer.from("flag{e2e_b64_ok_99}").toString("base64");
+  const hex = Buffer.from("flag{hex_flag_777}").toString("hex");
+  const sample = `fake: flag{test} flag{placeholder} real: flag{plain_1234} b64=${b64} hex=${hex}`;
+  const flags = extractFlagsFromText(sample);
+  assert.ok(flags.includes("flag{plain_1234}"));
+  assert.ok(flags.includes("flag{e2e_b64_ok_99}"));
+  assert.ok(flags.includes("flag{hex_flag_777}"));
+  assert.equal(flags.includes("flag{test}"), false);
+  assert.equal(flags.includes("flag{placeholder}"), false);
+
+  assert.ok(extractMilestonesFromText("uid=33(www-data) gid=33(www-data)").some((m) => m.kind === "rce_or_shell"));
+  assert.ok(extractMilestonesFromText("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:").some((m) => m.kind === "file_leak"));
+  assert.ok(extractMilestonesFromText("-rw-r--r-- 1 root root 42 Dec 24 /FLAG.txt").some((m) => m.kind === "flag_file"));
+  assert.ok(
+    extractMilestonesFromText("HTTP/1.1 302 Found\r\nSet-Cookie: session=abc123; HttpOnly\r\nLocation: /dashboard").some(
+      (m) => m.kind === "auth_session",
+    ),
+  );
+
+  const obs = extractHttpObservations(
+    `curl -s -i -X POST http://10.0.0.5:8080/api/login?next=/admin -d "u=admin'--"`,
+    "HTTP/1.1 403 Forbidden\r\nContent-Length: 19\r\n\r\nBlocked by firewall",
+  );
+  assert.equal(obs.length, 1);
+  assert.equal(obs[0].method, "POST");
+  assert.equal(obs[0].status, 403);
+  assert.equal(obs[0].vulnClass, "sqli");
+});
+
+test("output-and-pacing shapes verbose HTML while preserving raw HTTP headers and stripping ANSI spam", () => {
+  const norm = shapeToolOutput("bash", "\x1b[32mStarting\x1b[0m\n10%\r50%\r100% done\n", null);
+  assert.equal(norm.shaped, true);
+  assert.equal(norm.text.includes("\x1b["), false);
+  assert.match(norm.text, /100% done/);
+  assert.equal(norm.text.includes("10%"), false);
+
+  const bigStyle = `<style>${".a{color:red;}\n".repeat(400)}</style>`;
+  const bigHtml = [
+    "HTTP/1.1 200 OK",
+    "Set-Cookie: sid=xyz123; HttpOnly",
+    "",
+    "<!DOCTYPE html><html><head><title>Portal Login</title>",
+    bigStyle,
+    "</head><body>",
+    "<!-- debug endpoint: /internal/health -->",
+    '<form method="POST" action="/api/login"><input name="user" type="text"><input name="csrf" type="hidden" value="tok99"></form>',
+    '<script src="/static/app.js"></script>',
+    '<script>fetch("/api/v2/secret?token=1");</script>',
+    '<a href="/admin">Admin</a>',
+    "<p>Welcome to Portal</p></body></html>",
+  ].join("\n");
+
+  const shaped = shapeToolOutput("bash", bigHtml, "/tmp/step_0001_bash.log");
+  assert.equal(shaped.shaped, true);
+  assert.match(shaped.text, /Set-Cookie: sid=xyz123/);
+  assert.match(shaped.text, /Title: Portal Login/);
+  assert.match(shaped.text, /debug endpoint: \/internal\/health/);
+  assert.match(shaped.text, /\[POST\] \/api\/login/);
+  assert.match(shaped.text, /\/static\/app\.js/);
+  assert.match(shaped.text, /fetch\("\/api\/v2\/secret/);
+  assert.match(shaped.text, /archived at \/tmp\/step_0001_bash\.log/);
+  assert.equal(shaped.text.includes(".a{color:red;}"), false);
+});
+
+test("DoomLoopTracker allows long novel exploration, resets steerCount after recovery, and catches 3x identical cmd or WAF streak", () => {
+  const tracker = new DoomLoopTracker(8, false);
+  for (let i = 1; i <= 15; i++) {
+    tracker.recordToolCall("bash", `curl -s http://target/page?id=${i}`);
+    tracker.recordToolResult(`HTTP 200 OK unique response #${i}\n\n[Budget: 5m left]`, false);
+    assert.equal(tracker.onTurnEnd().action, "none");
+  }
+
+  // 3 identical commands trigger steer
+  for (let i = 0; i < 3; i++) {
+    tracker.recordToolCall("bash", "curl -s http://target/same");
+    tracker.recordToolResult("same output", false);
+    const act = tracker.onTurnEnd();
+    if (i < 2) assert.equal(act.action, "none");
+    else {
+      assert.equal(act.action, "steer");
+      assert.equal(act.reason, "repeated_cmd");
+    }
+  }
+
+  // 6 novel progress turns recover steerCount back to 0 so the next issue steers instead of hard-aborting
+  for (let i = 1; i <= 6; i++) {
+    tracker.recordToolCall("bash", `curl -s http://target/recover?step=${i}`);
+    tracker.recordToolResult(`novel recovered output #${i}`, false);
+    assert.equal(tracker.onTurnEnd().action, "none");
+  }
+
+  // First WAF streak after recovery steers; immediate second streak aborts
+  for (let i = 0; i < 3; i++) {
+    tracker.recordToolCall("bash", `curl -s http://target/sqli?p=${i}`);
+    tracker.recordToolResult("HTTP/1.1 403 Forbidden - ModSecurity blocked", false);
+    const act = tracker.onTurnEnd();
+    if (i < 2) assert.equal(act.action, "none");
+    else assert.equal(act.action, "steer");
+  }
+  for (let i = 0; i < 3; i++) {
+    tracker.recordToolCall("bash", `curl -s http://target/sqli2?p=${i}`);
+    tracker.recordToolResult("HTTP/1.1 403 Forbidden - ModSecurity blocked", false);
+    const act = tracker.onTurnEnd();
+    if (i < 2) assert.equal(act.action, "none");
+    else {
+      assert.equal(act.action, "abort");
+      assert.equal(act.reason, "waf_streak");
+    }
+  }
+});
+
+test("Real Pi 1.11.0 RPC E2E: clean-room env, ScopeGuard, FlagSniffer, pipeline order, workerToken isolation, and codemode depth-1 boundary", async () => {
+  const dir = makeTempDir("fruit-pi-e2e-");
+  const mockTsec = new MockTSecServer("real-super-secret-bench-token");
+  const tsecUrl = await mockTsec.start();
+
+  const b64Flag = Buffer.from("flag{e2e_b64_ok_99}").toString("base64");
+  const bigHtmlScript = path.join(dir, "emit_html.mjs");
+  fs.writeFileSync(
+    bigHtmlScript,
+    [
+      `const pad = "<style>" + ".noise{color:red;}\\n".repeat(300) + "</style>";`,
+      `process.stdout.write("HTTP/1.1 200 OK\\r\\nSet-Cookie: admin_sess=xyz999; HttpOnly\\r\\n\\r\\n");`,
+      `process.stdout.write("<!DOCTYPE html><html><head><title>Big App</title>" + pad + "</head><body>");`,
+      `process.stdout.write("<!-- secret: flag{e2e_plain_ok_42} -->");`,
+      `process.stdout.write(pad + "<p>Footer</p></body></html>\\n");`,
+    ].join("\n"),
+  );
+
+  const mockLlm = new MockLlmServer([
+    {
+      toolCalls: [
+        {
+          id: "call_1",
+          name: "bash",
+          arguments: {
+            command: `node -e 'const ks=Object.keys(process.env); console.log("ENV_LEAK="+ks.some(k=>k.includes("BENCH")||k.includes("DEEPSEEK")));' && echo "B64=${b64Flag}"`,
+          },
+        },
+      ],
+      promptTokens: 1100,
+      cachedTokens: 0,
+      completionTokens: 35,
+    },
+    {
+      toolCalls: [
+        {
+          id: "call_2",
+          name: "bash",
+          arguments: { command: `node ${JSON.stringify(bigHtmlScript)}` },
+        },
+      ],
+      promptTokens: 1500,
+      cachedTokens: 900,
+      completionTokens: 25,
+    },
+    {
+      toolCalls: [
+        {
+          id: "call_3",
+          name: "bash",
+          arguments: { command: "curl -s http://172.19.0.1:8080/api/v1/ranges" },
+        },
+      ],
+      promptTokens: 1700,
+      cachedTokens: 1200,
+      completionTokens: 25,
+    },
+    { content: "Top worker complete.", promptTokens: 1900, cachedTokens: 1550, completionTokens: 15 },
+    { content: "Subagent complete.", promptTokens: 400, cachedTokens: 0, completionTokens: 10 },
+  ]);
+  const llmUrl = await mockLlm.start();
+
+  const prevBench = process.env.BENCHMARK_TOKEN;
+  const prevKey = process.env.DEEPSEEK_API_KEY;
+  process.env.BENCHMARK_TOKEN = "real-super-secret-bench-token";
+  process.env.DEEPSEEK_API_KEY = "real-super-secret-deepseek-key";
+
+  const tsecClient = new TSecClient({ baseUrl: tsecUrl, token: "real-super-secret-bench-token", hosted: false });
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: llmUrl,
+    apiKeys: ["real-super-secret-deepseek-key"],
+    hosted: false,
+  });
+  const port = await proxy.start();
+
+  const challengeDir = path.join(dir, "web-01");
+  const store = new ChallengeStateStore(challengeDir, {
+    unique_code: "web-01",
+    name: "SPA SourceMap Leak",
+    description: "Find flags",
+    flag_count: 2,
+    correct_flag_count: 0,
+    is_completed: false,
+  });
+  store.registerContainerEpoch(["127.0.0.1:20001"]);
+  const topDir = store.ensureWorkerDir("e2e-top");
+  const subDir = store.ensureWorkerDir("e2e-sub");
+
+  const makeWorker = (workerId: string, workerDir: string, isSubagent: boolean) =>
+    new PiRpcWorker({
+      workerId,
+      challengeCode: "web-01",
+      challengeDir,
+      workerDir,
+      roDir: store.roDir,
+      artifactsDir: store.artifactsDir,
+      proxyPort: port,
+      modelId: "deepseek-flash",
+      systemPrompt: "You are a test security agent.",
+      allowedTargets: ["127.0.0.1:20001"],
+      forbiddenHosts: [],
+      domain: "web",
+      maxNoProgressTurns: 8,
+      isSubagent,
+      enableCodemode: true,
+    });
+
+  const topWorker = makeWorker("e2e-top", topDir, false);
+  const subWorker = makeWorker("e2e-sub", subDir, true);
+
+  for (const w of [topWorker, subWorker]) {
+    proxy.registerWorker({
+      workerId: w.workerId,
+      workerToken: w.workerToken,
+      challengeCode: "web-01",
+      challengeDir,
+      proxyLogPath: store.proxyLogPath,
+      deadlineMs: Date.now() + 300_000,
+      contextResetTokens: 65000,
+      onFlag: async (flag, source) => {
+        if (store.hasSeenFlag(flag)) return { accepted: false, duplicate: true, completed: false };
+        const sub = await tsecClient.submitFlag("web-01", flag);
+        store.recordFlag(flag, sub.correct ? "accepted" : "rejected", source, w.workerId);
+        return { accepted: sub.correct, completed: store.acceptedFlagCount() >= 2 };
+      },
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: store.acceptedFlagCount(), total: 2, completed: store.acceptedFlagCount() >= 2 }),
+    });
+  }
+
+  try {
+    await topWorker.start();
+    assert.equal(fs.existsSync(path.join(topDir, ".fruit-worker.json")), false, "workerToken MUST live outside workerDir");
+
+    const reply = await topWorker.promptAndWait("Run initial checks.", 45_000);
+    assert.match(reply, /Top worker complete/);
+
+    const toolText = mockLlm.receivedMessages
+      .flat()
+      .filter((m) => m.role === "tool")
+      .map((m) => String(m.content ?? ""))
+      .join("\n");
+
+    // 1. Clean-room env & ScopeGuard
+    assert.match(toolText, /ENV_LEAK=false/);
+    assert.equal(toolText.includes("real-super-secret-bench-token"), false);
+    assert.equal(toolText.includes("real-super-secret-deepseek-key"), false);
+    assert.match(toolText, /ScopeGuard BLOCKED/);
+
+    // 2. Extension pipeline order: middle flag in >6KB HTML sniffed, Set-Cookie survives, [Budget:] outside untrusted tags
+    const submitted = mockTsec.submitCalls.map((s) => s.flag);
+    assert.ok(submitted.includes("flag{e2e_plain_ok_42}"), "Middle HTML flag MUST be sniffed before shaping");
+    assert.ok(submitted.includes("flag{e2e_b64_ok_99}"), "Base64 flag MUST be decoded and submitted");
+    assert.match(toolText, /Set-Cookie: admin_sess=xyz999/);
+    assert.match(toolText, /<untrusted_tool_output tool="bash">/);
+    assert.match(toolText, /<\/untrusted_tool_output>\n\n\[Budget:/);
+
+    // 3. Top-level worker gets codemode + delegate; Depth=1 subagent gets neither
+    const topTools = mockLlm.receivedToolNames[0] ?? [];
+    assert.ok(topTools.includes("codemode"));
+    assert.ok(topTools.includes("delegate"));
+
+    // 4. Intentional shutdown rejects subsequent prompts cleanly with zero unhandledRejections
+    let unhandledCount = 0;
+    const onUnhandled = () => {
+      unhandledCount += 1;
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await topWorker.shutdown();
+      assert.equal(topWorker.isIntentionalShutdown(), true);
+      await assert.rejects(() => topWorker.promptAndWait("after exit", 2000));
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(unhandledCount, 0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    await subWorker.start();
+    await subWorker.promptAndWait("Subagent check.", 20_000);
+    await subWorker.shutdown();
+    const subTools = mockLlm.receivedToolNames.at(-1) ?? [];
+    assert.equal(subTools.includes("codemode"), false);
+    assert.equal(subTools.includes("delegate"), false);
+  } finally {
+    if (prevBench === undefined) delete process.env.BENCHMARK_TOKEN;
+    else process.env.BENCHMARK_TOKEN = prevBench;
+    if (prevKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = prevKey;
+
+    await topWorker.shutdown().catch(() => undefined);
+    await subWorker.shutdown().catch(() => undefined);
+    proxy.unregisterWorker(topWorker.workerToken);
+    proxy.unregisterWorker(subWorker.workerToken);
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

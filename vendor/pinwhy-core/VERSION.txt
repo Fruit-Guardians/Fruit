@@ -1,0 +1,4 @@
+pinwhy@0.5.0
+source: /Users/zhangboxiang/.local/share/pinwhy/current/lib
+vendored: core.js, store.js, domain/, storage/, queries/
+excluded: server.js, http/, cli/, hooks/, services/, release/, exports/, ultra/, public/

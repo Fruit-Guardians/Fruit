@@ -1,0 +1,324 @@
+import type { PiRpcWorker } from "./pi_runner.js";
+import type { ChallengeStateStore } from "./state_store.js";
+
+export type ChallengeDomain =
+  | "web"
+  | "binary_pwn"
+  | "java_audit"
+  | "intranet_pivot"
+  | "cloud_k8s"
+  | "waf_evasion";
+
+export interface Challenge {
+  unique_code: string;
+  name: string;
+  description: string;
+  difficulty?: string;
+  level?: string;
+  total_score?: number;
+  flag_count: number;
+  correct_flag_count: number;
+  is_completed: boolean;
+  container_status?: string;
+  container_addr?: string[];
+}
+
+export interface StartResult {
+  unique_code: string;
+  container_addr: string[];
+  container_status?: string;
+  reused?: boolean;
+}
+
+export interface SubmitResult {
+  unique_code: string;
+  flag: string;
+  correct: boolean;
+  duplicate?: boolean;
+  invalid_state?: boolean;
+  message?: string;
+  correct_flag_count?: number;
+}
+
+export interface TargetAlias {
+  alias: string; // target_0, target_1, ...
+  addr: string;  // host:port
+  epoch: number;
+  active: boolean;
+}
+
+export interface ServiceAsset {
+  target_alias: string;
+  host: string;
+  port: number;
+  proto: string;
+  epoch: number;
+  banner?: string;
+  fingerprint?: string;
+  waf_detected?: boolean;
+}
+
+export interface EndpointAsset {
+  target_alias: string;
+  method: string;
+  path: string;
+  status?: number;
+  note?: string;
+}
+
+export interface CredentialAsset {
+  kind: string; // password | token | jwt | ssh_key | cookie | api_key
+  principal: string;
+  secret: string;
+  secret_hash: string;
+  scope: string;
+  source?: string;
+  epoch?: number;
+  ts: number;
+}
+
+export interface MilestoneAsset {
+  kind: "rce_or_shell" | "file_leak" | "auth_session" | "flag_file";
+  summary: string;
+  source: string;
+  epoch: number;
+  ts: number;
+}
+
+export interface AttemptAsset {
+  endpoint: string;
+  method?: string;
+  vuln_class?: string;
+  outcome: string;
+  status?: number;
+  body_len?: number;
+  source: string;
+  epoch: number;
+  ts: number;
+}
+
+export interface PrimitiveAsset {
+  kind: MilestoneAsset["kind"];
+  command: string;
+  summary: string;
+  workerId: string;
+  epoch: number;
+  ts: number;
+}
+
+export interface InternalHostAsset {
+  ip: string;
+  epoch: number;
+  ports?: number[];
+  source: string;
+  ts: number;
+}
+
+export interface FlagAsset {
+  flag_value: string;
+  status: "accepted" | "duplicate" | "rejected";
+  source: string;
+  ts: number;
+}
+
+export interface TeamSyncEvent {
+  seq: number;
+  ts: number;
+  workerId: string;
+  summary: string;
+}
+
+export interface AssetRegistry {
+  unique_code: string;
+  instance_epoch: number;
+  flag_count: number;
+  targets: TargetAlias[];
+  services: ServiceAsset[];
+  endpoints: EndpointAsset[];
+  credentials: CredentialAsset[];
+  internal_hosts: InternalHostAsset[];
+  forbidden_hosts: string[];
+  flags: FlagAsset[];
+  milestones?: MilestoneAsset[];
+  attempts?: AttemptAsset[];
+  primitives?: PrimitiveAsset[];
+  pocs: string[];
+  sync_log: TeamSyncEvent[];
+}
+
+export interface ProfileConfig {
+  model: string;
+  plannerModel: string;
+  maxConcurrency: number;
+  singleFlagWebTimeoutSec: number;
+  singleFlagBinaryTimeoutSec: number;
+  multiFlagInitialTimeoutSec: number;
+  multiFlagProgressBonusSec: number;
+  multiFlagMaxTimeoutSec: number;
+  hotForkWorkers: number;
+  pass2Workers: number;
+  contextResetTokens: number;
+  maxTurnsWeb: number;
+  maxTurnsBinary: number;
+  stage1StallTurns?: number;
+  waveStallTurns?: number;
+  singleFlagProgressBonusSec?: number;
+  enableCodemode?: boolean;
+  totalBudgetSec: number;
+  endgameNoNewSec: number;
+  endgameGraceSec: number;
+  allowHint: "false" | "endgame_ev";
+}
+
+export interface WorkerConfigFile {
+  workerId: string;
+  workerToken: string;
+  proxyPort: number;
+  challengeCode: string;
+  challengeDir: string;
+  workerDir: string;
+  roDir: string;
+  artifactsDir: string;
+  allowedTargets: string[];
+  forbiddenHosts: string[];
+  domain: ChallengeDomain;
+  maxNoProgressTurns: number;
+  flagPattern?: string;
+  isSubagent?: boolean;
+  maxTurns?: number;
+}
+
+export interface DelegateTaskItem {
+  role: "scout" | "reverser" | "advisor";
+  task: string;
+  focus_paths?: string[];
+  max_turns?: number;
+}
+
+export interface DelegateRequest {
+  role?: DelegateTaskItem["role"];
+  task?: string;
+  focus_paths?: string[];
+  max_turns?: number;
+  tasks?: DelegateTaskItem[];
+  chain?: DelegateTaskItem[];
+}
+
+export interface DelegateResponse {
+  ok: boolean;
+  mode?: "single" | "parallel" | "chain";
+  role: DelegateTaskItem["role"] | "batch";
+  summary: string;
+  results?: Array<{
+    role: DelegateTaskItem["role"];
+    ok: boolean;
+    summary: string;
+    flags_found?: number;
+    error?: string;
+  }>;
+  artifacts?: string[];
+  flags_found?: number;
+  error?: string;
+}
+
+export interface LlmUsageRecord {
+  ts: number;
+  workerId: string;
+  role: "executor" | "conclude" | "reasoner" | "advisor" | "subagent" | "sniper";
+  model: string;
+  keyIndex: number;
+  status: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  ttft_ms: number;
+  total_ms: number;
+}
+
+export interface PacingAndSyncResponse {
+  budgetLine: string;
+  teamSyncLines: string[];
+  contextTokens: number;
+  shouldConclude: boolean;
+  flagsCollected: number;
+  flagCount: number;
+  completed: boolean;
+}
+
+export interface PreflightResult {
+  domain: ChallengeDomain;
+  briefing: string;
+  sopFile?: string;
+  downloadedFiles: string[];
+}
+
+export interface ConcludeReport {
+  confirmed_facts: Array<{ title: string; detail: string; evidence_artifact: string }>;
+  credentials: Array<{ kind: string; principal: string; secret: string; scope: string }>;
+  internal_hosts: Array<{ ip: string; source: string; ports?: number[] }>;
+  dead_ends: Array<{ title: string; detail: string; evidence_artifact: string }>;
+  open_leads: Array<{ title: string; detail: string }>;
+  artifact_refs: string[];
+}
+
+export interface PinwhyFrontierMetrics {
+  confirmedFacts: number;
+  deadEnds: number;
+  openHypotheses: number;
+  openIntents: number;
+  liveMilestones: number;
+  verifiedPrimitives: number;
+  discoveredEndpoints: number;
+  uniqueAttempts: number;
+  supersededDuplicates: number;
+  frontierSignature: string;
+}
+
+export interface ReasonDecision {
+  action: "hot_fork" | "continue" | "park" | "done";
+  investment?: "stop" | "focus" | "expand";
+  consolidate?: {
+    markDead?: string[];
+    mergeSummary?: string;
+  };
+  intents: Array<{
+    title: string;
+    detail: string;
+    derivedFrom?: string[];
+    category?: string;
+    tier?: "fast" | "sniper";
+  }>;
+  reopenedDeadEnds?: string[];
+  rationale: string;
+}
+
+export interface StrategyHooks {
+  buildSystemPrompt?: (domain: ChallengeDomain) => string;
+  preflight?: (ch: Challenge, started: StartResult, store: ChallengeStateStore) => Promise<PreflightResult>;
+  warmConclude?: (worker: PiRpcWorker, store: ChallengeStateStore, reason: string) => Promise<ConcludeReport | null>;
+  fallbackConclude?: (workerId: string, store: ChallengeStateStore, crashReason: string) => Promise<ConcludeReport | null>;
+  reason?: (ch: Challenge, store: ChallengeStateStore, hasUnstartedChallenges: boolean) => Promise<ReasonDecision>;
+}
+
+export type FailureTag =
+  | "RECON_MISS"
+  | "TOOL_GAP"
+  | "PTY_DROP"
+  | "CTX_LOSS"
+  | "LOOP_STUCK"
+  | "WAF_BLOCK";
+
+export interface ChallengeRunSummary {
+  unique_code: string;
+  name: string;
+  domain: ChallengeDomain;
+  flag_count: number;
+  accepted_flags: number;
+  elapsed_sec: number;
+  prompt_tokens: number;
+  cached_tokens: number;
+  completion_tokens: number;
+  resets: number;
+  hot_forked: boolean;
+  failure_tags: FailureTag[];
+}

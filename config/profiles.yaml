@@ -1,0 +1,92 @@
+profiles:
+  eco:
+    model: deepseek-flash
+    plannerModel: deepseek-flash
+    maxConcurrency: 3
+    singleFlagWebTimeoutSec: 1200
+    singleFlagBinaryTimeoutSec: 1800
+    multiFlagInitialTimeoutSec: 1800
+    multiFlagProgressBonusSec: 600
+    multiFlagMaxTimeoutSec: 3600
+    hotForkWorkers: 1
+    pass2Workers: 1
+    contextResetTokens: 200000
+    maxTurnsWeb: 8
+    maxTurnsBinary: 12
+    stage1StallTurns: 14
+    waveStallTurns: 16
+    singleFlagProgressBonusSec: 300
+    enableCodemode: true
+    totalBudgetSec: 28200
+    endgameNoNewSec: 600
+    endgameGraceSec: 300
+    allowHint: "false"
+
+  balanced:
+    model: deepseek-flash
+    plannerModel: deepseek-flash
+    maxConcurrency: 3
+    singleFlagWebTimeoutSec: 1800
+    singleFlagBinaryTimeoutSec: 2400
+    multiFlagInitialTimeoutSec: 2400
+    multiFlagProgressBonusSec: 720
+    multiFlagMaxTimeoutSec: 4200
+    hotForkWorkers: 2
+    pass2Workers: 3
+    contextResetTokens: 200000
+    maxTurnsWeb: 8
+    maxTurnsBinary: 12
+    stage1StallTurns: 14
+    waveStallTurns: 16
+    singleFlagProgressBonusSec: 600
+    enableCodemode: true
+    totalBudgetSec: 28200
+    endgameNoNewSec: 600
+    endgameGraceSec: 300
+    allowHint: "false"
+
+  max:
+    model: deepseek-flash
+    plannerModel: deepseek-v4-pro
+    maxConcurrency: 3
+    singleFlagWebTimeoutSec: 1800
+    singleFlagBinaryTimeoutSec: 2400
+    multiFlagInitialTimeoutSec: 2400
+    multiFlagProgressBonusSec: 720
+    multiFlagMaxTimeoutSec: 4200
+    hotForkWorkers: 3
+    pass2Workers: 4
+    contextResetTokens: 200000
+    maxTurnsWeb: 8
+    maxTurnsBinary: 12
+    stage1StallTurns: 14
+    waveStallTurns: 16
+    singleFlagProgressBonusSec: 600
+    enableCodemode: true
+    totalBudgetSec: 28200
+    endgameNoNewSec: 600
+    endgameGraceSec: 300
+    allowHint: "false"
+
+  debug:
+    model: deepseek-flash
+    plannerModel: deepseek-flash
+    maxConcurrency: 2
+    singleFlagWebTimeoutSec: 180
+    singleFlagBinaryTimeoutSec: 240
+    multiFlagInitialTimeoutSec: 300
+    multiFlagProgressBonusSec: 120
+    multiFlagMaxTimeoutSec: 600
+    hotForkWorkers: 2
+    pass2Workers: 3
+    contextResetTokens: 200000
+    maxTurnsWeb: 8
+    maxTurnsBinary: 12
+    stage1StallTurns: 14
+    waveStallTurns: 16
+    singleFlagProgressBonusSec: 180
+    enableCodemode: true
+    totalBudgetSec: 3600
+    endgameNoNewSec: 120
+    endgameGraceSec: 60
+    allowHint: "false"

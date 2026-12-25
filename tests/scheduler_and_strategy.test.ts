@@ -1,0 +1,762 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import test from "node:test";
+import { generateEvolutionBrief } from "../scripts/evolve_from_trace.js";
+import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { DualTrackScheduler } from "../src/kernel/scheduler.js";
+import { ChallengeStateStore } from "../src/kernel/state_store.js";
+import { TSecClient } from "../src/kernel/tsec_client.js";
+import type { Challenge } from "../src/kernel/types.js";
+import { KernelWatchdog } from "../src/kernel/watchdog.js";
+import {
+  createDefaultStrategyHooks,
+  loadDomainSop,
+  runFallbackConclude,
+  runPreflight,
+} from "../src/strategy/index.js";
+import { replay } from "../vendor/pinwhy-core/lib/core.js";
+import { makeTempDir, makeTestProfile } from "./helpers.js";
+import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
+
+test("Preflight fingerprints passively, downloads .js.map and .zip into ro/, and sends zero malicious probes", async () => {
+  const dir = makeTempDir("fruit-preflight-");
+  const zipSrcDir = path.join(dir, "zipsrc");
+  fs.mkdirSync(zipSrcDir, { recursive: true });
+  fs.writeFileSync(path.join(zipSrcDir, "app.py"), "print('hello from archive')\n");
+  const zipFile = path.join(dir, "challenge.zip");
+  execFileSync("zip", ["-q", "-j", zipFile, path.join(zipSrcDir, "app.py")]);
+  const zipBuf = fs.readFileSync(zipFile);
+
+  const requestedUrls: string[] = [];
+  const targetSrv = http.createServer((req, res) => {
+    const u = req.url ?? "/";
+    requestedUrls.push(u);
+    if (u === "/") {
+      res.writeHead(200, { "Content-Type": "text/html", Server: "nginx/1.25" });
+      res.end(
+        `<html><head><title>Portal App</title></head><body><script src="/app.js"></script><a href="/challenge.zip">src</a></body></html>`,
+      );
+      return;
+    }
+    if (u === "/app.js.map") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ version: 3, sources: ["src/auth.ts"] }));
+      return;
+    }
+    if (u === "/challenge.zip") {
+      res.writeHead(200, { "Content-Type": "application/zip" });
+      res.end(zipBuf);
+      return;
+    }
+    if (u === "/robots.txt") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("User-agent: *\nDisallow: /admin\n");
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not Found");
+  });
+
+  await new Promise<void>((r) => targetSrv.listen(0, "127.0.0.1", () => r()));
+  const port = (targetSrv.address() as AddressInfo).port;
+
+  try {
+    const ch: Challenge = {
+      unique_code: "web-pre-01",
+      name: "SPA Portal",
+      description: "Audit the SPA portal",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(path.join(dir, "run"), ch);
+    store.registerContainerEpoch([`127.0.0.1:${port}`]);
+
+    const res = await runPreflight(
+      ch,
+      { unique_code: ch.unique_code, container_addr: [`127.0.0.1:${port}`] },
+      store,
+    );
+
+    for (const u of requestedUrls) {
+      assert.ok(!/<script|union\s+select|or\s+1=1/i.test(decodeURIComponent(u)), `Unexpected active probe: ${u}`);
+    }
+    assert.ok(fs.existsSync(path.join(store.roDir, "app.js.map")));
+    assert.ok(fs.existsSync(path.join(store.roDir, "challenge.zip_extracted", "app.py")));
+    assert.ok(Buffer.byteLength(res.briefing, "utf-8") <= 1536);
+    assert.equal(res.domain, "web");
+  } finally {
+    await new Promise<void>((r) => targetSrv.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Crash Fallback Conclude salvages facts from trace.jsonl tail", async () => {
+  const dir = makeTempDir("fruit-fallback-");
+  const mockLlm = new MockLlmServer([
+    {
+      content: JSON.stringify({
+        confirmed_facts: [
+          {
+            title: "Salvaged SSRF on /proxy",
+            detail: "Observed internal response in trace",
+            evidence_artifact: "HTTP 200 internal banner in trace.jsonl",
+          },
+        ],
+        credentials: [],
+        internal_hosts: [],
+        dead_ends: [],
+        open_leads: [],
+        artifact_refs: [],
+      }),
+    },
+  ]);
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  const port = await proxy.start();
+
+  try {
+    const store = new ChallengeStateStore(dir, {
+      unique_code: "web-crash",
+      name: "Crash Test",
+      description: "Test crash salvage",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.appendTrace({ event: "tool_result", output: "HTTP 200 internal banner" });
+
+    const report = await runFallbackConclude(port, "deepseek-flash", store, { proxyPort: port }, "w-crashed", "SIGKILL");
+    assert.ok(report !== null);
+    assert.equal(report.confirmed_facts.length, 1);
+
+    const facts = Object.values(replay(dir).nodes).filter((n) => n.type === "fact");
+    assert.ok(facts.some((f) => f.title.includes("Salvaged SSRF")));
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Static invariants: 6 SOPs <= 1536B, shell scripts valid, evolve_from_trace & Python micro-sensor toolbox work E2E", async () => {
+  const domains = ["web", "binary_pwn", "java_audit", "intranet_pivot", "cloud_k8s", "waf_evasion"] as const;
+  for (const d of domains) {
+    const sop = loadDomainSop(d);
+    assert.ok(sop.content.length > 100);
+    assert.ok(Buffer.byteLength(sop.content, "utf-8") <= 1536, `SOP ${d} exceeds 1536 bytes`);
+  }
+
+  execFileSync("bash", ["-n", path.resolve("docker/entrypoint.sh")]);
+  execFileSync("bash", ["-n", path.resolve("scripts/package_hosted.sh")]);
+
+  const repoRoot = process.cwd();
+  const tools = ["browse.py", "oob.py", "httpdiff.py"].map((f) => path.join(repoRoot, "tools", f));
+  execFileSync("python3", ["-m", "py_compile", ...tools], { encoding: "utf-8", timeout: 10_000 });
+
+  const dir = makeTempDir("fruit-static-tools-");
+  let oobPid = 0;
+  try {
+    const chDir = path.join(dir, "run", "web-01");
+    fs.mkdirSync(chDir, { recursive: true });
+    fs.writeFileSync(path.join(chDir, "llm_proxy.jsonl"), `${JSON.stringify({ prompt_tokens: 1000, cached_tokens: 850 })}\n`);
+    fs.writeFileSync(path.join(chDir, "trace.jsonl"), "DOOM-LOOP triggered\n");
+    fs.writeFileSync(path.join(chDir, "assets.json"), JSON.stringify({ flag_count: 1, flags: [] }));
+    const brief = fs.readFileSync(generateEvolutionBrief(path.join(dir, "run")), "utf-8");
+    assert.match(brief, /KV-Cache Hit Rate\*\*: 85%/);
+
+    const outFile = path.join(dir, "oob.jsonl");
+    const info = JSON.parse(
+      execFileSync(
+        "python3",
+        [path.join(repoRoot, "tools", "oob.py"), "start", "--host", "127.0.0.1", "--port", "0", "--out", outFile],
+        { encoding: "utf-8", timeout: 10_000 },
+      ),
+    ) as { port: number; pid: number };
+    oobPid = info.pid;
+    const hitRes = await fetch(`http://127.0.0.1:${info.port}/cb/test123?k=v`);
+    assert.equal(hitRes.status, 200);
+    const polled = JSON.parse(
+      execFileSync("python3", [path.join(repoRoot, "tools", "oob.py"), "poll", "--out", outFile], {
+        encoding: "utf-8",
+        timeout: 10_000,
+      }),
+    ) as { count: number; hits: Array<{ path: string; method: string }> };
+    assert.equal(polled.count, 1);
+    assert.equal(polled.hits[0].path, "/cb/test123?k=v");
+
+    const fa = path.join(dir, "a.txt");
+    const fb = path.join(dir, "b.txt");
+    fs.writeFileSync(fa, "line1\nstatus=normal\nline3\n");
+    fs.writeFileSync(fb, "line1\nstatus=admin_unlocked\nline3\n");
+    const diffOut = execFileSync(
+      "python3",
+      [path.join(repoRoot, "tools", "httpdiff.py"), "--file-a", fa, "--file-b", fb],
+      { encoding: "utf-8", timeout: 10_000 },
+    );
+    assert.match(diffOut, /-status=normal/);
+    assert.match(diffOut, /\+status=admin_unlocked/);
+  } finally {
+    if (oobPid > 0) {
+      try {
+        execFileSync("python3", [path.join(repoRoot, "tools", "oob.py"), "stop", "--pid", String(oobPid)], { timeout: 5000 });
+      } catch {
+        // Ignore
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Multi-flag Hot-Fork E2E: warm Conclude keeps identical tools and K=2 waves finish 6/6 on SAME live container", async () => {
+  const dir = makeTempDir("fruit-hotfork-");
+  const mockTsec = new MockTSecServer("hotfork-token");
+  const tsecUrl = await mockTsec.start();
+
+  let reasonCalls = 0;
+  let closeCallsDuringWaves = -1;
+  let wave1Calls = 0;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const lastMsg = messages.at(-1);
+      const lastText = typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? "");
+
+      if (lastText.includes("Multi-flag killchain: true")) {
+        reasonCalls += 1;
+        closeCallsDuringWaves = mockTsec.closeCalls.length;
+        return {
+          content: JSON.stringify({
+            action: "hot_fork",
+            intents:
+              reasonCalls === 1
+                ? [
+                    { title: "Wave 1 service A", detail: "Inspect A", derivedFrom: [] },
+                    { title: "Wave 1 service B", detail: "Inspect B", derivedFrom: [] },
+                  ]
+                : [{ title: "Wave 2 final host", detail: "Capture last flags", derivedFrom: [] }],
+            reopenedDeadEnds: [],
+            rationale: `Multi-wave hot-fork wave ${reasonCalls}`,
+          }),
+          promptTokens: 700,
+          cachedTokens: 0,
+          completionTokens: 60,
+        };
+      }
+
+      if (lastText.includes("STOP calling any tools")) {
+        return {
+          content: JSON.stringify({
+            confirmed_facts: [
+              { title: "Foothold flag 1", detail: "Entry host", evidence_artifact: "HTTP 200 flag{kc_flag_1}" },
+            ],
+            credentials: [{ kind: "token", principal: "ops", secret: "tok_999", scope: "intranet" }],
+            internal_hosts: [],
+            dead_ends: [{ title: "Unbacked guess", detail: "No evidence", evidence_artifact: "" }],
+            open_leads: ["Use tok_999 on internal API"],
+            artifact_refs: [],
+          }),
+          promptTokens: 1200,
+          cachedTokens: 1100,
+          completionTokens: 70,
+        };
+      }
+
+      if (lastText.includes("Wave 1")) {
+        wave1Calls += 1;
+        const flagCmd = wave1Calls === 1 ? "flag{kc_flag_2}" : "flag{kc_flag_3}";
+        return {
+          toolCalls: [{ id: `w1_${wave1Calls}`, name: "bash", arguments: { command: `echo "${flagCmd}"` } }],
+          promptTokens: 1000,
+          cachedTokens: 500,
+          completionTokens: 25,
+        };
+      }
+
+      if (lastText.includes("Wave 2")) {
+        return {
+          toolCalls: [
+            { id: "w2_1", name: "bash", arguments: { command: `echo "flag{kc_flag_4} flag{kc_flag_5} flag{kc_flag_6}"` } },
+          ],
+          promptTokens: 1000,
+          cachedTokens: 500,
+          completionTokens: 25,
+        };
+      }
+
+      if (lastText.includes("Begin investigation")) {
+        return {
+          toolCalls: [{ id: "boot_1", name: "bash", arguments: { command: `echo "GOT flag{kc_flag_1}"` } }],
+          promptTokens: 900,
+          cachedTokens: 0,
+          completionTokens: 25,
+        };
+      }
+
+      return { content: "Step finished.", promptTokens: 1000, cachedTokens: 800, completionTokens: 10 };
+    },
+  });
+
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "hotfork-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["test-key"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const profile = makeTestProfile({ hotForkWorkers: 2, pass2Workers: 2, multiFlagInitialTimeoutSec: 90 });
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile,
+      runsDir: dir,
+      onlyCodes: ["killchain-01"],
+      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
+    });
+
+    const summaries = await scheduler.runAll();
+    assert.equal(summaries.length, 1);
+    const s = summaries[0];
+    assert.equal(s.hot_forked, true);
+    assert.equal(reasonCalls, 2);
+    assert.equal(closeCallsDuringWaves, 0, "Container MUST NOT close mid-run across waves");
+    assert.equal(mockTsec.closeCalls.filter((c) => c === "killchain-01").length, 1);
+    assert.equal(s.accepted_flags, 6);
+    assert.equal(s.resets, 2);
+
+    const bootstrapTools = mockLlm.receivedToolNames[0];
+    const concludeIdx = mockLlm.receivedMessages.findIndex((msgs) =>
+      JSON.stringify(msgs.at(-1) ?? "").includes("STOP calling any tools"),
+    );
+    assert.ok(concludeIdx > 0);
+    assert.deepEqual(mockLlm.receivedToolNames[concludeIdx], bootstrapTools, "Warm Conclude MUST preserve tools list");
+
+    const chDir = path.join(dir, "killchain-01");
+    assert.ok(Object.values(replay(chDir).nodes).filter((n) => n.type === "intent").length >= 3);
+    assert.ok(fs.existsSync(path.join(chDir, "workers", "s1-p1-ex1")));
+    assert.ok(fs.existsSync(path.join(chDir, "workers", "s1-p1-ex2")));
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Single-flag Pass 1 parks cleanly when unstarted challenges remain and intentional shutdown skips fallbackConclude", async () => {
+  const dir = makeTempDir("fruit-park-");
+  const mockTsec = new MockTSecServer("park-token");
+  const tsecUrl = await mockTsec.start();
+  const mockLlm = new MockLlmServer([{ content: "No flag found yet.", promptTokens: 500, cachedTokens: 0, completionTokens: 20 }]);
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "park-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  let fallbackCalls = 0;
+  try {
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile: makeTestProfile({ hotForkWorkers: 2 }),
+      runsDir: dir,
+      strategy: {
+        preflight: async (_ch, started) => ({
+          domain: "web",
+          briefing: `Targets: ${started.container_addr.join(",")}`,
+          downloadedFiles: [],
+        }),
+        warmConclude: async () => ({
+          confirmed_facts: [],
+          credentials: [],
+          internal_hosts: [],
+          dead_ends: [],
+          open_leads: [],
+          artifact_refs: [],
+        }),
+        fallbackConclude: async () => {
+          fallbackCalls += 1;
+          return null;
+        },
+        reason: async () => ({
+          action: "continue",
+          intents: [{ title: "Retry another angle", detail: "Check /admin" }],
+          rationale: "Need more investigation",
+        }),
+      },
+    });
+
+    const list = await client.listChallenges();
+    const web = list.find((c) => c.unique_code === "web-01")!;
+    const { summary, shouldParkForPass2 } = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, true);
+    assert.equal(summary.hot_forked, false);
+    assert.equal(shouldParkForPass2, true);
+    assert.equal(fallbackCalls, 0);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Progress-driven stall RFRC E2E: Stage 1 stalls -> warmConclude -> Reasoner hot_fork -> Sniper lane captures flag", async () => {
+  const dir = makeTempDir("fruit-rfrc-");
+  const mockTsec = new MockTSecServer("rfrc-token");
+  const tsecUrl = await mockTsec.start();
+
+  let stage1Turns = 0;
+  let warmConcludeCalled = false;
+  let reasonerCalled = false;
+  let sniperLaneHit = false;
+
+  const plannerLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const lastMsg = messages.at(-1);
+      const lastText = typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? "");
+      if (lastText.includes("Multi-flag killchain:")) {
+        reasonerCalled = true;
+        return {
+          content: JSON.stringify({
+            action: "hot_fork",
+            intents: [
+              { title: "Fast lane auth", detail: "Probe /admin", category: "auth", tier: "fast", derivedFrom: [] },
+              { title: "Sniper lane SSTI", detail: "Exploit template injection", category: "ssti", tier: "sniper", derivedFrom: [] },
+            ],
+            reopenedDeadEnds: [],
+            rationale: "Stage 1 stalled; fork K=2 with Sniper lane.",
+          }),
+          promptTokens: 500,
+          cachedTokens: 0,
+          completionTokens: 60,
+        };
+      }
+      if (lastText.includes("Your Assigned Intent") || lastText.includes("Sniper")) {
+        sniperLaneHit = true;
+        if (lastText.includes("Your Assigned Intent")) {
+          return {
+            toolCalls: [{ id: "sniper_bash_1", name: "bash", arguments: { command: `echo "SNIPER_HIT flag{e2e_plain_ok_42}"` } }],
+            promptTokens: 800,
+            cachedTokens: 0,
+            completionTokens: 30,
+          };
+        }
+        return { content: "Sniper captured flag.", promptTokens: 900, cachedTokens: 600, completionTokens: 10 };
+      }
+      return { content: "Planner default.", promptTokens: 200, cachedTokens: 0, completionTokens: 10 };
+    },
+  });
+
+  const mainLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const lastMsg = messages.at(-1);
+      const lastText = typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? "");
+      if (lastText.includes("STOP calling any tools")) {
+        warmConcludeCalled = true;
+        return {
+          content: JSON.stringify({
+            confirmed_facts: [],
+            credentials: [],
+            internal_hosts: [],
+            dead_ends: [],
+            open_leads: ["Check /render", "Check /admin"],
+            artifact_refs: [],
+          }),
+          promptTokens: 1000,
+          cachedTokens: 800,
+          completionTokens: 45,
+        };
+      }
+      if (lastText.includes("Fast lane auth")) {
+        return { content: "Fast lane checked /admin, no flag.", promptTokens: 600, cachedTokens: 0, completionTokens: 15 };
+      }
+      const isStage1 = messages.some((m) =>
+        (typeof m.content === "string" ? m.content : JSON.stringify(m.content)).includes("Begin investigation"),
+      );
+      if (isStage1 && stage1Turns < 5) {
+        stage1Turns += 1;
+        return {
+          toolCalls: [{ id: `s1_${stage1Turns}`, name: "bash", arguments: { command: `echo "recon ${stage1Turns}"` } }],
+          promptTokens: 700 + stage1Turns * 100,
+          cachedTokens: 400,
+          completionTokens: 20,
+        };
+      }
+      return { content: "Stage 1 ended.", promptTokens: 1200, cachedTokens: 800, completionTokens: 10 };
+    },
+  });
+
+  const mainUrl = await mainLlm.start();
+  const plannerUrl = await plannerLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "rfrc-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: mainUrl,
+    apiKeys: ["main-key"],
+    plannerBaseUrl: plannerUrl,
+    plannerApiKey: "planner-key",
+    plannerModel: "strong-reasoner",
+    sniperModel: "strong-sniper",
+    hosted: false,
+  });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const profile = makeTestProfile({
+      model: "fast-worker",
+      plannerModel: "strong-reasoner",
+      singleFlagWebTimeoutSec: 120,
+      hotForkWorkers: 2,
+      pass2Workers: 2,
+      stage1StallTurns: 2,
+      waveStallTurns: 4,
+      maxTurnsWeb: 20,
+    });
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile,
+      runsDir: dir,
+      onlyCodes: ["web-01"],
+      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
+    });
+
+    const summaries = await scheduler.runAll();
+    assert.ok(stage1Turns >= 2 && stage1Turns <= 3);
+    assert.equal(warmConcludeCalled, true);
+    assert.equal(reasonerCalled, true);
+    assert.equal(sniperLaneHit, true);
+    assert.ok(plannerLlm.receivedModels.includes("strong-sniper"));
+    assert.equal(summaries[0].hot_forked, true);
+    assert.equal(summaries[0].accepted_flags, 1);
+  } finally {
+    await proxy.stop();
+    await mainLlm.stop();
+    await plannerLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Work-Stealing Blackboard Swarm E2E: K=2 lanes steal 3rd open intent in the same wave", async () => {
+  const dir = makeTempDir("fruit-swarm-");
+  const mockTsec = new MockTSecServer("swarm-token");
+  const tsecUrl = await mockTsec.start();
+
+  let stolenIntentExecuted = false;
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const lastMsg = messages.at(-1);
+      const lastText = typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? "");
+      if (lastText.includes("Multi-flag killchain:")) {
+        return {
+          content: JSON.stringify({
+            action: "hot_fork",
+            intents: [
+              { title: "Swarm Intent 1", detail: "Angle 1", category: "auth", tier: "fast", derivedFrom: [] },
+              { title: "Swarm Intent 2", detail: "Angle 2", category: "sqli", tier: "fast", derivedFrom: [] },
+              { title: "Swarm Intent 3 (Winning)", detail: "Angle 3", category: "ssti", tier: "fast", derivedFrom: [] },
+            ],
+            reopenedDeadEnds: [],
+            rationale: "Fan out 3 intents across K=2 lanes.",
+          }),
+          promptTokens: 400,
+          cachedTokens: 0,
+          completionTokens: 60,
+        };
+      }
+      if (lastText.includes("STOP calling any tools")) {
+        return {
+          content: JSON.stringify({ confirmed_facts: [], credentials: [], internal_hosts: [], dead_ends: [], open_leads: [], artifact_refs: [] }),
+          promptTokens: 500,
+          cachedTokens: 300,
+          completionTokens: 30,
+        };
+      }
+      if (lastText.includes("Swarm Intent 3 (Winning)")) {
+        if (!stolenIntentExecuted) {
+          stolenIntentExecuted = true;
+          return {
+            toolCalls: [{ id: "steal_bash_1", name: "bash", arguments: { command: `echo "STOLEN_WIN flag{e2e_plain_ok_42}"` } }],
+            promptTokens: 500,
+            cachedTokens: 0,
+            completionTokens: 25,
+          };
+        }
+        return { content: "Captured on stolen intent 3.", promptTokens: 550, cachedTokens: 400, completionTokens: 10 };
+      }
+      return { content: "No flag on this angle.", promptTokens: 450, cachedTokens: 200, completionTokens: 10 };
+    },
+  });
+
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "swarm-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const profile = makeTestProfile({ model: "fast-worker", plannerModel: "fast-worker", hotForkWorkers: 2, pass2Workers: 2, singleFlagWebTimeoutSec: 120 });
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile,
+      runsDir: dir,
+      onlyCodes: ["web-01"],
+      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
+    });
+
+    const summaries = await scheduler.runAll();
+    assert.equal(stolenIntentExecuted, true);
+    assert.equal(summaries[0].accepted_flags, 1);
+    assert.equal(summaries[0].resets, 1);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Pinwhy Consolidation Gate E2E: elastic K=1 focus and safe investment=stop early exit", async () => {
+  const dir = makeTempDir("fruit-gate-");
+  const mockTsec = new MockTSecServer("gate-token");
+  const tsecUrl = await mockTsec.start();
+
+  let reasonCalls = 0;
+  let sawConsolidatedMetrics = false;
+  let wave1ExplorersStarted = 0;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const lastMsg = messages.at(-1);
+      const lastText = typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? "");
+      if (lastText.includes("Consolidated Pinwhy Metrics:")) {
+        sawConsolidatedMetrics = true;
+        reasonCalls += 1;
+        if (reasonCalls === 1) {
+          return {
+            content: JSON.stringify({
+              action: "hot_fork",
+              investment: "focus",
+              intents: [{ title: "Single focused lead", detail: "Verify focused endpoint", category: "auth", tier: "fast", derivedFrom: [] }],
+              reopenedDeadEnds: [],
+              rationale: "Single concrete frontier; focus K=1.",
+            }),
+            promptTokens: 400,
+            cachedTokens: 0,
+            completionTokens: 50,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            action: "park",
+            investment: "stop",
+            intents: [],
+            reopenedDeadEnds: [],
+            rationale: "All frontiers exhausted.",
+          }),
+          promptTokens: 400,
+          cachedTokens: 0,
+          completionTokens: 40,
+        };
+      }
+      if (lastText.includes("STOP calling any tools")) {
+        return {
+          content: JSON.stringify({ confirmed_facts: [], credentials: [], internal_hosts: [], dead_ends: [], open_leads: [], artifact_refs: [] }),
+          promptTokens: 400,
+          cachedTokens: 200,
+          completionTokens: 20,
+        };
+      }
+      if (lastText.includes("Single focused lead")) {
+        wave1ExplorersStarted += 1;
+        return { content: "Checked focused lead, no new findings.", promptTokens: 400, cachedTokens: 0, completionTokens: 10 };
+      }
+      return { content: "Stage 1 checked, no flag.", promptTokens: 400, cachedTokens: 0, completionTokens: 10 };
+    },
+  });
+
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "gate-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const profile = makeTestProfile({ model: "fast-worker", plannerModel: "fast-worker", hotForkWorkers: 3, pass2Workers: 3, singleFlagWebTimeoutSec: 120 });
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile,
+      runsDir: dir,
+      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
+    });
+
+    const list = await client.listChallenges();
+    const web = list.find((c) => c.unique_code === "web-01")!;
+    const { summary } = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, false);
+    assert.equal(sawConsolidatedMetrics, true);
+    assert.equal(wave1ExplorersStarted, 1);
+    assert.equal(summary.resets, 1);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DualTrackScheduler auto-continues premature announced-next-step stops on the SAME warm worker", async () => {
+  const runsDir = makeTempDir("fruit-announced-e2e-");
+  const flag = "flag{e2e_plain_ok_42}";
+  const mockTsec = new MockTSecServer("announce-token");
+  const mockLlm = new MockLlmServer([
+    { content: "Good lead found. Let me check the flag file right now:", promptTokens: 800, cachedTokens: 0, completionTokens: 15 },
+    { toolCalls: [{ id: "tc_announce_1", name: "bash", arguments: { command: `echo "ANNOUNCE_HIT ${flag}"` } }], promptTokens: 900, cachedTokens: 700, completionTokens: 20 },
+    { content: "Captured the flag.", promptTokens: 1000, cachedTokens: 850, completionTokens: 10 },
+  ]);
+
+  const benchUrl = await mockTsec.start();
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: benchUrl, token: "announce-token", hosted: false });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    await proxy.start();
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      runsDir,
+      onlyCodes: ["web-01"],
+      profile: makeTestProfile({ singleFlagWebTimeoutSec: 120 }),
+    });
+    const summaries = await scheduler.runAll();
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].accepted_flags, 1);
+    assert.equal(summaries[0].resets, 0, "Should recover on the SAME warm worker without reset");
+    assert.equal(mockLlm.receivedMessages.length >= 2, true);
+    const secondUserMsg = (mockLlm.receivedMessages[1] ?? [])
+      .filter((m) => m.role === "user")
+      .map((m) => JSON.stringify(m.content))
+      .join("\n");
+    assert.match(secondUserMsg, /announcing your next step/i);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,33 @@
+{
+  "name": "fruit-harness",
+  "version": "0.3.0",
+  "description": "Fruit v0.3.0 — Small & Sharp Autonomous Offensive Agent Harness",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --project tsconfig.check.json --noEmit",
+    "build": "tsc",
+    "hygiene": "bash scripts/check_hygiene.sh",
+    "verify": "npm run hygiene && npm run typecheck && npm run build && npm test",
+    "test": "node --import tsx --test \"tests/**/*.test.ts\"",
+    "prepare": "git rev-parse --is-inside-work-tree >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
+    "start": "node --import tsx src/kernel/main.ts",
+    "doctor": "node --import tsx src/kernel/main.ts doctor",
+    "clean-orphans": "node --import tsx src/kernel/main.ts clean",
+    "report": "node --import tsx src/kernel/main.ts report",
+    "evolve": "node --import tsx scripts/evolve_from_trace.ts",
+    "local-xbow": "node --import tsx scripts/local_xbow_arena.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "typebox": "^1.0.0",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

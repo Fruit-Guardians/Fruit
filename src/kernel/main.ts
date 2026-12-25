@@ -1,0 +1,514 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import YAML from "yaml";
+import { createDefaultStrategyHooks } from "../strategy/index.js";
+import { LocalLlmProxy } from "./llm_proxy.js";
+import { resolveCodemodeExtensionPath, resolvePiBinary } from "./pi_runner.js";
+import { reconstructSummariesFromRunDir, writeRunSummary } from "./report.js";
+import { DualTrackScheduler } from "./scheduler.js";
+import { TSecClient } from "./tsec_client.js";
+import type { ChallengeRunSummary, ProfileConfig } from "./types.js";
+import { maskSecret, TerminalUI } from "./ui.js";
+import { KernelWatchdog } from "./watchdog.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf-8")) as {
+      version?: string;
+    };
+    return pkg.version || "0.3.0";
+  } catch {
+    return "0.3.0";
+  }
+})();
+
+const BOOLEAN_FLAGS = new Set(["help", "h", "plain"]);
+
+interface ParsedCli {
+  command: string;
+  positionals: string[];
+  flags: Record<string, string>;
+}
+
+export function parseCliArgs(argv: string[]): ParsedCli {
+  const flags: Record<string, string> = {};
+  const positionals: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "-h" || a === "--help") {
+      flags.help = "true";
+      continue;
+    }
+    if (a.startsWith("--")) {
+      const eqIdx = a.indexOf("=");
+      if (eqIdx !== -1) {
+        flags[a.slice(2, eqIdx)] = a.slice(eqIdx + 1);
+      } else {
+        const key = a.slice(2);
+        if (BOOLEAN_FLAGS.has(key)) {
+          flags[key] = "true";
+        } else if (argv[i + 1] && !argv[i + 1].startsWith("-")) {
+          flags[key] = argv[++i];
+        } else {
+          flags[key] = "true";
+        }
+      }
+      continue;
+    }
+    positionals.push(a);
+  }
+
+  const knownCommands = new Set(["run", "doctor", "clean", "report"]);
+  let command = "run";
+  if (positionals.length > 0 && knownCommands.has(positionals[0])) {
+    command = positionals.shift()!;
+  }
+  return { command, positionals, flags };
+}
+
+export function printHelp(): void {
+  const help = `
+Fruit v${VERSION} — Autonomous Offensive Security Agent Harness for TSecBench
+
+Usage:
+  npm start -- [options]                      Run benchmark evaluation (default)
+  npm run doctor                              Pre-flight environment & connectivity check
+  npm run clean-orphans                       Reclaim orphaned live containers on platform
+  npm run report -- <runs/run-id> [--plain]   Rebuild & display scorecard for a run dir
+
+Options:
+  --profile <name>          Profile from config/profiles.yaml (eco | balanced | max | debug)
+  --only <c1,c2,...>        Run only specific challenge unique_codes
+  --resume <runs/run-id>    Resume an existing run dir, skipping already-solved challenges
+  --run-id <id>             Custom run directory name under runs/
+  --runs-dir <path>         Explicit absolute/relative output directory
+  --max-concurrency <N>     Override profile maxConcurrency slots
+  --base-url <url>          Override BENCHMARK_BASE_URL
+  --token <token>           Override BENCHMARK_TOKEN
+  --plain                   Disable ANSI colors & live TTY footer (plain timestamped logs)
+  -h, --help                Show this help message
+
+Key Environment Variables (see .env.example):
+  BENCHMARK_BASE_URL        TSecBench platform URL
+  BENCHMARK_TOKEN           Evaluation session token
+  DEEPSEEK_BASE_URL         Primary OpenAI-compatible LLM endpoint
+  DEEPSEEK_API_KEY          Primary API key (optional DEEPSEEK_API_KEY_2 for failover)
+  DEEPSEEK_MODEL            Override execution model ID
+  FRUIT_PLANNER_BASE_URL    Optional separate strong-model endpoint for Reasoner/Advisor
+  FRUIT_PLANNER_API_KEY     Optional separate API key for strong-model endpoint
+  FRUIT_PLANNER_MODEL       Override Reasoner/Advisor model ID
+  FRUIT_PROFILE             Default profile name (default: balanced)
+
+Examples:
+  npm run doctor
+  npm start -- --profile balanced --only xben-001-24,xben-002-24
+  npm start -- --resume runs/www --max-concurrency 3
+  npm run report -- runs/www
+`;
+  process.stdout.write(help.trimStart());
+}
+
+export function loadProfile(name: string): ProfileConfig {
+  const raw = fs.readFileSync(path.join(REPO_ROOT, "config/profiles.yaml"), "utf-8");
+  const parsed = YAML.parse(raw) as { profiles: Record<string, ProfileConfig> };
+  const profile = parsed.profiles[name];
+  if (!profile) {
+    throw new Error(`Unknown profile "${name}". Available: ${Object.keys(parsed.profiles).join(", ")}`);
+  }
+  const envResetTokens = Number(process.env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
+  const contextResetTokens =
+    Number.isFinite(envResetTokens) && envResetTokens >= 16000
+      ? Math.floor(envResetTokens)
+      : profile.contextResetTokens;
+
+  return {
+    ...profile,
+    model: process.env.DEEPSEEK_MODEL || profile.model,
+    plannerModel: process.env.FRUIT_PLANNER_MODEL || process.env.PISEC_PLANNER_MODEL || profile.plannerModel,
+    contextResetTokens,
+    allowHint: (process.env.ALLOW_HINT as ProfileConfig["allowHint"]) || profile.allowHint,
+  };
+}
+
+function loadDotEnvIfPresent(): void {
+  const envPath = path.join(REPO_ROOT, ".env");
+  if (fs.existsSync(envPath) && typeof process.loadEnvFile === "function") {
+    try {
+      process.loadEnvFile(envPath);
+    } catch {
+      // Ignore malformed .env lines
+    }
+  }
+}
+
+async function runDoctor(flags: Record<string, string>): Promise<void> {
+  const useColor = Boolean(process.stdout.isTTY) && flags.plain !== "true" && !process.env.NO_COLOR;
+  let failedChecks = 0;
+  const ok = (msg: string) =>
+    console.log(useColor ? `\x1b[32m✔\x1b[0m ${msg}` : `[OK]   ${msg}`);
+  const warn = (msg: string) =>
+    console.log(useColor ? `\x1b[33m⚠\x1b[0m ${msg}` : `[WARN] ${msg}`);
+  const fail = (msg: string) => {
+    failedChecks++;
+    console.log(useColor ? `\x1b[31m✖\x1b[0m ${msg}` : `[FAIL] ${msg}`);
+  };
+
+  console.log(`\nFruit v${VERSION} — Pre-Flight Doctor\n${"─".repeat(56)}`);
+
+  // 1. Node version
+  const major = Number(process.versions.node.split(".")[0]);
+  if (major >= 22) ok(`Node.js v${process.versions.node}`);
+  else fail(`Node.js v${process.versions.node} (requires >= 22.0.0)`);
+
+  // 2. Pi CLI & built-in codemode extension
+  const piBin = resolvePiBinary();
+  try {
+    const piVer = execFileSync(piBin, ["--version"], { encoding: "utf-8", timeout: 5_000 }).trim();
+    const cmPath = resolveCodemodeExtensionPath();
+    ok(`Pi CLI: ${piVer} (${piBin})${cmPath ? " · codemode ready" : ""}`);
+    if (!cmPath) warn("Pi built-in codemode extension not found (workers will run without codemode)");
+  } catch {
+    fail(`Pi CLI not runnable at "${piBin}"`);
+  }
+
+  // 3. tmux & Python micro-sensor toolbox
+  try {
+    const tmuxVer = execFileSync("tmux", ["-V"], { encoding: "utf-8", timeout: 5_000 }).trim();
+    ok(`PTY backend: ${tmuxVer}`);
+  } catch {
+    fail("tmux not found in PATH (required for pty tool)");
+  }
+  try {
+    const pyVer = execFileSync("python3", ["--version"], { encoding: "utf-8", timeout: 5_000 }).trim();
+    const toolDir = fs.existsSync("/opt/tools/oob.py") ? "/opt/tools" : path.join(REPO_ROOT, "tools");
+    const present = ["browse.py", "oob.py", "httpdiff.py"].filter((f) => fs.existsSync(path.join(toolDir, f)));
+    ok(`Micro-sensor toolbox: ${pyVer} (${present.length}/3 tools in ${toolDir})`);
+  } catch {
+    warn("python3 not found in PATH (micro-sensor tools browse.py/oob.py/httpdiff.py unavailable)");
+  }
+
+  // 4. LLM configuration & lightweight reachability check
+  const llmBase = (process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1").replace(
+    /\/chat\/completions\/?$/i,
+    "",
+  );
+  const key1 = process.env.DEEPSEEK_API_KEY;
+  const key2 = process.env.DEEPSEEK_API_KEY_2;
+  if (!key1) {
+    fail("DEEPSEEK_API_KEY is unset");
+  } else {
+    ok(
+      `Primary LLM: ${llmBase} (model=${process.env.DEEPSEEK_MODEL || "profile default"}, key=${maskSecret(key1)}${key2 ? `, key2=${maskSecret(key2)}` : ""})`,
+    );
+    try {
+      const modelsUrl = llmBase.endsWith("/v1") ? `${llmBase}/models` : `${llmBase}/v1/models`;
+      const res = await fetch(modelsUrl, {
+        headers: { authorization: `Bearer ${key1}` },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (res.ok) ok(`Primary LLM reachable (HTTP ${res.status})`);
+      else warn(`Primary LLM /models returned HTTP ${res.status} (chat endpoint may still work)`);
+    } catch (err) {
+      warn(`Primary LLM reachability check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  const plannerBase = process.env.FRUIT_PLANNER_BASE_URL || process.env.PISEC_PLANNER_BASE_URL;
+  const plannerKey = process.env.FRUIT_PLANNER_API_KEY || process.env.PISEC_PLANNER_API_KEY;
+  const plannerMod = process.env.FRUIT_PLANNER_MODEL || process.env.PISEC_PLANNER_MODEL;
+  if (plannerBase) {
+    ok(
+      `Heterogeneous Planner/Advisor: ${plannerBase} (model=${plannerMod || "default"}, key=${maskSecret(plannerKey || key1)})`,
+    );
+  } else {
+    ok(`Planner/Advisor: sharing primary upstream (model=${plannerMod || "profile default"})`);
+  }
+
+  const sniperPool = (process.env.FRUIT_SNIPER_MODELS || process.env.FRUIT_SNIPER_MODEL || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sniperPool.length > 0) {
+    ok(`Sniper model pool (${sniperPool.length}): ${sniperPool.join(", ")}`);
+  }
+
+  const fbBase = process.env.FRUIT_FALLBACK_BASE_URL;
+  if (fbBase) {
+    ok(
+      `Pre-first-byte Fallback LLM: ${fbBase} (model=${process.env.FRUIT_FALLBACK_MODEL || "inherit"}, key=${maskSecret(process.env.FRUIT_FALLBACK_API_KEY || key1)})`,
+    );
+  }
+
+  // 5. TSecBench API connectivity & orphan container check
+  const benchUrl = flags["base-url"] || process.env.BENCHMARK_BASE_URL || "";
+  const benchTok = flags.token || process.env.BENCHMARK_TOKEN || "";
+  if (!benchUrl || !benchTok) {
+    warn("BENCHMARK_BASE_URL or BENCHMARK_TOKEN is unset (skipping platform check)");
+  } else {
+    try {
+      const client = new TSecClient({ baseUrl: benchUrl, token: benchTok });
+      const list = await client.listChallenges();
+      const solved = list.filter((c) => c.is_completed).length;
+      const liveOrphans = list.filter((c) => {
+        const st = (c.container_status ?? "").toLowerCase();
+        return st === "available" || st === "running" || st === "start_pending";
+      });
+      ok(`TSecBench API reachable (${benchUrl}): ${list.length} total, ${solved} solved, ${list.length - solved} remaining`);
+      if (liveOrphans.length > 0) {
+        warn(
+          `${liveOrphans.length} live container(s) currently active: ${liveOrphans.map((c) => c.unique_code).join(", ")} (run 'npm run clean-orphans' if orphaned)`,
+        );
+      }
+    } catch (err) {
+      fail(`TSecBench API check failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 6. Packaging hygiene
+  if (fs.existsSync(path.join(REPO_ROOT, ".env"))) {
+    warn("Local .env detected in workspace root — remember to remove it before running scripts/package_hosted.sh");
+  }
+  console.log("");
+  if (failedChecks > 0) {
+    process.exitCode = 1;
+  }
+}
+
+async function runCleanOrphans(flags: Record<string, string>): Promise<void> {
+  const baseUrl = flags["base-url"] || process.env.BENCHMARK_BASE_URL || "";
+  const token = flags.token || process.env.BENCHMARK_TOKEN || "";
+  if (!baseUrl || !token) {
+    console.error("Missing BENCHMARK_BASE_URL or BENCHMARK_TOKEN (--base-url / --token)");
+    process.exit(1);
+  }
+  const client = new TSecClient({ baseUrl, token });
+  console.log(`Scanning ${client.baseUrl} for active orphan containers...`);
+  const reclaimed = await client.reclaimOrphanContainers(new Set());
+  if (reclaimed.length === 0) {
+    console.log("No active containers found. All slots are clean.");
+  } else {
+    console.log(`Reclaimed ${reclaimed.length} container(s): ${reclaimed.join(", ")}`);
+  }
+}
+
+function runReportCommand(targetDir: string | undefined, flags: Record<string, string>): void {
+  if (!targetDir) {
+    console.error("Usage: npm run report -- <runs/run-id> [--plain]");
+    process.exit(1);
+  }
+  const absDir = path.resolve(targetDir);
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    console.error(`Run directory not found (expected a directory): ${absDir}`);
+    process.exit(1);
+  }
+  const summaries = reconstructSummariesFromRunDir(absDir);
+  const summaryPath = writeRunSummary(absDir, summaries, { status: "completed" });
+  const ui = new TerminalUI({
+    maxConcurrency: 1,
+    totalBudgetSec: 0,
+    plain: flags.plain === "true",
+  });
+  ui.printFinalReport(summaries, summaryPath);
+}
+
+async function main(): Promise<void> {
+  process.on("unhandledRejection", (reason) => {
+    console.error("[Fruit] Caught unhandledRejection (keeping active slots alive):", reason);
+  });
+
+  loadDotEnvIfPresent();
+  const parsed = parseCliArgs(process.argv.slice(2));
+
+  if (parsed.flags.help === "true") {
+    printHelp();
+    return;
+  }
+
+  if (parsed.command === "doctor") {
+    await runDoctor(parsed.flags);
+    return;
+  }
+
+  if (parsed.command === "clean") {
+    await runCleanOrphans(parsed.flags);
+    return;
+  }
+
+  if (parsed.command === "report") {
+    runReportCommand(parsed.positionals[0], parsed.flags);
+    return;
+  }
+
+  const args = parsed.flags;
+  const profileName = args.profile || process.env.FRUIT_PROFILE || process.env.PISEC_PROFILE || "balanced";
+  const profile = loadProfile(profileName);
+  if (args["max-concurrency"]) {
+    const n = Number(args["max-concurrency"]);
+    if (Number.isFinite(n) && n >= 1) profile.maxConcurrency = Math.floor(n);
+  }
+  const envCodemode = (process.env.FRUIT_ENABLE_CODEMODE ?? "").trim().toLowerCase();
+  if (envCodemode === "false" || envCodemode === "0") {
+    profile.enableCodemode = false;
+  } else if (envCodemode === "true" || envCodemode === "1") {
+    profile.enableCodemode = true;
+  }
+
+  const baseUrl = args["base-url"] || process.env.BENCHMARK_BASE_URL || "";
+  const token = args.token || process.env.BENCHMARK_TOKEN || "";
+  if (!baseUrl || !token) {
+    console.error("Missing BENCHMARK_BASE_URL or BENCHMARK_TOKEN (--base-url / --token)");
+    process.exit(1);
+  }
+
+  const apiKeys = [process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_API_KEY_2].filter(
+    (k): k is string => Boolean(k && k.trim()),
+  );
+  if (apiKeys.length === 0) {
+    console.error("Missing DEEPSEEK_API_KEY");
+    process.exit(1);
+  }
+
+  const resumeDir = args.resume ? path.resolve(args.resume) : undefined;
+  const runId = args["run-id"] || `run-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  const runsDir = resumeDir || path.resolve(args["runs-dir"] || path.join(REPO_ROOT, "runs", runId));
+  const onlyCodes = args.only ? args.only.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+
+  // --resume: load previously solved summaries so they are skipped and preserved in final report
+  const priorSummariesByCode = new Map<string, ChallengeRunSummary>();
+  const skipCodes = new Set<string>();
+  if (resumeDir && fs.existsSync(resumeDir)) {
+    for (const s of reconstructSummariesFromRunDir(resumeDir)) {
+      if (s.accepted_flags >= s.flag_count && s.flag_count > 0) {
+        priorSummariesByCode.set(s.unique_code, s);
+        skipCodes.add(s.unique_code);
+      }
+    }
+  }
+
+  const client = new TSecClient({ baseUrl, token });
+  const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || process.env.PISEC_PLANNER_BASE_URL || undefined;
+  const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || process.env.PISEC_PLANNER_API_KEY || undefined;
+  const advisorModel = process.env.FRUIT_ADVISOR_MODEL || process.env.PISEC_ADVISOR_MODEL || profile.plannerModel;
+  const sniperModels = (process.env.FRUIT_SNIPER_MODELS || process.env.FRUIT_SNIPER_MODEL || profile.plannerModel || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const fallbackBaseUrl = process.env.FRUIT_FALLBACK_BASE_URL || undefined;
+  const fallbackApiKey = process.env.FRUIT_FALLBACK_API_KEY || undefined;
+  const fallbackModel = process.env.FRUIT_FALLBACK_MODEL || undefined;
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1",
+    apiKeys,
+    plannerModel: profile.plannerModel,
+    plannerBaseUrl,
+    plannerApiKey,
+    advisorModel,
+    sniperModel: sniperModels[0],
+    sniperModels,
+    fallbackBaseUrl,
+    fallbackApiKey,
+    fallbackModel,
+  });
+
+  const ui = new TerminalUI({
+    maxConcurrency: profile.maxConcurrency,
+    totalBudgetSec: profile.totalBudgetSec,
+    plain: args.plain === "true",
+    getUsage: () => proxy.getTotalUsage(),
+  });
+
+  const runStartMs = Date.now();
+  let latestSummaries: ChallengeRunSummary[] = Array.from(priorSummariesByCode.values());
+
+  const mergeAndPersist = (
+    currentRunSummaries: ChallengeRunSummary[],
+    status: "running" | "completed" | "interrupted",
+  ): string => {
+    const merged = new Map<string, ChallengeRunSummary>(priorSummariesByCode);
+    for (const s of currentRunSummaries) {
+      merged.set(s.unique_code, s);
+    }
+    latestSummaries = Array.from(merged.values());
+    return writeRunSummary(runsDir, latestSummaries, {
+      profile: profileName,
+      model: profile.model,
+      wallElapsedSec: Math.round((Date.now() - runStartMs) / 1000),
+      status,
+    });
+  };
+
+  const watchdog = new KernelWatchdog(client, {
+    onShutdownStart: () => {
+      ui.logEvent("WARN", "signal", "Graceful shutdown requested — stopping workers & closing containers...");
+    },
+    onShutdownComplete: () => {
+      const reportPath = mergeAndPersist(latestSummaries, "interrupted");
+      ui.printFinalReport(latestSummaries, reportPath, Math.round((Date.now() - runStartMs) / 1000));
+    },
+  });
+  watchdog.installSignalHandlers();
+
+  await proxy.start();
+  const benchmarkHost = (() => {
+    try {
+      return new URL(client.baseUrl).hostname;
+    } catch {
+      return undefined;
+    }
+  })();
+  const strategy = createDefaultStrategyHooks({
+    proxyPort: () => proxy.getPort(),
+    modelId: profile.model,
+    benchmarkHost,
+  });
+
+  ui.printBanner({
+    version: VERSION,
+    profile: profileName,
+    model: profile.model,
+    plannerModel: profile.plannerModel,
+    heterogeneousPlanner: Boolean(plannerBaseUrl),
+    maxConcurrency: profile.maxConcurrency,
+    hosted: process.env.TSECBENCH_HOSTED === "true",
+    runsDir,
+    upstreamBaseUrl: proxy.getUpstreamBaseUrl(),
+    benchmarkBaseUrl: client.baseUrl,
+    resumedCount: skipCodes.size,
+  });
+  ui.start();
+
+  try {
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile,
+      runsDir,
+      onlyCodes,
+      skipCodes: skipCodes.size > 0 ? skipCodes : undefined,
+      strategy,
+      ui,
+      onChallengeComplete: (_summary, allSoFar) => {
+        mergeAndPersist(allSoFar, "running");
+      },
+    });
+    const summaries = await scheduler.runAll();
+    const reportPath = mergeAndPersist(summaries, "completed");
+    ui.printFinalReport(latestSummaries, reportPath, Math.round((Date.now() - runStartMs) / 1000));
+  } finally {
+    ui.stop();
+    await proxy.stop();
+  }
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

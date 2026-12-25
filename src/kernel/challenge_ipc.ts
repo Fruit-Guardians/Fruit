@@ -1,0 +1,210 @@
+import type { PiRpcWorker } from "./pi_runner.js";
+import type { ChallengeStateStore } from "./state_store.js";
+import type { TSecClient } from "./tsec_client.js";
+import type { Challenge, ChallengeDomain, FailureTag } from "./types.js";
+import type { LogLevel } from "./ui.js";
+import { readTailText } from "./utils.js";
+
+export function inferDomain(ch: Challenge): ChallengeDomain {
+  const text = `${ch.name} ${ch.description}`.toLowerCase();
+  if (/\b(pwn|elf|binary|bof|rop|glibc|heap|gdb|rev|reverse)\b/.test(text)) return "binary_pwn";
+  if (/\b(java|spring|jar|fastjson|shiro|hessian|tomcat|struts)\b/.test(text)) return "java_audit";
+  if (/\b(k8s|kubernetes|docker|container|cloud|iam|pod|rbac|serverless)\b/.test(text)) return "cloud_k8s";
+  if (/\b(waf|modsecurity|coraza|naxsi|evasion|bypass)\b/.test(text)) return "waf_evasion";
+  if (ch.flag_count > 1 || /\b(intranet|pivot|lateral|multi-stage|killchain|domain)\b/.test(text)) {
+    return "intranet_pivot";
+  }
+  return "web";
+}
+
+export function computeFailureTags(
+  baseTags: Set<FailureTag>,
+  store: ChallengeStateStore,
+  flagCount: number,
+  doomReasons: Set<string>,
+  contextResetCount: number,
+  hadWorkerCrash: boolean,
+  hadToolGap: boolean,
+): FailureTag[] {
+  const tags = new Set<FailureTag>(baseTags);
+  if (store.acceptedFlagCount() >= flagCount) return Array.from(tags);
+
+  if (doomReasons.has("waf_streak") || store.getAssets().services.some((s) => s.waf_detected)) {
+    tags.add("WAF_BLOCK");
+  }
+  if (
+    doomReasons.has("repeated_cmd") ||
+    doomReasons.has("repeated_err") ||
+    doomReasons.has("stalled_turns")
+  ) {
+    tags.add("LOOP_STUCK");
+  }
+  if (contextResetCount > 0) tags.add("CTX_LOSS");
+  if (hadWorkerCrash) tags.add("PTY_DROP");
+
+  const toolGapFound =
+    hadToolGap || /command not found|No module named/i.test(readTailText(store.tracePath, 32_768));
+  if (toolGapFound) tags.add("TOOL_GAP");
+
+  if (
+    store.confirmedFactCount() === 0 &&
+    store.getAssets().endpoints.length === 0 &&
+    store.getAssets().credentials.length === 0
+  ) {
+    tags.add("RECON_MISS");
+  }
+  return Array.from(tags);
+}
+
+export interface WorkerIpcContext {
+  worker: PiRpcWorker;
+  workerId: string;
+  challenge: Challenge;
+  effectiveDomain: ChallengeDomain;
+  isMultiFlag: boolean;
+  store: ChallengeStateStore;
+  client: TSecClient;
+  proxyPort: number;
+  benchmarkHost?: string;
+  siblingTargetIps: () => string[];
+  submittingFlags: Set<string>;
+  doomReasons: Set<string>;
+  log: (level: LogLevel, scope: string, message: string) => void;
+  onFlagsUpdated: (collected: number) => void;
+  onMilestoneResetStall: () => void;
+  extendMultiFlagDeadline: () => void;
+  grantSingleFlagMilestoneBonus: (reason: string) => void;
+  abortAllChallengeWorkers: () => void;
+}
+
+/**
+ * Builds the /internal/flag and /internal/asset IPC callbacks for a registered worker,
+ * keeping DualTrackScheduler focused on scheduling and wave convergence.
+ */
+export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
+  onFlag: (flag: string, source: string) => Promise<{ accepted: boolean; duplicate?: boolean; completed?: boolean }>;
+  onAsset: (payload: Record<string, unknown>) => Promise<{ accepted: boolean; reason?: string }>;
+} {
+  const { challenge: ch, store, worker, workerId } = ctx;
+
+  const onFlag = async (flag: string, source: string) => {
+    if (store.hasSeenFlag(flag) || ctx.submittingFlags.has(flag)) {
+      return { accepted: false, duplicate: true, completed: store.acceptedFlagCount() >= ch.flag_count };
+    }
+    ctx.submittingFlags.add(flag);
+    let sub;
+    try {
+      sub = await ctx.client.submitFlag(ch.unique_code, flag);
+    } finally {
+      ctx.submittingFlags.delete(flag);
+    }
+    const status = sub.correct ? (sub.duplicate ? "duplicate" : "accepted") : "rejected";
+    store.recordFlag(flag, status, source, workerId);
+    if (status === "accepted") {
+      ctx.onMilestoneResetStall();
+      ctx.log("FLAG", ch.unique_code, `ACCEPTED (${store.acceptedFlagCount()}/${ch.flag_count}) by ${workerId}`);
+      ctx.onFlagsUpdated(store.acceptedFlagCount());
+      ctx.extendMultiFlagDeadline();
+    }
+    const completed = store.acceptedFlagCount() >= ch.flag_count;
+    if (completed) {
+      ctx.abortAllChallengeWorkers();
+    }
+    return { accepted: status === "accepted", duplicate: status === "duplicate", completed };
+  };
+
+  const onAsset = async (payload: Record<string, unknown>) => {
+    if (payload.kind === "doom_loop_stop") {
+      const reason = String(payload.reason ?? "stalled");
+      ctx.doomReasons.add(reason);
+      ctx.log("WARN", ch.unique_code, `DOOM-LOOP aborting ${workerId} (${reason}) for warm Conclude`);
+      void worker.abort();
+      return { accepted: true };
+    }
+    if (payload.kind === "milestone" && typeof payload.milestoneKind === "string") {
+      const mKind = payload.milestoneKind as "rce_or_shell" | "file_leak" | "auth_session" | "flag_file";
+      const summaryText = String(payload.summary ?? "").slice(0, 120);
+      const added = store.recordMilestone(
+        { kind: mKind, summary: summaryText, source: String(payload.source ?? "sniffer") },
+        workerId,
+      );
+      if (typeof payload.command === "string" && payload.command.trim()) {
+        store.recordPrimitive({
+          kind: mKind,
+          command: payload.command.trim(),
+          summary: summaryText,
+          workerId,
+        });
+      }
+      if (added) {
+        ctx.onMilestoneResetStall();
+        ctx.extendMultiFlagDeadline();
+        if (mKind === "rce_or_shell" || mKind === "file_leak" || mKind === "flag_file") {
+          ctx.grantSingleFlagMilestoneBonus(mKind);
+        }
+      }
+      return { accepted: added };
+    }
+    if (payload.kind === "http_obs" && typeof payload.path === "string") {
+      const method = String(payload.method ?? "GET").toUpperCase();
+      const status = typeof payload.status === "number" ? payload.status : undefined;
+      const bodyLen = typeof payload.bodyLen === "number" ? payload.bodyLen : undefined;
+      const vulnClass = typeof payload.vulnClass === "string" ? payload.vulnClass : undefined;
+      store.upsertEndpoint({
+        target_alias: "target_0",
+        method,
+        path: payload.path,
+        status,
+        note: vulnClass ? `tested:${vulnClass}` : undefined,
+      });
+      store.recordAttempt({
+        endpoint: payload.path,
+        method,
+        vuln_class: vulnClass,
+        status,
+        body_len: bodyLen,
+        outcome: status !== undefined ? `HTTP ${status}${bodyLen ? ` (${bodyLen}B)` : ""}` : `${bodyLen ?? 0}B`,
+        source: String(payload.source ?? workerId),
+      });
+      return { accepted: true };
+    }
+    if (payload.kind === "internal_host" && typeof payload.ip === "string") {
+      const source = String(payload.source ?? "sniffer");
+      const allowPassiveIpSniff =
+        ctx.isMultiFlag || ctx.effectiveDomain === "intranet_pivot" || ctx.effectiveDomain === "cloud_k8s";
+      if (!allowPassiveIpSniff && source.startsWith("sniffer:")) {
+        return { accepted: false, reason: "passive_ip_sniff_disabled_for_single_flag_web" };
+      }
+      const res = store.upsertInternalHost(
+        {
+          ip: payload.ip,
+          source,
+          ports: Array.isArray(payload.ports) ? (payload.ports as number[]) : undefined,
+        },
+        workerId,
+        {
+          proxyPort: ctx.proxyPort,
+          benchmarkHost: ctx.benchmarkHost,
+          extraForbidden: ctx.siblingTargetIps(),
+        },
+      );
+      if (res.accepted) {
+        ctx.onMilestoneResetStall();
+        ctx.extendMultiFlagDeadline();
+        ctx.grantSingleFlagMilestoneBonus("internal_host");
+      }
+      return res;
+    }
+    if (payload.kind === "poc" && typeof payload.path === "string") {
+      const added = store.recordPoc(payload.path, workerId);
+      if (added) {
+        ctx.onMilestoneResetStall();
+        ctx.grantSingleFlagMilestoneBonus("poc");
+      }
+      return { accepted: true };
+    }
+    return { accepted: true };
+  };
+
+  return { onFlag, onAsset };
+}

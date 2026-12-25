@@ -1,0 +1,556 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { killPtyServer } from "./pty_tool.js";
+import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
+import { stripSensitiveEnv } from "./utils.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+
+export interface PiWorkerSpawnOptions {
+  workerId: string;
+  challengeCode: string;
+  challengeDir: string;
+  workerDir: string;
+  roDir: string;
+  artifactsDir: string;
+  proxyPort: number;
+  modelId: string;
+  role?: LlmUsageRecord["role"];
+  systemPrompt: string;
+  allowedTargets: string[];
+  forbiddenHosts: string[];
+  domain: ChallengeDomain;
+  maxNoProgressTurns: number;
+  flagPattern?: string;
+  isSubagent?: boolean;
+  enableCodemode?: boolean;
+  laneIndex?: number;
+  maxTurns?: number;
+  piBinary?: string;
+  onEvent?: (event: Record<string, unknown>) => void;
+  onExit?: (code: number | null, signal: NodeJS.Signals | null, intentional: boolean) => void;
+}
+
+interface PendingRequest {
+  resolve: (data: Record<string, unknown>) => void;
+  reject: (err: Error) => void;
+}
+
+/**
+ * Resolves the Pi CLI binary: prefers local node_modules/.bin/pi, falls back to PATH `pi`.
+ */
+export function resolvePiBinary(explicit?: string): string {
+  if (explicit) return explicit;
+  const localBin = path.join(REPO_ROOT, "node_modules/.bin/pi");
+  if (fs.existsSync(localBin)) return localBin;
+  return "pi";
+}
+
+/**
+ * Resolves Pi 1.11.0's built-in `codemode` extension entry path so it can be loaded
+ * explicitly via `-e` while preserving `--no-extensions` clean-room isolation.
+ */
+export function resolveCodemodeExtensionPath(): string | null {
+  const candidates = [
+    path.join(REPO_ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js"),
+    "/opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js",
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    return req.resolve("@earendil-works/pi-coding-agent/dist/extensions/codemode/index.js");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Renders an isolated Pi 1.11.0 models.json pointing at L0's 127.0.0.1 proxy
+ * with required `cost` fields and explicit DeepSeek `compat`.
+ */
+export function writeIsolatedModelsJson(
+  agentDir: string,
+  proxyPort: number,
+  modelId: string,
+  workerId: string,
+  role: LlmUsageRecord["role"],
+  laneIndex?: number,
+): void {
+  fs.mkdirSync(agentDir, { recursive: true });
+  const isDeepSeek = modelId.toLowerCase().includes("deepseek");
+  const compat = isDeepSeek
+    ? {
+        thinkingFormat: "deepseek",
+        requiresReasoningContentOnAssistantMessages: true,
+        supportsDeveloperRole: false,
+        supportsStore: false,
+        supportsMidConvoSystemMessages: false,
+      }
+    : {
+        supportsDeveloperRole: false,
+        supportsStore: false,
+        supportsMidConvoSystemMessages: false,
+      };
+
+  const defaultMaxTokens = isDeepSeek ? 16384 : 8192;
+  const envMaxTokens = Number(process.env.FRUIT_MAX_TOKENS ?? process.env.PISEC_MAX_TOKENS ?? "");
+  const maxTokens = Number.isFinite(envMaxTokens) && envMaxTokens >= 1024 ? envMaxTokens : defaultMaxTokens;
+
+  const modelsConfig = {
+    providers: {
+      deepseek: {
+        baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
+        api: "openai-completions",
+        apiKey: "local-proxy",
+        headers: {
+          "x-fruit-worker-id": workerId,
+          "x-fruit-role": role,
+          ...(laneIndex !== undefined ? { "x-fruit-lane-index": String(laneIndex) } : {}),
+        },
+        models: [
+          {
+            id: modelId,
+            name: `Model (${modelId})`,
+            contextWindow: 262144,
+            maxTokens,
+            input: ["text"],
+            cost: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+            },
+            reasoning: isDeepSeek,
+            compat,
+          },
+        ],
+      },
+    },
+  };
+  fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify(modelsConfig, null, 2), {
+    mode: 0o600,
+  });
+}
+
+/**
+ * Spawns and controls a single Pi 1.11.0 RPC child process with:
+ * - Physical key clean-room (strips BENCHMARK_TOKEN & DEEPSEEK_API_KEY* from child env)
+ * - Strict byte-level LF (`\n`) JSONL framing (never uses Node readline)
+ * - `agent_settled` idle completion synchronization
+ */
+export class PiRpcWorker {
+  public readonly workerId: string;
+  public readonly workerToken: string;
+  public readonly challengeCode: string;
+  public readonly workerConfigPath: string;
+  public readonly agentDir: string;
+
+  private readonly options: PiWorkerSpawnOptions;
+  private readonly tracePath: string;
+  private child: ChildProcess | null = null;
+  private reqCounter = 0;
+  private pending = new Map<string, PendingRequest>();
+  private settledWaiters: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+  private stdoutBuf: Buffer = Buffer.alloc(0);
+  private lastAssistantText = "";
+  private lastMessageText = "";
+  private lastAssistantStopReason = "";
+  private lastAssistantHadToolCalls = false;
+  private abortRequested = false;
+  private stderrChunks: string[] = [];
+  private exited = false;
+  private intentionalShutdown = false;
+  private lastHeartbeat = Date.now();
+  private turnCount = 0;
+
+  constructor(options: PiWorkerSpawnOptions) {
+    this.options = options;
+    this.workerId = options.workerId;
+    this.challengeCode = options.challengeCode;
+    this.workerToken = crypto.randomBytes(24).toString("hex");
+    this.tracePath = path.join(options.challengeDir, "trace.jsonl");
+    this.agentDir = path.join(options.workerDir, ".pi-agent");
+    // Store workerToken outside workerDir so bash commands in cwd cannot trivially read it
+    const controlDir = path.join(options.challengeDir, ".control");
+    this.workerConfigPath = path.join(controlDir, `${this.workerId}.json`);
+  }
+
+  getLastHeartbeat(): number {
+    return this.lastHeartbeat;
+  }
+
+  getLastAssistantText(): string {
+    return this.lastAssistantText;
+  }
+
+  getLastMessageText(): string {
+    return this.lastMessageText;
+  }
+
+  getLastStopReason(): string {
+    return this.lastAssistantStopReason;
+  }
+
+  didLastMessageCallTools(): boolean {
+    return this.lastAssistantHadToolCalls;
+  }
+
+  wasAbortRequested(): boolean {
+    return this.abortRequested;
+  }
+
+  getStderr(): string {
+    return this.stderrChunks.join("");
+  }
+
+  isRunning(): boolean {
+    return this.child !== null && !this.exited;
+  }
+
+  isIntentionalShutdown(): boolean {
+    return this.intentionalShutdown;
+  }
+
+  async start(): Promise<void> {
+    fs.mkdirSync(this.options.workerDir, { recursive: true });
+    fs.mkdirSync(this.options.artifactsDir, { recursive: true });
+    fs.mkdirSync(path.dirname(this.workerConfigPath), { recursive: true, mode: 0o700 });
+
+    writeIsolatedModelsJson(
+      this.agentDir,
+      this.options.proxyPort,
+      this.options.modelId,
+      this.workerId,
+      this.options.role ?? "executor",
+      this.options.laneIndex,
+    );
+
+    const workerCfg: WorkerConfigFile = {
+      workerId: this.workerId,
+      workerToken: this.workerToken,
+      proxyPort: this.options.proxyPort,
+      challengeCode: this.challengeCode,
+      challengeDir: this.options.challengeDir,
+      workerDir: this.options.workerDir,
+      roDir: this.options.roDir,
+      artifactsDir: this.options.artifactsDir,
+      allowedTargets: this.options.allowedTargets,
+      forbiddenHosts: this.options.forbiddenHosts,
+      domain: this.options.domain,
+      maxNoProgressTurns: this.options.maxNoProgressTurns,
+      flagPattern: this.options.flagPattern,
+      isSubagent: this.options.isSubagent,
+      maxTurns: this.options.maxTurns,
+    };
+    fs.writeFileSync(this.workerConfigPath, JSON.stringify(workerCfg, null, 2), { mode: 0o600 });
+
+    const codemodePath =
+      !this.options.isSubagent && this.options.enableCodemode ? resolveCodemodeExtensionPath() : null;
+
+    const isDistRuntime = path.basename(path.dirname(__dirname)) === "dist";
+    const distExtDir = path.join(REPO_ROOT, "dist/pi-extensions");
+    const useCompiledExt =
+      isDistRuntime && fs.existsSync(path.join(distExtDir, "env-and-scope-guard.js"));
+    const extDir = useCompiledExt ? distExtDir : path.join(REPO_ROOT, "src/pi-extensions");
+    const extSuffix = useCompiledExt ? ".js" : ".ts";
+    const ptyToolPath = useCompiledExt
+      ? path.join(REPO_ROOT, "dist/kernel/pty_tool.js")
+      : path.join(REPO_ROOT, "src/kernel/pty_tool.ts");
+    // Order matters for tool_result hook chaining:
+    // 1. flag-sniffer sees FULL raw output before any truncation
+    // 2. output-and-pacing sees raw HTTP headers, archives full output, shapes/truncates, appends [Budget]
+    // 3. doom-loop-breaker tracks progress & WAF streaks
+    // 4. env-and-scope-guard wraps untrusted bash/pty body in boundary tags last
+    const extensionPaths = [
+      ptyToolPath,
+      path.join(extDir, `flag-sniffer${extSuffix}`),
+      path.join(extDir, `output-and-pacing${extSuffix}`),
+      path.join(extDir, `doom-loop-breaker${extSuffix}`),
+      path.join(extDir, `env-and-scope-guard${extSuffix}`),
+      ...(!this.options.isSubagent ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
+      ...(codemodePath ? [codemodePath] : []),
+    ];
+
+    const toolsList = this.options.isSubagent
+      ? "read,write,edit,bash,grep,find,ls,pty"
+      : codemodePath
+        ? "read,write,edit,bash,grep,find,ls,pty,delegate,codemode"
+        : "read,write,edit,bash,grep,find,ls,pty,delegate";
+
+    const args = [
+      "--mode",
+      "rpc",
+      "--no-session",
+      "--no-extensions",
+      "--no-mcp",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-context-files",
+      "--no-themes",
+      "--offline",
+      "--approve",
+      "--agent-dir",
+      this.agentDir,
+      "--provider",
+      "deepseek",
+      "--model",
+      this.options.modelId,
+      "--tools",
+      toolsList,
+      "--system-prompt",
+      this.options.systemPrompt,
+      ...extensionPaths.flatMap((p) => ["-e", p]),
+    ];
+
+    // Clean-room child env: physically strip all real platform & LLM keys via canonical helper
+    const childEnv: NodeJS.ProcessEnv = stripSensitiveEnv(process.env);
+    childEnv.FRUIT_WORKER_CONFIG = this.workerConfigPath;
+    childEnv.NO_PROXY = childEnv.NO_PROXY ? `${childEnv.NO_PROXY},127.0.0.1,localhost` : "127.0.0.1,localhost";
+
+    const piBin = resolvePiBinary(this.options.piBinary);
+    this.child = spawn(piBin, args, {
+      cwd: this.options.workerDir,
+      env: childEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    this.child.stdout?.on("data", (chunk: Buffer) => {
+      this.lastHeartbeat = Date.now();
+      this.consumeStdoutChunk(chunk);
+    });
+
+    this.child.stderr?.on("data", (chunk: Buffer) => {
+      const s = chunk.toString("utf-8");
+      this.stderrChunks.push(s);
+      if (this.stderrChunks.length > 50) this.stderrChunks.shift();
+    });
+
+    this.child.on("error", (spawnErr) => {
+      this.exited = true;
+      const err = new Error(`Pi worker ${this.workerId} spawn error: ${spawnErr.message}`);
+      for (const [, p] of this.pending) p.reject(err);
+      this.pending.clear();
+      for (const w of this.settledWaiters) w.reject(err);
+      this.settledWaiters = [];
+      killPtyServer(this.challengeCode, this.workerId);
+    });
+
+    this.child.on("exit", (code, signal) => {
+      this.exited = true;
+      const err = new Error(
+        `Pi worker ${this.workerId} exited (code=${code}, signal=${signal}). stderr=${this.getStderr().slice(-400)}`,
+      );
+      for (const [, p] of this.pending) p.reject(err);
+      this.pending.clear();
+      for (const w of this.settledWaiters) w.reject(err);
+      this.settledWaiters = [];
+      killPtyServer(this.challengeCode, this.workerId);
+      this.options.onExit?.(code, signal, this.intentionalShutdown);
+    });
+
+    // Verify RPC responsiveness immediately via get_state
+    await this.sendCommand({ type: "get_state" }, 20_000);
+  }
+
+  private consumeStdoutChunk(chunk: Buffer): void {
+    this.stdoutBuf = Buffer.concat([this.stdoutBuf, chunk]);
+    while (true) {
+      const lfIdx = this.stdoutBuf.indexOf(0x0a); // Pure byte-level LF (\n) framing
+      if (lfIdx === -1) break;
+      let lineBuf = this.stdoutBuf.subarray(0, lfIdx);
+      this.stdoutBuf = this.stdoutBuf.subarray(lfIdx + 1);
+      if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+        lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
+      }
+      const lineStr = lineBuf.toString("utf-8").trim();
+      if (!lineStr) continue;
+      let record: Record<string, unknown>;
+      try {
+        record = JSON.parse(lineStr) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      this.handleRpcRecord(record);
+    }
+  }
+
+  private handleRpcRecord(record: Record<string, unknown>): void {
+    fs.appendFileSync(
+      this.tracePath,
+      `${JSON.stringify({ ts: Date.now(), workerId: this.workerId, ...record })}\n`,
+    );
+
+    if (record.type === "response" && typeof record.id === "string") {
+      const p = this.pending.get(record.id);
+      if (p) {
+        this.pending.delete(record.id);
+        if (record.success) {
+          p.resolve((record.data as Record<string, unknown>) ?? {});
+        } else {
+          p.reject(new Error(`RPC ${String(record.command)} failed: ${String(record.error ?? "unknown")}`));
+        }
+      }
+      return;
+    }
+
+    if (record.type === "message_end") {
+      const msg = record.message as Record<string, unknown> | undefined;
+      if (msg?.role === "assistant") {
+        this.lastAssistantStopReason = typeof msg.stopReason === "string" ? msg.stopReason : "";
+        if (Array.isArray(msg.content)) {
+          const texts = msg.content
+            .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+            .map((b) => b.text);
+          this.lastMessageText = texts.join("\n");
+          if (texts.length) this.lastAssistantText = this.lastMessageText;
+          this.lastAssistantHadToolCalls = msg.content.some(
+            (b) =>
+              typeof b === "object" &&
+              b !== null &&
+              ((b as Record<string, unknown>).type === "toolCall" ||
+                (b as Record<string, unknown>).type === "tool_use"),
+          );
+        } else {
+          this.lastMessageText = "";
+          this.lastAssistantHadToolCalls = false;
+        }
+      }
+    }
+
+    if (record.type === "turn_end") {
+      this.turnCount += 1;
+      if (this.options.maxTurns && this.turnCount >= this.options.maxTurns) {
+        void this.abort();
+      }
+    }
+
+    if (record.type === "agent_settled") {
+      const waiters = this.settledWaiters.splice(0);
+      for (const w of waiters) w.resolve();
+    }
+
+    this.options.onEvent?.(record);
+  }
+
+  async sendCommand(cmd: Record<string, unknown>, timeoutMs = 30_000): Promise<Record<string, unknown>> {
+    if (!this.child || this.exited || !this.child.stdin) {
+      throw new Error(`Pi worker ${this.workerId} is not running`);
+    }
+    const id = `req-${++this.reqCounter}`;
+    const payload = JSON.stringify({ id, ...cmd }) + "\n";
+
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`RPC command ${String(cmd.type)} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: (data) => {
+          clearTimeout(timer);
+          resolve(data);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.child!.stdin!.write(payload, "utf-8");
+    });
+  }
+
+  async promptAndWait(message: string, timeoutMs = 600_000): Promise<string> {
+    this.abortRequested = false;
+    let cleanupWaiter: (() => void) | undefined;
+    const settledPromise = new Promise<void>((resolve, reject) => {
+      const onResolve = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const onReject = (err: Error) => {
+        clearTimeout(timer);
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        const idx = this.settledWaiters.findIndex((w) => w.resolve === onResolve);
+        if (idx !== -1) this.settledWaiters.splice(idx, 1);
+        reject(new Error(`Worker ${this.workerId} timed out waiting for agent_settled (${timeoutMs}ms)`));
+      }, timeoutMs);
+
+      cleanupWaiter = () => {
+        clearTimeout(timer);
+        const idx = this.settledWaiters.findIndex((w) => w.resolve === onResolve);
+        if (idx !== -1) this.settledWaiters.splice(idx, 1);
+      };
+      this.settledWaiters.push({ resolve: onResolve, reject: onReject });
+    });
+    // Prevent Node 22 UnhandledPromiseRejection if child exits while sendCommand is in-flight
+    settledPromise.catch(() => {});
+
+    let resp: Record<string, unknown>;
+    try {
+      resp = await this.sendCommand({ type: "prompt", message }, 30_000);
+    } catch (err) {
+      cleanupWaiter?.();
+      throw err;
+    }
+
+    if (resp.disposition === "handled") {
+      cleanupWaiter?.();
+      return this.lastAssistantText;
+    }
+
+    await settledPromise;
+    return this.lastAssistantText;
+  }
+
+  async steer(message: string): Promise<void> {
+    if (!this.isRunning()) return;
+    await this.sendCommand({ type: "steer", message }, 15_000);
+  }
+
+  async abort(): Promise<void> {
+    this.abortRequested = true;
+    if (!this.isRunning()) return;
+    try {
+      await this.sendCommand({ type: "abort" }, 10_000);
+    } catch {
+      // Best-effort abort
+    }
+  }
+
+  async shutdown(graceMs = 5_000): Promise<void> {
+    this.intentionalShutdown = true;
+    if (!this.child || this.exited) {
+      killPtyServer(this.challengeCode, this.workerId);
+      return;
+    }
+    const exitPromise = new Promise<void>((resolve) => {
+      this.child!.once("exit", () => resolve());
+    });
+    try {
+      this.child.stdin?.end();
+      this.child.kill("SIGTERM");
+    } catch {
+      // Ignore already dead
+    }
+    const timer = setTimeout(() => {
+      try {
+        if (!this.exited) this.child?.kill("SIGKILL");
+      } catch {
+        // Ignore
+      }
+    }, graceMs);
+    await exitPromise;
+    clearTimeout(timer);
+    killPtyServer(this.challengeCode, this.workerId);
+  }
+}

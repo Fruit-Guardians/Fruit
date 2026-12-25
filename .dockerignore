@@ -1,0 +1,13 @@
+node_modules
+dist
+runs
+.local-xbow
+.env
+.env.*
+*.tar.gz
+*.ovpn
+__pycache__
+**/__pycache__
+*.pyc
+.git
+.DS_Store

@@ -1,0 +1,24 @@
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Runtime & benchmark artifacts
+runs/
+.local-xbow/
+.pinwhy/
+*.tar.gz
+*.log
+
+# Secrets & VPN configs (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+*.ovpn
+*.pem
+*.key
+
+# Python & OS noise
+__pycache__/
+*.pyc
+.DS_Store
