@@ -24,6 +24,8 @@ export interface ScopeVerdict {
 const PLATFORM_PORTS = new Set([2375, 2376, 6443, 10250]);
 const RFC1918_GATEWAY_RE =
   /^(?:10\.\d{1,3}\.\d{1,3}\.(?:1|254)|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.(?:1|254)|192\.168\.\d{1,3}\.(?:1|254))$/;
+// RFC 2544 基准测试网段常被本机代理（Clash/Mihomo/TUN）用作 Fake-IP，严禁当作真实目标探测
+const PROXY_FAKE_IP_RE = /^198\.1[89]\.\d{1,3}\.\d{1,3}$/;
 const CLOUD_METADATA_HOSTS = new Set(["169.254.169.254", "metadata.google.internal", "100.100.100.200"]);
 
 function stripBrackets(host: string): string {
@@ -88,6 +90,13 @@ export function isForbiddenTarget(rawTarget: string, ctx: ScopeCheckContext): Sc
 
   if (CLOUD_METADATA_HOSTS.has(host)) {
     return { forbidden: true, reason: `Host metadata endpoint (${host}) is forbidden` };
+  }
+
+  if (PROXY_FAKE_IP_RE.test(host)) {
+    return {
+      forbidden: true,
+      reason: `Local proxy Fake-IP range 198.18.0.0/15 (${host}) is not a real target`,
+    };
   }
 
   if (RFC1918_GATEWAY_RE.test(host)) {

@@ -31,6 +31,10 @@ import {
   sanitizeBoardWrite,
 } from "../src/kernel/verifier_gate.js";
 import { ingestConcludeReport } from "../src/strategy/conclude.js";
+import {
+  formatDomainToolsForBriefing,
+  probeToolCapabilities,
+} from "../src/strategy/preflight/capabilities.js";
 import { replay as replayGraph } from "../vendor/pinwhy-core/lib/core.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -860,4 +864,47 @@ test("isFrameworkMetaNoise and ingestConcludeReport block telemetry/truncation m
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Tool capability prober truthfully filters unavailable sensors by domain and ScopeGuard blocks proxy Fake-IP 198.18.0.0/15", () => {
+  // 1. Proxy Fake-IP range (Clash/Mihomo/TUN 198.18.0.0/15) MUST be blocked so agents never probe fake external IPs
+  assert.equal(isForbiddenTarget("http://198.18.2.138:443/api", { proxyPort: 9000 }).forbidden, true);
+  assert.equal(isForbiddenTarget("198.19.0.5", { proxyPort: 9000 }).forbidden, true);
+  assert.equal(
+    checkCommandScope("curl -s http://198.18.2.139/lander", { proxyPort: 9000 }).forbidden,
+    true,
+  );
+  assert.equal(isForbiddenTarget("http://10.0.177.74:8080/", { proxyPort: 9000 }).forbidden, false);
+
+  // 2. Empty toolsDir MUST report all micro-sensors unavailable without throwing
+  const emptyDir = makeTempDir("fruit-empty-tools-");
+  try {
+    const emptyCaps = probeToolCapabilities({ toolsDir: emptyDir });
+    assert.equal(emptyCaps.sensors["oob.py"].available, false);
+    assert.equal(emptyCaps.sensors["httpdiff.py"].available, false);
+    assert.equal(emptyCaps.sensors["browse.py"].available, false);
+
+    // Unavailable browse.py MUST NEVER be advertised in briefing
+    const parts = formatDomainToolsForBriefing("web", emptyCaps);
+    assert.equal(parts.join(" ").includes("browse.py"), false);
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+  }
+
+  // 3. Synthetic capabilities: non-default python runner for browse.py is surfaced verbatim, domain CLI is scoped
+  const webBrief = formatDomainToolsForBriefing("web", {
+    toolsDir: "/opt/tools",
+    pythonVersion: "Python 3.15.0",
+    sensors: {
+      "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
+      "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
+      "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: true, runner: "python3.14" },
+    },
+    availableBins: ["ffuf", "gdb", "r2", "jq"],
+    availablePyLibs: ["requests", "jwt"],
+  }).join(" | ");
+  assert.match(webBrief, /oob\.py/);
+  assert.match(webBrief, /python3\.14 \/opt\/tools\/browse\.py/);
+  assert.match(webBrief, /cli=ffuf,jq/);
+  assert.equal(webBrief.includes("gdb"), false, "Web briefing MUST NOT waste bytes listing binary-only CLI tools");
 });

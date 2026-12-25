@@ -13,6 +13,7 @@ import { runReasoner } from "./reasoner.js";
 export { buildStaticSystemPrompt, loadDomainSop } from "./pacing.js";
 export { runFallbackConclude, runWarmConclude } from "./conclude.js";
 export { runPreflight, safeExtractArchive } from "./preflight/index.js";
+export { formatDomainToolsForBriefing, probeToolCapabilities } from "./preflight/capabilities.js";
 export { runReasoner } from "./reasoner.js";
 
 export function createDefaultStrategyHooks(options: {

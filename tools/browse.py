@@ -8,8 +8,35 @@ cookies, localStorage keys, and form/link structure.
 
 import argparse
 import json
+import os
+import shutil
 import sys
 from urllib.parse import urlparse
+
+
+SYSTEM_BROWSER_CANDIDATES = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+]
+
+
+def resolve_chromium_executable(playwright_ctx):
+    """优先使用 Playwright 自带 Chromium，缺失时自动回退系统已安装的 Chrome/Chromium。"""
+    bundled = getattr(playwright_ctx.chromium, "executable_path", "") or ""
+    if bundled and os.path.exists(bundled):
+        return bundled, "bundled"
+    for cand in SYSTEM_BROWSER_CANDIDATES:
+        if os.path.exists(cand):
+            return cand, "system"
+    for name in ("chromium", "chromium-browser", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            return found, "system"
+    return "", "missing"
 
 
 def parse_cookies(raw: str, base_url: str):
@@ -26,7 +53,8 @@ def parse_cookies(raw: str, base_url: str):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Inspect a rendered web page with headless Chromium.")
-    ap.add_argument("url", help="Target URL to open")
+    ap.add_argument("url", nargs="?", default="", help="Target URL to open")
+    ap.add_argument("--check", action="store_true", help="Verify Playwright + browser executable readiness and exit")
     ap.add_argument("--cookie", default="", help='Optional cookie header string, e.g. "session=abc; role=user"')
     ap.add_argument("--js", default="", help="Optional JS expression to evaluate after page load")
     ap.add_argument("--click", default="", help="Optional CSS selector to click after load")
@@ -41,15 +69,39 @@ def main() -> int:
         print(json.dumps({"ok": False, "error": f"playwright unavailable: {exc}"}))
         return 1
 
+    if args.check:
+        try:
+            with sync_playwright() as p:
+                exe, source = resolve_chromium_executable(p)
+                if not exe:
+                    print(json.dumps({"ok": False, "error": "chromium binary missing (run: playwright install chromium)"}))
+                    return 1
+                print(json.dumps({"ok": True, "source": source, "executable": exe}))
+                return 0
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}))
+            return 1
+
+    if not args.url:
+        ap.error("url is required unless --check is specified")
+        return 2
+
     dialogs = []
     console_msgs = []
     api_responses = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
-        )
+        exe, source = resolve_chromium_executable(p)
+        if not exe:
+            print(json.dumps({"ok": False, "error": "chromium binary missing (run: playwright install chromium)"}))
+            return 1
+        launch_kwargs = {
+            "headless": True,
+            "args": ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"],
+        }
+        if source == "system":
+            launch_kwargs["executable_path"] = exe
+        browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(ignore_https_errors=True)
         if args.cookie:
             cookies = parse_cookies(args.cookie, args.url)
@@ -138,7 +190,8 @@ def main() -> int:
                 const links = Array.from(new Set(
                     Array.from(document.querySelectorAll('a[href]')).map(a => a.getAttribute('href'))
                 )).slice(0, 25);
-                const lsKeys = Object.keys(window.localStorage || {}).slice(0, 20);
+                let lsKeys = [];
+                try { lsKeys = Object.keys(window.localStorage || {}).slice(0, 20); } catch (_) {}
                 return { title: document.title || '', forms, links, localStorageKeys: lsKeys };
             }"""
         )

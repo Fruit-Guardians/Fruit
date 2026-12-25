@@ -6,6 +6,7 @@ import net from "node:net";
 import path from "node:path";
 import type { ChallengeStateStore } from "../../kernel/state_store.js";
 import type { Challenge, ChallengeDomain, PreflightResult, StartResult } from "../../kernel/types.js";
+import { formatDomainToolsForBriefing, probeToolCapabilities } from "./capabilities.js";
 
 const PREFLIGHT_TIMEOUT_MS = 25_000;
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
@@ -366,18 +367,16 @@ export async function runPreflight(
     domain = "intranet_pivot";
   }
 
-  // Discover local reachable callback IP (for OOB/webhook debugging) & local helper tools dir
+  // Discover local reachable callback IP (for OOB/webhook debugging) & truthfully verified tools
   let localCallbackIp: string | null = null;
   const firstHp = started.container_addr[0] ? parseHostPort(started.container_addr[0]) : null;
   if (firstHp) {
     localCallbackIp = await detectReachableLocalIp(firstHp.host, firstHp.port);
   }
-  const toolsDir = fs.existsSync("/opt/tools/browse.py")
-    ? "/opt/tools"
-    : path.resolve(process.cwd(), "tools");
+  const caps = probeToolCapabilities();
   const envParts = [
     ...(localCallbackIp ? [`callback_ip=${localCallbackIp}`] : []),
-    ...(fs.existsSync(toolsDir) ? [`tools=${toolsDir}/{browse,oob,httpdiff}.py`] : []),
+    ...formatDomainToolsForBriefing(domain, caps),
   ];
 
   const rawBriefing = [

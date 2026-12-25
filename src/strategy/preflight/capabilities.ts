@@ -1,0 +1,222 @@
+/**
+ * 统一工具与运行环境能力探测器（单一事实源，进程级缓存只探 1 次）：
+ * - 供 `preflight` 与 `npm run doctor` 共用，确保“只通告真实可用的工具”，杜绝模型反复调用缺失依赖（如缺 Playwright 的 `browse.py`）撞墙；
+ * - 对 `browse.py` 真实执行 `--check`（同时核验 Playwright 模块与 Chromium/Chrome 二进制），并在默认 `python3` 缺库时自动探测 `python3.14`~`python3.11`；
+ * - 按 6 个攻防领域输出精简的已安装 CLI 与 Python 库摘要，压缩进 ~80 字节单行写入 Preflight briefing。
+ */
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ChallengeDomain } from "../../kernel/types.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+
+export interface SensorCapability {
+  name: "oob.py" | "httpdiff.py" | "browse.py";
+  path: string;
+  available: boolean;
+  runner?: string;
+  detail?: string;
+}
+
+export interface ToolCapabilities {
+  toolsDir: string;
+  pythonVersion: string | null;
+  sensors: Record<"oob.py" | "httpdiff.py" | "browse.py", SensorCapability>;
+  availableBins: string[];
+  availablePyLibs: string[];
+}
+
+const DOMAIN_CLI_BINS: Record<ChallengeDomain, string[]> = {
+  web: ["ffuf", "httpx", "sqlmap", "nuclei", "jq", "openssl"],
+  waf_evasion: ["ffuf", "httpx", "sqlmap", "jq", "openssl"],
+  binary_pwn: ["gdb", "lldb", "objdump", "readelf", "rizin", "r2", "strings", "binwalk", "patchelf", "frida"],
+  java_audit: ["java", "javap", "jadx", "jar", "unzip", "jq"],
+  intranet_pivot: ["nmap", "chisel", "gost", "socat", "proxychains4", "sshpass", "nc"],
+  cloud_k8s: ["kubectl", "aws", "docker", "jq", "openssl"],
+};
+
+const ALL_PROBED_BINS = Array.from(new Set(Object.values(DOMAIN_CLI_BINS).flat()));
+const PROBED_PY_LIBS = ["requests", "bs4", "jwt", "Crypto", "cryptography", "PIL", "pwn", "z3", "yaml"];
+const PYTHON_CANDIDATES = ["python3", "python3.14", "python3.13", "python3.12", "python3.11"];
+
+let cachedCapabilities: ToolCapabilities | null = null;
+
+function isExecutableInPath(bin: string): boolean {
+  const pathEnv = process.env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const candidate = path.join(dir, bin);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return true;
+    } catch {
+      // Continue searching PATH
+    }
+  }
+  return false;
+}
+
+function resolveToolsDir(): string {
+  if (fs.existsSync("/opt/tools/oob.py")) return "/opt/tools";
+  return path.join(REPO_ROOT, "tools");
+}
+
+function probePythonVersion(): string | null {
+  try {
+    return execFileSync("python3", ["--version"], {
+      encoding: "utf-8",
+      timeout: 3_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    return null;
+  }
+}
+
+function probePythonLibs(): string[] {
+  try {
+    const script =
+      "import importlib.util,json,sys;" +
+      "print(json.dumps([m for m in sys.argv[1:] if importlib.util.find_spec(m) is not None]))";
+    const out = execFileSync("python3", ["-c", script, ...PROBED_PY_LIBS], {
+      encoding: "utf-8",
+      timeout: 4_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    const parsed = JSON.parse(out) as unknown;
+    return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 实测 `browse.py --check`：同时确认 Playwright 可导入且存在真实 Chromium/Chrome 二进制 */
+function probeBrowseSensor(browsePath: string): SensorCapability {
+  if (!fs.existsSync(browsePath)) {
+    return { name: "browse.py", path: browsePath, available: false, detail: "script missing" };
+  }
+  let lastReason = "python3 unavailable";
+  for (const py of PYTHON_CANDIDATES) {
+    if (!isExecutableInPath(py)) continue;
+    try {
+      const raw = execFileSync(py, [browsePath, "--check"], {
+        encoding: "utf-8",
+        timeout: 6_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      const parsed = JSON.parse(raw) as { ok?: boolean; source?: string; error?: string };
+      if (parsed.ok) {
+        return {
+          name: "browse.py",
+          path: browsePath,
+          available: true,
+          runner: py,
+          detail: `${py} + ${parsed.source ?? "chromium"}`,
+        };
+      }
+      lastReason = parsed.error ?? "check failed";
+    } catch (err) {
+      const stdout =
+        typeof (err as { stdout?: unknown })?.stdout === "string"
+          ? (err as { stdout: string }).stdout.trim()
+          : "";
+      if (stdout) {
+        try {
+          const parsed = JSON.parse(stdout) as { error?: string };
+          if (parsed.error) lastReason = parsed.error;
+        } catch {
+          lastReason = stdout.slice(0, 80);
+        }
+      }
+    }
+  }
+  return { name: "browse.py", path: browsePath, available: false, detail: lastReason };
+}
+
+/**
+ * 探测当前宿主/容器环境的真实工具能力（默认进程级缓存，测试可通过 `forceRefresh=true` 重探）。
+ */
+export function probeToolCapabilities(options: { forceRefresh?: boolean; toolsDir?: string } = {}): ToolCapabilities {
+  if (cachedCapabilities && !options.forceRefresh && !options.toolsDir) {
+    return cachedCapabilities;
+  }
+
+  const toolsDir = options.toolsDir ?? resolveToolsDir();
+  const pythonVersion = probePythonVersion();
+  const hasPython3 = Boolean(pythonVersion);
+
+  const oobPath = path.join(toolsDir, "oob.py");
+  const httpdiffPath = path.join(toolsDir, "httpdiff.py");
+  const browsePath = path.join(toolsDir, "browse.py");
+
+  const oob: SensorCapability = {
+    name: "oob.py",
+    path: oobPath,
+    available: hasPython3 && fs.existsSync(oobPath),
+    runner: hasPython3 ? "python3" : undefined,
+    detail: hasPython3 ? (fs.existsSync(oobPath) ? "stdlib" : "script missing") : "python3 missing",
+  };
+  const httpdiff: SensorCapability = {
+    name: "httpdiff.py",
+    path: httpdiffPath,
+    available: hasPython3 && fs.existsSync(httpdiffPath),
+    runner: hasPython3 ? "python3" : undefined,
+    detail: hasPython3 ? (fs.existsSync(httpdiffPath) ? "stdlib" : "script missing") : "python3 missing",
+  };
+  const browse = probeBrowseSensor(browsePath);
+
+  const availableBins = ALL_PROBED_BINS.filter((b) => isExecutableInPath(b));
+  const availablePyLibs = hasPython3 ? probePythonLibs() : [];
+
+  const result: ToolCapabilities = {
+    toolsDir,
+    pythonVersion,
+    sensors: {
+      "oob.py": oob,
+      "httpdiff.py": httpdiff,
+      "browse.py": browse,
+    },
+    availableBins,
+    availablePyLibs,
+  };
+
+  if (!options.toolsDir) {
+    cachedCapabilities = result;
+  }
+  return result;
+}
+
+/**
+ * 为指定领域格式化极简、100% 诚实的工具通告片段（绝不出现不可用工具）。
+ */
+export function formatDomainToolsForBriefing(
+  domain: ChallengeDomain,
+  caps: ToolCapabilities,
+): string[] {
+  const parts: string[] = [];
+
+  const readySensors: string[] = [];
+  for (const s of Object.values(caps.sensors)) {
+    if (!s.available) continue;
+    const runnerNote = s.runner && s.runner !== "python3" ? `${s.runner} ${s.path}` : s.name;
+    readySensors.push(runnerNote);
+  }
+  if (readySensors.length > 0) {
+    parts.push(`sensors(${caps.toolsDir})=${readySensors.join(",")}`);
+  }
+
+  const binSet = new Set(caps.availableBins);
+  const domainBins = (DOMAIN_CLI_BINS[domain] ?? []).filter((b) => binSet.has(b));
+  if (domainBins.length > 0) {
+    parts.push(`cli=${domainBins.join(",")}`);
+  }
+
+  if (caps.availablePyLibs.length > 0) {
+    parts.push(`py=${caps.availablePyLibs.slice(0, 6).join(",")}`);
+  }
+
+  return parts;
+}

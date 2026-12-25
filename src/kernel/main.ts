@@ -10,6 +10,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { createDefaultStrategyHooks } from "../strategy/index.js";
+import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
 import { LocalLlmProxy } from "./llm_proxy.js";
 import { resolveCodemodeExtensionPath, resolvePiBinary } from "./pi_runner.js";
 import { formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "./report.js";
@@ -203,13 +204,22 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
   } catch {
     fail("tmux not found in PATH (required for pty tool)");
   }
-  try {
-    const pyVer = execFileSync("python3", ["--version"], { encoding: "utf-8", timeout: 5_000 }).trim();
-    const toolDir = fs.existsSync("/opt/tools/oob.py") ? "/opt/tools" : path.join(REPO_ROOT, "tools");
-    const present = ["browse.py", "oob.py", "httpdiff.py"].filter((f) => fs.existsSync(path.join(toolDir, f)));
-    ok(`Micro-sensor toolbox: ${pyVer} (${present.length}/3 tools in ${toolDir})`);
-  } catch {
-    warn("python3 not found in PATH (micro-sensor tools browse.py/oob.py/httpdiff.py unavailable)");
+  const caps = probeToolCapabilities({ forceRefresh: true });
+  if (!caps.pythonVersion) {
+    warn("python3 not found in PATH (micro-sensor tools unavailable)");
+  } else {
+    const sensorBadges = Object.values(caps.sensors).map((s) =>
+      s.available
+        ? `${s.name} ✔${s.detail ? ` (${s.detail})` : ""}`
+        : `${s.name} ✖ (${s.detail ?? "unavailable"})`,
+    );
+    const readyCount = Object.values(caps.sensors).filter((s) => s.available).length;
+    const msg = `Micro-sensor toolbox (${readyCount}/3 ready, ${caps.pythonVersion}): ${sensorBadges.join(" · ")}`;
+    if (readyCount === 3) ok(msg);
+    else warn(msg);
+    ok(
+      `Verified domain tools: cli=[${caps.availableBins.join(", ") || "none"}] · py=[${caps.availablePyLibs.join(", ") || "none"}]`,
+    );
   }
 
   // 4. LLM configuration & lightweight reachability check
