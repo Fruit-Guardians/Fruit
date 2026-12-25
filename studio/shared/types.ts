@@ -69,10 +69,151 @@ export interface RunEventItem {
   runId?: string;
 }
 
+export interface ActiveLaneItem {
+  targetCode: string;
+  domain: string;
+  workerId: string;
+  lastTool?: string;
+  lastSummary: string;
+  acceptedFlags: number;
+  flagCount: number;
+  elapsedSec: number;
+  cacheRatePct: number;
+  updatedAt: number;
+}
+
 export interface RunDetail extends RunOverview {
   targets: TargetSummary[];
   recentEvents: RunEventItem[];
+  activeLanes: ActiveLaneItem[];
   hasSummaryMd: boolean;
+}
+
+export type DiffCategory =
+  | "fixed"
+  | "regressed"
+  | "improved"
+  | "degraded"
+  | "same_solved"
+  | "same_unsolved"
+  | "base_only"
+  | "head_only";
+
+export interface RunDiffRow {
+  unique_code: string;
+  domain: string;
+  category: DiffCategory;
+  base: TargetSummary | null;
+  head: TargetSummary | null;
+  deltaFlags: number;
+  deltaElapsedSec: number;
+  deltaTokens: number;
+  deltaCachePct: number;
+}
+
+export interface RunDiffData {
+  baseRun: RunOverview;
+  headRun: RunOverview;
+  summary: {
+    commonTargets: number;
+    fixedCount: number;
+    regressedCount: number;
+    improvedCount: number;
+    degradedCount: number;
+    bothSolvedCount: number;
+    bothUnsolvedCount: number;
+    baseOnlyCount: number;
+    headOnlyCount: number;
+    deltaFlags: number;
+    deltaScorePct: number;
+    deltaCacheRatePct: number;
+    deltaPromptTokens: number;
+  };
+  rows: RunDiffRow[];
+}
+
+export type TriageReason =
+  | "LOOP_STUCK"
+  | "WAF_BLOCKED"
+  | "GUARD_TRIP"
+  | "VERIFIER_DOWNGRADE"
+  | "TOOL_ERROR"
+  | "PARTIAL_PROGRESS"
+  | "NO_MILESTONE"
+  | "OTHER";
+
+export interface TriageTargetItem {
+  unique_code: string;
+  domain: string;
+  accepted_flags: number;
+  flag_count: number;
+  elapsed_sec: number;
+  prompt_tokens: number;
+  cache_rate_pct: number;
+  primaryReason: TriageReason;
+  primaryLabel: string;
+  failureTags: string[];
+  downgradedCount: number;
+  errorRequests: number;
+  guardTotal: number;
+  lastCheckpoint?: string;
+  turningPoints: string[];
+}
+
+export interface RunTriageData {
+  runId: string;
+  totalTargets: number;
+  unsolvedCount: number;
+  partialCount: number;
+  clusters: Array<{
+    reason: TriageReason;
+    label: string;
+    count: number;
+    targets: string[];
+  }>;
+  items: TriageTargetItem[];
+}
+
+export type LauncherAction = "run" | "doctor" | "clean";
+
+export interface LauncherRunRequest {
+  action: LauncherAction;
+  profile?: "eco" | "balanced" | "max" | "debug";
+  runId?: string;
+  resumeRunId?: string;
+  only?: string;
+  maxConcurrency?: number;
+  baseUrl?: string;
+  /** 仅注入子进程内存环境变量，绝不落盘、绝不记录日志、绝不回显给前端 */
+  token?: string;
+}
+
+export interface LauncherJobSummary {
+  id: string;
+  action: LauncherAction;
+  status: "running" | "exited" | "stopped" | "failed";
+  pid?: number;
+  runId?: string;
+  profile?: string;
+  commandPreview: string;
+  startedAt: number;
+  endedAt?: number;
+  exitCode?: number | null;
+  signal?: string | null;
+  logCount: number;
+}
+
+export interface LauncherJobDetail extends LauncherJobSummary {
+  logs: Array<{ ts: number; stream: "stdout" | "stderr" | "system"; text: string }>;
+}
+
+export interface LauncherEnvHints {
+  hasEnvFile: boolean;
+  hasBenchmarkToken: boolean;
+  hasBenchmarkBaseUrl: boolean;
+  benchmarkBaseUrl?: string;
+  hasLlmKey: boolean;
+  llmModel?: string;
 }
 
 export interface DashboardTokenBucket {
@@ -318,6 +459,40 @@ export interface TraceLaneEvent {
   durationMs?: number;
 }
 
+export interface TrajectoryToolCall {
+  callId: string;
+  toolName: string;
+  summary: string;
+  args: unknown;
+  output?: string;
+  isError: boolean;
+  startTs: number;
+  endTs?: number;
+  durationMs?: number;
+}
+
+export interface TrajectoryStep {
+  stepNo: number;
+  workerId: string;
+  ts: number;
+  model?: string;
+  stopReason?: string;
+  durationMs?: number;
+  userPrompt?: string;
+  thinking?: string;
+  assistantText?: string;
+  errorMessage?: string;
+  usage?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    reasoning: number;
+    totalTokens: number;
+  };
+  toolCalls: TrajectoryToolCall[];
+}
+
 export interface TelemetryByKey {
   key: string;
   requests: number;
@@ -406,6 +581,13 @@ export interface TargetDetail {
     workers: string[];
     events: TraceLaneEvent[];
     totalScanned: number;
+  };
+  trajectory: {
+    workers: Array<{ workerId: string; steps: number; toolCalls: number; errors: number; totalTokens: number }>;
+    steps: TrajectoryStep[];
+    totalDurationMs: number;
+    totalToolCalls: number;
+    totalErrors: number;
   };
   artifacts: ArtifactEntry[];
   runEvents: RunEventItem[];

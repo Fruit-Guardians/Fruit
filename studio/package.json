@@ -16,13 +16,14 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit"
   },
   "dependencies": {
-    "@heroui/react": "^3.2.9",
-    "@heroui/styles": "^3.2.9",
+    "@remixicon/react": "^4.9.0",
     "@xyflow/react": "^13.1.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
+    "react-aria-components": "^1.23.0",
     "react-dom": "^19.1.0",
-    "recharts": "^3.11.3"
+    "recharts": "^3.11.3",
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",

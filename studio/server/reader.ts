@@ -7,10 +7,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  ActiveLaneItem,
   ArtifactEntry,
   CachePulsePoint,
   DashboardData,
   DashboardTokenBucket,
+  DiffCategory,
   GlobalAssetsData,
   GlobalFindingItem,
   PinwhyCheckpointRecord,
@@ -18,8 +20,11 @@ import type {
   PinwhyGraphData,
   PinwhyNodeRecord,
   RunDetail,
+  RunDiffData,
+  RunDiffRow,
   RunEventItem,
   RunOverview,
+  RunTriageData,
   SkillCardItem,
   SwarmLaneSpan,
   SystemConfigData,
@@ -29,6 +34,10 @@ import type {
   TargetTelemetry,
   TelemetryByKey,
   TraceLaneEvent,
+  TrajectoryStep,
+  TrajectoryToolCall,
+  TriageReason,
+  TriageTargetItem,
 } from "../shared/types.js";
 
 const MAX_TRACE_TAIL_BYTES = 2 * 1024 * 1024;
@@ -380,12 +389,89 @@ export function listRuns(runsDir: string): RunOverview[] {
   return runs.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 }
 
+/**
+ * 探测正在运行的活跃槽位（仅对运行中且近期有磁盘落盘活动的目标生效，避免历史批次误报）。
+ */
+function extractActiveLanes(
+  runDir: string,
+  overview: RunOverview,
+  targets: TargetSummary[],
+): ActiveLaneItem[] {
+  if (overview.status !== "running") return [];
+  const now = Date.now();
+  const ACTIVE_WINDOW_MS = 12 * 60 * 1000;
+  const lanes: ActiveLaneItem[] = [];
+
+  for (const t of targets) {
+    if (t.flag_count > 0 && t.accepted_flags >= t.flag_count) continue;
+    const targetDir = path.join(runDir, t.unique_code);
+    const tracePath = path.join(targetDir, "trace.jsonl");
+    if (!fs.existsSync(tracePath)) continue;
+    const st = fs.statSync(tracePath);
+    if (now - st.mtimeMs > ACTIVE_WINDOW_MS) continue;
+
+    const { text } = readTailUtf8(tracePath, 64 * 1024);
+    let workerId = "worker";
+    let lastTool: string | undefined;
+    let lastSummary = "执行探测与分析中...";
+    const lines = text.split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      if (
+        line.includes('"type":"message_update"') ||
+        line.includes('"type":"tool_execution_update"')
+      ) {
+        continue;
+      }
+      try {
+        const rec = JSON.parse(line) as Record<string, unknown>;
+        if (typeof rec.workerId === "string" && rec.workerId) workerId = rec.workerId;
+        if (rec.type === "tool_execution_start") {
+          lastTool = String(rec.toolName ?? rec.name ?? "tool");
+          lastSummary = summarizeToolArgs(lastTool, rec.args);
+          break;
+        }
+        if (rec.type === "tool_execution_end") {
+          lastTool = String(rec.toolName ?? rec.name ?? "tool");
+          const out = extractResultText(rec.result)
+            .replace(/<\/?untrusted_tool_output[^>]*>/g, "")
+            .trim();
+          const first = out.split("\n").find((l) => l.trim());
+          if (first) lastSummary = first.slice(0, 120);
+          break;
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    const cacheRatePct =
+      t.prompt_tokens > 0 ? Math.round((t.cached_tokens / t.prompt_tokens) * 100) : 0;
+    lanes.push({
+      targetCode: t.unique_code,
+      domain: t.domain,
+      workerId,
+      lastTool,
+      lastSummary,
+      acceptedFlags: t.accepted_flags,
+      flagCount: t.flag_count,
+      elapsedSec: t.elapsed_sec,
+      cacheRatePct,
+      updatedAt: st.mtimeMs,
+    });
+  }
+
+  return lanes.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8);
+}
+
 export function getRunDetail(runsDir: string, runId: string): RunDetail {
   const runDir = assertSafeSubpath(runsDir, runId);
   const { overview, targets } = buildRunOverview(runsDir, runId);
   const recentEvents = readRunEvents(runDir, 200);
+  const activeLanes = extractActiveLanes(runDir, overview, targets);
   const hasSummaryMd = fs.existsSync(path.join(runDir, "summary.md"));
-  return { ...overview, targets, recentEvents, hasSummaryMd };
+  return { ...overview, targets, recentEvents, activeLanes, hasSummaryMd };
 }
 
 /**
@@ -554,7 +640,12 @@ function summarizeToolArgs(toolName: string, args: unknown): string {
   if (!args || typeof args !== "object") return toolName;
   const a = args as Record<string, unknown>;
   if (toolName === "bash" && typeof a.command === "string") {
-    return a.command.replace(/\s+/g, " ").trim().slice(0, 180);
+    // 剥离每个 Worker 固定注入的工作目录前缀 `cd /.../workers/<id> && `，让轨迹台账直显真实执行命令
+    const normalized = a.command
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^cd\s+(?:"[^"]+"|'[^']+'|\S+)\s*&&\s*/, "");
+    return normalized.slice(0, 180);
   }
   if (toolName === "pty") {
     const act = String(a.action ?? "");
@@ -697,6 +788,244 @@ export function readTargetLanes(
     events: events.slice(-limit),
     totalScanned,
   };
+}
+
+type TrajectoryResult = TargetDetail["trajectory"];
+const trajectoryCache = new Map<string, { sig: string; data: TrajectoryResult }>();
+
+function extractUserText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((b) => (b && typeof b === "object" && "text" in b ? String((b as { text: unknown }).text) : ""))
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * 全量结构化轨迹重组器（对标 DeepSeek Harness Turn/Step Ledger）：
+ * - 扫描整份 `trace.jsonl`（按行快速跳过 `message_update` / `tool_execution_update` 流式噪声），
+ * - 按 `workerId` 与 `toolCallId` 将 `userPrompt`、`thinking`、`assistantText`、`usage`、`durationMs`
+ *   以及成对的 `tool_execution_start` + `tool_execution_end` 重组为结构化 `TrajectoryStep[]`；
+ * - 内置 `mtimeMs:size` 轻量 LRU 缓存，大文件二次读取 < 1ms。
+ */
+export function reconstructTrajectory(tracePath: string): TrajectoryResult {
+  const empty: TrajectoryResult = {
+    workers: [],
+    steps: [],
+    totalDurationMs: 0,
+    totalToolCalls: 0,
+    totalErrors: 0,
+  };
+  if (!fs.existsSync(tracePath)) return empty;
+  const st = fs.statSync(tracePath);
+  const sig = `${st.mtimeMs}:${st.size}`;
+  const cached = trajectoryCache.get(tracePath);
+  if (cached && cached.sig === sig) return cached.data;
+
+  // 若单文件极端大于 80MB 则回退尾部读取防 OOM，正常 50MB 以内全量无损扫描
+  const rawText =
+    st.size <= 80 * 1024 * 1024
+      ? fs.readFileSync(tracePath, "utf-8")
+      : readTailUtf8(tracePath, 16 * 1024 * 1024).text;
+
+  const steps: TrajectoryStep[] = [];
+  const pendingUserByWorker = new Map<string, string>();
+  const lastStepByWorker = new Map<string, TrajectoryStep>();
+  const toolCallById = new Map<string, TrajectoryToolCall>();
+  const workerStats = new Map<
+    string,
+    { workerId: string; steps: number; toolCalls: number; errors: number; totalTokens: number }
+  >();
+
+  const ensureWorker = (wid: string) => {
+    let w = workerStats.get(wid);
+    if (!w) {
+      w = { workerId: wid, steps: 0, toolCalls: 0, errors: 0, totalTokens: 0 };
+      workerStats.set(wid, w);
+    }
+    return w;
+  };
+
+  let totalDurationMs = 0;
+  let totalToolCalls = 0;
+  let totalErrors = 0;
+
+  for (const line of rawText.split("\n")) {
+    if (
+      !line ||
+      line.includes('"type":"message_update"') ||
+      line.includes('"type":"tool_execution_update"') ||
+      line.includes('"type":"message_start"')
+    ) {
+      continue;
+    }
+    let rec: Record<string, unknown>;
+    try {
+      rec = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const type = String(rec.type ?? "");
+    const workerId = String(rec.workerId ?? "main");
+    const ts = Number(rec.ts ?? 0);
+
+    if (type === "message_end" && rec.message && typeof rec.message === "object") {
+      const msg = rec.message as Record<string, unknown>;
+      if (msg.role === "user") {
+        const text = extractUserText(msg.content).trim();
+        if (text) pendingUserByWorker.set(workerId, text.slice(0, 6000));
+        continue;
+      }
+      if (msg.role !== "assistant") continue;
+
+      const blocks = Array.isArray(msg.content) ? msg.content : [];
+      const thinkingParts: string[] = [];
+      const textParts: string[] = [];
+      const declaredCalls: TrajectoryToolCall[] = [];
+
+      for (const b of blocks) {
+        if (!b || typeof b !== "object") continue;
+        const blk = b as Record<string, unknown>;
+        if (blk.type === "thinking" && typeof blk.thinking === "string" && blk.thinking.trim()) {
+          thinkingParts.push(blk.thinking.trim());
+        } else if (blk.type === "text" && typeof blk.text === "string" && blk.text.trim()) {
+          textParts.push(blk.text.trim());
+        } else if (blk.type === "toolCall") {
+          const callId = String(blk.id ?? `call-${steps.length}-${declaredCalls.length}`);
+          const toolName = String(blk.name ?? "tool");
+          const args = blk.arguments ?? {};
+          const tc: TrajectoryToolCall = {
+            callId,
+            toolName,
+            summary: summarizeToolArgs(toolName, args),
+            args,
+            isError: false,
+            startTs: ts,
+          };
+          declaredCalls.push(tc);
+          toolCallById.set(callId, tc);
+        }
+      }
+
+      const rawUsage = msg.usage && typeof msg.usage === "object"
+        ? (msg.usage as Record<string, unknown>)
+        : undefined;
+      const usage = rawUsage
+        ? {
+            input: Number(rawUsage.input ?? 0),
+            output: Number(rawUsage.output ?? 0),
+            cacheRead: Number(rawUsage.cacheRead ?? 0),
+            cacheWrite: Number(rawUsage.cacheWrite ?? 0),
+            reasoning: Number(rawUsage.reasoning ?? 0),
+            totalTokens: Number(rawUsage.totalTokens ?? 0),
+          }
+        : undefined;
+
+      const durationMs = typeof msg.durationMs === "number" ? msg.durationMs : undefined;
+      const stopReason = typeof msg.stopReason === "string" ? msg.stopReason : undefined;
+      const errorMessage = typeof msg.errorMessage === "string" ? msg.errorMessage : undefined;
+
+      const userPrompt = pendingUserByWorker.get(workerId);
+      if (userPrompt) pendingUserByWorker.delete(workerId);
+
+      const step: TrajectoryStep = {
+        stepNo: steps.length + 1,
+        workerId,
+        ts,
+        model: typeof msg.model === "string" ? msg.model : undefined,
+        stopReason,
+        durationMs,
+        ...(userPrompt ? { userPrompt } : {}),
+        ...(thinkingParts.length ? { thinking: thinkingParts.join("\n\n").slice(0, 8000) } : {}),
+        ...(textParts.length ? { assistantText: textParts.join("\n\n").slice(0, 6000) } : {}),
+        ...(errorMessage ? { errorMessage } : {}),
+        ...(usage ? { usage } : {}),
+        toolCalls: declaredCalls,
+      };
+      steps.push(step);
+      lastStepByWorker.set(workerId, step);
+
+      const ws = ensureWorker(workerId);
+      ws.steps += 1;
+      ws.toolCalls += declaredCalls.length;
+      ws.totalTokens += usage?.totalTokens ?? 0;
+      if (stopReason === "error" || errorMessage) {
+        ws.errors += 1;
+        totalErrors += 1;
+      }
+      if (durationMs) totalDurationMs += durationMs;
+      totalToolCalls += declaredCalls.length;
+    } else if (type === "tool_execution_start") {
+      const callId = String(rec.toolCallId ?? "");
+      const existing = callId ? toolCallById.get(callId) : undefined;
+      if (existing) {
+        existing.startTs = ts || existing.startTs;
+        if (rec.args !== undefined) {
+          existing.args = rec.args;
+          existing.summary = summarizeToolArgs(existing.toolName, rec.args);
+        }
+      } else {
+        const toolName = String(rec.toolName ?? rec.name ?? "tool");
+        const tc: TrajectoryToolCall = {
+          callId: callId || `orphan-${steps.length}-${totalToolCalls}`,
+          toolName,
+          summary: summarizeToolArgs(toolName, rec.args),
+          args: rec.args ?? {},
+          isError: false,
+          startTs: ts,
+        };
+        const parent = lastStepByWorker.get(workerId);
+        if (parent) {
+          parent.toolCalls.push(tc);
+        } else {
+          const orphanStep: TrajectoryStep = {
+            stepNo: steps.length + 1,
+            workerId,
+            ts,
+            toolCalls: [tc],
+          };
+          steps.push(orphanStep);
+          lastStepByWorker.set(workerId, orphanStep);
+          ensureWorker(workerId).steps += 1;
+        }
+        if (callId) toolCallById.set(callId, tc);
+        ensureWorker(workerId).toolCalls += 1;
+        totalToolCalls += 1;
+      }
+    } else if (type === "tool_execution_end") {
+      const callId = String(rec.toolCallId ?? "");
+      const tc = callId ? toolCallById.get(callId) : undefined;
+      if (!tc) continue;
+      const rawOut = extractResultText(rec.result)
+        .replace(/<\/?untrusted_tool_output[^>]*>/g, "")
+        .trim();
+      tc.output = rawOut.slice(0, 12000);
+      tc.isError = Boolean(rec.isError);
+      tc.endTs = ts;
+      tc.durationMs = typeof rec.durationMs === "number" ? rec.durationMs : undefined;
+      if (tc.durationMs) totalDurationMs += tc.durationMs;
+      if (tc.isError) {
+        ensureWorker(workerId).errors += 1;
+        totalErrors += 1;
+      }
+    }
+  }
+
+  const data: TrajectoryResult = {
+    workers: Array.from(workerStats.values()),
+    steps,
+    totalDurationMs,
+    totalToolCalls,
+    totalErrors,
+  };
+
+  if (trajectoryCache.size >= 8) {
+    const oldest = trajectoryCache.keys().next().value;
+    if (oldest) trajectoryCache.delete(oldest);
+  }
+  trajectoryCache.set(tracePath, { sig, data });
+  return data;
 }
 
 export function readTargetTelemetry(proxyPath: string): TargetTelemetry {
@@ -995,10 +1324,11 @@ export function getTargetDetail(runsDir: string, runId: string, code: string): T
   const pinwhy = replayPinwhyEvents(path.join(targetDir, ".pinwhy", "events.jsonl"));
   const telemetry = readTargetTelemetry(path.join(targetDir, "llm_proxy.jsonl"));
   const lanes = readTargetLanes(path.join(targetDir, "trace.jsonl"), 260);
+  const trajectory = reconstructTrajectory(path.join(targetDir, "trace.jsonl"));
   const artifacts = listTargetArtifacts(targetDir, assets.pocs);
   const runEvents = readRunEvents(runDir, 400).filter((e) => e.scope === code);
 
-  return { runId, summary, assets, pinwhy, telemetry, lanes, artifacts, runEvents };
+  return { runId, summary, assets, pinwhy, telemetry, lanes, trajectory, artifacts, runEvents };
 }
 
 export function readTargetFilePreview(
@@ -1352,5 +1682,273 @@ export function readSystemConfig(runsDir: string): SystemConfigData {
     fruitRoot: skills.length > 0 || profilesYaml ? fruitRoot : null,
     skills,
     profilesYaml,
+  };
+}
+
+/**
+ * 双批次 A/B Diff 对比：按 unique_code 对齐两个批次，自动归类新增修复、发生回归、进步/退步与耗时代价差异。
+ */
+export function buildRunDiff(runsDir: string, baseRunId: string, headRunId: string): RunDiffData {
+  const base = buildRunOverview(runsDir, baseRunId);
+  const head = buildRunOverview(runsDir, headRunId);
+  const baseMap = new Map(base.targets.map((t) => [t.unique_code, t]));
+  const headMap = new Map(head.targets.map((t) => [t.unique_code, t]));
+  const allCodes = Array.from(new Set([...baseMap.keys(), ...headMap.keys()])).sort((a, b) =>
+    a.localeCompare(b, undefined, { numeric: true }),
+  );
+
+  const isSolved = (t: TargetSummary | null) =>
+    Boolean(t && t.flag_count > 0 && t.accepted_flags >= t.flag_count);
+  const cachePct = (t: TargetSummary | null) =>
+    t && t.prompt_tokens > 0 ? Math.round((t.cached_tokens / t.prompt_tokens) * 100) : 0;
+
+  let commonTargets = 0;
+  let fixedCount = 0;
+  let regressedCount = 0;
+  let improvedCount = 0;
+  let degradedCount = 0;
+  let bothSolvedCount = 0;
+  let bothUnsolvedCount = 0;
+  let baseOnlyCount = 0;
+  let headOnlyCount = 0;
+
+  const rows: RunDiffRow[] = [];
+
+  for (const code of allCodes) {
+    const b = baseMap.get(code) ?? null;
+    const h = headMap.get(code) ?? null;
+    let category: DiffCategory;
+
+    if (b && h) {
+      commonTargets += 1;
+      const bSolved = isSolved(b);
+      const hSolved = isSolved(h);
+      if (!bSolved && hSolved) {
+        category = "fixed";
+        fixedCount += 1;
+      } else if (bSolved && !hSolved) {
+        category = "regressed";
+        regressedCount += 1;
+      } else if (h.accepted_flags > b.accepted_flags) {
+        category = "improved";
+        improvedCount += 1;
+      } else if (h.accepted_flags < b.accepted_flags) {
+        category = "degraded";
+        degradedCount += 1;
+      } else if (bSolved && hSolved) {
+        category = "same_solved";
+        bothSolvedCount += 1;
+      } else {
+        category = "same_unsolved";
+        bothUnsolvedCount += 1;
+      }
+    } else if (b) {
+      category = "base_only";
+      baseOnlyCount += 1;
+    } else {
+      category = "head_only";
+      headOnlyCount += 1;
+    }
+
+    rows.push({
+      unique_code: code,
+      domain: h?.domain ?? b?.domain ?? "web",
+      category,
+      base: b,
+      head: h,
+      deltaFlags: (h?.accepted_flags ?? 0) - (b?.accepted_flags ?? 0),
+      deltaElapsedSec: Math.round((h?.elapsed_sec ?? 0) - (b?.elapsed_sec ?? 0)),
+      deltaTokens:
+        (h ? h.prompt_tokens + h.completion_tokens : 0) -
+        (b ? b.prompt_tokens + b.completion_tokens : 0),
+      deltaCachePct: cachePct(h) - cachePct(b),
+    });
+  }
+
+  const priority: Record<DiffCategory, number> = {
+    regressed: 0,
+    degraded: 1,
+    fixed: 2,
+    improved: 3,
+    same_unsolved: 4,
+    same_solved: 5,
+    head_only: 6,
+    base_only: 7,
+  };
+  rows.sort(
+    (a, b) =>
+      priority[a.category] - priority[b.category] ||
+      a.unique_code.localeCompare(b.unique_code, undefined, { numeric: true }),
+  );
+
+  return {
+    baseRun: base.overview,
+    headRun: head.overview,
+    summary: {
+      commonTargets,
+      fixedCount,
+      regressedCount,
+      improvedCount,
+      degradedCount,
+      bothSolvedCount,
+      bothUnsolvedCount,
+      baseOnlyCount,
+      headOnlyCount,
+      deltaFlags: head.overview.flagsCaptured - base.overview.flagsCaptured,
+      deltaScorePct: Number((head.overview.scorePct - base.overview.scorePct).toFixed(1)),
+      deltaCacheRatePct: Number(
+        (head.overview.cacheHitRatePct - base.overview.cacheHitRatePct).toFixed(1),
+      ),
+      deltaPromptTokens: head.overview.promptTokens - base.overview.promptTokens,
+    },
+    rows,
+  };
+}
+
+const TRIAGE_LABELS: Record<TriageReason, string> = {
+  LOOP_STUCK: "探索循环 / 重复卡死",
+  WAF_BLOCKED: "WAF / 强拦截阻断",
+  GUARD_TRIP: "流式 Guard 异常熔断",
+  VERIFIER_DOWNGRADE: "证据不足被门禁降级",
+  TOOL_ERROR: "高频工具 / 模型调用报错",
+  PARTIAL_PROGRESS: "多旗题部分推进未收口",
+  NO_MILESTONE: "全程无有效突破里程碑",
+  OTHER: "其他未完成原因",
+};
+
+/**
+ * 失败根因聚类与自动诊断（只读提纯每道未满分题的关键转折点，加速策略迭代）。
+ */
+export function buildRunTriage(runsDir: string, runId: string): RunTriageData {
+  const runDir = assertSafeSubpath(runsDir, runId);
+  const { targets } = buildRunOverview(runsDir, runId);
+  const items: TriageTargetItem[] = [];
+  let partialCount = 0;
+
+  for (const t of targets) {
+    const solved = t.flag_count > 0 && t.accepted_flags >= t.flag_count;
+    if (solved) continue;
+    if (t.accepted_flags > 0) partialCount += 1;
+
+    const targetDir = path.join(runDir, t.unique_code);
+    const pinwhy = replayPinwhyEvents(path.join(targetDir, ".pinwhy", "events.jsonl"));
+    const telemetry = readTargetTelemetry(path.join(targetDir, "llm_proxy.jsonl"));
+    const guardTotal = Object.values(telemetry.guards).reduce((a, b) => a + b, 0);
+    const cacheRatePct =
+      telemetry.cacheRatePct ||
+      (t.prompt_tokens > 0 ? Math.round((t.cached_tokens / t.prompt_tokens) * 100) : 0);
+
+    const tagSet = new Set(t.failure_tags.map((x) => x.toUpperCase()));
+    let primaryReason: TriageReason = "OTHER";
+    if (tagSet.has("LOOP_STUCK") || tagSet.has("DOOM_LOOP")) {
+      primaryReason = "LOOP_STUCK";
+    } else if (tagSet.has("WAF_BLOCKED") || tagSet.has("WAF_LOOP")) {
+      primaryReason = "WAF_BLOCKED";
+    } else if (guardTotal >= 2) {
+      primaryReason = "GUARD_TRIP";
+    } else if (t.accepted_flags > 0) {
+      primaryReason = "PARTIAL_PROGRESS";
+    } else if (pinwhy.counts.downgraded >= 3) {
+      primaryReason = "VERIFIER_DOWNGRADE";
+    } else if (telemetry.errorRequests >= 3) {
+      primaryReason = "TOOL_ERROR";
+    } else if (tagSet.has("NO_MILESTONE") || pinwhy.counts.facts <= 3) {
+      primaryReason = "NO_MILESTONE";
+    }
+
+    const turningPoints: string[] = [];
+    const lastReasonCp =
+      pinwhy.checkpoints.find((c) => c.trigger === "reason" || c.trigger?.includes("reason")) ??
+      pinwhy.checkpoints[0];
+    if (lastReasonCp?.summary) {
+      turningPoints.push(`最后决策：${lastReasonCp.summary.replace(/\s+/g, " ").slice(0, 150)}`);
+    }
+
+    const downgradedNodes = pinwhy.nodes.filter((n) => n.downgraded);
+    if (downgradedNodes.length > 0) {
+      const sample = downgradedNodes
+        .slice(0, 2)
+        .map((n) => `${n.id}「${n.title.slice(0, 42)}」`)
+        .join("、");
+      turningPoints.push(`VerifierGate 降级 ${downgradedNodes.length} 项：${sample}`);
+    }
+
+    if (guardTotal > 0) {
+      const topGuards = Object.entries(telemetry.guards)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([k, v]) => `${k}×${v}`)
+        .join("，");
+      turningPoints.push(`流式 Guard 熔断：${topGuards}`);
+    }
+
+    if (telemetry.errorRequests > 0) {
+      const lastErr = telemetry.recentCalls.find(
+        (c) => c.status === 0 || c.status >= 400 || c.error,
+      );
+      turningPoints.push(
+        `模型调用异常 ${telemetry.errorRequests} 次${lastErr?.error ? `（最近：${lastErr.error.slice(0, 90)}）` : ""}`,
+      );
+    }
+
+    if (turningPoints.length < 3 && t.failure_tags.length > 0) {
+      turningPoints.push(`系统诊断标签：${t.failure_tags.join(" · ")}`);
+    }
+    if (turningPoints.length === 0) {
+      turningPoints.push(
+        `累计 ${telemetry.totalRequests} 次模型请求，已沉淀 ${pinwhy.counts.facts} 条事实 / ${pinwhy.counts.hypotheses} 条待验证假设`,
+      );
+    }
+
+    items.push({
+      unique_code: t.unique_code,
+      domain: t.domain,
+      accepted_flags: t.accepted_flags,
+      flag_count: t.flag_count,
+      elapsed_sec: t.elapsed_sec,
+      prompt_tokens: t.prompt_tokens,
+      cache_rate_pct: cacheRatePct,
+      primaryReason,
+      primaryLabel: TRIAGE_LABELS[primaryReason],
+      failureTags: t.failure_tags,
+      downgradedCount: pinwhy.counts.downgraded,
+      errorRequests: telemetry.errorRequests,
+      guardTotal,
+      lastCheckpoint: lastReasonCp?.summary,
+      turningPoints: turningPoints.slice(0, 3),
+    });
+  }
+
+  const clusterMap = new Map<TriageReason, string[]>();
+  for (const it of items) {
+    const arr = clusterMap.get(it.primaryReason) ?? [];
+    arr.push(it.unique_code);
+    clusterMap.set(it.primaryReason, arr);
+  }
+  const clusters = Array.from(clusterMap.entries())
+    .map(([reason, targetCodes]) => ({
+      reason,
+      label: TRIAGE_LABELS[reason],
+      count: targetCodes.length,
+      targets: targetCodes,
+    }))
+    .sort((a, b) => b.count - a.count);
+
+  items.sort(
+    (a, b) =>
+      b.downgradedCount +
+        b.errorRequests +
+        b.guardTotal -
+        (a.downgradedCount + a.errorRequests + a.guardTotal) ||
+      b.prompt_tokens - a.prompt_tokens,
+  );
+
+  return {
+    runId,
+    totalTargets: targets.length,
+    unsolvedCount: items.length,
+    partialCount,
+    clusters,
+    items,
   };
 }

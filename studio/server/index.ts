@@ -12,6 +12,8 @@ import {
   assertSafeSubpath,
   buildDashboardData,
   buildGlobalAssets,
+  buildRunDiff,
+  buildRunTriage,
   generateRunMarkdownReport,
   getRunDetail,
   getTargetDetail,
@@ -20,6 +22,8 @@ import {
   readSystemConfig,
   readTargetFilePreview,
 } from "./reader.js";
+import { SubprocessLauncher } from "./launcher.js";
+import type { LauncherRunRequest } from "../shared/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STUDIO_ROOT = fs.existsSync(path.resolve(__dirname, "../package.json"))
@@ -44,6 +48,8 @@ function resolveRunsDir(): string {
 }
 
 const RUNS_DIR = resolveRunsDir();
+const FRUIT_ROOT = path.resolve(RUNS_DIR, "..");
+const launcher = new SubprocessLauncher(FRUIT_ROOT);
 const PORT = Number(process.env.STUDIO_PORT ?? 4318);
 const HOST = process.env.STUDIO_HOST ?? "127.0.0.1";
 const DIST_DIR = path.join(STUDIO_ROOT, "dist");
@@ -158,16 +164,76 @@ function serveStaticDist(urlPath: string, res: http.ServerResponse): boolean {
   return true;
 }
 
-const server = http.createServer((req, res) => {
+function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 64 * 1024): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    req.on("data", (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error("Request payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      try {
+        const raw = Buffer.concat(chunks).toString("utf-8").trim();
+        resolve((raw ? JSON.parse(raw) : {}) as T);
+      } catch {
+        reject(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://${HOST}:${PORT}`);
   const pathname = url.pathname;
 
-  if (req.method !== "GET" && req.method !== "HEAD") {
-    sendJson(res, 405, { error: "Read-only sidecar API: only GET is supported" });
+  // 严格边界：仅 /api/launcher/* 允许本地 POST，所有 runs/ 数据面端点保持纯只读 GET
+  const isLauncherPost = req.method === "POST" && pathname.startsWith("/api/launcher/");
+  if (req.method !== "GET" && req.method !== "HEAD" && !isLauncherPost) {
+    sendJson(res, 405, { error: "Read-only sidecar API: only GET is supported on data routes" });
     return;
   }
 
   try {
+    if (pathname === "/api/launcher/jobs" && req.method === "GET") {
+      sendJson(res, 200, {
+        jobs: launcher.listJobs(),
+        envHints: launcher.getEnvHints(),
+      });
+      return;
+    }
+
+    const launcherJobMatch = /^\/api\/launcher\/jobs\/([^/]+)$/.exec(pathname);
+    if (launcherJobMatch && req.method === "GET") {
+      const job = launcher.getJob(decodeURIComponent(launcherJobMatch[1]));
+      if (!job) {
+        sendJson(res, 404, { error: "Launcher job not found" });
+        return;
+      }
+      sendJson(res, 200, job);
+      return;
+    }
+
+    if (pathname === "/api/launcher/run" && req.method === "POST") {
+      const body = await readJsonBody<LauncherRunRequest>(req);
+      const job = launcher.startJob(body);
+      sendJson(res, 201, job);
+      return;
+    }
+
+    const launcherStopMatch = /^\/api\/launcher\/jobs\/([^/]+)\/stop$/.exec(pathname);
+    if (launcherStopMatch && req.method === "POST") {
+      const job = launcher.stopJob(decodeURIComponent(launcherStopMatch[1]));
+      sendJson(res, 200, job);
+      return;
+    }
+
     if (pathname === "/api/health") {
       sendJson(res, 200, {
         ok: true,
@@ -199,6 +265,24 @@ const server = http.createServer((req, res) => {
 
     if (pathname === "/api/runs") {
       sendJson(res, 200, { runsDir: RUNS_DIR, runs: listRuns(RUNS_DIR) });
+      return;
+    }
+
+    if (pathname === "/api/diff") {
+      const base = url.searchParams.get("base") ?? "";
+      const head = url.searchParams.get("head") ?? "";
+      if (!base || !head) {
+        sendJson(res, 400, { error: "Missing ?base= or ?head= query parameter" });
+        return;
+      }
+      sendJson(res, 200, buildRunDiff(RUNS_DIR, base, head));
+      return;
+    }
+
+    const triageMatch = /^\/api\/runs\/([^/]+)\/triage$/.exec(pathname);
+    if (triageMatch) {
+      const runId = decodeURIComponent(triageMatch[1]);
+      sendJson(res, 200, buildRunTriage(RUNS_DIR, runId));
       return;
     }
 

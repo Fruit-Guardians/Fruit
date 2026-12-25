@@ -1,15 +1,21 @@
 import type {
   DashboardData,
   GlobalAssetsData,
+  LauncherEnvHints,
+  LauncherJobDetail,
+  LauncherJobSummary,
+  LauncherRunRequest,
   RunDetail,
+  RunDiffData,
   RunOverview,
+  RunTriageData,
   StudioHealth,
   SystemConfigData,
   TargetDetail,
 } from "../shared/types";
 
-async function fetchJson<T>(url: string): Promise<T> {
-  const res = await fetch(url);
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(String((body as { error?: string }).error ?? `HTTP ${res.status}`));
@@ -30,6 +36,26 @@ export const studioApi = {
   getSystemConfig: () => fetchJson<SystemConfigData>("/api/system"),
   listRuns: () => fetchJson<{ runsDir: string; runs: RunOverview[] }>("/api/runs"),
   getRun: (runId: string) => fetchJson<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),
+  getRunDiff: (base: string, head: string) =>
+    fetchJson<RunDiffData>(
+      `/api/diff?base=${encodeURIComponent(base)}&head=${encodeURIComponent(head)}`,
+    ),
+  getRunTriage: (runId: string) =>
+    fetchJson<RunTriageData>(`/api/runs/${encodeURIComponent(runId)}/triage`),
+  getLauncherJobs: () =>
+    fetchJson<{ jobs: LauncherJobSummary[]; envHints: LauncherEnvHints }>("/api/launcher/jobs"),
+  getLauncherJob: (id: string) =>
+    fetchJson<LauncherJobDetail>(`/api/launcher/jobs/${encodeURIComponent(id)}`),
+  startLauncherJob: (req: LauncherRunRequest) =>
+    fetchJson<LauncherJobSummary>("/api/launcher/run", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(req),
+    }),
+  stopLauncherJob: (id: string) =>
+    fetchJson<LauncherJobSummary>(`/api/launcher/jobs/${encodeURIComponent(id)}/stop`, {
+      method: "POST",
+    }),
   getTarget: (runId: string, code: string) =>
     fetchJson<TargetDetail>(
       `/api/runs/${encodeURIComponent(runId)}/targets/${encodeURIComponent(code)}`,
