@@ -43,6 +43,7 @@
 | `src/pi-extensions/` | **透明拦截扩展**（`env-and-scope-guard.ts`、`output-and-pacing.ts`、`flag-sniffer.ts`、`doom-loop-breaker.ts`、`subagent-delegate.ts`） | 对 Worker 透明、零缓存破坏、零多余工具 Schema；子 Agent（`isSubagent: true`）物理锁死 Depth=1，绝不加载 `subagent-delegate.ts`。 |
 | `src/strategy/` & `skills/` | **可演化策略层**（`preflight/`、`pacing.ts`、`conclude.ts`、`reasoner.ts`、`skills/*.md`） | 日常迭代与提分的主战场。所有 `skills/*.md` SOP 严格控制在 `<= 1536` 字节以内，只写高密度通用攻防方法论。 |
 | `vendor/pinwhy-core/` | **离线图谱内核** | 零依赖纯 ESM；严禁引入 HTTP Server、CLI 或联网依赖。 |
+| `studio/` | **物理隔离只读伴生面板** | 独立 `studio/package.json`；严禁 `import` 任何 `src/*` 或改写 `runs/` 状态文件；在 `.dockerignore` 与根 `tsconfig.json` 彻底排除，绝不污染内核与 Hosted 镜像。 |
 | `config/`、`docker/`、`scripts/`、`tests/`、`docs/` | 配置、Hosted 打包、复盘工具、模块化测试与 `docs/postmortems/` 事故归档 | `Dockerfile.hosted` 必须保持精简（非 root、`linux/amd64`、`.tar.gz <= 3GB`、无 DinD）；改动内核前先查阅相关 postmortem。 |
 
 ---

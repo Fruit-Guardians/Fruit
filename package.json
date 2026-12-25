@@ -19,7 +19,11 @@
     "report": "node --import tsx src/kernel/main.ts report",
     "inspect": "node --import tsx src/kernel/main.ts inspect",
     "evolve": "node --import tsx scripts/evolve_from_trace.ts",
-    "local-xbow": "node --import tsx scripts/local_xbow_arena.ts"
+    "local-xbow": "node --import tsx scripts/local_xbow_arena.ts",
+    "studio:install": "npm --prefix studio install",
+    "studio:dev": "npm --prefix studio run dev",
+    "studio:build": "npm --prefix studio run build",
+    "studio:start": "npm --prefix studio start"
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "^1.11.0",
