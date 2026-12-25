@@ -1,3 +1,10 @@
+/**
+ * 单一复用 PTY 工具扩展（基于隔离 tmux socket），供交互式 GDB、SSH 跳板、反弹 Shell 与 chisel/gost 隧道使用。
+ * 核心不变量：
+ * 1. 双生命周期隔离：`scope="worker"` 绑定单 Worker 并在其退出时销毁；`scope="shared"` 绑定整道题，
+ *    跨波次/跨 Explorer 持久保活隧道与立足点 Shell，仅在整题 `/close` 时由 `killSharedPtyServer` 统一清理。
+ * 2. 宽终端防折行：统一 `-x 220 -y 60` 与 `capture-pane -J`，避免长 Flag/JWT/Token 因终端 80 列折行被截断。
+ */
 import { execFileSync } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -151,7 +158,7 @@ const PtyParamsSchema = Type.Object({
 });
 
 /**
- * Pi 1.11.0 Extension registering the single multiplexed `pty` tool.
+ * 注册到 Pi 1.11.0 的单一复用 `pty` 工具扩展入口。
  */
 export default function registerPtyTool(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
@@ -177,7 +184,7 @@ export default function registerPtyTool(pi: ExtensionAPI): void {
     },
   });
 
-  // Only kill worker-scoped PTY on worker exit; shared PTY persists until challenge /close
+  // 硬不变量：单个 Worker 退出时仅销毁其私有 worker-scoped PTY，绝不破坏跨波次复用的 shared PTY
   pi.on("session_shutdown", () => {
     killPtyServer(challengeCode, workerId);
   });

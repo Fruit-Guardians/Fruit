@@ -42,7 +42,7 @@ interface PendingRequest {
 }
 
 /**
- * Resolves the Pi CLI binary: prefers local node_modules/.bin/pi, falls back to PATH `pi`.
+ * 解析 Pi CLI 可执行路径：优先使用仓库本地 `node_modules/.bin/pi`，找不到再回退全局 PATH。
  */
 export function resolvePiBinary(explicit?: string): string {
   if (explicit) return explicit;
@@ -52,8 +52,8 @@ export function resolvePiBinary(explicit?: string): string {
 }
 
 /**
- * Resolves Pi 1.11.0's built-in `codemode` extension entry path so it can be loaded
- * explicitly via `-e` while preserving `--no-extensions` clean-room isolation.
+ * 解析 Pi 1.11.0 内置 `codemode` 扩展入口，以便在开启 `--no-extensions` 洁净室隔离的前提下，
+ * 仍能通过显式 `-e` 按需加载 codemode。
  */
 export function resolveCodemodeExtensionPath(): string | null {
   const candidates = [
@@ -72,8 +72,10 @@ export function resolveCodemodeExtensionPath(): string | null {
 }
 
 /**
- * Renders an isolated Pi 1.11.0 models.json pointing at L0's 127.0.0.1 proxy
- * with required `cost` fields and explicit DeepSeek `compat`.
+ * 为单个 Worker 生成隔离的 `models.json`：
+ * - `baseUrl` 强指向 L0 本地 127.0.0.1 代理，`apiKey` 仅为占位符 `local-proxy`；
+ * - 通过自定义请求头 `x-fruit-worker-id` / `x-fruit-role` / `x-fruit-lane-index` 供 L0 路由与遥测；
+ * - 显式声明 `cost` 与 DeepSeek `compat`（含 `requiresReasoningContentOnAssistantMessages`），避免 Pi 校验报错。
  */
 export function writeIsolatedModelsJson(
   agentDir: string,
@@ -140,10 +142,10 @@ export function writeIsolatedModelsJson(
 }
 
 /**
- * Spawns and controls a single Pi 1.11.0 RPC child process with:
- * - Physical key clean-room (strips BENCHMARK_TOKEN & DEEPSEEK_API_KEY* from child env)
- * - Strict byte-level LF (`\n`) JSONL framing (never uses Node readline)
- * - `agent_settled` idle completion synchronization
+ * 单个 Pi 1.11.0 RPC 子进程控制器（执行层运行时封装）：
+ * - 物理密钥洁净室：子进程环境变量经 `stripSensitiveEnv` 物理剥离所有真实 API Key 与 `BENCHMARK_TOKEN`；
+ * - 严格字节级 LF（`0x0a`）JSONL 拆帧：不用 Node `readline`，避免大包/Unicode 行分隔符破坏 RPC 协议；
+ * - 基于 `agent_settled` 事件同步回合结束，并同步将全量 RPC 事件落盘至 `trace.jsonl` 供复盘。
  */
 export class PiRpcWorker {
   public readonly workerId: string;
@@ -177,7 +179,7 @@ export class PiRpcWorker {
     this.workerToken = crypto.randomBytes(24).toString("hex");
     this.tracePath = path.join(options.challengeDir, "trace.jsonl");
     this.agentDir = path.join(options.workerDir, ".pi-agent");
-    // Store workerToken outside workerDir so bash commands in cwd cannot trivially read it
+    // 将含 workerToken 的控制配置外置在 `.control/` 而非 workerDir 内，防止 Worker 在 cwd 执行 bash 时轻易读到鉴权凭据
     const controlDir = path.join(options.challengeDir, ".control");
     this.workerConfigPath = path.join(controlDir, `${this.workerId}.json`);
   }
@@ -263,11 +265,12 @@ export class PiRpcWorker {
     const ptyToolPath = useCompiledExt
       ? path.join(REPO_ROOT, "dist/kernel/pty_tool.js")
       : path.join(REPO_ROOT, "src/kernel/pty_tool.ts");
-    // Order matters for tool_result hook chaining:
-    // 1. flag-sniffer sees FULL raw output before any truncation
-    // 2. output-and-pacing sees raw HTTP headers, archives full output, shapes/truncates, appends [Budget]
-    // 3. doom-loop-breaker tracks progress & WAF streaks
-    // 4. env-and-scope-guard wraps untrusted bash/pty body in boundary tags last
+    // 扩展加载顺序硬不变量（决定了 tool_result 钩子链的执行先后，切勿随意调整，参见 docs/postmortems/001）：
+    // 1. flag-sniffer：最先看到未截断、未包裹的原始输出，保证 Flag 嗅探与自动解码零遗漏；
+    // 2. output-and-pacing：基于原始输出提取 HTTP 资产、归档完整日志、智能截断并在尾部追加 [Budget]/[TEAM SYNC]；
+    // 3. doom-loop-breaker：基于截断前后信号追踪重复命令、无进展轮次与 WAF 连续拦截；
+    // 4. env-and-scope-guard：最后将外部不可信输出包裹进防注入边界标签；
+    // 5. subagent-delegate / codemode：仅对主 Worker 加载，子 Agent（isSubagent=true）物理锁死 Depth=1。
     const extensionPaths = [
       ptyToolPath,
       path.join(extDir, `flag-sniffer${extSuffix}`),
@@ -309,7 +312,7 @@ export class PiRpcWorker {
       ...extensionPaths.flatMap((p) => ["-e", p]),
     ];
 
-    // Clean-room child env: physically strip all real platform & LLM keys via canonical helper
+    // 洁净室子进程环境：物理剥离全部真实平台 Token 与 LLM 密钥，同时确保 127.0.0.1 绕过任何外部代理
     const childEnv: NodeJS.ProcessEnv = stripSensitiveEnv(process.env);
     childEnv.FRUIT_WORKER_CONFIG = this.workerConfigPath;
     childEnv.NO_PROXY = childEnv.NO_PROXY ? `${childEnv.NO_PROXY},127.0.0.1,localhost` : "127.0.0.1,localhost";
@@ -355,10 +358,11 @@ export class PiRpcWorker {
       this.options.onExit?.(code, signal, this.intentionalShutdown);
     });
 
-    // Verify RPC responsiveness immediately via get_state
+    // 启动后立即通过 get_state 握手，确认 Pi RPC 通道就绪
     await this.sendCommand({ type: "get_state" }, 20_000);
   }
 
+  // 纯字节级 LF（0x0a）拆帧：兼容 \r\n，绝不被 JSON 字符串内的 U+2028/U+2029 错误切行
   private consumeStdoutChunk(chunk: Buffer): void {
     this.stdoutBuf = Buffer.concat([this.stdoutBuf, chunk]);
     while (true) {
@@ -492,7 +496,7 @@ export class PiRpcWorker {
       };
       this.settledWaiters.push({ resolve: onResolve, reject: onReject });
     });
-    // Prevent Node 22 UnhandledPromiseRejection if child exits while sendCommand is in-flight
+    // 预先挂空 catch，防止 sendCommand 尚未返回前子进程崩溃导致 Node 22 触发 UnhandledPromiseRejection
     settledPromise.catch(() => {});
 
     let resp: Record<string, unknown>;

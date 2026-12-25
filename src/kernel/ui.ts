@@ -115,9 +115,9 @@ function extractHost(urlStr: string): string {
 }
 
 /**
- * Minimal, zero-dependency ANSI/UTF-8 terminal UI (Pi / Vitest aesthetic).
- * - Interactive TTY: crisp 2-line header, semantic symbol event stream, airy active-slot footer.
- * - Non-TTY / Hosted / --plain: zero ANSI escape codes, clean timestamped lines + 60s heartbeat.
+ * 零依赖终端渲染器（Pi / Vitest 极简风格）：
+ * - 交互式 TTY：2 行头部横幅 + 语义符号事件流 + 1 秒刷新的活跃槽位底部栏（定时器均 `.unref()` 防阻塞退出）；
+ * - 非 TTY / Hosted / `--plain`：自动退化为无 ANSI 转义符的纯文本时间戳日志 + 60 秒心跳。
  */
 export class TerminalUI {
   private readonly interactive: boolean;
@@ -267,7 +267,7 @@ export class TerminalUI {
   }
 
   recordCompleted(summary: ChallengeRunSummary): void {
-    // Idempotent per-challenge update so Pass 1 -> Pass 2 never inflates progress above totalChallenges
+    // 按题目 unique_code 幂等覆写，保证 Pass 1 -> Pass 2 复攻不会让进度计数超过 totalChallenges
     this.completedByCode.set(summary.unique_code, summary);
     this.completedChallenges = this.completedByCode.size;
     let flags = 0;

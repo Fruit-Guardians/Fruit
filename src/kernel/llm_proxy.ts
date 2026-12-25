@@ -63,9 +63,10 @@ const HIGH_SIGNAL_TOOL_RE = /\[FLAG ACCEPTED\]|\[SYSTEM\]|\buid=\d+\(|root:[^:\n
 const ARCHIVED_PATH_RE = /archived at ([^\s\]—]+)/;
 
 /**
- * Pure deterministic observation masking:
- * Replaces verbose older `tool` message bodies (index < cutIndexExclusive) with a 1-line archive
- * pointer while preserving recent tool outputs, assistant reasoning, and high-signal breakthroughs.
+ * 确定性观测掩码（Observation Masking）：
+ * 将 `idx < cutIndexExclusive` 的历史冗长 `tool` 返回体折叠为单行归档指针，
+ * 同时保留最近输出、Assistant 推理链以及高信号突破（Flag/UID/私钥/[TEAM SYNC]）。
+ * 配合 `LocalLlmProxy` 的粘性水位线使用，可大幅延长上下文寿命且不破坏后续轮次的 KV-Cache 前缀。
  */
 export function applyObservationMasking(
   messages: Array<Record<string, unknown>>,
@@ -144,10 +145,14 @@ function extractUsageFromJson(obj: Record<string, unknown>): {
 }
 
 /**
- * Local 127.0.0.1 HTTP proxy serving two purposes:
- * 1. /v1/* — Physical key clean-room + Hosted https->http://*.tsecbench.gw downgrade +
- *    dual-key rotation/failover + exact prompt_tokens/cached_tokens telemetry + Reasoner routing.
- * 2. /internal/* — Authenticated IPC channel for Pi Extensions (flag, asset, pacing-and-sync).
+ * L0 本地 127.0.0.1 HTTP 代理（控制面核心枢纽），承担两类职责：
+ * 1. `/v1/*` LLM 转发面：
+ *    - 物理密钥洁净室：真实 API Key 仅存本进程，Worker 仅持占位 `local-proxy` 访问本地代理。
+ *    - Hosted 兼容降级（`https -> http://*.tsecbench.gw`）、多 Key 轮询与跨供应商首字节前故障转移。
+ *    - 角色路由：`executor` 走主模型；`reasoner` / `advisor` / `sniper` 自动路由至强模型或异构模型池。
+ *    - 流式护栏与精确遥测：委托 `sse_bridge.ts` 做工具自愈/熔断，统计 `prompt_tokens` / `cached_tokens` 并在超阈值时触发 CTX-RESET。
+ * 2. `/internal/*` 受鉴权 IPC 面：
+ *    - 供 Pi 扩展通过 `x-fruit-worker-token` 上报 Flag、资产、获取节奏/团队同步行以及执行 Depth=1 委派。
  */
 export class LocalLlmProxy {
   private readonly upstreamBaseUrl: string;
@@ -452,7 +457,9 @@ export class LocalLlmProxy {
           modified = true;
         }
 
-        // Cache-safe sticky watermark observation masking for long-running workers
+        // 粘性水位观测掩码（KV-Cache 友好）：
+        // 仅当上下文每跨越一个 watermark 台阶（如每 +60k）时单调推进一次 cutIndex，
+        // 中间轮次复用同一 cutIndex，确保前缀哈希稳定、不抖动缓存；保留最近 8 条 tool 消息原貌。
         if (
           Array.isArray(parsed.messages) &&
           (role === "executor" || role === "sniper" || role === "conclude")
@@ -496,7 +503,7 @@ export class LocalLlmProxy {
       }
     }
 
-    // Build upstream URL: route reasoner/advisor/sniper to plannerBaseUrl if configured
+    // 按角色选择上游基址与密钥：强推理角色（reasoner/advisor/sniper）若配置了独立 planner 通道则优先走独立通道
     const activeBaseUrl = isStrongRole && this.plannerBaseUrl ? this.plannerBaseUrl : this.upstreamBaseUrl;
     const activeKeys = isStrongRole && this.plannerApiKey ? [this.plannerApiKey] : this.apiKeys;
 
@@ -505,8 +512,8 @@ export class LocalLlmProxy {
     let lastErrorText = "";
     let lastStatus = 502;
 
-    // Build ordered failover targets: primary first (with key rotation/retry), then optional fallback provider/model
-    // Failover ONLY occurs before any byte is written to `res` (pre-first-byte safe window).
+    // 构建有序容灾目标链：主上游（多 Key 轮询 + 退避重试）优先，失败后切入备用供应商/模型。
+    // 硬不变量：故障转移仅允许在尚未向客户端写出任何响应字节前发生（pre-first-byte 安全窗口）。
     type UpstreamTarget = {
       baseUrl: string;
       keys: string[];
@@ -608,7 +615,7 @@ export class LocalLlmProxy {
           if (target.keys === this.apiKeys) {
             this.keyCursor = (keyIdx + 1) % this.apiKeys.length;
           }
-          // Skip futile retries on permanent 401/402 when only 1 key exists and fallback is configured
+          // 仅 1 个 Key 且已配置备用上游时，遇到永久性 401/402 立即跳过原地重试直接切换备用源
           const skipSameKeyRetries = isPermanentAuthOrQuota && target.keys.length <= 1 && hasNextTarget;
           if (!skipSameKeyRetries && attempt < target.attempts - 1) {
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
@@ -697,8 +704,9 @@ export class LocalLlmProxy {
           this.totalUsage.completion += capturedUsage.completion;
           this.totalUsage.requests += 1;
 
-          // Distinguish exact worker match (owns context tokens & CTX-RESET) from challenge-level log attribution
-          // so reasoner/advisor calls NEVER pollute another active explorer's context watermark or trigger false CTX-RESET!
+          // 严格隔离「精确归属 Worker（exactWorker）」与「题目日志归属者（logOwner）」（参见 docs/postmortems/002）：
+          // reasoner/advisor/sniper 等异步或会诊调用可计入题目总账（logOwner），
+          // 但绝不允许污染其他正在运行 Explorer 的上下文水位或误触发 CTX-RESET！
           const exactWorker = Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
           const logOwner =
             exactWorker ??

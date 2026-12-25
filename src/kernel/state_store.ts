@@ -34,6 +34,12 @@ import { isForbiddenTarget, sanitizeBoardWrite, type ScopeCheckContext } from ".
 
 export { partitionHotColdNodes, type HotColdPartition };
 
+/**
+ * 单题状态单一事实源（L0 独占写入，Worker 零记账）：
+ * - 硬资产面（`assets.json`）：原子持久化靶机 Epoch 映射、服务、端点、凭据、内网主机、里程碑、已验证原语、PoC 与 Flag；
+ * - 认知图谱面（离线 Pinwhy）：统一维护 `goal` / `fact` / `hypothesis` / `intent` 节点与依赖边，取代独立 `probes.json`；
+ * - 团队同步面（`sync_log` + 游标）：为并发多路 Worker 提供增量 `[TEAM SYNC]` 广播，避免重复探测。
+ */
 export class ChallengeStateStore {
   public readonly challengeDir: string;
   public readonly roDir: string;
@@ -99,8 +105,8 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Bumps instance_epoch when a new container is started, mapping container_addr[] to
-   * stable logical aliases (target_0, target_1, ...) and freezing previous-epoch IPs.
+   * 登记容器 Epoch：新启动容器时递增 `instance_epoch`，将 `container_addr[]` 映射为稳定逻辑别名
+   * `target_0..N` 并将旧 Epoch 目标置为非活跃（仅在复用同一活容器时保持原 Epoch 不变）。
    */
   registerContainerEpoch(containerAddrs: string[], reused = false): number {
     if (!reused || this.assets.instance_epoch === 0) {
@@ -128,8 +134,9 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Builds a map of previous-epoch `target_i` host IPs -> current-epoch `target_i` host IPs
-   * so Pass 2 snapshots stay consistent with the live container without blacklisting IPs.
+   * 构建「旧 Epoch 逻辑靶机 IP -> 当前活跃 Epoch 同别名靶机 IP」的映射表，供快照渲染器改写历史文本中的过期 IP。
+   * 关键不变量（参见 docs/postmortems/003）：若旧 IP 恰好仍属于当前活跃集合（`activeIps.has(oldIp)`），
+   * 必须跳过改写，防止跨 Epoch IP 复用或互换时把 `## Active Targets` 中的真实活跃目标误替换。
    */
   private getStaleToActiveIpMap(): Map<string, string> {
     const activeByAlias = new Map<string, string>();
@@ -265,8 +272,8 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Automatically revives auth/access-blocked dead ends in Pinwhy whenever a new credential,
-   * auth session, RCE, or internal host unlocks previously unreachable paths.
+   * 权限解锁复活机制：每当捕获新凭据、认证会话、RCE 或内网主机时，自动扫描 Pinwhy 中因 401/403/未登录
+   * 被判死胡同（dead/refuted）的线索并重新激活为 `open`（每次最多 3 条，且通过 `[reopened-once]` 保证每条线索只复活一次防死循环）。
    */
   reopenBlockedDeadEndsOnUnlock(workerId: string, reason: string): number {
     const g = replay(this.challengeDir);
@@ -302,7 +309,7 @@ export class ChallengeStateStore {
     workerId: string,
     scopeCtx: ScopeCheckContext,
   ): { accepted: boolean; reason?: string } {
-    // Ignore the challenge's own entry target IPs and this host's own local/VPN IPs so they don't pollute internal_hosts or trigger false milestones
+    // 过滤题目自身入口靶机 IP、宿主机/VPN 本机网卡 IP、广播/网络地址以及默认路由网关，避免污染内网资产与误触发里程碑
     const entryIps = new Set(
       this.assets.targets.map((t) => t.addr.replace(/^https?:\/\//i, "").split(":")[0]),
     );
@@ -403,7 +410,7 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Returns incremental [TEAM SYNC] lines produced by OTHER workers since this worker's last poll.
+   * 按 Worker 独立游标消费增量 `[TEAM SYNC]` 行，只返回「其他 Worker」自上次轮询后新产生的团队进展。
    */
   drainTeamSync(workerId: string, maxLines = 2): string[] {
     const lastSeq = this.syncCursorByWorker.get(workerId) ?? 0;
@@ -416,7 +423,7 @@ export class ChallengeStateStore {
     return updates;
   }
 
-  // --- Pinwhy Cognitive Graph Wrappers (L0 is sole writer) ---
+  // --- Pinwhy 认知图谱写入封装（L0 控制面独占写入，经 verifier_gate 证据门禁校验） ---
 
   addGoal(title: string, detail?: string): PinwhyNode {
     const res = addNode({ type: "goal", title, detail, status: "open", author: "kernel" }, this.challengeDir);
@@ -454,8 +461,8 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Creates a native Pinwhy `intent` node (replaces separate probes.json),
-   * optionally linking derived-from hyperedges to multiple supporting Facts.
+   * 创建原生 Pinwhy `intent` 任务节点（单一事实源，取代独立 probes.json），
+   * 并可选挂接多条 `derived-from` 超边指向上游支撑 Fact。
    */
   createIntent(title: string, detail: string, derivedFrom: string[] = []): PinwhyNode {
     const res = addNode(
@@ -554,10 +561,10 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Consolidates the Pinwhy cognitive graph before an investment/stop decision:
-   * 1. Supersedes duplicate open hypotheses with identical normalized titles
-   * 2. Promotes unrecorded current-epoch high-signal milestones/primitives into confirmed Pinwhy facts
-   * 3. Computes objective frontier metrics + deterministic signature for convergence auditing
+   * 在 Reasoner 做出「继续投入 / 分叉 / 止损」决策前，对 Pinwhy 图谱做确定性巩固：
+   * 1. 对归一化标题完全相同的未决假设（hypothesis）去重，仅保留最新节点，其余置为 `superseded`；
+   * 2. 将当前 Epoch 内高信号里程碑（RCE/文件泄露/Flag文件）自动晋升为 `confirmed` 事实，防止总结遗漏；
+   * 3. 重新回放图谱并计算客观前沿指标与确定性指纹 `frontierSignature`，支撑收敛审计。
    */
   consolidateGraph(reason = "checkpoint"): PinwhyFrontierMetrics {
     let g = replay(this.challengeDir);
@@ -652,8 +659,8 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Lists reusable scripts/output files created by prior workers (depth 1 under workers/<wid>/)
-   * so subsequent waves or Pass 2 workers can reuse them instead of rewriting from scratch.
+   * 列出历史 Worker 目录（深度 1）下可复用的脚本源码文件，供后续波次/Pass 2 直接复用；
+   * 仅索引代码后缀（.py/.sh/.js/.ts/.c/.go），故意排除易过期的 .txt/.json/.out 状态文件。
    */
   listReusableWorkerFiles(limit = 12): string[] {
     if (!fs.existsSync(this.workersDir)) return [];
@@ -694,7 +701,7 @@ export class ChallengeStateStore {
   }
 
   /**
-   * Renders a compact ~2.5-3.5KB offensive snapshot via pure snapshot_renderer.ts.
+   * 通过无副作用的 `snapshot_renderer.ts` 渲染约 2.5~3.5KB 的紧凑攻防快照，用于注入新一波次 Worker。
    */
   renderCompactSnapshot(budgetTokens = 6000, focusIntentId?: string): string {
     return renderChallengeSnapshot({

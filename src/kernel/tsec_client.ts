@@ -1,3 +1,10 @@
+/**
+ * TSecBench 平台 OpenAPI 客户端（L0 控制面独占调用，真实 `BENCHMARK_TOKEN` 绝不进入 Worker）。
+ * 核心特性：
+ * - Hosted 模式自动将 `https://<host>` 降级为 `http://<host>.tsecbench.gw` 并自动补齐 `NO_PROXY`；
+ * - 容器生命周期容错：`available` 靶机直接复用不重开、`/close` 遇 409 `stop_pending/invalid_state` 指数退避、孤儿容器一键回收；
+ * - 幂等端点（GET、`/submit`、`/close`）对瞬态 429/502/503/504 及网络抖动自动重试。
+ */
 import type { Challenge, StartResult, SubmitResult } from "./types.js";
 import { sleep } from "./utils.js";
 
@@ -12,7 +19,7 @@ export interface TSecClientOptions {
 }
 
 /**
- * Rewrites https://host/... to http://host.tsecbench.gw/... when running in TSecBench Hosted mode.
+ * Hosted 网关改写：在 `TSECBENCH_HOSTED=true` 时，将非回环地址改写为 `http://<host>.tsecbench.gw`。
  */
 export function rewriteHostedUrl(rawUrl: string, hosted: boolean): string {
   if (!hosted) return rawUrl.replace(/\/+$/, "");
@@ -53,7 +60,7 @@ export class TSecClient {
   }
 
   /**
-   * Local VPN connectivity preflight. Skipped in Hosted mode to avoid false VpnCheckError.
+   * 本地 VPN 连通性起跑检查；Hosted 沙箱环境跳过以免误报 VpnCheckError。
    */
   async checkConnectivity(): Promise<void> {
     if (this.hosted) return;
@@ -104,7 +111,7 @@ export class TSecClient {
   }
 
   /**
-   * Reuses an already-available container instance without issuing a duplicate /start.
+   * 幂等启动：若平台状态已为 `available` 且已有地址则直接复用，避免重复 `/start` 浪费时间与配额。
    */
   async ensureStarted(ch: Challenge): Promise<StartResult> {
     if (ch.container_status === "available" && Array.isArray(ch.container_addr) && ch.container_addr.length > 0) {
@@ -206,7 +213,7 @@ export class TSecClient {
   }
 
   /**
-   * Closes a challenge container with exponential backoff polling on 409 invalid_state / stop_pending.
+   * 带指数退避的容器关闭：针对平台 409 `stop_pending / start_pending / invalid_state` 自动轮询等待释放。
    */
   async closeWithRetry(uniqueCode: string): Promise<void> {
     const q = encodeURIComponent(uniqueCode);
@@ -237,8 +244,8 @@ export class TSecClient {
   }
 
   /**
-   * Scans platform challenges and closes any active/pending orphan containers not tracked
-   * in `activelyManagedCodes` (prevents 409 max-active cascade after /start timeouts).
+   * 孤儿容器回收：扫描平台上所有活跃/启动中但不在本进程 `activelyManagedCodes` 中的容器并逐一关闭，
+   * 防止 `/start` 超时或异常退出引发 409 最大并发槽位级联卡死。
    */
   async reclaimOrphanContainers(activelyManagedCodes: Set<string>): Promise<string[]> {
     const reclaimed: string[] = [];
@@ -264,7 +271,7 @@ export class TSecClient {
 
   private async rawFetch(path: string, init: RequestInit, timeoutMs = this.requestTimeoutMs): Promise<Response> {
     const method = (init.method ?? "GET").toUpperCase();
-    // Safe to retry transient 429/502/503/504 or socket drops on idempotent GET, /submit, and /close
+    // 仅对幂等端点（GET、/submit、/close）开启瞬态 429/5xx/断链重试；非幂等 /start 绝不盲目重试
     const retryableEndpoint =
       method === "GET" || path.includes("/challenges/submit") || path.includes("/challenges/close");
     const maxAttempts = retryableEndpoint ? this.transientRetryBackoffMs.length + 1 : 1;

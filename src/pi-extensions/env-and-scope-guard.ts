@@ -9,12 +9,11 @@ import { checkCommandScope } from "../kernel/verifier_gate.js";
 import { extractTextContent, loadWorkerConfig } from "./common.js";
 
 /**
- * Transparent Pi 1.11.0 Extension:
- * 1. Controls startup/session lifecycle: project_trust -> yes, session_before_compact -> cancel, cache_warming_decision -> stop
- * 2. Overrides built-in `bash` with BashSpawnHook to strip all sensitive env vars (double clean-room insurance)
- * 3. Intercepts tool_call on `bash` & `pty` to enforce anti-cheat scope & loopback proxyPort isolation
- *    (blocks 127.0.0.1:$FRUIT_LLM_PROXY_PORT, explicitly allows other local high ports for chisel/gost tunnels)
- * 4. Wraps external tool outputs in prompt-injection boundary tags
+ * Pi 1.11.0 透明扩展（执行链第 4 环，最后执行 `tool_result`，参见 `pi_runner.ts` 与 `docs/postmortems/001`）：
+ * 1. 无头确定性生命周期接管：`project_trust -> yes`、禁用 Pi 内置压缩（`session_before_compact -> cancel`，交由 L0 粘性掩码+热总结管理）、关闭缓存预热；
+ * 2. 复写内置 `bash` 工具：通过 `BashSpawnHook` 再次物理剥离敏感环境变量（双重洁净室保险），并收敛默认 45s / 上限 90s 超时防卡死；
+ * 3. `tool_call` 反作弊作用域拦截：校验 `bash` 与 `pty` 命令，拦截默认网关、平台 API 与 L0 代理端口，同时放行其他本地高位端口做隧道；
+ * 4. `tool_result` 提示词注入隔离：仅包裹不可信的靶机命令输出体，将 L0 追加的可信尾部状态行留在标签外部。
  */
 export default function envAndScopeGuard(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
@@ -74,8 +73,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     }
   });
 
-  // Wrap ONLY the untrusted tool output in prompt-injection boundary tags,
-  // keeping trusted L0 footers ([FLAG ...], [Budget: ...], [TEAM SYNC], [DOOM-LOOP ...]) outside.
+  // 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [DOOM-LOOP]）留在边界标签之外
   pi.on("tool_result", (event) => {
     if (event.toolName !== "bash" && event.toolName !== "pty") return;
     const text = extractTextContent(event.content);

@@ -1,3 +1,8 @@
+/**
+ * 运行成绩单与状态持久化模块：
+ * - 每次单题结束或中断退出时原子写入 `summary.md`（人类可读 Scorecard）与 `live_status.json`（机器可读实时进度）；
+ * - 支持通过 `reconstructSummariesFromRunDir` 从历史运行目录离线重建汇总，服务于 `npm run report` 与 `--resume`。
+ */
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -16,7 +21,7 @@ export interface RunSummaryMeta {
 }
 
 /**
- * Atomic file write via temp file + rename so Ctrl+C/SIGTERM never leaves half-written reports.
+ * 原子文件写入（临时文件 + rename），确保 Ctrl+C / SIGTERM 不会留下写坏的半成品报告。
  */
 export function writeFileAtomic(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -105,8 +110,8 @@ export function writeRunSummary(
 }
 
 /**
- * Reconstructs ChallengeRunSummary[] from an existing runs/<run-id> directory
- * (used by `fruit report <dir>` and `--resume <dir>`).
+ * 从已落盘的 `runs/<run-id>` 目录（`assets.json` + `llm_proxy.jsonl` + `.control/` + `trace.jsonl`）
+ * 离线重建 `ChallengeRunSummary[]`，供 `fruit report` 与 `--resume` 断点续跑复用。
  */
 export function reconstructSummariesFromRunDir(runDir: string): ChallengeRunSummary[] {
   const absDir = path.resolve(runDir);

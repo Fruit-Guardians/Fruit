@@ -9,10 +9,10 @@ export interface WatchdogCallbacks {
 }
 
 /**
- * Pure deterministic Watchdog:
- * - Tracks active challenge container slots and worker processes
- * - Handles SIGTERM / SIGINT with an 8-second concurrent /close sweep
- * - Fires onWorkerCrash (for offline Fallback Conclude) on abnormal worker exits
+ * L0 确定性看门狗（Watchdog）：
+ * - 追踪所有活跃靶机容器与 Pi Worker 子进程；
+ * - 捕获 `SIGTERM` / `SIGINT`，在 8 秒时间盒内并行关停 Worker、销毁共享 PTY 并并发 `/close` 所有活跃靶机，防止遗留孤儿容器；
+ * - 单个 Worker 异常崩溃时触发 `onWorkerCrash` 回调供上层记录与兜底总结。
  */
 export class KernelWatchdog {
   private readonly tsecClient: TSecClient;
@@ -65,7 +65,7 @@ export class KernelWatchdog {
     this.shuttingDown = true;
     this.callbacks.onShutdownStart?.();
 
-    // 1. Stop all active Pi workers
+    // 1. 并行关停全部活跃 Pi Worker（给足一半预算用于优雅退出）
     const workerStops = Array.from(this.activeWorkers.values()).map((w) =>
       w.shutdown(Math.min(3_000, timeoutMs / 2)).catch(() => undefined),
     );
@@ -75,7 +75,7 @@ export class KernelWatchdog {
     ]);
     this.activeWorkers.clear();
 
-    // 2. Clean shared PTY tmux sessions & concurrent /close sweep on all open challenge containers
+    // 2. 清理所有跨波次共享 PTY 会话，并并发向平台发送 /close 释放全部靶机槽位
     const codes = Array.from(this.activeContainers);
     for (const code of codes) {
       killSharedPtyServer(code);

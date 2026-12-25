@@ -56,11 +56,16 @@ interface QueuedTask {
 }
 
 /**
- * Pure event-driven 3-slot dual-track scheduler implementing:
- * Bootstrap (K=1) -> Warm Conclude <-> Reason/Critic -> Parallel Explore (K=2..3 hot-fork).
- * - Single-flag challenges (flag_count === 1): fast sweep; if parked, closes and re-queues for Pass 2.
- * - Multi-flag challenges (flag_count > 1): NEVER closes while making progress; hot-forks K=2..3
- *   on the SAME live container with isolated workerDirs and progress-based deadline extensions.
+ * L0 核心调度器：事件驱动的双轨并发调度引擎（默认 3 槽并发）。
+ *
+ * 架构与生命周期编排：
+ * - 双轨队列：Pass 1 先扫单旗题（快速拿分），再打多旗纵向渗透题；Pass 1 未攻克的题自动泊入 Pass 2 复攻队列。
+ * - 单题状态机：Preflight（零主动探测） -> Phase A 快速突击（K=1，停滞驱动退出）
+ *   -> Phase B 温热 Conclude（同会话吃满 KV-Cache） -> Phase C 收敛驱动的正交多路波次循环（Reason/Critic <-> K=2..3 并发探索 + Work-Stealing）。
+ * - 核心不变量：
+ *   1. 多旗题（flag_count > 1）推进期间绝不中途 `/close` 容器，在同一活靶机上热分叉多路 Worker，并通过里程碑动态续期。
+ *   2. 跨槽位隔离：实时汇总其他活跃槽位的靶机 IP 注入 `forbiddenHosts`，防止并发槽位误扫邻槽靶机。
+ *   3. 收敛门禁（Pinwhy Gate）：客观连续停滞（`staleWaves >= 1`）与 Reasoner 审阅巩固后图谱的 `investment="stop"` 必须双重吻合才提前止损。
  */
 export class DualTrackScheduler {
   private readonly opts: SchedulerOptions;
@@ -74,6 +79,7 @@ export class DualTrackScheduler {
     this.opts = opts;
   }
 
+  // 汇总其他活跃槽位正在攻打的靶机 IP（排除本题目自身 IP），防止并发运行时跨槽误扫
   private getSiblingTargetIps(excludeCode: string): string[] {
     const ownIps = this.activeTargetIpsByChallenge.get(excludeCode) ?? new Set<string>();
     const siblingIps = new Set<string>();
@@ -131,7 +137,7 @@ export class DualTrackScheduler {
     const totalFlags = challenges.reduce((acc, c) => acc + c.flag_count, 0);
     this.opts.ui?.setTotals(challenges.length, totalFlags);
 
-    // Dual-track ordering: single-flag fast sweep first, then multi-flag killchains
+    // 双轨排序策略：优先扫单旗题快速拿分，再集中攻打多旗纵向渗透链
     const primaryQueue: QueuedTask[] = [
       ...challenges.filter((c) => c.flag_count <= 1).map((challenge): QueuedTask => ({ challenge, pass: 1 })),
       ...challenges.filter((c) => c.flag_count > 1).map((challenge): QueuedTask => ({ challenge, pass: 1 })),
@@ -209,6 +215,7 @@ export class DualTrackScheduler {
             this.log("WARN", `slot-${slotId}`, "Platform task already finished — halting queue gracefully.");
           }
 
+          // 仅对槽位冲突/容器启动瞬态错误触发孤儿回收与原位重试（最多 2 次）；平台任务已结束时立即优雅停队
           const isSlotOrStartErr =
             !isTaskFinishedErr &&
             (msg.includes("409") ||
@@ -276,7 +283,7 @@ export class DualTrackScheduler {
       store.addGoal(`Capture ${ch.flag_count} flag(s) for ${ch.unique_code} (${ch.name})`, ch.description);
     }
 
-    // Endgame /hint (only if explicitly enabled via allowHint === "endgame_ev")
+    // 终局 Hint 门禁：仅当显式开启 endgame_ev、进入 Pass 2 且全局剩余 <=45min 且 0 旗时才拉取
     if (
       task.pass === 2 &&
       !task.hintInjected &&
@@ -390,6 +397,7 @@ export class DualTrackScheduler {
     let slotTurnCount = 0;
     const submittingFlags = new Set<string>();
 
+    // 派生并注册单个 Pi Worker：组装隔离工作区、跨槽禁区、L0 代理回调与停滞监控
     const spawnAndRegisterWorker = async (
       workerId: string,
       workerOpts?: {
@@ -578,6 +586,7 @@ export class DualTrackScheduler {
     let hotForked = false;
     let shouldParkForPass2 = false;
 
+    // 温热总结兜底链：优先在原 Pi 会话上吃满 KV-Cache 提纯，失败/空回退时由无状态 Fallback 提取
     const concludeWithFallback = async (
       worker: PiRpcWorker,
       wid: string,
@@ -595,6 +604,8 @@ export class DualTrackScheduler {
       }
     };
 
+    // 「宣布下一步但忘调工具」确定性续推（上限 MAX_ANNOUNCED_CONTINUES=3 次）：
+    // 仅在自然 stop、无 tool_call、未触发 abort 且文本匹配计划声明时自动注入轻推，防模型半途停摆
     const runWorkerWithAnnouncedContinue = async (
       worker: PiRpcWorker,
       initialMessage: string,
@@ -625,7 +636,7 @@ export class DualTrackScheduler {
     };
 
     try {
-      // --- Phase A: Stage 1 Fast Strike (K=1, progress-driven stall exit) on Pass 1 ---
+      // --- Phase A：Pass 1 首轮快速突击（K=1，基于无里程碑停滞轮次退出，而非死板计时） ---
       if (task.pass === 1) {
         const w1 = await spawnAndRegisterWorker(`s${slotId}-p1-w1`, {
           stallTurnLimit: this.opts.profile.stage1StallTurns ?? 14,
@@ -649,7 +660,7 @@ export class DualTrackScheduler {
             if (w1.isRunning()) await w1.abort();
           });
 
-          // --- Phase B: Warm KV-Cache Conclude with automatic Fallback safety net ---
+          // --- Phase B：温热 KV-Cache 总结（失败自动走 Fallback 兜底） ---
           if (store.acceptedFlagCount() < ch.flag_count) {
             this.opts.ui?.updateSlot(slotId, { phase: "Conclude", lastAction: "warm summary" });
             await concludeWithFallback(w1, w1.workerId, "phase_a_complete");
@@ -659,7 +670,7 @@ export class DualTrackScheduler {
         }
       }
 
-      // --- Phase C: Convergence-Driven Orthogonal Racing (long safety cap, exits on convergence!) ---
+      // --- Phase C：收敛驱动的正交多路竞速（长安全上限 + 基于图谱新证据的收敛退出） ---
       const progressScore = (): number =>
         store.acceptedFlagCount() * 100 +
         store.currentEpochMilestoneCount() * 20 +
@@ -690,8 +701,7 @@ export class DualTrackScheduler {
           break;
         }
 
-        // Safe Pinwhy-driven early stop: ONLY stop early when BOTH objective staleWaves >= 1
-        // AND Reasoner's review of the consolidated Pinwhy record agrees investment="stop"
+        // 安全收敛门禁：必须同时满足「客观连续停滞 >= 1 波」且「Reasoner 审阅巩固后 Pinwhy 判定 stop」才提前止损
         if (decision.investment === "stop" && wave >= 1 && staleWaves >= 1) {
           this.log(
             "INFO",
@@ -708,10 +718,9 @@ export class DualTrackScheduler {
           store.getAssets().credentials.length > 0 ||
           store.getAssets().internal_hosts.length > 0;
 
-        // Progress-driven branching policy:
-        // - `hot_fork` with hotForkWorkers >= 2 races orthogonally right on the live container;
-        // - `continue` focuses immediately if live progress/context-reset exists or queue is clear;
-        //   otherwise Pass 1 single-flag parks cleanly for Pass 2.
+        // 进展驱动的分叉决策：
+        // - hot_fork 且允许并发 >=2 时，直接在活靶机上展开正交多路竞速；
+        // - 有实时突破 / 刚触发 CTX-RESET / 队列已空 / 多旗题时立即续打，否则 Pass 1 单旗题先泊入 Pass 2 避免占槽
         const isContextResetContinuation = wave === 0 && lastRunHitContextReset;
         const shouldContinueNow =
           task.pass === 2 ||
@@ -730,7 +739,7 @@ export class DualTrackScheduler {
         wave += 1;
         resets += 1;
 
-        // Elastic width K: driven by consolidated Pinwhy frontier width & investment stance
+        // 弹性宽度 K：由巩固后的 Pinwhy 前沿意图数与投资策略动态决定，避免无意义空转槽位
         const maxK = Math.max(
           1,
           task.pass === 2 ? this.opts.profile.pass2Workers : this.opts.profile.hotForkWorkers,
@@ -769,7 +778,7 @@ export class DualTrackScheduler {
 
             const wid = laneRun === 0 ? baseWid : `${baseWid}-s${laneRun + 1}`;
             const intent = store.claimNextOpenIntent(wid);
-            // Only steal on subsequent iterations if there is actually an unclaimed open intent
+            // Work-Stealing：单车道完成首个 intent 后，若剩余时间充裕且图谱仍有未认领 open intent，继续接力一次
             if (laneRun > 0 && !intent) return;
             if (laneRun > 0 && intent) {
               this.log(
@@ -826,8 +835,7 @@ export class DualTrackScheduler {
         if (newProgress > prevProgress) {
           staleWaves = 0;
           prevProgress = newProgress;
-          // Dynamic extra wave: if we hit maxWaves while STILL making verified progress,
-          // grant up to +2 extra waves so active breakthroughs are never mechanically cut off
+          // 动态加波：若打满 maxWaves 时仍持续产出新证据，最多额外授予 +2 波，避免机械截断活跃突破链
           if (
             wave >= maxWaves &&
             extraWavesGranted < 2 &&
@@ -850,12 +858,12 @@ export class DualTrackScheduler {
         }
       }
 
-      // Guarantee unsolved Pass 1 challenges are queued for Pass 2 instead of silently dropped on timeout
+      // 兜底泊车：Pass 1 超时未解且 Reasoner 未宣布彻底耗尽时，必须入队 Pass 2 而非静默丢弃
       if (task.pass === 1 && !reasonerDeclaredDone && store.acceptedFlagCount() < ch.flag_count) {
         shouldParkForPass2 = true;
       }
     } finally {
-      // Only close the container & shared PTY server AFTER all waves finish
+      // 硬不变量：仅在整题所有波次结束后才销毁共享 PTY 服务与关闭远端容器
       this.activeWorkersByChallenge.delete(ch.unique_code);
       this.activeTargetIpsByChallenge.delete(ch.unique_code);
       this.opts.ui?.clearSlot(slotId);

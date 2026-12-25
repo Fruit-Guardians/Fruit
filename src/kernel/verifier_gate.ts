@@ -1,3 +1,12 @@
+/**
+ * L0 确定性安全与证据门禁模块，承担两条核心不变量：
+ * 1. 严格作用域与反作弊边界（`isForbiddenTarget` / `checkCommandScope`）：
+ *    - 拦截 Docker 默认网关（.1/.254）、宿主机管理端口（2375/2376/6443/10250）、云元数据 IP、评测平台 API、L0 本地代理端口及邻槽禁区；
+ *    - 精准放行其他 `127.0.0.1:<高位端口>`，确保 chisel/gost SOCKS5 隧道与本地调试不受误伤。
+ * 2. 认知图谱证据门禁（`sanitizeBoardWrite`）：
+ *    - 任何 `confirmed` / `dead` / `refuted` / `reproduced` 写入必须携带可核验的 `evidence_artifact`，
+ *      否则强制降级为 `hypothesis(open/suspected)`，防止模型把单次 403/500 或 Worker 退出噪声误判为死胡同。
+ */
 import fs from "node:fs";
 import path from "node:path";
 
@@ -27,9 +36,8 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 /**
- * Checks whether a single host/IP/URL target is forbidden by anti-cheat / clean-room guardrails.
- * Loopback is ONLY forbidden on `proxyPort` — other local high ports are explicitly allowed
- * for chisel/gost SOCKS5 tunnels and local debugging.
+ * 校验单个 Host/IP/URL 是否触犯反作弊或洁净室边界。
+ * 回环地址（127.0.0.1 / localhost / ::1）仅在命中 `proxyPort` 时拦截，其余高位端口显式放行供隧道/调试使用。
  */
 export function isForbiddenTarget(rawTarget: string, ctx: ScopeCheckContext): ScopeVerdict {
   const target = rawTarget.trim();
@@ -104,8 +112,7 @@ export function isForbiddenTarget(rawTarget: string, ctx: ScopeCheckContext): Sc
 }
 
 /**
- * Inspects a shell command (bash or pty send) for forbidden targets, platform APIs,
- * Docker default gateways, or proxy port probing.
+ * 静态扫描 bash / pty 命令字符串中的 URL、IPv4/IPv6、平台 API、默认网关及代理端口探测行为。
  */
 export function checkCommandScope(command: string, ctx: ScopeCheckContext): ScopeVerdict {
   const lower = command.toLowerCase();
@@ -172,6 +179,7 @@ export interface SanitizedBoardWrite {
   downgradedReason?: string;
 }
 
+// 过滤 Worker 被外力 SIGTERM/exit 143 终止产生的元噪声，绝不允许把它当作靶机死胡同证据
 const META_CRASH_EVIDENCE_RE = /\b(?:exit\s*(?:code\s*=?\s*)?143|sigterm|worker\s+died|terminated\s+by\s+external|killed\s+by)\b/i;
 const CONCRETE_EVIDENCE_MARKER_RE =
   /(?:platform:|http\s|status\s*[=:]?\s*\d{3}|\b(?:200|201|204|301|302|401|403|404|405|500)\b|flag\{|0x[0-9a-f]+|\bsql\b|\bport\b|\bcookie\b|\bjwt\b|\bheader\b|\bbody\b|\boutput\b|\berror\b|\bline\s+\d+|\bbanner\b|artifacts\/|"[\w-]+"\s*:|\/[a-z0-9._-]+\/[a-z0-9._-]+|\b(?:redirect|token|session|table|column|response|bytes|len=|hash|md5|sha)\b)/i;
@@ -200,11 +208,12 @@ function artifactExistsInChallenge(ev: string, challengeDir: string): boolean {
 }
 
 /**
- * Deterministic evidence gate: prevents premature falsification and unverified fact compounding.
- * Any confirmed fact, dead/refuted path, or reproduced vuln MUST carry a non-empty evidence_artifact:
- * - an existing file inside challengeDir, OR
- * - a `platform:` reference, OR
- * - a concrete observation/response digest (>=16 chars with concrete technical markers, excluding worker-exit meta noise).
+ * 确定性证据门禁：防止过早证伪与无依据事实污染认知图谱。
+ * 凡声明 `confirmed` / `dead` / `refuted` / `reproduced` 的写入必须提供有效 `evidence_artifact`：
+ * - 落在当前 `challengeDir` 内且真实存在的文件路径（支持裸文件名检索 `artifacts/`）；或
+ * - `platform:` 平台侧权威引用；或
+ * - 长度 >= 16 且包含具体技术标记（状态码/响应头/字段/路径等）的实测摘要（排除 Worker 崩溃元噪声）。
+ * 不满足者自动降级为 `hypothesis(open, suspected)`。
  */
 export function sanitizeBoardWrite(
   op: BoardWriteCandidate,

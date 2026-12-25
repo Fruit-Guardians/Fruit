@@ -77,9 +77,10 @@ export interface ReasonerContext {
 }
 
 /**
- * Clean-context Reasoner & Uncorrelated Critic:
- * Routes via L0 proxy with `x-fruit-role: reasoner` (enabling plannerModel / Reasoning Sandwich),
- * revives premature dead-ends, and writes native Pinwhy `intent` nodes with `derived-from` edges.
+ * 无噪声战略评估器与去相关评论家（Clean-Context Reasoner & Uncorrelated Critic）：
+ * - 先调用 `store.consolidateGraph()` 确定性巩固图谱并计算客观前沿指标，再以纯净快照调用强模型（`x-fruit-role: reasoner`）；
+ * - 审核并清理过时假设、对被单次 403/500 过早判死的线索执行一次性复活（`[reopened-once]` 防循环），
+ *   并产出下一波次投资策略（`expand` / `focus` / `stop`）及原生 Pinwhy `intent` 节点（附带 `derived-from` 溯源边）。
  */
 export async function runReasoner(
   ch: Challenge,
@@ -93,7 +94,7 @@ export async function runReasoner(
     return { action: "done", investment: "stop", intents: [], rationale: "All flags captured." };
   }
 
-  // Step 1: Consolidate & enrich Pinwhy graph BEFORE reading it for investment decision
+  // 第 1 步：在读取图谱做投入/止损决策前，先做确定性图谱巩固（去重假设 + 晋升里程碑 + 计算前沿指纹）
   const metrics = store.consolidateGraph("pre_reason");
   const snapshot = store.renderCompactSnapshot(5500);
 
@@ -166,7 +167,7 @@ export async function runReasoner(
     }
   }
 
-  // Apply Uncorrelated Critic revivals of premature dead-ends (at most once per node to prevent endless re-opening)
+  // 落盘去相关 Critic 的死胡同复活决策（强制校验 [reopened-once] 标记，每条线索最多复活一次防无限打转）
   for (const nodeId of decision.reopenedDeadEnds ?? []) {
     const existing = gBefore.nodes[nodeId];
     if (existing && String(existing.detail ?? "").includes("[reopened-once]")) {

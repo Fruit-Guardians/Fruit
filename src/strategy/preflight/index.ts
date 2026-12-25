@@ -46,8 +46,7 @@ function tcpBannerProbeOnce(host: string, port: number, timeoutMs = 1500): Promi
 }
 
 /**
- * Retries TCP connect briefly so freshly /start-ed TSecBench Docker containers
- * have 2-5s to finish binding nginx/Flask before HTTP preflight probes run.
+ * 短暂重试 TCP 建连，等待刚 `/start` 拉起的 Docker 靶机完成 nginx/Flask 端口监听，避免 HTTP 预检误判端口关闭。
  */
 async function tcpBannerProbe(
   host: string,
@@ -79,7 +78,7 @@ function detectProto(port: number, banner: string): string {
 }
 
 /**
- * Safe zip extraction with strict ZipSlip path traversal rejection.
+ * 安全压缩包解压（支持 `.zip` / `.tar.gz` / `.tgz`）：解压前先列出全部条目并严格拦截绝对路径与 `..` 路径穿越（防 ZipSlip/TarSlip）。
  */
 export function safeExtractArchive(archivePath: string, destDir: string): string[] {
   const extracted: string[] = [];
@@ -146,8 +145,8 @@ async function safeDownload(url: string, destDir: string, signal: AbortSignal): 
 }
 
 /**
- * Zero-packet kernel route lookup: discovers the local source IP that reaches targetHost:targetPort
- * (works across OpenVPN utun and Docker bridge networks without transmitting any UDP packet).
+ * 零发包内核路由查表：利用 connected UDP socket 获取本机访问目标网段的出站源 IP（兼容 OpenVPN utun 与 Docker 网桥），
+ * 供 Worker 搭建 OOB/回调服务时直接使用，不向靶机发送任何实际网络数据包。
  */
 export async function detectReachableLocalIp(targetHost: string, targetPort: number): Promise<string | null> {
   if (!targetHost || targetHost === "127.0.0.1" || targetHost === "localhost" || targetHost === "::1") {
@@ -191,11 +190,10 @@ function inspectLocalFile(filePath: string): string {
 }
 
 /**
- * Deterministic 20s passive preflight:
- * - Zero active malicious WAF payloads (prevents IP bans)
- * - TCP banner + passive HTTP fingerprinting + random 404 template
- * - Static path checks + *.js.map SourceMap auto-fetch into ro/
- * - Description/HTML attachment download + ZipSlip-safe extraction into ro/
+ * 25 秒确定性被动预检（Preflight）：
+ * - 零恶意探测载荷：绝不发送任何攻击性 WAF 探针，防止起跑阶段即触发 IP 封禁；
+ * - 完成 TCP Banner、被动 HTTP 指纹与随机 404 模板识别、常见静态文件（robots/.git/swagger/actuator）与 `*.js.map` SourceMap 拉取；
+ * - 自动下载题面/首页附件并安全解压至只读共享目录 `ro/`，最终生成初始源头事实节点写入 Pinwhy 并确定领域分类。
  */
 export async function runPreflight(
   ch: Challenge,

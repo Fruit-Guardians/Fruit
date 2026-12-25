@@ -1,3 +1,8 @@
+/**
+ * Pi 透明扩展公共辅助层：
+ * - 读取 L0 写入 `.control/<workerId>.json` 的隔离配置文件（含 `workerToken`、`proxyPort`、禁区与目录路径）；
+ * - 封装带 `x-fruit-worker-token` 鉴权的本地 `/internal/*` IPC 调用（`callInternal`）以及统一文本内容提取。
+ */
 import fs from "node:fs";
 import type { WorkerConfigFile } from "../kernel/types.js";
 

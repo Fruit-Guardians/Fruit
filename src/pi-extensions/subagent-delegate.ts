@@ -61,9 +61,10 @@ const DelegateParamsSchema = Type.Object({
 });
 
 /**
- * Fruit-native Depth=1 synchronous subagent delegation extension.
- * Registers ONE concise tool (`delegate`) only for top-level workers (`!cfg.isSubagent`)
- * supporting Single ({role, task}), Parallel ({tasks: [...]}), and Chain ({chain: [...]}).
+ * Fruit 原生 Depth=1 同步子智能体委派扩展：
+ * - 物理锁死层级深度：仅对顶层 Worker（`!cfg.isSubagent`）注册单一精简工具 `delegate`，子智能体绝不加载此工具；
+ * - 支持 Single（`{role, task}`）、Parallel（`{tasks: [...]}` 最多 3 路并发正交探测）与 Chain（`{chain: [...]}` 通过 `{previous}` 串行接力），
+ *   实际执行统一经 `POST /internal/delegate` 回落到 L0 控制面的 `delegation.ts`。
  */
 export default function registerSubagentDelegate(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();

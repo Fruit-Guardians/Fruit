@@ -24,11 +24,11 @@ export type DoomLoopAction =
   | { action: "abort"; reason: "waf_streak" | "repeated_cmd" | "repeated_err" | "stalled_turns" };
 
 /**
- * Stateful progress-aware doom-loop detector:
- * - Resets `turnsSinceProgress` on genuine novel progress (new file write/edit or novel non-error,
- *   non-WAF output from a non-duplicate command) so active multi-step exploitation is NEVER killed at turn 16.
- * - Strictly catches: 3 consecutive identical commands, 3 consecutive identical error signatures,
- *   3 consecutive WAF blocks, or `maxNoProgressTurns` consecutive turns with zero novel output.
+ * 进展感知型死循环熔断状态机（执行链第 3 环）：
+ * - 只要出现真实新进展（新建/修改脚本，或非重复命令产生从未见过的非报错/非 WAF 输出，且连续 6 轮有效进展后衰减 `steerCount`），
+ *   即清零无进展计数，避免多步复杂利用被误杀；
+ * - 精准拦截 4 类死循环：连续 3 次完全相同命令、连续 3 次同类错误、连续 3 次 WAF 拦截，或连续 `maxNoProgressTurns` 轮零新输出；
+ * - 两段式干预：第 1 次注入换路提示（`steer`）；第 2 次通知 L0 执行 `abort`（保持 Pi 进程存活以执行温热 Conclude，而非粗暴杀进程）。
  */
 export class DoomLoopTracker {
   private readonly maxNoProgressTurns: number;
@@ -205,7 +205,7 @@ export default function doomLoopBreaker(pi: ExtensionAPI): void {
       return;
     }
 
-    // 2nd trigger: notify L0 to abort the current stuck turn while KEEPING Pi alive for warm Conclude!
+    // 第 2 次触发：通知 L0 中止当前卡死回合，同时保持 Pi 会话存活以便紧接着吃满 KV-Cache 跑温热 Conclude
     if (cfg) {
       void callInternal(cfg, "/internal/asset", "POST", {
         kind: "doom_loop_stop",

@@ -1,3 +1,8 @@
+/**
+ * 可演化策略层默认装配入口（Strategy Layer）：
+ * 将静态领域 System Prompt、被动 Preflight、温热/兜底 Conclude 与无噪声 Reasoner/Critic
+ * 统一绑定为 `StrategyHooks` 注入冻结微内核 `DualTrackScheduler`，实现内核与攻防策略解耦。
+ */
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { Challenge, StartResult, StrategyHooks } from "../kernel/types.js";
 import { runFallbackConclude, runWarmConclude } from "./conclude.js";

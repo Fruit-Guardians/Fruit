@@ -1,3 +1,8 @@
+/**
+ * 静态 System Prompt 与领域 SOP 拼装器（严格保护 LLM Prefix Cache）：
+ * - 全程保持 System Prompt 静态不变（不含任何动态时间戳、Token 计数或靶机状态）；
+ * - 按领域按需追加 `skills/<domain>.md` 方法论卡片，并硬性校验单卡体积 `<= 1536` 字节防止提示词膨胀。
+ */
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

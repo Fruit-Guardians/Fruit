@@ -42,8 +42,8 @@ function inferVulnClass(command: string, method: string): string | undefined {
 }
 
 /**
- * Passively extracts HTTP endpoint & attempt observations from a bash command + output
- * so L0 can build an Attack Surface & Attempt Ledger with zero worker bookkeeping.
+ * 从 bash 命令与响应文本中被动提取 HTTP 端点与尝试台账（零 Worker 记账成本），
+ * 供 L0 汇总成攻击面与已测向量清单，避免后续波次重复无效试探。
  */
 export function extractHttpObservations(command: string, output: string): PassiveHttpObservation[] {
   if (!command) return [];
@@ -160,11 +160,10 @@ export function extractFlagsFromText(text: string, customPattern?: string): stri
 }
 
 /**
- * Transparent Pi 1.11.0 Extension:
- * - Tracks self-written strings in `write`/`edit` so agent-authored test scripts don't trigger false submits
- * - Scans `tool_result` and `tool_execution_end` for plaintext, Base64, and Hex flags -> POST /internal/flag
- * - Rate-limits blind auto-submit after 2 consecutive rejections
- * - Passively extracts newly discovered private IPs and created PoC files -> POST /internal/asset
+ * Pi 1.11.0 透明扩展（执行链第 1 环，必须在任何截断或标签包裹之前运行，参见 `docs/postmortems/001`）：
+ * - 记录 Worker 经 `write`/`edit` 自写文本中的 Flag 样本（`selfWrittenFlags`），防止 PoC 测试脚本触发误提交；
+ * - 扫描全量原始 `tool_result` 与错误输出中的明文 / Base64 / Hex 编码 Flag，自动经 `POST /internal/flag` 交由 L0 去重提测（连续拒收 2 次后熔断暂停盲交）；
+ * - 被动嗅探内网私有 IP、PoC 脚本路径、实时突破里程碑（RCE/文件泄露/Cookie/Flag 文件）与 HTTP 观测，经 `POST /internal/asset` 上报 L0。
  */
 export default function flagSniffer(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();

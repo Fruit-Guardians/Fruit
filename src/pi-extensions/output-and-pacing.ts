@@ -147,10 +147,10 @@ function extractHtmlSemanticSkeleton(text: string, archivedPath: string | null):
 }
 
 /**
- * Pure deterministic output shaper:
- * - Strips ANSI codes and collapses carriage-return progress spam for bash/pty outputs
- * - Extracts a high-signal semantic skeleton for verbose HTML pages (>4KB / >120 lines)
- * - Falls back to head40 + tail60 truncation for non-HTML large outputs
+ * 确定性工具输出整形器（Output Governor）：
+ * - 对 bash/pty 输出剥离 ANSI 转义序列并折叠 `\r` 进度条刷屏；
+ * - 超过 4KB 或 120 行时：若为 HTML 则提取高信号语义骨架（HTTP 头/标题/注释/表单/脚本/链接/正文）；
+ *   非 HTML 则采用「头 40 行 + 尾 60 行」截断，并附带完整归档文件路径供按需 `grep/read`。
  */
 export function shapeToolOutput(
   toolName: string,
@@ -182,11 +182,9 @@ export function shapeToolOutput(
 }
 
 /**
- * Transparent Pi 1.11.0 Extension:
- * 1. Archives full outputs to `artifacts/<workerId>/step_<n>.log` (preferring Pi's `event.details.fullOutputPath`
- *    when >50KB so front-half lines are never lost), then shapes HTML or truncates >4KB / >120 lines.
- * 2. Polls GET /internal/pacing-and-sync and appends `[Budget: ...]` + 1-2 `[TEAM SYNC]` lines
- *    at the tail of `tool_result` (100% preserving static Prefix Cache).
+ * Pi 1.11.0 透明扩展（执行链第 2 环，紧随 `flag-sniffer` 之后）：
+ * 1. 全量归档与整形：将超大输出归档至 `artifacts/<workerId>/step_<n>.log`（超 50KB 时优先复制 Pi 的 `fullOutputPath` 防前半段丢失），再执行 HTML 骨架化或头尾截断；
+ * 2. 零缓存破坏节奏注入：轮询 `GET /internal/pacing-and-sync`，仅在 `tool_result` 尾部追加 `[Budget: ...]` 与增量 `[TEAM SYNC]`，绝不改动 System Prompt 破坏 KV-Cache。
  */
 export default function outputAndPacing(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();

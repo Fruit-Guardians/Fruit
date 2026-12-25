@@ -134,9 +134,9 @@ export function ingestConcludeReport(
 }
 
 /**
- * Phase B — Zero-Tax Warm KV-Cache Conclude:
- * Sends 1 normal `prompt` on the EXISTING Pi RPC session keeping identical `tools` and `thinking`
- * configuration so DeepSeek's Prefix Cache stays ~98% warm!
+ * Phase B — 零税温热 KV-Cache 总结（Warm Conclude）：
+ * 在原 Pi RPC 会话上以完全相同的 `tools` 与 `thinking` 参数发送 1 条纯文本 JSON 提纯指令，
+ * 使前缀缓存命中率保持在 ~95%+，提取事实/凭据/内网主机/死胡同并经 `verifier_gate` 入库 Pinwhy。
  */
 export async function runWarmConclude(
   worker: PiRpcWorker,
@@ -154,9 +154,9 @@ export async function runWarmConclude(
 }
 
 /**
- * Crash Fallback Conclude:
- * Triggered when a Pi worker exits abnormally / OOMs before warm Conclude can run.
- * Reads the tail of trace.jsonl and invokes L0's local LLM proxy directly to salvage facts.
+ * 崩溃/空回退兜底总结（Fallback Conclude）：
+ * 当 Pi Worker 异常退出、OOM 或温热 Conclude 未能产出有效 JSON 时触发，
+ * 截取 `trace.jsonl` 尾部直接调用 L0 本地代理抢救已观测事实与凭据，防止探索成果归零。
  */
 export async function runFallbackConclude(
   proxyPort: number,

@@ -1,3 +1,8 @@
+/**
+ * Fruit 核心领域数据契约：
+ * 统一定义 TSecBench 题目模型、硬资产注册表（`assets.json`）、配置档（`profiles.yaml`）、
+ * Worker 隔离配置、Depth=1 委派协议、L0 遥测与节奏同步响应、以及策略层钩子（`StrategyHooks`）接口。
+ */
 import type { PiRpcWorker } from "./pi_runner.js";
 import type { ChallengeStateStore } from "./state_store.js";
 
@@ -244,6 +249,8 @@ export interface PacingAndSyncResponse {
   flagCount: number;
   completed: boolean;
 }
+
+// --- 策略层契约：Preflight / Warm Conclude / Pinwhy 巩固指标 / Reasoner 决策 / StrategyHooks ---
 
 export interface PreflightResult {
   domain: ChallengeDomain;

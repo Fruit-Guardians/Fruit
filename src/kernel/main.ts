@@ -1,3 +1,9 @@
+/**
+ * Fruit CLI 与 L0 控制面总入口：
+ * - 支持 4 个子命令：`run`（默认评测运行）、`doctor`（6 项起跑前体检）、`clean`（清理平台孤儿容器）、`report`（重建历史成绩单）；
+ * - 负责加载 `config/profiles.yaml` 与环境变量覆盖、初始化 `TSecClient` / `LocalLlmProxy` / `KernelWatchdog` / `TerminalUI` / 策略钩子，
+ *   并处理 `--resume` 断点续跑时的历史已解题跳过与最终报告合并。
+ */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -113,6 +119,7 @@ Examples:
   process.stdout.write(help.trimStart());
 }
 
+// 解析配置档：以 config/profiles.yaml 为基线，允许环境变量覆盖模型、上下文重置阈值与 Hint 策略
 export function loadProfile(name: string): ProfileConfig {
   const raw = fs.readFileSync(path.join(REPO_ROOT, "config/profiles.yaml"), "utf-8");
   const parsed = YAML.parse(raw) as { profiles: Record<string, ProfileConfig> };
@@ -146,6 +153,7 @@ function loadDotEnvIfPresent(): void {
   }
 }
 
+// 起跑前 6 项体检：Node 版本、Pi CLI/codemode、tmux/微传感器、主/强/备 LLM 连通性、TSecBench 平台与孤儿预警、打包洁净度
 async function runDoctor(flags: Record<string, string>): Promise<void> {
   const useColor = Boolean(process.stdout.isTTY) && flags.plain !== "true" && !process.env.NO_COLOR;
   let failedChecks = 0;
@@ -317,6 +325,7 @@ function runReportCommand(targetDir: string | undefined, flags: Record<string, s
 }
 
 async function main(): Promise<void> {
+  // 全局兜底未捕获 Promise 异常，防止单槽瞬态网络抖动把整个多槽评测进程打挂
   process.on("unhandledRejection", (reason) => {
     console.error("[Fruit] Caught unhandledRejection (keeping active slots alive):", reason);
   });
@@ -378,7 +387,7 @@ async function main(): Promise<void> {
   const runsDir = resumeDir || path.resolve(args["runs-dir"] || path.join(REPO_ROOT, "runs", runId));
   const onlyCodes = args.only ? args.only.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
 
-  // --resume: load previously solved summaries so they are skipped and preserved in final report
+  // --resume 断点续跑：从历史目录重建已完成题目摘要，跳过已拿满 Flag 的题目并在新报告中保留其成绩
   const priorSummariesByCode = new Map<string, ChallengeRunSummary>();
   const skipCodes = new Set<string>();
   if (resumeDir && fs.existsSync(resumeDir)) {
