@@ -347,8 +347,17 @@ export class PiRpcWorker {
 
     this.child.on("exit", (code, signal) => {
       this.exited = true;
+      const stderrText = this.getStderr();
+      // 非预期异常退出时落盘 stderr.log，便于事后定位依赖缺失/崩溃/OOM
+      if (!this.intentionalShutdown && code !== 0 && stderrText.trim().length > 0) {
+        try {
+          fs.writeFileSync(path.join(this.options.workerDir, "stderr.log"), stderrText, "utf-8");
+        } catch {
+          // Ignore write failure
+        }
+      }
       const err = new Error(
-        `Pi worker ${this.workerId} exited (code=${code}, signal=${signal}). stderr=${this.getStderr().slice(-400)}`,
+        `Pi worker ${this.workerId} exited (code=${code}, signal=${signal}). stderr=${stderrText.slice(-400)}`,
       );
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
@@ -386,10 +395,16 @@ export class PiRpcWorker {
   }
 
   private handleRpcRecord(record: Record<string, unknown>): void {
-    fs.appendFileSync(
-      this.tracePath,
-      `${JSON.stringify({ ts: Date.now(), workerId: this.workerId, ...record })}\n`,
-    );
+    // 默认过滤逐 token 流式碎片（message_update / tool_execution_update），避免 trace.jsonl 膨胀 20x
+    // 并防止崩溃兜底读取尾部 16KB 时被单字 delta 挤掉真实事件；开启 FRUIT_DEBUG=1 时保留全量流碎片
+    const recType = typeof record.type === "string" ? record.type : "";
+    const isVerboseDelta = recType === "message_update" || recType === "tool_execution_update";
+    if (!isVerboseDelta || process.env.FRUIT_DEBUG === "1") {
+      fs.appendFileSync(
+        this.tracePath,
+        `${JSON.stringify({ ts: Date.now(), workerId: this.workerId, ...record })}\n`,
+      );
+    }
 
     if (record.type === "response" && typeof record.id === "string") {
       const p = this.pending.get(record.id);

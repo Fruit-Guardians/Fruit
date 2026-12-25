@@ -238,6 +238,10 @@ export interface LlmUsageRecord {
   completion_tokens: number;
   ttft_ms: number;
   total_ms: number;
+  retries?: number;
+  fallback?: boolean;
+  guards?: string[];
+  error?: string;
 }
 
 export interface PacingAndSyncResponse {

@@ -5,7 +5,12 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { parseCliArgs } from "../src/kernel/main.js";
-import { reconstructSummariesFromRunDir, writeRunSummary } from "../src/kernel/report.js";
+import {
+  appendRunEvent,
+  formatChallengeInspectReport,
+  reconstructSummariesFromRunDir,
+  writeRunSummary,
+} from "../src/kernel/report.js";
 import { ChallengeStateStore, partitionHotColdNodes } from "../src/kernel/state_store.js";
 import {
   displayWidth,
@@ -705,5 +710,97 @@ test("Inline live dashboard renders multi-lane trees, clamps width strictly with
     if (prevHosted !== undefined) process.env.TSECBENCH_HOSTED = prevHosted;
     if (prevTerm !== undefined) process.env.TERM = prevTerm;
     else delete process.env.TERM;
+  }
+});
+
+test("appendRunEvent and formatChallengeInspectReport aggregate LLM errors, guard counts, stderr crashes, and timeline while skipping message_update noise", () => {
+  const runDir = makeTempDir("fruit-inspect-");
+  try {
+    const chDir = path.join(runDir, "c-09");
+    const store = new ChallengeStateStore(chDir, {
+      unique_code: "c-09",
+      name: "Java Audit",
+      description: "Test inspect",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.registerContainerEpoch(["10.0.0.9:8080"]);
+    store.recordMilestone({ kind: "file_leak", summary: "/etc/passwd read", source: "sniffer:bash" }, "s1-p1-w1");
+    store.createIntent("Test deserialization gadget", "Probe /api/import");
+
+    const wDir = store.ensureWorkerDir("s1-p1-w1");
+    fs.writeFileSync(path.join(wDir, "stderr.log"), "Traceback: ModuleNotFoundError: No module named 'pwntools'\n");
+
+    appendRunEvent(runDir, { ts: 1000, level: "START", scope: "c-09", message: "slot-1" });
+    appendRunEvent(runDir, { ts: 1050, level: "START", scope: "other-01", message: "should be filtered out" });
+    appendRunEvent(runDir, { ts: 2500, level: "RESET", scope: "c-09", message: "CTX-RESET aborting s1-p1-w1" });
+
+    fs.writeFileSync(
+      store.proxyLogPath,
+      [
+        JSON.stringify({
+          ts: 1500,
+          workerId: "s1-p1-w1",
+          role: "executor",
+          model: "qwen",
+          keyIndex: 0,
+          status: 200,
+          prompt_tokens: 10_000,
+          cached_tokens: 9_000,
+          completion_tokens: 300,
+          ttft_ms: 400,
+          total_ms: 900,
+          retries: 1,
+          guards: ["tool_healed", "leaked_tool_recovered"],
+        }),
+        JSON.stringify({
+          ts: 2200,
+          workerId: "s1-p1-w1",
+          role: "executor",
+          model: "qwen",
+          keyIndex: -1,
+          status: 504,
+          prompt_tokens: 0,
+          cached_tokens: 0,
+          completion_tokens: 0,
+          ttft_ms: 0,
+          total_ms: 90_000,
+          fallback: true,
+          guards: ["stream_idle_timeout"],
+          error: "stream_idle_timeout_before_first_byte",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    fs.writeFileSync(
+      store.tracePath,
+      [
+        JSON.stringify({ ts: 1100, workerId: "s1-p1-w1", type: "message_update", delta: "noise" }),
+        JSON.stringify({
+          ts: 1200,
+          workerId: "s1-p1-w1",
+          type: "tool_execution_start",
+          toolName: "bash",
+          args: { command: "curl -s http://10.0.0.9:8080/actuator" },
+        }),
+        JSON.stringify({ ts: 2600, workerId: "s1-p1-w1", type: "agent_settled" }),
+      ].join("\n") + "\n",
+    );
+
+    const report = formatChallengeInspectReport(chDir, { limit: 20 });
+    assert.match(report, /Inspect: c-09/);
+    assert.match(report, /2 reqs · 1 err · 1 retries · 1 fallbacks/);
+    assert.match(report, /tool_healed:1/);
+    assert.match(report, /leaked_tool_recovered:1/);
+    assert.match(report, /stream_idle_timeout:1/);
+    assert.match(report, /No module named 'pwntools'/);
+    assert.match(report, /Test deserialization gadget/);
+    assert.match(report, /bash: curl -s http:\/\/10\.0\.0\.9:8080\/actuator/);
+    assert.match(report, /CTX-RESET aborting s1-p1-w1/);
+    assert.equal(report.includes("should be filtered out"), false);
+    assert.equal(report.includes("message_update"), false);
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
   }
 });

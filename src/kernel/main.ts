@@ -12,7 +12,7 @@ import YAML from "yaml";
 import { createDefaultStrategyHooks } from "../strategy/index.js";
 import { LocalLlmProxy } from "./llm_proxy.js";
 import { resolveCodemodeExtensionPath, resolvePiBinary } from "./pi_runner.js";
-import { reconstructSummariesFromRunDir, writeRunSummary } from "./report.js";
+import { formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "./report.js";
 import { DualTrackScheduler } from "./scheduler.js";
 import { TSecClient } from "./tsec_client.js";
 import type { ChallengeRunSummary, ProfileConfig } from "./types.js";
@@ -32,7 +32,7 @@ const VERSION = (() => {
   }
 })();
 
-const BOOLEAN_FLAGS = new Set(["help", "h", "plain"]);
+const BOOLEAN_FLAGS = new Set(["help", "h", "plain", "all"]);
 
 interface ParsedCli {
   command: string;
@@ -69,7 +69,7 @@ export function parseCliArgs(argv: string[]): ParsedCli {
     positionals.push(a);
   }
 
-  const knownCommands = new Set(["run", "doctor", "clean", "report"]);
+  const knownCommands = new Set(["run", "doctor", "clean", "report", "inspect"]);
   let command = "run";
   if (positionals.length > 0 && knownCommands.has(positionals[0])) {
     command = positionals.shift()!;
@@ -86,6 +86,7 @@ Usage:
   npm run doctor                              Pre-flight environment & connectivity check
   npm run clean-orphans                       Reclaim orphaned live containers on platform
   npm run report -- <runs/run-id> [--plain]   Rebuild & display scorecard for a run dir
+  npm run inspect -- <runs/run-id/code>       Inspect single challenge timeline, guards & graph
 
 Options:
   --profile <name>          Profile from config/profiles.yaml (eco | balanced | max | debug)
@@ -324,6 +325,19 @@ function runReportCommand(targetDir: string | undefined, flags: Record<string, s
   ui.printFinalReport(summaries, summaryPath);
 }
 
+function runInspectCommand(targetDir: string | undefined, flags: Record<string, string>): void {
+  if (!targetDir) {
+    console.error("Usage: npm run inspect -- <runs/run-id/challenge-code> [--limit N] [--all]");
+    process.exit(1);
+  }
+  const limit = flags.limit ? Number(flags.limit) : undefined;
+  const output = formatChallengeInspectReport(targetDir, {
+    limit: Number.isFinite(limit) ? limit : undefined,
+    all: flags.all === "true",
+  });
+  process.stdout.write(output);
+}
+
 async function main(): Promise<void> {
   // 全局兜底未捕获 Promise 异常，防止单槽瞬态网络抖动把整个多槽评测进程打挂
   process.on("unhandledRejection", (reason) => {
@@ -350,6 +364,11 @@ async function main(): Promise<void> {
 
   if (parsed.command === "report") {
     runReportCommand(parsed.positionals[0], parsed.flags);
+    return;
+  }
+
+  if (parsed.command === "inspect") {
+    runInspectCommand(parsed.positionals[0], parsed.flags);
     return;
   }
 

@@ -5,6 +5,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { replay as replayPinwhy } from "../../vendor/pinwhy-core/lib/core.js";
 import type {
   AssetRegistry,
   ChallengeDomain,
@@ -12,12 +13,39 @@ import type {
   FailureTag,
   LlmUsageRecord,
 } from "./types.js";
+import {
+  formatDuration,
+  formatTokens,
+  formatToolAction,
+  sanitizeInlineText,
+  shortWorkerLabel,
+} from "./ui.js";
 
 export interface RunSummaryMeta {
   profile?: string;
   model?: string;
   wallElapsedSec?: number;
   status?: "running" | "completed" | "interrupted";
+}
+
+export interface RunEventRecord {
+  ts: number;
+  level: string;
+  scope: string;
+  message: string;
+}
+
+/**
+ * 以 JSONL 追加持久化 L0 控制面事件（`runs/<run-id>/events.jsonl`），
+ * 保证屏幕滚动后或未重定向 stdout 时，调度决策/重置/委派/失败时间线仍完整可回溯。
+ */
+export function appendRunEvent(runsDir: string, record: RunEventRecord): void {
+  try {
+    fs.mkdirSync(runsDir, { recursive: true });
+    fs.appendFileSync(path.join(runsDir, "events.jsonl"), `${JSON.stringify(record)}\n`);
+  } catch {
+    // 观测落盘绝不中断主调度流程
+  }
 }
 
 /**
@@ -245,4 +273,266 @@ export function reconstructSummariesFromRunDir(runDir: string): ChallengeRunSumm
   }
 
   return out;
+}
+
+function formatIsoClock(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
+/**
+ * 单题只读排障透视器（供 `npm run inspect -- <runs/run-id/code>` 使用）：
+ * 聚合单题 `assets.json`、`llm_proxy.jsonl`、`trace.jsonl`、`.pinwhy`、`workers/<wid>/stderr.log`
+ * 以及运行级 `../events.jsonl`，在 1 秒内输出完整因果时间线、护栏/重试遥测与认知图谱结论。
+ */
+export function formatChallengeInspectReport(
+  challengeDir: string,
+  options: { limit?: number; all?: boolean } = {},
+): string {
+  const absDir = path.resolve(challengeDir);
+  if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    throw new Error(`Challenge directory not found: ${absDir}`);
+  }
+  const assetsPath = path.join(absDir, "assets.json");
+  if (!fs.existsSync(assetsPath)) {
+    throw new Error(`assets.json not found in ${absDir} (expected a single challenge dir like runs/<run-id>/<code>)`);
+  }
+
+  const assets = JSON.parse(fs.readFileSync(assetsPath, "utf-8")) as AssetRegistry;
+  const code = assets.unique_code || path.basename(absDir);
+  const flagCount = Math.max(1, Number(assets.flag_count ?? 1));
+  const acceptedFlags = (assets.flags ?? []).filter((f) => f.status === "accepted").length;
+
+  // 1. 聚合 llm_proxy.jsonl 遥测、错误、重试与流式护栏触发统计
+  let reqCount = 0;
+  let errCount = 0;
+  let retryCount = 0;
+  let fallbackCount = 0;
+  let promptTok = 0;
+  let cachedTok = 0;
+  let compTok = 0;
+  let ttftSum = 0;
+  let ttftCount = 0;
+  let maxTtft = 0;
+  let firstTs = Number.POSITIVE_INFINITY;
+  let lastTs = 0;
+  const guardCounts = new Map<string, number>();
+  const proxyErrors: Array<{ ts: number; workerId: string; status: number; err: string }> = [];
+
+  const proxyPath = path.join(absDir, "llm_proxy.jsonl");
+  if (fs.existsSync(proxyPath)) {
+    for (const line of fs.readFileSync(proxyPath, "utf-8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line) as LlmUsageRecord;
+        reqCount += 1;
+        promptTok += rec.prompt_tokens ?? 0;
+        cachedTok += rec.cached_tokens ?? 0;
+        compTok += rec.completion_tokens ?? 0;
+        retryCount += rec.retries ?? 0;
+        if (rec.fallback) fallbackCount += 1;
+        if (rec.status >= 400 || rec.error) {
+          errCount += 1;
+          proxyErrors.push({
+            ts: rec.ts ?? 0,
+            workerId: rec.workerId ?? "?",
+            status: rec.status ?? 0,
+            err: sanitizeInlineText(rec.error ?? `http_${rec.status}`, 80),
+          });
+        }
+        if ((rec.ttft_ms ?? 0) > 0) {
+          ttftSum += rec.ttft_ms;
+          ttftCount += 1;
+          maxTtft = Math.max(maxTtft, rec.ttft_ms);
+        }
+        if (rec.ts) {
+          firstTs = Math.min(firstTs, rec.ts);
+          lastTs = Math.max(lastTs, rec.ts);
+        }
+        for (const g of rec.guards ?? []) {
+          guardCounts.set(g, (guardCounts.get(g) ?? 0) + 1);
+        }
+      } catch {
+        // Ignore malformed lines
+      }
+    }
+  }
+
+  // 2. 扫描 workers/ 目录与崩溃 stderr.log
+  const workersDir = path.join(absDir, "workers");
+  const workerNames: string[] = [];
+  const stderrWarnings: string[] = [];
+  if (fs.existsSync(workersDir)) {
+    for (const w of fs.readdirSync(workersDir).filter((n) => !n.startsWith(".")).sort()) {
+      workerNames.push(w);
+      const errFile = path.join(workersDir, w, "stderr.log");
+      if (fs.existsSync(errFile)) {
+        const snippet = sanitizeInlineText(fs.readFileSync(errFile, "utf-8").slice(-240), 100);
+        stderrWarnings.push(`${w}: ${snippet}`);
+      }
+    }
+  }
+
+  // 3. 回放 Pinwhy 图谱
+  let facts: Array<{ id: string; title: string }> = [];
+  let openHyps = 0;
+  let deadEnds = 0;
+  let intents: Array<{ id: string; status: string; title: string }> = [];
+  const timeline: Array<{ ts: number; tag: string; detail: string }> = [];
+
+  if (fs.existsSync(path.join(absDir, ".pinwhy"))) {
+    try {
+      const g = replayPinwhy(absDir);
+      for (const n of Object.values(g.nodes)) {
+        if (n.type === "fact" || n.status === "confirmed") {
+          facts.push({ id: n.id, title: sanitizeInlineText(String(n.title ?? ""), 88) });
+        } else if (n.type === "intent") {
+          intents.push({
+            id: n.id,
+            status: String(n.status ?? "open"),
+            title: sanitizeInlineText(String(n.title ?? ""), 72),
+          });
+        } else if (n.status === "dead" || n.status === "refuted") {
+          deadEnds += 1;
+        } else if (n.type === "hypothesis" && n.status === "open") {
+          openHyps += 1;
+        }
+      }
+      for (const cp of Object.values(g.checkpoints ?? {})) {
+        timeline.push({
+          ts: cp.ts ?? 0,
+          tag: `CHECKPOINT`,
+          detail: sanitizeInlineText(cp.summary ?? "", 96),
+        });
+      }
+    } catch {
+      // Ignore unreadable graph
+    }
+  }
+
+  // 4. 合并父目录 events.jsonl（仅筛当前题）与 trace.jsonl（快速跳过旧版流式碎片）
+  const parentEventsPath = path.join(path.dirname(absDir), "events.jsonl");
+  if (fs.existsSync(parentEventsPath)) {
+    for (const line of fs.readFileSync(parentEventsPath, "utf-8").split("\n")) {
+      if (!line.trim() || !line.includes(code)) continue;
+      try {
+        const ev = JSON.parse(line) as RunEventRecord;
+        if (ev.scope === code) {
+          timeline.push({
+            ts: ev.ts ?? 0,
+            tag: `EVENT:${ev.level}`,
+            detail: sanitizeInlineText(ev.message ?? "", 96),
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  const tracePath = path.join(absDir, "trace.jsonl");
+  if (fs.existsSync(tracePath)) {
+    for (const line of fs.readFileSync(tracePath, "utf-8").split("\n")) {
+      if (!line.trim()) continue;
+      // 快速路径：跳过历史大文件中的逐 token 碎片，避免 JSON.parse 耗时
+      if (line.includes('"message_update"') || line.includes('"tool_execution_update"')) continue;
+      try {
+        const rec = JSON.parse(line) as Record<string, unknown>;
+        const t = String(rec.type ?? "");
+        const wid = shortWorkerLabel(String(rec.workerId ?? "?"));
+        if (t === "tool_execution_start") {
+          const toolName = String(rec.toolName ?? rec.name ?? "tool");
+          const act = formatToolAction(toolName, rec.args as Record<string, unknown> | undefined, absDir);
+          timeline.push({
+            ts: Number(rec.ts ?? 0),
+            tag: `TOOL(${wid})`,
+            detail: sanitizeInlineText(act, 92),
+          });
+        } else if (t === "agent_settled") {
+          timeline.push({
+            ts: Number(rec.ts ?? 0),
+            tag: `SETTLED(${wid})`,
+            detail: "worker turn settled",
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  for (const pe of proxyErrors) {
+    timeline.push({
+      ts: pe.ts,
+      tag: `LLM_ERR(${shortWorkerLabel(pe.workerId)})`,
+      detail: `HTTP ${pe.status}: ${pe.err}`,
+    });
+  }
+
+  timeline.sort((a, b) => a.ts - b.ts);
+  const limit = options.all ? timeline.length : Math.max(10, options.limit ?? 50);
+  const omittedCount = Math.max(0, timeline.length - limit);
+  const shownTimeline = omittedCount > 0 ? timeline.slice(-limit) : timeline;
+
+  const elapsedSec =
+    Number.isFinite(firstTs) && lastTs >= firstTs ? Math.max(1, Math.round((lastTs - firstTs) / 1000)) : 0;
+  const cachePct = promptTok > 0 ? ((cachedTok / promptTok) * 100).toFixed(1) : "0.0";
+  const avgTtft = ttftCount > 0 ? Math.round(ttftSum / ttftCount) : 0;
+  const guardSummary =
+    guardCounts.size > 0
+      ? Array.from(guardCounts.entries())
+          .map(([k, v]) => `${k}:${v}`)
+          .join(", ")
+      : "none";
+
+  const out: string[] = [
+    `Inspect: ${code}  (${acceptedFlags}/${flagCount} flags · ${formatDuration(elapsedSec)} · epoch ${assets.instance_epoch})`,
+    "─".repeat(78),
+    `LLM       ${reqCount} reqs · ${errCount} err · ${retryCount} retries · ${fallbackCount} fallbacks · TTFT avg ${avgTtft}ms / max ${maxTtft}ms`,
+    `Tokens    ${formatTokens(promptTok)} prompt (${cachePct}% cache) · ${formatTokens(compTok)} comp`,
+    `Guards    ${guardSummary}`,
+    `Workers   ${workerNames.length} (${workerNames.join(", ") || "none"})`,
+    `Assets    targets=${assets.targets.filter((t) => t.active).length} · endpoints=${assets.endpoints.length} · creds=${assets.credentials.length} · hosts=${assets.internal_hosts.length} · milestones=${(assets.milestones ?? []).length} · primitives=${(assets.primitives ?? []).length} · pocs=${assets.pocs.length}`,
+    `Pinwhy    facts=${facts.length} · openHyp=${openHyps} · deadEnds=${deadEnds} · intents=${intents.length}`,
+  ];
+
+  if (stderrWarnings.length > 0) {
+    out.push("", "## Worker Crash Stderr", ...stderrWarnings.map((w) => `  ! ${w}`));
+  }
+
+  if ((assets.milestones ?? []).length > 0) {
+    out.push(
+      "",
+      "## Milestones",
+      ...(assets.milestones ?? []).slice(-8).map((m) => `  ◆ [${m.kind}] ${sanitizeInlineText(m.summary, 84)}`),
+    );
+  }
+
+  if (intents.length > 0) {
+    out.push(
+      "",
+      "## Pinwhy Intents",
+      ...intents.slice(-8).map((i) => `  - [${i.id}/${i.status}] ${i.title}`),
+    );
+  }
+
+  if (facts.length > 0) {
+    out.push(
+      "",
+      `## Top Confirmed Facts (${Math.min(facts.length, 6)}/${facts.length})`,
+      ...facts.slice(-6).map((f) => `  · [${f.id}] ${f.title}`),
+    );
+  }
+
+  out.push(
+    "",
+    `## Timeline (${shownTimeline.length}/${timeline.length} events${omittedCount > 0 ? `, showing last ${limit}; pass --all for full` : ""})`,
+  );
+  for (const ev of shownTimeline) {
+    const clk = ev.ts > 0 ? formatIsoClock(ev.ts) : "--:--:--";
+    out.push(`  ${clk}  ${ev.tag.padEnd(16)}  ${ev.detail}`);
+  }
+  out.push("");
+
+  return out.join("\n");
 }

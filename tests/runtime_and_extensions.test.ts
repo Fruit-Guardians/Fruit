@@ -376,6 +376,11 @@ test("Real Pi 1.11.0 RPC E2E: clean-room env, ScopeGuard, FlagSniffer, pipeline 
     assert.ok(topTools.includes("codemode"));
     assert.ok(topTools.includes("delegate"));
 
+    // 3b. Default trace.jsonl MUST omit high-volume message_update streaming deltas while keeping complete events
+    const traceRaw = fs.readFileSync(store.tracePath, "utf-8");
+    assert.equal(traceRaw.includes('"message_update"'), false, "trace.jsonl MUST skip message_update deltas by default");
+    assert.ok(traceRaw.includes('"tool_execution_start"') && traceRaw.includes('"agent_settled"'));
+
     // 4. Intentional shutdown rejects subsequent prompts cleanly with zero unhandledRejections
     let unhandledCount = 0;
     const onUnhandled = () => {

@@ -516,6 +516,48 @@ export class LocalLlmProxy {
     const startCursor = activeKeys === this.apiKeys ? this.keyCursor : 0;
     let lastErrorText = "";
     let lastStatus = 502;
+    let reqRetries = 0;
+    const reqGuards = new Set<string>();
+
+    const resolveLogOwner = (): { exactWorker?: RegisteredWorkerContext; logOwner?: RegisteredWorkerContext } => {
+      const exactWorker = Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
+      const logOwner =
+        exactWorker ??
+        (headerChallengeCode
+          ? Array.from(this.workersByToken.values()).find((w) => w.challengeCode === headerChallengeCode)
+          : undefined) ??
+        (this.workersByToken.size === 1 ? Array.from(this.workersByToken.values())[0] : undefined);
+      return { exactWorker, logOwner };
+    };
+
+    const appendProxyFailureLog = (status: number, errText: string, effModel: string, isFb: boolean): void => {
+      const { logOwner } = resolveLogOwner();
+      if (!logOwner) return;
+      const errMax = process.env.FRUIT_DEBUG === "1" ? 400 : 160;
+      const errSnippet = errText.replace(/\s+/g, " ").trim().slice(0, errMax) || `http_${status}`;
+      const failRecord: LlmUsageRecord = {
+        ts: Date.now(),
+        workerId: workerId !== "unknown" ? workerId : logOwner.workerId,
+        role,
+        model: effModel,
+        keyIndex: -1,
+        status,
+        prompt_tokens: 0,
+        cached_tokens: 0,
+        completion_tokens: 0,
+        ttft_ms: 0,
+        total_ms: Date.now() - startTs,
+        ...(reqRetries > 0 ? { retries: reqRetries } : {}),
+        ...(isFb ? { fallback: true } : {}),
+        ...(reqGuards.size > 0 ? { guards: Array.from(reqGuards) } : {}),
+        error: errSnippet,
+      };
+      try {
+        fs.appendFileSync(logOwner.proxyLogPath, `${JSON.stringify(failRecord)}\n`);
+      } catch {
+        // Ignore proxy log write error
+      }
+    };
 
     // 构建有序容灾目标链：主上游（多 Key 轮询 + 退避重试）优先，失败后切入备用供应商/模型。
     // 硬不变量：故障转移仅允许在尚未向客户端写出任何响应字节前发生（pre-first-byte 安全窗口）。
@@ -605,6 +647,7 @@ export class LocalLlmProxy {
           lastErrorText = JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
           if (attempt < target.attempts - 1) {
             this.llmHealth.retries += 1;
+            reqRetries += 1;
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
             await sleep(backoff);
             continue;
@@ -628,6 +671,7 @@ export class LocalLlmProxy {
           const skipSameKeyRetries = isPermanentAuthOrQuota && target.keys.length <= 1 && hasNextTarget;
           if (!skipSameKeyRetries && attempt < target.attempts - 1) {
             this.llmHealth.retries += 1;
+            reqRetries += 1;
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
             await sleep(backoff);
             continue;
@@ -635,6 +679,7 @@ export class LocalLlmProxy {
           if (hasNextTarget) {
             break; // Safe pre-first-byte failover to backup provider/model
           }
+          appendProxyFailureLog(upstreamRes.status, lastErrorText, effectiveModel, target.isFallback);
           res.writeHead(upstreamRes.status, { "Content-Type": "application/json" });
           res.end(lastErrorText);
           return;
@@ -674,6 +719,7 @@ export class LocalLlmProxy {
           ttftMs = sse.ttftMs;
           capturedUsage = sse.usage;
           capturedRawUsage = sse.rawUsage;
+          for (const g of sse.guards) reqGuards.add(g);
 
           if (sse.preFirstByteIdleTimeout) {
             lastStatus = 504;
@@ -682,11 +728,14 @@ export class LocalLlmProxy {
               this.keyCursor = (keyIdx + 1) % this.apiKeys.length;
             }
             if (attempt < target.attempts - 1) {
+              this.llmHealth.retries += 1;
+              reqRetries += 1;
               const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
               await sleep(backoff);
               continue;
             }
             if (hasNextTarget) break;
+            appendProxyFailureLog(504, lastErrorText, effectiveModel, target.isFallback);
             res.writeHead(504, { "Content-Type": "application/json" });
             res.end(lastErrorText);
             return;
@@ -699,43 +748,41 @@ export class LocalLlmProxy {
           const transformed = transformNonStreamingCompletion(rawBuf, declaredTools, extractUsageFromJson);
           capturedUsage = transformed.usage;
           capturedRawUsage = transformed.rawUsage;
+          for (const g of transformed.guards) reqGuards.add(g);
           if (!res.writableEnded) res.end(transformed.body);
         }
 
-        if (capturedUsage) {
+        if (capturedUsage || reqGuards.size > 0 || upstreamRes.status >= 400) {
           const isFirstRawUsage = !this.loggedRawUsage && capturedRawUsage !== null;
           if (isFirstRawUsage && capturedRawUsage) {
             this.loggedRawUsage = true;
             this.onFirstUsage?.(capturedRawUsage);
           }
 
-          this.totalUsage.prompt += capturedUsage.prompt;
-          this.totalUsage.cached += capturedUsage.cached;
-          this.totalUsage.completion += capturedUsage.completion;
-          this.totalUsage.requests += 1;
+          const usageVals = capturedUsage ?? { prompt: 0, cached: 0, completion: 0 };
+          if (capturedUsage) {
+            this.totalUsage.prompt += usageVals.prompt;
+            this.totalUsage.cached += usageVals.cached;
+            this.totalUsage.completion += usageVals.completion;
+            this.totalUsage.requests += 1;
+          }
 
           // 严格隔离「精确归属 Worker（exactWorker）」与「题目日志归属者（logOwner）」（参见 docs/postmortems/002）：
           // reasoner/advisor/sniper 等异步或会诊调用可计入题目总账（logOwner），
           // 但绝不允许污染其他正在运行 Explorer 的上下文水位或误触发 CTX-RESET！
-          const exactWorker = Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
-          const logOwner =
-            exactWorker ??
-            (headerChallengeCode
-              ? Array.from(this.workersByToken.values()).find((w) => w.challengeCode === headerChallengeCode)
-              : undefined) ??
-            (this.workersByToken.size === 1 ? Array.from(this.workersByToken.values())[0] : undefined);
+          const { exactWorker, logOwner } = resolveLogOwner();
 
           const effectiveChallengeCode = headerChallengeCode || logOwner?.challengeCode;
-          if (effectiveChallengeCode) {
+          if (effectiveChallengeCode && capturedUsage) {
             const chUsage = this.usageByChallenge.get(effectiveChallengeCode) ?? {
               prompt: 0,
               cached: 0,
               completion: 0,
               requests: 0,
             };
-            chUsage.prompt += capturedUsage.prompt;
-            chUsage.cached += capturedUsage.cached;
-            chUsage.completion += capturedUsage.completion;
+            chUsage.prompt += usageVals.prompt;
+            chUsage.cached += usageVals.cached;
+            chUsage.completion += usageVals.completion;
             chUsage.requests += 1;
             this.usageByChallenge.set(effectiveChallengeCode, chUsage);
           }
@@ -748,19 +795,23 @@ export class LocalLlmProxy {
               model: effectiveModel,
               keyIndex: keyIdx,
               status: upstreamRes.status,
-              prompt_tokens: capturedUsage.prompt,
-              cached_tokens: capturedUsage.cached,
-              completion_tokens: capturedUsage.completion,
+              prompt_tokens: usageVals.prompt,
+              cached_tokens: usageVals.cached,
+              completion_tokens: usageVals.completion,
               ttft_ms: ttftMs,
               total_ms: Date.now() - startTs,
+              ...(reqRetries > 0 ? { retries: reqRetries } : {}),
+              ...(target.isFallback ? { fallback: true } : {}),
+              ...(reqGuards.size > 0 ? { guards: Array.from(reqGuards) } : {}),
+              ...(upstreamRes.status >= 400 ? { error: `http_${upstreamRes.status}` } : {}),
               ...(isFirstRawUsage && capturedRawUsage ? { raw_usage: capturedRawUsage } : {}),
             };
             fs.appendFileSync(logOwner.proxyLogPath, `${JSON.stringify(logRecord)}\n`);
           }
 
-          if (exactWorker && role !== "reasoner" && role !== "advisor") {
+          if (capturedUsage && exactWorker && role !== "reasoner" && role !== "advisor") {
             const effectiveCtx = Math.max(
-              capturedUsage.prompt,
+              usageVals.prompt,
               this.workerContextTokens.get(exactWorker.workerId) ?? 0,
             );
             this.workerContextTokens.set(exactWorker.workerId, effectiveCtx);
@@ -779,6 +830,7 @@ export class LocalLlmProxy {
       }
     }
 
+    appendProxyFailureLog(lastStatus, lastErrorText || "upstream_exhausted", modelName, targets.length > 1);
     res.writeHead(lastStatus, { "Content-Type": "application/json" });
     res.end(lastErrorText || JSON.stringify({ error: "upstream_exhausted" }));
   }

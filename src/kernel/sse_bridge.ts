@@ -35,6 +35,7 @@ export interface SseForwardResult {
   usage: CapturedUsage | null;
   rawUsage: Record<string, unknown> | null;
   preFirstByteIdleTimeout: boolean;
+  guards: string[];
 }
 
 /**
@@ -81,6 +82,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
   let accumReasoning = "";
   let accumContent = "";
   let emittedDone = false;
+  const triggeredGuards = new Set<string>();
   const reasoningGuard = new ReasoningLoopGuard(reasoningLoopOptions);
   const runawayGuard = new RunawayToolInputGuard(runawayToolInputOptions);
 
@@ -151,6 +153,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
       .sort((a, b) => a[0] - b[0])
       .map(([idx, tc]) => {
         const healed = healToolCall(tc.name, tc.arguments, declaredTools);
+        if (healed.repaired) triggeredGuards.add("tool_healed");
         return {
           index: idx,
           id: tc.id || `call_fruit_${Date.now()}_${idx}`,
@@ -262,6 +265,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
           if (ttftMs === 0) ttftMs = Date.now() - startTs;
           accumReasoning += rDelta;
           if (reasoningGuard.push(rDelta)) {
+            triggeredGuards.add("reasoning_loop_abort");
             abortedByGuard = true;
             clearIdleTimer();
             headersAbort.abort();
@@ -294,6 +298,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
               existing.arguments += fn.arguments;
               const repeatedUnit = runawayGuard.push(tcIdx, fn.arguments);
               if (repeatedUnit) {
+                triggeredGuards.add("runaway_tool_input_abort");
                 abortedByGuard = true;
                 bufferedToolCalls.clear();
                 clearIdleTimer();
@@ -338,6 +343,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
           ) {
             const recovered = extractLeakedToolCalls(accumReasoning, accumContent, declaredTools);
             if (recovered.calls.length > 0) {
+              triggeredGuards.add("leaked_tool_recovered");
               if (!strippedToolCalls && Object.keys(delta).length > 0) {
                 writeSseJson({
                   ...chunk,
@@ -397,17 +403,31 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
   }
 
   if (streamIdleTimedOut && !wroteHead && !res.destroyed && !res.writableEnded) {
-    return { ttftMs, usage: capturedUsage, rawUsage: capturedRawUsage, preFirstByteIdleTimeout: true };
+    triggeredGuards.add("stream_idle_timeout");
+    return {
+      ttftMs,
+      usage: capturedUsage,
+      rawUsage: capturedRawUsage,
+      preFirstByteIdleTimeout: true,
+      guards: Array.from(triggeredGuards),
+    };
   }
 
   if (streamIdleTimedOut && wroteHead && !emittedDone) {
+    triggeredGuards.add("stream_idle_timeout");
     emitGuardStop("upstream stream stalled without real output — aborted");
   } else if (!abortedByGuard && !emittedDone && bufferedToolCalls.size > 0 && !toolCallsFlushed) {
     flushBufferedToolCalls();
   }
   if (!res.writableEnded) res.end();
 
-  return { ttftMs, usage: capturedUsage, rawUsage: capturedRawUsage, preFirstByteIdleTimeout: false };
+  return {
+    ttftMs,
+    usage: capturedUsage,
+    rawUsage: capturedRawUsage,
+    preFirstByteIdleTimeout: false,
+    guards: Array.from(triggeredGuards),
+  };
 }
 
 /**
@@ -417,9 +437,10 @@ export function transformNonStreamingCompletion(
   rawBuf: Buffer,
   declaredTools: Map<string, DeclaredToolSchema>,
   extractUsage: (obj: Record<string, unknown>) => CapturedUsage | null,
-): { body: Buffer; usage: CapturedUsage | null; rawUsage: Record<string, unknown> | null } {
+): { body: Buffer; usage: CapturedUsage | null; rawUsage: Record<string, unknown> | null; guards: string[] } {
   let usage: CapturedUsage | null = null;
   let rawUsage: Record<string, unknown> | null = null;
+  const triggeredGuards = new Set<string>();
   try {
     const obj = JSON.parse(rawBuf.toString("utf-8")) as Record<string, unknown>;
     usage = extractUsage(obj);
@@ -438,6 +459,7 @@ export function transformNonStreamingCompletion(
             if (healed.repaired) {
               fn.name = healed.name;
               fn.arguments = healed.arguments;
+              triggeredGuards.add("tool_healed");
               mutated = true;
             }
           }
@@ -463,16 +485,17 @@ export function transformNonStreamingCompletion(
               msg.reasoning_content = recovered.cleanedReasoning;
             }
             choice.finish_reason = "tool_calls";
+            triggeredGuards.add("leaked_tool_recovered");
             mutated = true;
           }
         }
       }
       if (mutated) {
-        return { body: Buffer.from(JSON.stringify(obj)), usage, rawUsage };
+        return { body: Buffer.from(JSON.stringify(obj)), usage, rawUsage, guards: Array.from(triggeredGuards) };
       }
     }
   } catch {
     // Non-JSON body
   }
-  return { body: rawBuf, usage, rawUsage };
+  return { body: rawBuf, usage, rawUsage, guards: Array.from(triggeredGuards) };
 }

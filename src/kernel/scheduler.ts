@@ -8,6 +8,7 @@ import { createDelegateHandler } from "./delegation.js";
 import type { LocalLlmProxy } from "./llm_proxy.js";
 import { PiRpcWorker } from "./pi_runner.js";
 import { killSharedPtyServer } from "./pty_tool.js";
+import { appendRunEvent } from "./report.js";
 import { ChallengeStateStore } from "./state_store.js";
 import {
   ANNOUNCED_NEXT_STEP_NUDGE,
@@ -100,6 +101,7 @@ export class DualTrackScheduler {
   }
 
   private log(level: LogLevel, scope: string, message: string): void {
+    appendRunEvent(this.opts.runsDir, { ts: Date.now(), level, scope, message });
     if (this.opts.ui) {
       this.opts.ui.logEvent(level, scope, message);
       return;
