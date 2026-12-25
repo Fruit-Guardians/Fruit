@@ -1,11 +1,11 @@
 import fs from "node:fs";
 
 /**
- * Canonical shared kernel utilities (Single Source of Truth):
- * - Sensitive env key detection & clean-room stripping (used by PiRpcWorker & BashSpawnHook)
- * - Async sleep helper
- * - Bounded tail-file reader (used by fallback conclude & failure attribution)
- * - Atomic file writer (tmp + rename)
+ * 内核共享基础工具（单一事实源，禁止在各模块重复实现）：
+ * - 敏感环境变量识别与物理洁净室剥离（供 PiRpcWorker 与 BashSpawnHook 共用）
+ * - 异步等待 sleep
+ * - 有界文件尾部读取（供崩溃兜底总结与失败归因共用）
+ * - 原子写文件（临时文件 + rename，避免中途崩溃留下半截 JSON/Markdown）
  */
 
 const SENSITIVE_ENV_PREFIXES = [

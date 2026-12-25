@@ -1,10 +1,9 @@
 /**
- * Deterministic L0 stream & turn guards (zero external dependencies):
- * 1. DeepSeek DSML / DeepSeek raw special-token / Qwen <tool_call> recovery +
- *    split reasoning->content <tool_call> stitching
- * 2. Schema-driven tool-call name/parameter/type self-healing
- * 3. Streaming circuit breakers: ReasoningLoopGuard & RunawayToolInputGuard
- * 4. Announced-next-step detector for premature plain-text stops
+ * 确定性 L0 流控与轮次护栏（零第三方依赖）：
+ * 1. DeepSeek DSML / DeepSeek 原始特殊 token / Qwen `<tool_call>` 文本泄漏还原 + 思考段到正文的截断缝合；
+ * 2. 基于请求内 `tools` Schema 的工具名/参数名/标量类型确定性自愈（同时防御原型链污染）；
+ * 3. 流式熔断器：`ReasoningLoopGuard`（思考复读）与 `RunawayToolInputGuard`（工具参数无限重复）；
+ * 4. 口头预告下一步检测（`isAnnouncedNextStep`）：识别未调工具就早停的预告句，供调度器自动续推。
  */
 
 export interface ToolParamSchema {
@@ -401,7 +400,7 @@ export function healToolCall(
   for (const k of propKeys) propByNorm.set(normalizeKey(k), k);
 
   const healed: Record<string, unknown> = {};
-  // First pass: copy keys that already match schema properties verbatim
+  // 第一轮：原样保留已经精确命中 Schema 属性名的字段
   for (const [k, v] of Object.entries(inputObj)) {
     if (isProtoKey(k)) continue;
     if (k in props) {
@@ -409,7 +408,7 @@ export function healToolCall(
     }
   }
 
-  // Second pass: heal unknown keys via normalized match or curated aliases
+  // 第二轮：对未命中 Schema 的参数名，通过归一化匹配或别名表自动修复（绝不覆盖已有合法字段）
   for (const [k, v] of Object.entries(inputObj)) {
     if (isProtoKey(k) || k in props) continue;
     const norm = normalizeKey(k);
@@ -444,7 +443,7 @@ export function healToolCall(
     }
   }
 
-  // Third pass: scalar type coercion against schema properties
+  // 第三轮：按 Schema 声明的类型做安全标量转换（如 `"45"` -> `45`、`"true"` -> `true`）
   for (const [k, v] of Object.entries(healed)) {
     if (!(k in props)) continue;
     const coerced = coerceScalarForSchema(v, props[k]);
@@ -464,7 +463,7 @@ export function healToolCall(
 }
 
 // ---------------------------------------------------------------------------
-// 1. DeepSeek DSML / DeepSeek raw tokens / Qwen <tool_call> recovery
+// 1. DeepSeek DSML / 原始特殊 Token / Qwen <tool_call> 文本泄漏还原
 // ---------------------------------------------------------------------------
 
 const BARS = "[|｜]";
@@ -529,9 +528,7 @@ function unwrapDsmlParams(body: string): string {
   return cur;
 }
 
-/**
- * Stitches a <tool_call> opened at the tail of reasoning_content and closed in content.
- */
+/** 缝合在 `reasoning_content` 尾部打开、在 `content` 中关闭的截断 `<tool_call>` 块 */
 export function stitchSplitReasoningToolCall(reasoning: string, content: string): {
   reasoning: string;
   content: string;
@@ -692,7 +689,7 @@ export function extractLeakedToolCalls(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Streaming circuit breakers: ReasoningLoopGuard & RunawayToolInputGuard
+// 3. 流式熔断器：思考复读检测（ReasoningLoopGuard）与参数脱缰检测（RunawayToolInputGuard）
 // ---------------------------------------------------------------------------
 
 export interface ReasoningLoopGuardOptions {
@@ -829,7 +826,7 @@ export class RunawayToolInputGuard {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Announced-next-step detector (premature plain-text stop without tool call)
+// 4. 口头预告下一步检测（拦截模型说完「接下来我测试…」却未调用工具的早停）
 // ---------------------------------------------------------------------------
 
 export const MAX_ANNOUNCED_CONTINUES = 3;

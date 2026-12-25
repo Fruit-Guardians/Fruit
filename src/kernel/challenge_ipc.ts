@@ -5,6 +5,7 @@ import type { Challenge, ChallengeDomain, FailureTag } from "./types.js";
 import type { LogLevel } from "./ui.js";
 import { readTailText } from "./utils.js";
 
+/** 根据题名与描述关键词推断攻防领域（用于选择对应的 SOP 技能卡与超时配置） */
 export function inferDomain(ch: Challenge): ChallengeDomain {
   const text = `${ch.name} ${ch.description}`.toLowerCase();
   if (/\b(pwn|elf|binary|bof|rop|glibc|heap|gdb|rev|reverse)\b/.test(text)) return "binary_pwn";
@@ -17,6 +18,7 @@ export function inferDomain(ch: Challenge): ChallengeDomain {
   return "web";
 }
 
+/** 当题目未拿齐 Flag 时，综合死循环原因、上下文重置、进程崩溃与工具缺失日志进行细粒度归因 */
 export function computeFailureTags(
   baseTags: Set<FailureTag>,
   store: ChallengeStateStore,
@@ -78,8 +80,9 @@ export interface WorkerIpcContext {
 }
 
 /**
- * Builds the /internal/flag and /internal/asset IPC callbacks for a registered worker,
- * keeping DualTrackScheduler focused on scheduling and wave convergence.
+ * 构造单个 Worker 的 `/internal/flag` 与 `/internal/asset` IPC 回调：
+ * - `onFlag` 带进程内并发去重集合（submittingFlags），避免同一 Flag 被并发重复提交；
+ * - `onAsset` 处理死循环中断、高信号里程碑、HTTP 观测、内网主机（含单旗被动嗅探过滤）及 PoC 归档。
  */
 export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
   onFlag: (flag: string, source: string) => Promise<{ accepted: boolean; duplicate?: boolean; completed?: boolean }>;

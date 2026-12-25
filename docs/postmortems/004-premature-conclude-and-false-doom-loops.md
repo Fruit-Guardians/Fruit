@@ -1,19 +1,19 @@
-# PM-004: Announced-Next-Step Premature Stops & Non-Recovering Doom-Loop Counters
+# PM-004：模型口头预告下一步导致早停 & Doom-Loop 计数器不衰减
 
-- **Layer**: [scheduler.ts](../../src/kernel/scheduler.ts), [stream_guards.ts](../../src/kernel/stream_guards.ts), [doom-loop-breaker.ts](../../src/pi-extensions/doom-loop-breaker.ts)
-- **Regression Test**: [scheduler_and_strategy.test.ts](../../tests/scheduler_and_strategy.test.ts), [runtime_and_extensions.test.ts](../../tests/runtime_and_extensions.test.ts)
+- **涉及模块**：[scheduler.ts](../../src/kernel/scheduler.ts)、[stream_guards.ts](../../src/kernel/stream_guards.ts)、[doom-loop-breaker.ts](../../src/pi-extensions/doom-loop-breaker.ts)
+- **回归测试**：[scheduler_and_strategy.test.ts](../../tests/scheduler_and_strategy.test.ts)、[runtime_and_extensions.test.ts](../../tests/runtime_and_extensions.test.ts)
 
-## Symptom
-1. Fast/thinking models (notably DeepSeek Flash and Qwen) occasionally ended a turn with plain text announcing their next action (e.g. `"Let me check /admin now:"`, `stopReason="stop"`, zero tool calls). The worker settled prematurely, wasting a warm session and triggering unnecessary `Conclude`/reset cycles.
-2. `DoomLoopTracker` never decayed `steerCount` after the worker recovered and produced sustained novel progress, so a single unrelated mistake 20 turns later triggered an immediate hard abort instead of a steer.
+## 现象
+1. 快模型或思考模型（尤其是 DeepSeek Flash 和 Qwen）偶尔在说出「接下来我检查一下后台：」后直接 `stopReason="stop"` 且不发任何工具调用，导致 Worker 误判本轮结束、白白触发 `Conclude` 与冷重置。
+2. `DoomLoopTracker` 在早期遇到一次纠偏（`steerCount=1`）后永不衰减，即便 Worker 恢复并连续推进 20 轮有效探测，后续偶发一次小失误仍会被直接硬中止。
 
-## Root Cause
-Treating any `agent_settled` as voluntary task completion failed to distinguish genuine exhaustion from a model pausing mid-thought after announcing a tool action. Monotonic `steerCount` penalized long, productive sessions.
+## 根因
+调度器把所有 `agent_settled` 都等同于「主动完成」，没有区分「预告动作但忘调工具」与「真正结束/被外部中断」；死循环保护器缺少持续进展后的恢复清零机制。
 
-## Fix (Mechanism, Not Prompt Bandaid)
-1. Added `isAnnouncedNextStep()` in `stream_guards.ts` and `runWorkerWithAnnouncedContinue()` in `scheduler.ts`: when a worker stops cleanly (`stopReason === "stop"`, no tool calls, not externally aborted, flags incomplete) on an announced action (excluding questions, conditionals, and sign-offs), nudge up to `MAX_ANNOUNCED_CONTINUES = 3` times on the same warm session.
-2. Reset `steerCount` in `doom-loop-breaker.ts` after 6 consecutive turns of novel progress.
+## 修复机制（用代码兜底，不靠提示词打补丁）
+1. 在 `stream_guards.ts` 实现 `isAnnouncedNextStep()` 并在 `scheduler.ts` 增加 `runWorkerWithAnnouncedContinue()`：仅在非外部中断、未拿齐 Flag、末步 `stopReason === "stop"` 且无工具调用、末句命中行动预告（排除问句/条件句/结束语）时，原地温热续推最多 3 次。
+2. `doom-loop-breaker.ts` 在连续 6 轮观察到全新有效进展后自动重置 `steerCount = 0`。
 
-## Lesson
-- Distinguish "stopped because it announced a next step and forgot the tool call" from "stopped because it finished or was aborted".
-- Recovery counters in loop guards should decay after verified sustained progress.
+## 教训
+- 必须把「口头预告下一步却没调工具」与「正常收尾/外部中断」区分开，尽量在原温热会话上低成本恢复。
+- 熔断器的纠偏计数应随已证实的持续进展自然衰减，避免误杀长链路有效探索。

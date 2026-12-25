@@ -30,8 +30,9 @@ export interface FocusAttachments {
 }
 
 /**
- * Safely reads text & image focus attachments strictly confined within `challengeDir`
- * via `fs.realpathSync()` to prevent symlink traversal outside the challenge workspace.
+ * 安全读取聚焦附件（文本与图片）：
+ * 通过 fs.realpathSync 解析真实路径并严格校验落在 challengeDir 内部，
+ * 防止符号链接逃逸或 `../` 路径穿越读取宿主机敏感文件。
  */
 export function readSafeFocusAttachments(
   challengeDir: string,
@@ -104,9 +105,11 @@ export interface DelegateHandlerContext {
 }
 
 /**
- * Creates a bounded Depth=1 delegate handler supporting Single (`{role, task}`),
- * Parallel (`{tasks: [...]}`), and Chain (`{chain: [...]}`) modes across
- * `advisor` (multimodal w/ text-only fallback), `scout`, and `reverser`.
+ * 创建有界 Depth=1 委派处理器，支持三种模式：
+ * - Single（{role, task}）：单任务委派
+ * - Parallel（{tasks: [...]}）：最多 3 路正交并发探测
+ * - Chain（{chain: [...]}）：串行流水线并把上一步结果注入 `{previous}`
+ * 角色涵盖 `advisor`（支持图片多模态并在纯文本模型报 400/415/422 时自动降级）、`scout` 与 `reverser`。
  */
 export function createDelegateHandler(
   ctx: DelegateHandlerContext,

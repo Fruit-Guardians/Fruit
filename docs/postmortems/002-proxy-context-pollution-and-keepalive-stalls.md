@@ -1,21 +1,21 @@
-# PM-002: Proxy Context Pollution & Keepalive-Only SSE Stalls
+# PM-002：Reasoner 污染活跃 Worker 上下文计数 & Keepalive-only SSE 假死
 
-- **Layer**: [llm_proxy.ts](../../src/kernel/llm_proxy.ts), [sse_bridge.ts](../../src/kernel/sse_bridge.ts)
-- **Regression Test**: [proxy_and_client.test.ts](../../tests/proxy_and_client.test.ts), [stream_guards.test.ts](../../tests/stream_guards.test.ts)
+- **涉及模块**：[llm_proxy.ts](../../src/kernel/llm_proxy.ts)、[sse_bridge.ts](../../src/kernel/sse_bridge.ts)
+- **回归测试**：[proxy_and_client.test.ts](../../tests/proxy_and_client.test.ts)、[stream_guards.test.ts](../../tests/stream_guards.test.ts)
 
-## Symptom
-1. High-token `reasoner` or `advisor` calls sharing a challenge could be attributed to another active explorer's `workerContextTokens`, triggering false `CTX-RESET` aborts mid-exploration.
-2. When an upstream LLM gateway returned HTTP `200 text/event-stream` and emitted periodic `: keepalive` comments without ever producing real content deltas, the proxy waited indefinitely because `upstreamHeadersTimeoutMs` only covered response headers.
-3. In Node.js HTTP mock/proxy tests, binding stream cleanup to `req.on("close")` fired immediately when the POST body finished reading (`sent = 0`), causing silent hangs.
+## 现象
+1. 同题下的高 Token `reasoner` / `advisor` 调用曾被归属到其他活跃 Explorer 的 `workerContextTokens`，导致正在推进的 Worker 被误触发 `CTX-RESET` 强行中断。
+2. 上游网关返回 HTTP `200 text/event-stream` 后，如果只持续发送 `: keepalive` 注释心跳却一直不出真实内容 delta，代理因首字节超时已通过而无限干等。
+3. 在 Node.js HTTP 服务端里，把流式清理绑到 `req.on("close")` 会在 POST 请求体读完瞬间触发（`sent = 0`），导致模拟流提前中止而请求挂死。
 
-## Root Cause
-`llm_proxy.ts` previously conflated challenge-level logging attribution (`logOwner`) with per-worker context accounting (`exactWorker`). On the SSE path, forwarding headers immediately on HTTP 200 prevented pre-first-byte failover, and there was no keepalive-aware stream idle timer.
+## 根因
+`llm_proxy.ts` 早期将挑战级日志归属（`logOwner`）与单 Worker 上下文计量（`exactWorker`）混为一谈；SSE 转发在收到 HTTP 200 时过早写出响应头，既丧失了首字节前切换备用上游的能力，也缺少区分心跳与真内容的流中静默超时。
 
-## Fix (Mechanism, Not Prompt Bandaid)
-1. Separated `exactWorker` (owns `workerContextTokens` & `CTX-RESET`, excluding `reasoner`/`advisor`) from `logOwner` (challenge-level `llm_proxy.jsonl` accounting).
-2. Deferred `res.writeHead(200, ...)` in `sse_bridge.ts` until the first non-keepalive model payload arrives; `: keepalive` comments never reset `streamIdleTimeoutMs` (`90s`), enabling clean pre-first-byte failover to backup keys or fallback provider.
-3. Always bind server-side response disconnect cleanup to `res.on("close")`, never `req.on("close")`.
+## 修复机制（用代码兜底，不靠提示词打补丁）
+1. 严格拆分 `exactWorker`（仅限精确匹配的 Worker 且排除 `reasoner`/`advisor` 更新上下文与触发 `CTX-RESET`）与 `logOwner`（挑战级 `llm_proxy.jsonl` 账本归属）。
+2. `sse_bridge.ts` 延迟到首个非心跳模型分片到达时再写 `res.writeHead(200, ...)`；`: keepalive` 注释绝不重置 `streamIdleTimeoutMs`（默认 `90s`），首字节前静默超时可无损切备用 Key / Fallback 上游。
+3. 服务端响应断开监听一律绑定 `res.on("close")`，绝不使用 `req.on("close")`。
 
-## Lesson
-- Telemetry attribution and control-plane state (`CTX-RESET`) must never share a fallback lookup.
-- Transport keepalives prove a TCP socket is open, not that the model is making progress.
+## 教训
+- 统计日志归属与控制面状态（`CTX-RESET`）绝不能共用回退查找逻辑。
+- 传输层 keepalive 只证明 TCP 未断，不代表模型仍在产出有效内容。

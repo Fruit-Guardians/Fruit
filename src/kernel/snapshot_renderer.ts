@@ -14,10 +14,10 @@ export interface HotColdPartition {
 }
 
 /**
- * Pure Cold-Graph partitioning:
- * Any node reachable via directed upstream dependencies from a live intent (open/active)
- * or active finding (e.g. intent --derived-from--> fact) is HOT and never truncated from snapshots;
- * settled unreferenced nodes (and nodes only linked to the root goal) are COLD.
+ * 纯函数冷热图拓扑分区（Cold-Graph Partitioning）：
+ * 仅从活跃意图（open/active 的 intent）和 finding 出发，沿有向依赖边（adjacencyOut）上溯，
+ * 可达节点标记为 HOT（快照中优先保留、绝不因条数超限被截断），遇到 dead/refuted/superseded 边界即止；
+ * 不从根节点 goal 出发，避免无关冷事实被错误加热。
  */
 export function partitionHotColdNodes(
   nodes: Record<string, PinwhyNode>,
@@ -43,7 +43,7 @@ export function partitionHotColdNodes(
     }
   }
 
-  // Directed upstream walk (intent --derived-from--> fact) stopping at settled dead/refuted boundaries
+  // 沿有向依赖边（如 intent --derived-from--> fact）上溯，遇到已终结节点立即停止
   while (stack.length > 0) {
     const cur = stack.pop()!;
     if (hotIds.has(cur)) continue;
@@ -95,8 +95,8 @@ export interface SnapshotRenderInput {
 }
 
 /**
- * Pure read-only projection of Pinwhy cognitive graph + AssetRegistry into a compact
- * offensive briefing snapshot with Cold-Graph ordering and single-pass epoch IP remapping.
+ * 纯只读快照投影：将 Pinwhy 认知图谱与 AssetRegistry 压缩渲染为约 2.5~3.5KB 的攻防简报，
+ * 按冷热图优先级排序（HOT 事实置顶、多余冷死胡同折叠为一行摘要），并执行单次词边界跨 Epoch IP 改写。
  */
 export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   const {

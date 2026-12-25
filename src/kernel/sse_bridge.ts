@@ -38,11 +38,11 @@ export interface SseForwardResult {
 }
 
 /**
- * Forwards an upstream SSE completion stream to the local Pi client while enforcing:
- * - Deferred response headers so keepalive-only stalls before first real delta can safely fail over
- * - Keepalive-aware stream inactivity timeout (SSE comments never reset idle timer)
- * - Streaming ReasoningLoopGuard & RunawayToolInputGuard circuit breakers
- * - Buffered tool-call schema self-healing and leaked DSML / Qwen <tool_call> recovery
+ * 将上游 SSE 流式补全安全转发给本地 Pi 客户端，同时执行四道确定性护栏：
+ * 1. 延迟写出 HTTP 响应头（直到首个真实模型分片到达），保证首字节前假死仍可无损切备用 Key / Fallback 上游；
+ * 2. 区分 Keepalive 心跳与真内容的流中静默超时（`: keepalive` 注释绝不重置计时器）；
+ * 3. 流式实时检测思考复读（ReasoningLoopGuard）与工具参数脱缰（RunawayToolInputGuard）；
+ * 4. 缓冲 `tool_calls` 参数分片做 Schema 驱动自愈，并在纯文本收尾时兜底还原泄漏的 DSML / Qwen `<tool_call>`。
  */
 export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForwardResult> {
   const {
@@ -194,7 +194,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        // SSE keepalive comments MUST NOT reset the inactivity timer
+        // SSE keepalive 注释行（如 `: keepalive`）绝不能重置流中静默计时器
         if (trimmed.startsWith(":")) {
           if (wroteHead && !res.destroyed && !res.writableEnded) {
             res.write(`${trimmed}\n\n`);
@@ -411,7 +411,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
 }
 
 /**
- * Heals native tool calls or recovers leaked DSML/Qwen tool calls on a non-streaming JSON completion.
+ * 对非流式 JSON 补全响应执行确定性工具调用自愈，或在模型把工具调用漏进纯文本时还原为标准 `tool_calls`。
  */
 export function transformNonStreamingCompletion(
   rawBuf: Buffer,
