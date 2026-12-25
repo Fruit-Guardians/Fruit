@@ -2,7 +2,7 @@ import type { PiRpcWorker } from "./pi_runner.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { TSecClient } from "./tsec_client.js";
 import type { Challenge, ChallengeDomain, FailureTag } from "./types.js";
-import type { LogLevel } from "./ui.js";
+import { shortWorkerLabel, type LogLevel } from "./ui.js";
 import { readTailText } from "./utils.js";
 
 /** 根据题名与描述关键词推断攻防领域（用于选择对应的 SOP 技能卡与超时配置） */
@@ -73,6 +73,7 @@ export interface WorkerIpcContext {
   doomReasons: Set<string>;
   log: (level: LogLevel, scope: string, message: string) => void;
   onFlagsUpdated: (collected: number) => void;
+  onGraphChanged?: () => void;
   onMilestoneResetStall: () => void;
   extendMultiFlagDeadline: () => void;
   grantSingleFlagMilestoneBonus: (reason: string) => void;
@@ -105,8 +106,11 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
     store.recordFlag(flag, status, source, workerId);
     if (status === "accepted") {
       ctx.onMilestoneResetStall();
-      ctx.log("FLAG", ch.unique_code, `ACCEPTED (${store.acceptedFlagCount()}/${ch.flag_count}) by ${workerId}`);
+      if (ctx.isMultiFlag) {
+        ctx.log("FLAG", ch.unique_code, `flag ${store.acceptedFlagCount()}/${ch.flag_count} captured (${shortWorkerLabel(workerId)})`);
+      }
       ctx.onFlagsUpdated(store.acceptedFlagCount());
+      ctx.onGraphChanged?.();
       ctx.extendMultiFlagDeadline();
     }
     const completed = store.acceptedFlagCount() >= ch.flag_count;
@@ -141,6 +145,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       }
       if (added) {
         ctx.onMilestoneResetStall();
+        ctx.onGraphChanged?.();
         ctx.extendMultiFlagDeadline();
         if (mKind === "rce_or_shell" || mKind === "file_leak" || mKind === "flag_file") {
           ctx.grantSingleFlagMilestoneBonus(mKind);
@@ -193,6 +198,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       );
       if (res.accepted) {
         ctx.onMilestoneResetStall();
+        ctx.onGraphChanged?.();
         ctx.extendMultiFlagDeadline();
         ctx.grantSingleFlagMilestoneBonus("internal_host");
       }
@@ -202,6 +208,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       const added = store.recordPoc(payload.path, workerId);
       if (added) {
         ctx.onMilestoneResetStall();
+        ctx.onGraphChanged?.();
         ctx.grantSingleFlagMilestoneBonus("poc");
       }
       return { accepted: true };

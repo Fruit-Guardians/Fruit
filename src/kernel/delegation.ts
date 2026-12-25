@@ -9,7 +9,7 @@ import type {
   DelegateTaskItem,
   ProfileConfig,
 } from "./types.js";
-import type { LogLevel } from "./ui.js";
+import { sanitizeInlineText, type LogLevel } from "./ui.js";
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -222,8 +222,9 @@ export function createDelegateHandler(
       if (ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) {
         return { role: item.role, ok: true, summary: "Skipped: all required flags already captured.", flags_found: 0 };
       }
-      ctx.log("DELEGATE", ctx.challenge.unique_code, `${ctx.workerId} -> ${item.role}: ${item.task.slice(0, 80)}`);
-      ctx.onAction(`delegate(${item.role})`);
+      const cleanTask = sanitizeInlineText(item.task, 72);
+      ctx.log("DELEGATE", ctx.challenge.unique_code, `${ctx.workerId} -> ${item.role}: ${cleanTask}`);
+      ctx.onAction(`↳ ${item.role}: ${cleanTask}`);
 
       if (item.role === "advisor") {
         return await runAdvisor(item, seq);

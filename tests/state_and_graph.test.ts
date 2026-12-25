@@ -8,10 +8,15 @@ import { parseCliArgs } from "../src/kernel/main.js";
 import { reconstructSummariesFromRunDir, writeRunSummary } from "../src/kernel/report.js";
 import { ChallengeStateStore, partitionHotColdNodes } from "../src/kernel/state_store.js";
 import {
+  displayWidth,
   formatDuration,
   formatTokens,
+  formatToolAction,
   maskSecret,
+  renderDashboardLines,
   renderProgressBar,
+  sanitizeInlineText,
+  shortWorkerLabel,
   TerminalUI,
 } from "../src/kernel/ui.js";
 import { checkCommandScope, isForbiddenTarget, sanitizeBoardWrite } from "../src/kernel/verifier_gate.js";
@@ -524,5 +529,181 @@ test("TerminalUI plain mode emits zero ANSI, deduplicates Pass-2 completions, an
     assert.match(md, /`WAF_BLOCK`: 1/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Inline live dashboard renders multi-lane trees, clamps width strictly without wrapping, and emits DEC 2026 sync frames in TTY", () => {
+  // 1. Action formatting & single-line sanitization (never leaks raw newlines into log rows)
+  assert.equal(
+    formatToolAction(
+      "bash",
+      { command: "curl -s http://target_0/api/login\n# second line" },
+      "/tmp/runs/demo/f1-01",
+    ),
+    "bash: curl -s http://target_0/api/login # second line",
+  );
+  assert.equal(
+    formatToolAction(
+      "read",
+      { path: "/tmp/runs/demo/f1-01/ro/app.py" },
+      "/tmp/runs/demo/f1-01",
+    ),
+    "read: ro/app.py",
+  );
+  assert.equal(
+    formatToolAction("pty", { action: "send", session: "gdb1", input: "x/20gx $rsp" }),
+    "pty(gdb1): x/20gx $rsp",
+  );
+  assert.equal(shortWorkerLabel("s2-p1-w2-ex1"), "ex1");
+  assert.equal(sanitizeInlineText("line1\n\tline2\r\nline3"), "line1 line2 line3");
+
+  // 2. Pure dashboard rendering: multi-lane K=2 tree + graph stats + queue + LLM health
+  const nowMs = 1_700_000_600_000;
+  const lines = renderDashboardLines({
+    cols: 84,
+    interactive: true,
+    elapsedSec: 3660,
+    totalBudgetSec: 21_600,
+    completedChallenges: 50,
+    solvedChallenges: 36,
+    totalChallenges: 63,
+    capturedFlags: 36,
+    totalFlags: 74,
+    avgSolvedOrDoneSec: 235,
+    queuePrimary: 10,
+    queuePass2: 14,
+    usage: { prompt: 80_000_000, cached: 73_600_000, completion: 4_200_000, requests: 400 },
+    llmHealth: { retries: 0, fallbacks: 0 },
+    nowMs,
+    slots: [
+      {
+        slotId: 1,
+        status: "active",
+        challengeCode: "f2-01",
+        domain: "web",
+        phase: "Bootstrap",
+        turnCount: 9,
+        contextTokens: 34_000,
+        contextResetTokens: 200_000,
+        flagCount: 1,
+        flagsCollected: 0,
+        startedAtMs: nowMs - 130_000,
+        graphStats: { facts: 3, milestones: 0, credentials: 0 },
+        lanes: {
+          "s1-p1-w1": {
+            workerId: "s1-p1-w1",
+            label: "w1",
+            action: "bash: curl -s http://target_0/api/v1/users?id=1' --very-long-command-that-must-truncate-cleanly-with-中文字符测试",
+            contextTokens: 34_000,
+          },
+        },
+      },
+      {
+        slotId: 2,
+        status: "active",
+        challengeCode: "d-06",
+        domain: "cloud_k8s",
+        phase: "Wave 2 (K=2)",
+        turnCount: 78,
+        contextTokens: 70_000,
+        contextResetTokens: 200_000,
+        flagCount: 2,
+        flagsCollected: 1,
+        startedAtMs: nowMs - 852_000,
+        graphStats: { facts: 8, milestones: 2, credentials: 1 },
+        lanes: {
+          "s2-p1-w2-ex1": {
+            workerId: "s2-p1-w2-ex1",
+            label: "ex1",
+            tier: "fast",
+            action: "bash: aws s3 ls",
+            contextTokens: 45_000,
+          },
+          "s2-p1-w2-ex2": {
+            workerId: "s2-p1-w2-ex2",
+            label: "ex2",
+            tier: "sniper",
+            action: "↳ advisor: reviewing IAM policy privilege escalation",
+            contextTokens: 70_000,
+          },
+        },
+      },
+    ],
+  });
+
+  // Every rendered line MUST strictly fit within cols (prevents soft-wrap ghosting)
+  for (const line of lines) {
+    assert.ok(displayWidth(line) <= 84, `Line exceeded 84 cols (${displayWidth(line)}): ${line}`);
+  }
+  // eslint-disable-next-line no-control-regex
+  const plainJoined = lines.join("\n").replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+  assert.match(plainJoined, /50\/63/);
+  assert.match(plainJoined, /72\.0% solved/);
+  assert.match(plainJoined, /Q: 10 p1 \/ 14 p2/);
+  assert.match(plainJoined, /llm ok/);
+  assert.match(plainJoined, /graph F:8 M:2 C:1/);
+  assert.match(plainJoined, /├─ ex1 \[fast\]/);
+  assert.match(plainJoined, /└─ ex2 \[sniper\]/);
+  assert.match(plainJoined, /↳ advisor:/);
+
+  // 3. Interactive TTY emits DEC 2026 synchronized output frames & cleans up cleanly on stop()
+  const ttyChunks: string[] = [];
+  const fakeTty = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number };
+  fakeTty.isTTY = true;
+  fakeTty.columns = 88;
+  fakeTty.on("data", (d: Buffer) => ttyChunks.push(d.toString("utf-8")));
+
+  const prevCi = process.env.CI;
+  const prevNoColor = process.env.NO_COLOR;
+  const prevHosted = process.env.TSECBENCH_HOSTED;
+  const prevTerm = process.env.TERM;
+  delete process.env.CI;
+  delete process.env.NO_COLOR;
+  delete process.env.TSECBENCH_HOSTED;
+  process.env.TERM = "xterm-256color";
+  try {
+    const ttyUi = new TerminalUI({
+      maxConcurrency: 2,
+      totalBudgetSec: 3600,
+      stream: fakeTty,
+      getLlmHealth: () => ({ retries: 2, fallbacks: 0 }),
+    });
+    assert.equal(ttyUi.isInteractive(), true);
+    ttyUi.setTotals(4, 5);
+    ttyUi.setQueueCounts(2, 1);
+    ttyUi.start();
+    ttyUi.logEvent("DONE", "f1-02", "1/1  ·  01m14s\nwith-newline-stripped");
+    ttyUi.printFinalReport(
+      [
+        {
+          unique_code: "f1-02",
+          name: "f1-02",
+          domain: "web",
+          flag_count: 1,
+          accepted_flags: 1,
+          elapsed_sec: 74,
+          prompt_tokens: 50_000,
+          cached_tokens: 45_000,
+          completion_tokens: 2_000,
+          resets: 1,
+          hot_forked: false,
+          failure_tags: [],
+        },
+      ],
+      "/tmp/run/summary.md",
+      74,
+    );
+    const ttyOut = ttyChunks.join("");
+    assert.ok(ttyOut.includes("\x1b[?2026h"), "TTY frame MUST use DEC 2026 sync start");
+    assert.ok(ttyOut.includes("\x1b[?2026l"), "TTY frame MUST use DEC 2026 sync end");
+    assert.match(ttyOut, /llm retry\(2\)/);
+    assert.match(ttyOut, /with-newline-stripped/);
+    assert.match(ttyOut, /Domains\s+web 1\/1/);
+  } finally {
+    if (prevCi !== undefined) process.env.CI = prevCi;
+    if (prevNoColor !== undefined) process.env.NO_COLOR = prevNoColor;
+    if (prevHosted !== undefined) process.env.TSECBENCH_HOSTED = prevHosted;
+    if (prevTerm !== undefined) process.env.TERM = prevTerm;
+    else delete process.env.TERM;
   }
 });

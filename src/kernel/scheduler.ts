@@ -22,7 +22,14 @@ import type {
   ProfileConfig,
   StrategyHooks,
 } from "./types.js";
-import { formatDuration, formatTokens, type LogLevel, type TerminalUI } from "./ui.js";
+import {
+  formatDuration,
+  formatTokens,
+  formatToolAction,
+  shortWorkerLabel,
+  type LogLevel,
+  type TerminalUI,
+} from "./ui.js";
 import { sleep } from "./utils.js";
 import type { KernelWatchdog } from "./watchdog.js";
 
@@ -144,6 +151,7 @@ export class DualTrackScheduler {
     ];
     const delayedPass2Queue: QueuedTask[] = [];
     const summariesByCode = new Map<string, ChallengeRunSummary>();
+    this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
 
     const maxSlots = Math.max(1, this.opts.profile.maxConcurrency);
     let platformTaskFinished = false;
@@ -151,9 +159,11 @@ export class DualTrackScheduler {
     const nextTask = (): QueuedTask | null => {
       if (platformTaskFinished) return null;
       if (this.remainingGlobalSec() <= this.opts.profile.endgameNoNewSec) return null;
-      if (primaryQueue.length > 0) return primaryQueue.shift()!;
-      if (delayedPass2Queue.length > 0) return delayedPass2Queue.shift()!;
-      return null;
+      let picked: QueuedTask | null = null;
+      if (primaryQueue.length > 0) picked = primaryQueue.shift()!;
+      else if (delayedPass2Queue.length > 0) picked = delayedPass2Queue.shift()!;
+      this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
+      return picked;
     };
 
     const slotLoop = async (slotId: number): Promise<void> => {
@@ -170,10 +180,16 @@ export class DualTrackScheduler {
             .filter(Boolean)
             .join(" · ");
           this.log("START", task.challenge.unique_code, startMeta);
-          const { summary, shouldParkForPass2 } = await this.runChallenge(task, slotId, hasUnstarted);
+          const { summary, shouldParkForPass2, topMilestone } = await this.runChallenge(task, slotId, hasUnstarted);
           summariesByCode.set(task.challenge.unique_code, summary);
           this.opts.ui?.recordCompleted(summary);
           this.opts.onChallengeComplete?.(summary, Array.from(summariesByCode.values()));
+
+          const willPark = shouldParkForPass2 && task.pass === 1 && summary.accepted_flags < task.challenge.flag_count;
+          if (willPark) {
+            delayedPass2Queue.push({ challenge: task.challenge, pass: 2 });
+            this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
+          }
 
           const cachePct =
             summary.prompt_tokens > 0
@@ -182,20 +198,18 @@ export class DualTrackScheduler {
           const extras: string[] = [
             `${summary.accepted_flags}/${summary.flag_count}`,
             formatDuration(summary.elapsed_sec),
-            `${formatTokens(summary.prompt_tokens)} tok${cachePct > 0 ? ` (${cachePct}% cache)` : ""}`,
+            `${formatTokens(summary.prompt_tokens)}${cachePct > 0 ? ` (${cachePct}% cache)` : ""}`,
           ];
-          if (summary.resets > 0) extras.push(`${summary.resets} reset${summary.resets > 1 ? "s" : ""}`);
-          if (summary.failure_tags.length > 0) extras.push(summary.failure_tags.join(","));
+          if (summary.resets > 0) extras.push(`${summary.resets} ${summary.resets > 1 ? "waves" : "wave"}`);
+          if (topMilestone && summary.accepted_flags >= summary.flag_count) extras.push(`milestone: ${topMilestone}`);
+          if (willPark) extras.push("parked → pass 2");
+          const tagSuffix = summary.failure_tags.length > 0 ? `  [${summary.failure_tags.join(",")}]` : "";
 
           this.log(
             summary.accepted_flags >= summary.flag_count ? "DONE" : "WARN",
             task.challenge.unique_code,
-            extras.join("  ·  "),
+            `${extras.join("  ·  ")}${tagSuffix}`,
           );
-
-          if (shouldParkForPass2 && task.pass === 1 && summary.accepted_flags < task.challenge.flag_count) {
-            delayedPass2Queue.push({ challenge: task.challenge, pass: 2 });
-          }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.log("ERROR", `slot-${slotId}`, `${task.challenge.unique_code}: ${msg}`);
@@ -271,7 +285,7 @@ export class DualTrackScheduler {
     task: QueuedTask,
     slotId: number,
     hasUnstartedChallenges = false,
-  ): Promise<{ summary: ChallengeRunSummary; shouldParkForPass2: boolean }> {
+  ): Promise<{ summary: ChallengeRunSummary; shouldParkForPass2: boolean; topMilestone?: string }> {
     const ch = task.challenge;
     const startMs = Date.now();
     const challengeDir = path.join(this.opts.runsDir, ch.unique_code);
@@ -338,12 +352,24 @@ export class DualTrackScheduler {
           downloadedFiles: [],
         };
 
+    const syncSlotGraphStats = () => {
+      const assets = store.getAssets();
+      const epoch = assets.instance_epoch;
+      this.opts.ui?.updateSlotGraphStats(slotId, {
+        facts: store.confirmedFactCount(),
+        milestones: store.currentEpochMilestoneCount(),
+        credentials: assets.credentials.filter((c) => c.epoch === epoch).length,
+        internalHosts: assets.internal_hosts.filter((h) => h.epoch === epoch).length,
+      });
+    };
+
     const effectiveDomain = preflight.domain;
     this.opts.ui?.updateSlot(slotId, {
       domain: effectiveDomain,
       phase: task.pass === 1 ? "Bootstrap" : "Pass 2",
       lastAction: "thinking",
     });
+    syncSlotGraphStats();
     const systemPrompt =
       this.opts.strategy?.buildSystemPrompt?.(effectiveDomain) ?? DEFAULT_SYSTEM_PROMPT;
 
@@ -410,6 +436,13 @@ export class DualTrackScheduler {
       },
     ): Promise<PiRpcWorker> => {
       const isSubagent = Boolean(workerOpts?.isSubagent);
+      const laneLabel = shortWorkerLabel(workerId);
+      const laneTier: "fast" | "sniper" | undefined =
+        workerOpts?.role === "sniper"
+          ? "sniper"
+          : workerOpts?.laneIndex !== undefined
+            ? "fast"
+            : undefined;
       const workerDir = store.ensureWorkerDir(workerId);
       let turnsSinceMilestone = 0;
       let stallAbortFired = false;
@@ -448,8 +481,16 @@ export class DualTrackScheduler {
           ? (rec) => {
               if (rec.type === "tool_execution_start") {
                 const toolName = String(rec.toolName ?? rec.name ?? "tool");
-                this.opts.ui?.updateSlot(slotId, {
-                  lastAction: toolName,
+                const action = formatToolAction(
+                  toolName,
+                  rec.args as Record<string, unknown> | undefined,
+                  challengeDir,
+                );
+                this.opts.ui?.upsertSlotLane(slotId, {
+                  workerId,
+                  label: laneLabel,
+                  tier: laneTier,
+                  action,
                   contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
                 });
               } else if (rec.type === "turn_end") {
@@ -459,6 +500,7 @@ export class DualTrackScheduler {
                   turnCount: slotTurnCount,
                   contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
                 });
+                syncSlotGraphStats();
                 if (
                   workerOpts?.stallTurnLimit &&
                   !stallAbortFired &&
@@ -506,7 +548,14 @@ export class DualTrackScheduler {
             proxyPort: this.opts.proxy.getPort(),
             getDeadlineMs: () => deadlineMs,
             log: (level, scope, msg) => this.log(level, scope, msg),
-            onAction: (action) => this.opts.ui?.updateSlot(slotId, { lastAction: action }),
+            onAction: (action) =>
+              this.opts.ui?.upsertSlotLane(slotId, {
+                workerId,
+                label: laneLabel,
+                tier: laneTier,
+                action,
+                contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
+              }),
             spawnSubagent: (subId, subOpts) =>
               spawnAndRegisterWorker(subId, {
                 isSubagent: true,
@@ -533,6 +582,7 @@ export class DualTrackScheduler {
         doomReasons,
         log: (level, scope, msg) => this.log(level, scope, msg),
         onFlagsUpdated: (collected) => this.opts.ui?.updateSlot(slotId, { flagsCollected: collected }),
+        onGraphChanged: syncSlotGraphStats,
         onMilestoneResetStall: () => {
           turnsSinceMilestone = 0;
         },
@@ -572,14 +622,25 @@ export class DualTrackScheduler {
       await worker.start();
       activeSet.add(worker);
       this.opts.watchdog.trackWorker(worker);
+      if (!isSubagent) {
+        this.opts.ui?.upsertSlotLane(slotId, {
+          workerId,
+          label: laneLabel,
+          tier: laneTier,
+          action: "thinking",
+          contextTokens: 0,
+        });
+      }
       return worker;
     };
 
     const cleanupWorker = async (worker: PiRpcWorker): Promise<void> => {
       activeSet.delete(worker);
       this.opts.watchdog.untrackWorker(worker.workerId);
+      this.opts.ui?.removeSlotLane(slotId, worker.workerId);
       await worker.shutdown();
       this.opts.proxy.unregisterWorker(worker.workerToken);
+      syncSlotGraphStats();
     };
 
     let resets = 0;
@@ -884,6 +945,10 @@ export class DualTrackScheduler {
     );
 
     const usage = this.opts.proxy.getChallengeUsage(ch.unique_code);
+    const epochMilestones = (store.getAssets().milestones ?? []).filter(
+      (m) => m.epoch === store.getAssets().instance_epoch,
+    );
+    const topMilestone = epochMilestones.at(-1)?.kind;
     return {
       summary: {
         unique_code: ch.unique_code,
@@ -900,6 +965,7 @@ export class DualTrackScheduler {
         failure_tags: finalFailureTags,
       },
       shouldParkForPass2,
+      topMilestone,
     };
   }
 }

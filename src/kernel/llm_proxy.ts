@@ -184,6 +184,7 @@ export class LocalLlmProxy {
   private contextThresholdFired = new Set<string>();
   private loggedRawUsage = false;
   private totalUsage = { prompt: 0, cached: 0, completion: 0, requests: 0 };
+  private llmHealth = { retries: 0, fallbacks: 0 };
   private usageByChallenge = new Map<
     string,
     { prompt: number; cached: number; completion: number; requests: number }
@@ -295,6 +296,10 @@ export class LocalLlmProxy {
 
   getTotalUsage(): { prompt: number; cached: number; completion: number; requests: number } {
     return { ...this.totalUsage };
+  }
+
+  getHealth(): { retries: number; fallbacks: number } {
+    return { ...this.llmHealth };
   }
 
   getChallengeUsage(challengeCode: string): { prompt: number; cached: number; completion: number; requests: number } {
@@ -550,6 +555,9 @@ export class LocalLlmProxy {
 
       let targetBody = bodyToSend;
       let effectiveModel = modelName;
+      if (target.isFallback) {
+        this.llmHealth.fallbacks += 1;
+      }
       if (target.isFallback && target.overrideModel && req.headers["content-type"]?.includes("application/json")) {
         try {
           const parsedFb = JSON.parse(bodyToSend.toString("utf-8")) as Record<string, unknown>;
@@ -596,6 +604,7 @@ export class LocalLlmProxy {
           lastStatus = 502;
           lastErrorText = JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
           if (attempt < target.attempts - 1) {
+            this.llmHealth.retries += 1;
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
             await sleep(backoff);
             continue;
@@ -618,6 +627,7 @@ export class LocalLlmProxy {
           // 仅 1 个 Key 且已配置备用上游时，遇到永久性 401/402 立即跳过原地重试直接切换备用源
           const skipSameKeyRetries = isPermanentAuthOrQuota && target.keys.length <= 1 && hasNextTarget;
           if (!skipSameKeyRetries && attempt < target.attempts - 1) {
+            this.llmHealth.retries += 1;
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
             await sleep(backoff);
             continue;

@@ -429,6 +429,7 @@ async function main(): Promise<void> {
     totalBudgetSec: profile.totalBudgetSec,
     plain: args.plain === "true",
     getUsage: () => proxy.getTotalUsage(),
+    getLlmHealth: () => proxy.getHealth(),
   });
 
   const runStartMs = Date.now();
