@@ -182,7 +182,17 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
 
   if (assets.credentials.length) {
     lines.push(`\n## Credentials`);
-    for (const c of assets.credentials.slice(-20)) {
+    // 按时效与持久性排序：当前 Epoch 凭据与静态凭据（password/ssh_key/jwt/api_key）置顶，旧 Epoch 临时 Cookie 沉底
+    const sortedCreds = [...assets.credentials].sort((a, b) => {
+      const aCur = a.epoch === undefined || a.epoch === assets.instance_epoch ? 1 : 0;
+      const bCur = b.epoch === undefined || b.epoch === assets.instance_epoch ? 1 : 0;
+      if (aCur !== bCur) return bCur - aCur;
+      const aStatic = a.kind.toLowerCase() === "cookie" ? 0 : 1;
+      const bStatic = b.kind.toLowerCase() === "cookie" ? 0 : 1;
+      if (aStatic !== bStatic) return bStatic - aStatic;
+      return b.ts - a.ts;
+    });
+    for (const c of sortedCreds.slice(0, 20)) {
       const staleTag =
         c.epoch !== undefined && c.epoch !== assets.instance_epoch ? " (prev-epoch, re-obtain)" : "";
       lines.push(`- [${c.kind}] ${c.principal} / ${c.secret} @ ${c.scope}${staleTag}`);
@@ -197,14 +207,23 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
+  const livePtyNames = new Set((liveSharedPtys ?? []).map((s) => s.name));
   const activePivots = (assets.pivots ?? []).filter((p) => p.epoch === assets.instance_epoch);
   if (activePivots.length) {
     lines.push(`\n## Pivot & Foothold Topology (epoch ${assets.instance_epoch})`);
     for (const p of activePivots.slice(-16)) {
+      // 确定性死活对账：用 L0 实测的 liveSharedPtys 校验 Conclude 记录的 pty_session，避免下波对着已断开隧道空耗轮次
+      const ptyTag = p.pty_session
+        ? liveSharedPtys !== undefined
+          ? livePtyNames.has(p.pty_session)
+            ? `pty=${p.pty_session}(live)`
+            : `pty=${p.pty_session}(dead-reopen)`
+          : `pty=${p.pty_session}`
+        : "";
       const parts = [
         `${p.host} [${p.access}]`,
         p.via ? `via=${p.via}` : "",
-        p.pty_session ? `pty=${p.pty_session}` : "",
+        ptyTag,
         p.reachable_subnets?.length ? `subnets=[${p.reachable_subnets.join(",")}]` : "",
         p.flags_claimed !== undefined && p.flags_claimed > 0 ? `flags=${p.flags_claimed}` : "",
         p.note ? `— ${p.note.slice(0, 90)}` : "",

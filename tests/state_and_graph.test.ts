@@ -946,6 +946,14 @@ test("Asset denoising filters anonymous/stale cookies and malformed IPs while tr
     );
     assert.equal(
       store.upsertCredential(
+        { kind: "cookie", principal: "guest", secret: "PHPSESSID=guest_ok", scope: "target_0/app" },
+        "w1",
+      ),
+      true,
+      "Authenticated low-privilege guest session MUST NOT be wrongly dropped",
+    );
+    assert.equal(
+      store.upsertCredential(
         { kind: "cookie", principal: "admin", secret: "PHPSESSID=real_admin", scope: "target_0/admin" },
         "w1",
       ),
@@ -1043,11 +1051,17 @@ test("Asset denoising filters anonymous/stale cookies and malformed IPs while tr
 
     const snap = store.renderCompactSnapshot(4000);
     assert.match(snap, /## Pivot & Foothold Topology/);
-    assert.match(snap, /172\.19\.0\.24 \[root\] via=socks5:\/\/127\.0\.0\.1:10808 pty=oa_ssh/);
+    // oa_ssh is NOT in liveSharedPtys -> deterministically reconciled as dead-reopen
+    assert.match(snap, /172\.19\.0\.24 \[root\] via=socks5:\/\/127\.0\.0\.1:10808 pty=oa_ssh\(dead-reopen\)/);
     assert.match(snap, /## Live Shared PTYs/);
     assert.match(snap, /\[socks_10808\].*TUNNEL_READY_10808/);
     assert.match(snap, /172\.19\.0\.24 ports=\[80,22\]/);
     assert.match(snap, /\[\+4 additional internal host\(s\) in assets\.json\]/);
+
+    // When pivot references the actually-live shared PTY, snapshot marks it (live)
+    store.upsertPivot({ host: "172.19.0.24", pty_session: "socks_10808" }, "w2", { proxyPort: 9999 });
+    const snapLive = store.renderCompactSnapshot(4000);
+    assert.match(snapLive, /172\.19\.0\.24 \[root\].*pty=socks_10808\(live\)/);
 
     killSharedPtyServer(code);
     assert.deepEqual(listSharedPtySessions(code), []);

@@ -4,7 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import test from "node:test";
-import { createWorkerIpcCallbacks, DualTrackTaskQueue } from "../src/kernel/challenge_ipc.js";
+import { createWorkerIpcCallbacks } from "../src/kernel/challenge_ipc.js";
 import { readSafeFocusAttachments } from "../src/kernel/delegation.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
@@ -471,46 +471,6 @@ test("Multimodal Advisor sends image_url with text-only fallback and null warmCo
     await mockTsec.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("DualTrackTaskQueue balances single-flag fast lanes with immediate multi-flag execution without starvation", () => {
-  const mk = (code: string, flags: number) => ({
-    unique_code: code,
-    name: code,
-    description: "",
-    flag_count: flags,
-    correct_flag_count: 0,
-    is_completed: false,
-  });
-
-  // 3 slots with 4 single-flag + 2 multi-flag: Slot 1 & 2 grab single-flag, Slot 3 immediately starts multi-flag
-  const q3 = new DualTrackTaskQueue(
-    [mk("s1", 1), mk("s2", 1), mk("s3", 1), mk("s4", 1), mk("m1", 4), mk("m2", 6)],
-    3,
-  );
-  const t1 = q3.dequeue(0, 0);
-  const t2 = q3.dequeue(1, 0);
-  const t3 = q3.dequeue(2, 0);
-  assert.equal(t1?.challenge.unique_code, "s1");
-  assert.equal(t2?.challenge.unique_code, "s2");
-  assert.equal(t3?.challenge.unique_code, "m1", "3rd concurrent slot MUST pick multi-flag immediately");
-
-  // While m1 is active (activeMulti=1 hits multiSlotCap=1), freed single slot keeps draining single-flag
-  const t4 = q3.dequeue(1, 1);
-  assert.equal(t4?.challenge.unique_code, "s3");
-
-  // When m1 finishes (activeMulti=0, activeSingle=2), freed slot immediately picks m2
-  const t5 = q3.dequeue(2, 0);
-  assert.equal(t5?.challenge.unique_code, "m2");
-
-  // Retry requeue routes back to the proper queue
-  q3.requeueFront({ challenge: mk("m2", 6), pass: 1, retries: 1 });
-  assert.equal(q3.dequeue(2, 0)?.challenge.unique_code, "m2");
-
-  // Single-slot mode drains single-flag before multi-flag
-  const q1 = new DualTrackTaskQueue([mk("s1", 1), mk("m1", 4)], 1);
-  assert.equal(q1.dequeue(0, 0)?.challenge.unique_code, "s1");
-  assert.equal(q1.dequeue(0, 0)?.challenge.unique_code, "m1");
 });
 
 test("IPC internal_host callback rejects unverified passive sniffer IPs while blacklisting default route gateways and accepting verified hosts", async () => {

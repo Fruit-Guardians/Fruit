@@ -38,7 +38,8 @@ import { isForbiddenTarget, sanitizeBoardWrite, type ScopeCheckContext } from ".
 export { partitionHotColdNodes, type HotColdPartition };
 
 const VALID_HOST_ID_RE = /^[a-zA-Z0-9._:[\]-]{2,128}$/;
-const NOISE_COOKIE_RE = /\b(?:anon(?:ymous)?|unauth(?:enticated)?|pre-?auth|captcha|guest|stale|expired)\b/i;
+// 仅过滤明确未认证/验证码/失效的临时 Cookie 噪点，绝不误杀 guest 等真实低权账号会话
+const NOISE_COOKIE_RE = /\b(?:anon(?:ymous)?|unauth(?:enticated)?|pre-?auth|captcha|stale|expired)\b/i;
 const STALE_COOKIE_SCOPE_RE = /(?:stale\s+from\s+prior|expired\s+(?:session|cookie)|pre-?auth\s+captcha)/i;
 
 const PIVOT_ACCESS_RANK: Record<PivotAccessLevel, number> = {
