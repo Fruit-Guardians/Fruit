@@ -253,6 +253,10 @@ export interface LlmUsageRecord {
   completion_tokens: number;
   ttft_ms: number;
   total_ms: number;
+  /** 上游真实终止原因（如 stop / length / tool_calls / guard_abort / error），用于精准诊断截断与输出上限 */
+  finish_reason?: string;
+  /** 所属调度轮次（Pass 1 / Pass 2），用于离线按轮次准确拆分消耗 */
+  pass?: number;
   retries?: number;
   fallback?: boolean;
   guards?: string[];
@@ -309,11 +313,17 @@ export interface PinwhyFrontierMetrics {
   frontierSignature: string;
 }
 
+export interface ReasonMarkDeadItem {
+  id: string;
+  evidence_artifact?: string;
+  reason?: string;
+}
+
 export interface ReasonDecision {
   action: "hot_fork" | "continue" | "park" | "done";
   investment?: "stop" | "focus" | "expand";
   consolidate?: {
-    markDead?: string[];
+    markDead?: Array<string | ReasonMarkDeadItem>;
     mergeSummary?: string;
   };
   intents: Array<{
@@ -349,7 +359,14 @@ export interface ChallengeRunSummary {
   domain: ChallengeDomain;
   flag_count: number;
   accepted_flags: number;
+  /** 跨 Pass 累计真实占槽时间（Active time，单位秒，绝不因 Pass 2 覆盖 Pass 1 而丢失） */
   elapsed_sec: number;
+  /** 实际执行的尝试轮次（Pass 1=1，Pass 1+2=2） */
+  attempts?: number;
+  /** 首次开始到末次结束的总跨度（含轮间排队等待时间，单位秒） */
+  wall_span_sec?: number;
+  /** 轮间排队等待时间（wall_span_sec - elapsed_sec，单位秒） */
+  queue_sec?: number;
   prompt_tokens: number;
   cached_tokens: number;
   completion_tokens: number;

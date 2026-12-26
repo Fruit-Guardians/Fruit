@@ -26,6 +26,7 @@ export interface RegisteredWorkerContext {
   challengeCode: string;
   challengeDir: string;
   proxyLogPath: string;
+  pass?: number;
   deadlineMs: number;
   getDeadlineMs?: () => number;
   contextResetTokens: number;
@@ -547,6 +548,8 @@ export class LocalLlmProxy {
         completion_tokens: 0,
         ttft_ms: 0,
         total_ms: Date.now() - startTs,
+        finish_reason: "error",
+        ...(logOwner.pass ? { pass: logOwner.pass } : {}),
         ...(reqRetries > 0 ? { retries: reqRetries } : {}),
         ...(isFb ? { fallback: true } : {}),
         ...(reqGuards.size > 0 ? { guards: Array.from(reqGuards) } : {}),
@@ -700,6 +703,7 @@ export class LocalLlmProxy {
         let ttftMs = 0;
         let capturedUsage: { prompt: number; cached: number; completion: number } | null = null;
         let capturedRawUsage: Record<string, unknown> | null = null;
+        let capturedFinishReason: string | null = null;
 
         if (contentType.includes("text/event-stream") && upstreamRes.body) {
           const sse = await forwardSseStream({
@@ -719,6 +723,7 @@ export class LocalLlmProxy {
           ttftMs = sse.ttftMs;
           capturedUsage = sse.usage;
           capturedRawUsage = sse.rawUsage;
+          capturedFinishReason = sse.finishReason;
           for (const g of sse.guards) reqGuards.add(g);
 
           if (sse.preFirstByteIdleTimeout) {
@@ -748,11 +753,12 @@ export class LocalLlmProxy {
           const transformed = transformNonStreamingCompletion(rawBuf, declaredTools, extractUsageFromJson);
           capturedUsage = transformed.usage;
           capturedRawUsage = transformed.rawUsage;
+          capturedFinishReason = transformed.finishReason;
           for (const g of transformed.guards) reqGuards.add(g);
           if (!res.writableEnded) res.end(transformed.body);
         }
 
-        if (capturedUsage || reqGuards.size > 0 || upstreamRes.status >= 400) {
+        if (capturedUsage || capturedFinishReason || reqGuards.size > 0 || upstreamRes.status >= 400) {
           const isFirstRawUsage = !this.loggedRawUsage && capturedRawUsage !== null;
           if (isFirstRawUsage && capturedRawUsage) {
             this.loggedRawUsage = true;
@@ -800,6 +806,8 @@ export class LocalLlmProxy {
               completion_tokens: usageVals.completion,
               ttft_ms: ttftMs,
               total_ms: Date.now() - startTs,
+              ...(capturedFinishReason ? { finish_reason: capturedFinishReason } : {}),
+              ...(logOwner.pass ? { pass: logOwner.pass } : {}),
               ...(reqRetries > 0 ? { retries: reqRetries } : {}),
               ...(target.isFallback ? { fallback: true } : {}),
               ...(reqGuards.size > 0 ? { guards: Array.from(reqGuards) } : {}),

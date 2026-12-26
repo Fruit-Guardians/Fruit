@@ -6,6 +6,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { replay as replayPinwhy } from "../../vendor/pinwhy-core/lib/core.js";
+import {
+  buildRunDiagnostics,
+  formatRunDiagnosticsMarkdown,
+  type RoleLlmStats,
+  type RunDiagnostics,
+} from "./diagnostics.js";
+export { buildRunDiagnostics, formatRunDiagnosticsMarkdown, type RoleLlmStats, type RunDiagnostics };
 import type {
   AssetRegistry,
   ChallengeDomain,
@@ -24,15 +31,30 @@ import {
 export interface RunSummaryMeta {
   profile?: string;
   model?: string;
+  plannerModel?: string;
+  gitSha?: string;
+  effectiveProfile?: Record<string, unknown>;
   wallElapsedSec?: number;
   status?: "running" | "completed" | "interrupted";
 }
+
+/** L0 控制面结构化观测事件类型（全部向后兼容纯文本 events.jsonl，不干扰任何 Agent 执行路径） */
+export type RunEventKind =
+  | "attempt_start"
+  | "attempt_end"
+  | "conclude"
+  | "reasoner"
+  | "flag"
+  | "guard"
+  | "delegate";
 
 export interface RunEventRecord {
   ts: number;
   level: string;
   scope: string;
   message: string;
+  kind?: RunEventKind;
+  data?: Record<string, unknown>;
 }
 
 /**
@@ -75,6 +97,7 @@ export function writeRunSummary(
     summaries.length > 0
       ? Math.round(summaries.reduce((acc, s) => acc + s.elapsed_sec, 0) / summaries.length)
       : 0;
+  const totalActiveSec = summaries.reduce((acc, s) => acc + s.elapsed_sec, 0);
 
   const tagCounts: Record<string, number> = {};
   for (const s of summaries) {
@@ -90,12 +113,14 @@ export function writeRunSummary(
           .join(", ")
       : "None";
 
+  const diagnostics = buildRunDiagnostics(runsDir, summaries, meta);
+
   const lines: string[] = [
     `# Fruit Run Summary`,
     "",
     `- **Status**: ${meta.status ?? "completed"}${meta.profile ? ` (profile=\`${meta.profile}\`, model=\`${meta.model ?? "unknown"}\`)` : ""}`,
     `- **Score**: ${capturedFlags}/${totalFlags} Flags (**${scorePct}%**) — ${solvedCount}/${summaries.length} challenges solved`,
-    `- **Timing**: Avg ${avgSec}s/challenge${meta.wallElapsedSec !== undefined ? ` | Wall ${meta.wallElapsedSec}s` : ""}`,
+    `- **Timing**: Active ${formatDuration(totalActiveSec)} (Avg ${avgSec}s/challenge)${meta.wallElapsedSec !== undefined ? ` | Wall ${formatDuration(meta.wallElapsedSec)}` : ""}`,
     `- **Prompt Cache Hit Rate**: ${cacheRate}% (${totalCached.toLocaleString()} / ${totalPrompt.toLocaleString()} prompt tokens; ${totalCompletion.toLocaleString()} completion)`,
     `- **Failure Breakdown**: ${tagBreakdown}`,
     "",
@@ -110,6 +135,10 @@ export function writeRunSummary(
     );
   }
 
+  if (summaries.length > 0 || Object.keys(diagnostics.llmByRole).length > 0) {
+    lines.push(...formatRunDiagnosticsMarkdown(diagnostics, meta));
+  }
+
   fs.mkdirSync(runsDir, { recursive: true });
   const outPath = path.join(runsDir, "summary.md");
   writeFileAtomic(outPath, `${lines.join("\n")}\n`);
@@ -119,7 +148,11 @@ export function writeRunSummary(
     status: meta.status ?? "completed",
     profile: meta.profile,
     model: meta.model,
+    planner_model: meta.plannerModel,
+    git_sha: meta.gitSha,
+    effective_profile: meta.effectiveProfile,
     wall_elapsed_sec: meta.wallElapsedSec,
+    total_active_sec: totalActiveSec,
     challenges_attempted: summaries.length,
     challenges_solved: solvedCount,
     flags_captured: capturedFlags,
@@ -130,6 +163,7 @@ export function writeRunSummary(
     completion_tokens: totalCompletion,
     cache_hit_rate_pct: Number(cacheRate),
     failure_breakdown: tagCounts,
+    diagnostics,
     summaries,
   };
   writeFileAtomic(path.join(runsDir, "live_status.json"), `${JSON.stringify(liveStatus, null, 2)}\n`);
@@ -137,14 +171,144 @@ export function writeRunSummary(
   return outPath;
 }
 
+interface ReconciledTiming {
+  activeSec: number;
+  attempts: number;
+  wallSpanSec: number;
+  queueSec: number;
+  resets: number;
+}
+
 /**
- * 从已落盘的 `runs/<run-id>` 目录（`assets.json` + `llm_proxy.jsonl` + `.control/` + `trace.jsonl`）
+ * 从 `runs/<run-id>/events.jsonl` 统一核算每道题的真实跨 Pass 占槽时间（Active time）、
+ * 轮次与轮间排队时间（Queue time），确保在线报告与离线 `npm run report` 重建口径 100% 一致：
+ * - 优先消费结构化 `attempt_end`（精确记录每轮 `elapsed_sec` 与 `waves`）；
+ * - 兼容历史日志（按时间戳配对 `START` 与带比值的 `DONE/WARN`，绝不把两轮间排队时间误算为占槽时间）。
+ */
+export function reconcileAttemptTimingFromEvents(runDir: string): Map<string, ReconciledTiming> {
+  const result = new Map<string, ReconciledTiming>();
+  const eventsPath = path.join(path.resolve(runDir), "events.jsonl");
+  if (!fs.existsSync(eventsPath)) return result;
+
+  const structured = new Map<
+    string,
+    { activeSec: number; attempts: number; resets: number; firstTs: number; lastTs: number }
+  >();
+  const legacyBounds = new Map<string, Array<{ ts: number; isStart: boolean }>>();
+
+  let lines: string[];
+  try {
+    lines = fs.readFileSync(eventsPath, "utf-8").split("\n");
+  } catch {
+    return result;
+  }
+
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let ev: RunEventRecord;
+    try {
+      ev = JSON.parse(line) as RunEventRecord;
+    } catch {
+      continue;
+    }
+    const code = ev.scope;
+    const ts = typeof ev.ts === "number" && Number.isFinite(ev.ts) ? ev.ts : 0;
+    if (!code) continue;
+
+    if (ev.kind === "attempt_start" && ts > 0) {
+      const cur = structured.get(code) ?? { activeSec: 0, attempts: 0, resets: 0, firstTs: Infinity, lastTs: 0 };
+      cur.firstTs = Math.min(cur.firstTs, ts);
+      structured.set(code, cur);
+    } else if (ev.kind === "attempt_end" && ev.data) {
+      const elapsed = Number(ev.data.elapsed_sec);
+      if (Number.isFinite(elapsed) && elapsed >= 0) {
+        const cur = structured.get(code) ?? { activeSec: 0, attempts: 0, resets: 0, firstTs: Infinity, lastTs: 0 };
+        cur.activeSec += Math.round(elapsed);
+        cur.attempts += 1;
+        cur.resets += Math.max(0, Number(ev.data.waves ?? 0) || 0);
+        if (ts > 0) {
+          cur.firstTs = Math.min(cur.firstTs, Math.max(0, ts - Math.round(elapsed) * 1000));
+          cur.lastTs = Math.max(cur.lastTs, ts);
+        }
+        structured.set(code, cur);
+      }
+    }
+
+    const isStart = ev.level === "START";
+    const isEnd = (ev.level === "DONE" || ev.level === "WARN") && /^\d+\/\d+\s*·/.test(ev.message ?? "");
+    if ((isStart || isEnd) && ts > 0) {
+      const list = legacyBounds.get(code) ?? [];
+      list.push({ ts, isStart });
+      legacyBounds.set(code, list);
+    }
+  }
+
+  const allCodes = new Set([...structured.keys(), ...legacyBounds.keys()]);
+  for (const code of allCodes) {
+    const st = structured.get(code);
+    if (st && st.attempts > 0) {
+      const rawSpan =
+        Number.isFinite(st.firstTs) && st.lastTs >= st.firstTs
+          ? Math.round((st.lastTs - st.firstTs) / 1000)
+          : st.activeSec;
+      const wallSpanSec = Math.max(st.activeSec, rawSpan);
+      result.set(code, {
+        activeSec: st.activeSec,
+        attempts: st.attempts,
+        wallSpanSec,
+        queueSec: Math.max(0, wallSpanSec - st.activeSec),
+        resets: st.resets,
+      });
+      continue;
+    }
+
+    const bounds = legacyBounds.get(code);
+    if (!bounds || bounds.length === 0) continue;
+    // 同毫秒先结束再开始，确保跨轮无缝衔接时不误配
+    bounds.sort((a, b) => a.ts - b.ts || Number(a.isStart) - Number(b.isStart));
+    let activeMs = 0;
+    let attempts = 0;
+    let openStart: number | null = null;
+    let firstStart = Infinity;
+    let lastEnd = 0;
+    for (const b of bounds) {
+      if (b.isStart) {
+        openStart = b.ts;
+        firstStart = Math.min(firstStart, b.ts);
+      } else if (openStart !== null) {
+        activeMs += Math.max(0, b.ts - openStart);
+        attempts += 1;
+        lastEnd = Math.max(lastEnd, b.ts);
+        openStart = null;
+      }
+    }
+    if (attempts > 0) {
+      const activeSec = Math.round(activeMs / 1000);
+      const rawSpan =
+        Number.isFinite(firstStart) && lastEnd >= firstStart ? Math.round((lastEnd - firstStart) / 1000) : activeSec;
+      const wallSpanSec = Math.max(activeSec, rawSpan);
+      result.set(code, {
+        activeSec,
+        attempts,
+        wallSpanSec,
+        queueSec: Math.max(0, wallSpanSec - activeSec),
+        resets: 0,
+      });
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 从已落盘的 `runs/<run-id>` 目录（`events.jsonl` + `assets.json` + `llm_proxy.jsonl` + `.control/` + `trace.jsonl`）
  * 离线重建 `ChallengeRunSummary[]`，供 `fruit report` 与 `--resume` 断点续跑复用。
  */
 export function reconstructSummariesFromRunDir(runDir: string): ChallengeRunSummary[] {
   const absDir = path.resolve(runDir);
   if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) return [];
 
+  const timingByCode = reconcileAttemptTimingFromEvents(absDir);
   const entries = fs
     .readdirSync(absDir, { withFileTypes: true })
     .filter((d) => d.isDirectory())
@@ -252,17 +416,26 @@ export function reconstructSummariesFromRunDir(runDir: string): ChallengeRunSumm
       }
     }
 
-    const elapsedSec =
+    const code = assets.unique_code || dir.name;
+    const timing = timingByCode.get(code) ?? timingByCode.get(dir.name);
+    const fallbackElapsedSec =
       Number.isFinite(firstTs) && lastTs >= firstTs ? Math.max(1, Math.round((lastTs - firstTs) / 1000)) : 0;
-    const resets = Math.max(0, Array.from(workerIds).filter((w) => /-ex\d+$/.test(w)).length);
+    const elapsedSec = timing ? timing.activeSec : fallbackElapsedSec;
+    const resets =
+      timing && timing.resets > 0
+        ? timing.resets
+        : Math.max(0, Array.from(workerIds).filter((w) => /-ex\d+$/.test(w)).length);
 
     out.push({
-      unique_code: assets.unique_code || dir.name,
-      name: assets.unique_code || dir.name,
+      unique_code: code,
+      name: code,
       domain,
       flag_count: flagCount,
       accepted_flags: acceptedFlags,
       elapsed_sec: elapsedSec,
+      ...(timing
+        ? { attempts: timing.attempts, wall_span_sec: timing.wallSpanSec, queue_sec: timing.queueSec }
+        : {}),
       prompt_tokens: promptTokens,
       cached_tokens: cachedTokens,
       completion_tokens: completionTokens,
@@ -314,9 +487,11 @@ export function formatChallengeInspectReport(
   let ttftSum = 0;
   let ttftCount = 0;
   let maxTtft = 0;
+  let peakPromptTok = 0;
   let firstTs = Number.POSITIVE_INFINITY;
   let lastTs = 0;
   const guardCounts = new Map<string, number>();
+  const finishCounts = new Map<string, number>();
   const proxyErrors: Array<{ ts: number; workerId: string; status: number; err: string }> = [];
 
   const proxyPath = path.join(absDir, "llm_proxy.jsonl");
@@ -329,6 +504,12 @@ export function formatChallengeInspectReport(
         promptTok += rec.prompt_tokens ?? 0;
         cachedTok += rec.cached_tokens ?? 0;
         compTok += rec.completion_tokens ?? 0;
+        if (rec.role !== "reasoner" && rec.role !== "advisor") {
+          peakPromptTok = Math.max(peakPromptTok, rec.prompt_tokens ?? 0);
+        }
+        if (rec.finish_reason) {
+          finishCounts.set(rec.finish_reason, (finishCounts.get(rec.finish_reason) ?? 0) + 1);
+        }
         retryCount += rec.retries ?? 0;
         if (rec.fallback) fallbackCount += 1;
         if (rec.status >= 400 || rec.error) {
@@ -420,7 +601,7 @@ export function formatChallengeInspectReport(
         if (ev.scope === code) {
           timeline.push({
             ts: ev.ts ?? 0,
-            tag: `EVENT:${ev.level}`,
+            tag: ev.kind ? `${ev.kind.toUpperCase()}` : `EVENT:${ev.level}`,
             detail: sanitizeInlineText(ev.message ?? "", 96),
           });
         }
@@ -484,12 +665,19 @@ export function formatChallengeInspectReport(
           .map(([k, v]) => `${k}:${v}`)
           .join(", ")
       : "none";
+  const finishSummary =
+    finishCounts.size > 0
+      ? Array.from(finishCounts.entries())
+          .map(([k, v]) => `${k}:${v}`)
+          .join(", ")
+      : "n/a";
 
   const out: string[] = [
     `Inspect: ${code}  (${acceptedFlags}/${flagCount} flags · ${formatDuration(elapsedSec)} · epoch ${assets.instance_epoch})`,
     "─".repeat(78),
     `LLM       ${reqCount} reqs · ${errCount} err · ${retryCount} retries · ${fallbackCount} fallbacks · TTFT avg ${avgTtft}ms / max ${maxTtft}ms`,
-    `Tokens    ${formatTokens(promptTok)} prompt (${cachePct}% cache) · ${formatTokens(compTok)} comp`,
+    `Tokens    ${formatTokens(promptTok)} prompt (${cachePct}% cache, peak ctx ${formatTokens(peakPromptTok)}) · ${formatTokens(compTok)} comp`,
+    `Finish    ${finishSummary}`,
     `Guards    ${guardSummary}`,
     `Workers   ${workerNames.length} (${workerNames.join(", ") || "none"})`,
     `Assets    targets=${assets.targets.filter((t) => t.active).length} · endpoints=${assets.endpoints.length} · creds=${assets.credentials.length} · hosts=${assets.internal_hosts.length} · milestones=${(assets.milestones ?? []).length} · primitives=${(assets.primitives ?? []).length} · pocs=${assets.pocs.length}`,

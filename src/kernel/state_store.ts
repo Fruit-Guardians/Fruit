@@ -93,6 +93,7 @@ export class ChallengeStateStore {
 
   private assets: AssetRegistry;
   private syncCursorByWorker = new Map<string, number>();
+  private downgradedNodeCount = 0;
 
   constructor(challengeDir: string, ch: Challenge) {
     this.challengeDir = path.resolve(challengeDir);
@@ -602,6 +603,10 @@ export class ChallengeStateStore {
     return res.node;
   }
 
+  getDowngradedCount(): number {
+    return this.downgradedNodeCount;
+  }
+
   recordValidatedNode(
     input: {
       type: string;
@@ -629,7 +634,69 @@ export class ChallengeStateStore {
       },
       this.challengeDir,
     );
+    if (clean.downgraded) {
+      this.downgradedNodeCount += 1;
+    }
     return { node: res.node, downgraded: clean.downgraded };
+  }
+
+  /**
+   * 统一受控的假设关停入口（与 `VerifierGate` 保持同一套证据约束与来源追溯）：
+   * 禁止 Reasoner 等上层模块绕过门禁裸调 `patchNode(..., { status: "dead" })`。
+   * 必须提供有效 `evidence_artifact`（指向已确认事实节点 `f<N>`，或通过 `sanitizeBoardWrite` 实测证据校验）
+   * 才允许标记为 `dead`，并在节点 detail 中落盘 `[Evidence]` 与操作来源 `[By: ...]`。
+   */
+  retireHypothesis(
+    nodeId: string,
+    opts: { evidence_artifact?: string; reason?: string; by?: string },
+    preloadedGraph?: ReturnType<typeof replay>,
+  ): { retired: boolean; reason?: string } {
+    const g = preloadedGraph ?? replay(this.challengeDir);
+    const existing = g.nodes[nodeId];
+    if (!existing || existing.type !== "hypothesis" || existing.status !== "open") {
+      return { retired: false, reason: "not_open_hypothesis" };
+    }
+    const ev = (opts.evidence_artifact ?? "").trim();
+    const by = opts.by ?? "reasoner";
+    let hasValidEvidence = false;
+
+    if (ev.length > 0) {
+      // 允许显式引用图谱中已确认的事实节点（如 "f3: ..."）作为反驳依据
+      const factRef = /\b(f\d+)\b/i.exec(ev);
+      if (factRef) {
+        const refNode = g.nodes[factRef[1].toLowerCase()] ?? g.nodes[factRef[1]];
+        if (refNode && (refNode.type === "fact" || refNode.status === "confirmed")) {
+          hasValidEvidence = true;
+        }
+      }
+      if (!hasValidEvidence) {
+        const clean = sanitizeBoardWrite(
+          {
+            type: "hypothesis",
+            title: String(existing.title ?? nodeId),
+            detail: opts.reason,
+            status: "dead",
+            evidence_artifact: ev,
+          },
+          this.challengeDir,
+        );
+        hasValidEvidence = !clean.downgraded;
+      }
+    }
+
+    if (!hasValidEvidence) {
+      this.downgradedNodeCount += 1;
+      return { retired: false, reason: "missing_valid_evidence" };
+    }
+
+    const noteLine = `[Evidence] ${ev} [By: ${by}]${opts.reason ? ` — ${opts.reason}` : ""}`;
+    const nextDetail = existing.detail ? `${existing.detail}\n${noteLine}` : noteLine;
+    try {
+      patchNode(nodeId, { status: "dead", detail: nextDetail }, this.challengeDir, { by });
+      return { retired: true };
+    } catch {
+      return { retired: false, reason: "patch_failed" };
+    }
   }
 
   /**

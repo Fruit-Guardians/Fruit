@@ -34,6 +34,8 @@ export interface SseForwardResult {
   ttftMs: number;
   usage: CapturedUsage | null;
   rawUsage: Record<string, unknown> | null;
+  /** 上游原始或护栏触发的终止原因（如 stop / length / tool_calls / guard_abort） */
+  finishReason: string | null;
   preFirstByteIdleTimeout: boolean;
   guards: string[];
 }
@@ -70,6 +72,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
   let ttftMs = 0;
   let capturedUsage: CapturedUsage | null = null;
   let capturedRawUsage: Record<string, unknown> | null = null;
+  let capturedFinishReason: string | null = null;
 
   const chunkTemplate = {
     id: `chatcmpl-fruit-${Date.now()}`,
@@ -266,6 +269,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
           accumReasoning += rDelta;
           if (reasoningGuard.push(rDelta)) {
             triggeredGuards.add("reasoning_loop_abort");
+            capturedFinishReason = "guard_abort";
             abortedByGuard = true;
             clearIdleTimer();
             headersAbort.abort();
@@ -299,6 +303,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
               const repeatedUnit = runawayGuard.push(tcIdx, fn.arguments);
               if (repeatedUnit) {
                 triggeredGuards.add("runaway_tool_input_abort");
+                capturedFinishReason = "guard_abort";
                 abortedByGuard = true;
                 bufferedToolCalls.clear();
                 clearIdleTimer();
@@ -319,6 +324,8 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
         }
 
         if (finishReason !== null) {
+          // 保留上游原始 finish_reason，即使后续触发 leaked_tool_recovered 也不抹掉真实的 length/stop 信号
+          capturedFinishReason = finishReason;
           armIdleTimer();
           if (ttftMs === 0) ttftMs = Date.now() - startTs;
           if (strippedToolCalls) {
@@ -408,6 +415,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
       ttftMs,
       usage: capturedUsage,
       rawUsage: capturedRawUsage,
+      finishReason: "stream_idle_timeout",
       preFirstByteIdleTimeout: true,
       guards: Array.from(triggeredGuards),
     };
@@ -415,6 +423,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
 
   if (streamIdleTimedOut && wroteHead && !emittedDone) {
     triggeredGuards.add("stream_idle_timeout");
+    capturedFinishReason = "stream_idle_timeout";
     emitGuardStop("upstream stream stalled without real output — aborted");
   } else if (!abortedByGuard && !emittedDone && bufferedToolCalls.size > 0 && !toolCallsFlushed) {
     flushBufferedToolCalls();
@@ -425,6 +434,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
     ttftMs,
     usage: capturedUsage,
     rawUsage: capturedRawUsage,
+    finishReason: capturedFinishReason,
     preFirstByteIdleTimeout: false,
     guards: Array.from(triggeredGuards),
   };
@@ -437,15 +447,28 @@ export function transformNonStreamingCompletion(
   rawBuf: Buffer,
   declaredTools: Map<string, DeclaredToolSchema>,
   extractUsage: (obj: Record<string, unknown>) => CapturedUsage | null,
-): { body: Buffer; usage: CapturedUsage | null; rawUsage: Record<string, unknown> | null; guards: string[] } {
+): {
+  body: Buffer;
+  usage: CapturedUsage | null;
+  rawUsage: Record<string, unknown> | null;
+  finishReason: string | null;
+  guards: string[];
+} {
   let usage: CapturedUsage | null = null;
   let rawUsage: Record<string, unknown> | null = null;
+  let finishReason: string | null = null;
   const triggeredGuards = new Set<string>();
   try {
     const obj = JSON.parse(rawBuf.toString("utf-8")) as Record<string, unknown>;
     usage = extractUsage(obj);
     if (obj.usage && typeof obj.usage === "object") {
       rawUsage = obj.usage as Record<string, unknown>;
+    }
+    if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+      const firstChoice = obj.choices[0] as Record<string, unknown>;
+      if (typeof firstChoice?.finish_reason === "string") {
+        finishReason = firstChoice.finish_reason;
+      }
     }
     if (declaredTools.size > 0 && Array.isArray(obj.choices) && obj.choices.length > 0) {
       const choice = obj.choices[0] as Record<string, unknown>;
@@ -491,11 +514,17 @@ export function transformNonStreamingCompletion(
         }
       }
       if (mutated) {
-        return { body: Buffer.from(JSON.stringify(obj)), usage, rawUsage, guards: Array.from(triggeredGuards) };
+        return {
+          body: Buffer.from(JSON.stringify(obj)),
+          usage,
+          rawUsage,
+          finishReason,
+          guards: Array.from(triggeredGuards),
+        };
       }
     }
   } catch {
     // Non-JSON body
   }
-  return { body: rawBuf, usage, rawUsage, guards: Array.from(triggeredGuards) };
+  return { body: rawBuf, usage, rawUsage, finishReason, guards: Array.from(triggeredGuards) };
 }

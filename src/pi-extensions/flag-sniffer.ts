@@ -292,6 +292,12 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       } else {
         consecutiveRejections += 1;
         if (consecutiveRejections >= 2) {
+          // 纯旁路告警：通知 L0 记录熔断事件，避免静默丢旗无迹可寻
+          void callInternal(cfg, "/internal/asset", "POST", {
+            kind: "telemetry_guard",
+            guard: "flag_circuit_open",
+            source: `sniffer:${toolName}`,
+          });
           notices.push(
             `[FLAG SNIFFER PAUSED] 2 consecutive candidate flags were rejected; verify flags manually before relying on auto-submit.`,
           );

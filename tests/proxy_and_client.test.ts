@@ -21,6 +21,7 @@ test("TSecClient rewrites Hosted URLs, reuses available containers, retries 409 
   assert.equal(rewriteHostedUrl("http://127.0.0.1:8080/v1", true), "http://127.0.0.1:8080/v1");
   assert.equal(rewriteHostedUrl("http://10.0.1.5:8000/v1", true), "http://10.0.1.5:8000/v1");
   assert.equal(rewriteHostedUrl("http://internal-llm:8000/v1", true), "http://internal-llm:8000/v1");
+  assert.equal(rewriteHostedUrl("http://judge.tsecbench.svc.cluster.local:8080", true), "http://judge.tsecbench.svc.cluster.local:8080");
   assert.equal(rewriteHostedUrl("http://[::1]:8000/v1", true), "http://[::1]:8000/v1");
 
   const prevBudget = process.env.FRUIT_TOTAL_BUDGET_SEC;

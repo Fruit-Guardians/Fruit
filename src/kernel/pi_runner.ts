@@ -164,6 +164,7 @@ export class PiRpcWorker {
   private lastAssistantText = "";
   private lastMessageText = "";
   private lastAssistantStopReason = "";
+  private lastAssistantOutputTokens = 0;
   private lastAssistantHadToolCalls = false;
   private abortRequested = false;
   private stderrChunks: string[] = [];
@@ -198,6 +199,10 @@ export class PiRpcWorker {
 
   getLastStopReason(): string {
     return this.lastAssistantStopReason;
+  }
+
+  getLastOutputTokens(): number {
+    return this.lastAssistantOutputTokens;
   }
 
   didLastMessageCallTools(): boolean {
@@ -423,6 +428,9 @@ export class PiRpcWorker {
       const msg = record.message as Record<string, unknown> | undefined;
       if (msg?.role === "assistant") {
         this.lastAssistantStopReason = typeof msg.stopReason === "string" ? msg.stopReason : "";
+        const msgUsage = msg.usage && typeof msg.usage === "object" ? (msg.usage as Record<string, unknown>) : undefined;
+        const outTok = Number(msgUsage?.output ?? msgUsage?.completion_tokens ?? 0);
+        this.lastAssistantOutputTokens = Number.isFinite(outTok) && outTok > 0 ? Math.floor(outTok) : 0;
         if (Array.isArray(msg.content)) {
           const texts = msg.content
             .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")

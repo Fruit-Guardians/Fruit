@@ -1,20 +1,19 @@
 import path from "node:path";
 import {
+  computeChallengeProgress,
   computeFailureTags,
   createWorkerIpcCallbacks,
   inferDomain,
+  mergeCumulativeChallengeSummary,
+  runConcludeWithFallback,
+  runWorkerWithAnnouncedContinue as execWorkerWithAnnouncedContinue,
 } from "./challenge_ipc.js";
 import { createDelegateHandler } from "./delegation.js";
 import type { LocalLlmProxy } from "./llm_proxy.js";
 import { PiRpcWorker } from "./pi_runner.js";
 import { killSharedPtyServer } from "./pty_tool.js";
-import { appendRunEvent } from "./report.js";
+import { appendRunEvent, type RunEventKind } from "./report.js";
 import { ChallengeStateStore } from "./state_store.js";
-import {
-  ANNOUNCED_NEXT_STEP_NUDGE,
-  isAnnouncedNextStep,
-  MAX_ANNOUNCED_CONTINUES,
-} from "./stream_guards.js";
 import type { TSecClient } from "./tsec_client.js";
 import type {
   Challenge,
@@ -100,17 +99,24 @@ export class DualTrackScheduler {
     return Array.from(siblingIps);
   }
 
-  private log(level: LogLevel, scope: string, message: string): void {
-    appendRunEvent(this.opts.runsDir, { ts: Date.now(), level, scope, message });
+  private log(
+    level: LogLevel,
+    scope: string,
+    message: string,
+    structured?: { kind: RunEventKind; data?: Record<string, unknown> },
+  ): void {
+    appendRunEvent(this.opts.runsDir, { ts: Date.now(), level, scope, message, ...structured });
     if (this.opts.ui) {
       this.opts.ui.logEvent(level, scope, message);
       return;
     }
-    if (level === "ERROR") {
-      console.error(`[Fruit][${scope}] ${message}`);
-    } else {
-      console.log(`[Fruit][${scope}] ${message}`);
-    }
+    if (level === "ERROR") console.error(`[Fruit][${scope}] ${message}`);
+    else console.log(`[Fruit][${scope}] ${message}`);
+  }
+
+  /** 仅写入 events.jsonl 的静默结构化观测（不输出终端、不干扰 Agent） */
+  private recordEvent(level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>): void {
+    appendRunEvent(this.opts.runsDir, { ts: Date.now(), level, scope, message, kind, data });
   }
 
   private remainingGlobalSec(): number {
@@ -150,6 +156,7 @@ export class DualTrackScheduler {
     const primaryQueue: QueuedTask[] = challenges.map((challenge): QueuedTask => ({ challenge, pass: 1 }));
     const delayedPass2Queue: QueuedTask[] = [];
     const summariesByCode = new Map<string, ChallengeRunSummary>();
+    const firstStartMsByCode = new Map<string, number>();
     this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
 
     const maxSlots = Math.max(1, this.opts.profile.maxConcurrency);
@@ -170,6 +177,10 @@ export class DualTrackScheduler {
         const task = nextTask();
         if (!task) return;
         const hasUnstarted = primaryQueue.length > 0;
+        const attemptStartMs = Date.now();
+        if (!firstStartMsByCode.has(task.challenge.unique_code)) {
+          firstStartMsByCode.set(task.challenge.unique_code, attemptStartMs);
+        }
         try {
           const startMeta = [
             `slot-${slotId}`,
@@ -178,11 +189,19 @@ export class DualTrackScheduler {
           ]
             .filter(Boolean)
             .join(" · ");
-          this.log("START", task.challenge.unique_code, startMeta);
-          const { summary, shouldParkForPass2, topMilestone } = await this.runChallenge(task, slotId, hasUnstarted);
-          summariesByCode.set(task.challenge.unique_code, summary);
-          this.opts.ui?.recordCompleted(summary);
-          this.opts.onChallengeComplete?.(summary, Array.from(summariesByCode.values()));
+          this.log("START", task.challenge.unique_code, startMeta, { kind: "attempt_start", data: { pass: task.pass, slot: slotId, flag_count: task.challenge.flag_count } });
+          const { summary, shouldParkForPass2, topMilestone, exitReason, peakCtxTokens, turns } =
+            await this.runChallenge(task, slotId, hasUnstarted);
+          const attemptElapsedSec = summary.elapsed_sec;
+          const mergedSummary = mergeCumulativeChallengeSummary(
+            summariesByCode.get(task.challenge.unique_code),
+            summary,
+            firstStartMsByCode.get(task.challenge.unique_code) ?? attemptStartMs,
+            Date.now(),
+          );
+          summariesByCode.set(task.challenge.unique_code, mergedSummary);
+          this.opts.ui?.recordCompleted(mergedSummary);
+          this.opts.onChallengeComplete?.(mergedSummary, Array.from(summariesByCode.values()));
 
           const willPark = shouldParkForPass2 && task.pass === 1 && summary.accepted_flags < task.challenge.flag_count;
           if (willPark) {
@@ -196,7 +215,7 @@ export class DualTrackScheduler {
               : 0;
           const extras: string[] = [
             `${summary.accepted_flags}/${summary.flag_count}`,
-            formatDuration(summary.elapsed_sec),
+            formatDuration(attemptElapsedSec),
             `${formatTokens(summary.prompt_tokens)}${cachePct > 0 ? ` (${cachePct}% cache)` : ""}`,
           ];
           if (summary.resets > 0) extras.push(`${summary.resets} ${summary.resets > 1 ? "waves" : "wave"}`);
@@ -208,10 +227,22 @@ export class DualTrackScheduler {
             summary.accepted_flags >= summary.flag_count ? "DONE" : "WARN",
             task.challenge.unique_code,
             `${extras.join("  ·  ")}${tagSuffix}`,
+            {
+              kind: "attempt_end",
+              data: {
+                pass: task.pass, exit_reason: exitReason, elapsed_sec: attemptElapsedSec,
+                waves: summary.resets, peak_ctx_tokens: peakCtxTokens, turns,
+                accepted: summary.accepted_flags, expected: task.challenge.flag_count, parked: willPark,
+              },
+            },
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const errElapsedSec = Math.max(0, Math.round((Date.now() - attemptStartMs) / 1000));
           this.log("ERROR", `slot-${slotId}`, `${task.challenge.unique_code}: ${msg}`);
+          this.recordEvent("ERROR", task.challenge.unique_code, msg.slice(0, 160), "attempt_end", {
+            pass: task.pass, exit_reason: "error", elapsed_sec: errElapsedSec, accepted: 0, expected: task.challenge.flag_count,
+          });
           this.opts.ui?.clearSlot(slotId);
           this.activeWorkersByChallenge.delete(task.challenge.unique_code);
           this.activeTargetIpsByChallenge.delete(task.challenge.unique_code);
@@ -293,7 +324,7 @@ export class DualTrackScheduler {
     task: QueuedTask,
     slotId: number,
     hasUnstartedChallenges = false,
-  ): Promise<{ summary: ChallengeRunSummary; shouldParkForPass2: boolean; topMilestone?: string }> {
+  ): Promise<{ summary: ChallengeRunSummary; shouldParkForPass2: boolean; topMilestone?: string; exitReason: string; peakCtxTokens: number; turns: number }> {
     const ch = task.challenge;
     const startMs = Date.now();
     const challengeDir = path.join(this.opts.runsDir, ch.unique_code);
@@ -504,10 +535,9 @@ export class DualTrackScheduler {
               } else if (rec.type === "turn_end") {
                 slotTurnCount += 1;
                 turnsSinceMilestone += 1;
-                this.opts.ui?.updateSlot(slotId, {
-                  turnCount: slotTurnCount,
-                  contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
-                });
+                const ctxTok = this.opts.proxy.getWorkerContextTokens(workerId);
+                peakCtxTokens = Math.max(peakCtxTokens, ctxTok);
+                this.opts.ui?.updateSlot(slotId, { turnCount: slotTurnCount, contextTokens: ctxTok });
                 syncSlotGraphStats();
                 if (
                   workerOpts?.stallTurnLimit &&
@@ -520,6 +550,7 @@ export class DualTrackScheduler {
                     "RESET",
                     ch.unique_code,
                     `${workerId} progress stall (${turnsSinceMilestone} turns w/o milestone) -> warm conclude`,
+                    { kind: "guard", data: { guard: "stall_reset", worker: workerId, turns: turnsSinceMilestone, limit: workerOpts.stallTurnLimit, pass: task.pass } },
                   );
                   void worker.abort();
                 }
@@ -556,6 +587,7 @@ export class DualTrackScheduler {
             proxyPort: this.opts.proxy.getPort(),
             getDeadlineMs: () => deadlineMs,
             log: (level, scope, msg) => this.log(level, scope, msg),
+            recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
             onAction: (action) =>
               this.opts.ui?.upsertSlotLane(slotId, {
                 workerId,
@@ -588,7 +620,8 @@ export class DualTrackScheduler {
         siblingTargetIps: () => this.getSiblingTargetIps(ch.unique_code),
         submittingFlags,
         doomReasons,
-        log: (level, scope, msg) => this.log(level, scope, msg),
+        log: (level, scope, msg, structured) => this.log(level, scope, msg, structured),
+        recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
         onFlagsUpdated: (collected) => this.opts.ui?.updateSlot(slotId, { flagsCollected: collected }),
         onGraphChanged: syncSlotGraphStats,
         onMilestoneResetStall: () => {
@@ -605,6 +638,7 @@ export class DualTrackScheduler {
         challengeCode: ch.unique_code,
         challengeDir,
         proxyLogPath: store.proxyLogPath,
+        pass: task.pass,
         deadlineMs,
         getDeadlineMs: () => deadlineMs,
         contextResetTokens: this.opts.profile.contextResetTokens,
@@ -613,7 +647,10 @@ export class DualTrackScheduler {
         onDelegate: !isSubagent ? handleDelegate : undefined,
         onContextThreshold: !isSubagent
           ? (wid, ctxTokens) => {
-              this.log("RESET", ch.unique_code, `CTX-RESET (${Math.round(ctxTokens / 1000)}k) aborting ${wid} for warm Conclude`);
+              this.log("RESET", ch.unique_code, `CTX-RESET (${Math.round(ctxTokens / 1000)}k) aborting ${wid} for warm Conclude`, {
+                kind: "guard",
+                data: { guard: "ctx_reset", worker: wid, ctx_tokens: ctxTokens, limit: this.opts.profile.contextResetTokens, pass: task.pass },
+              });
               contextResetCount += 1;
               lastRunHitContextReset = true;
               void worker.abort();
@@ -654,55 +691,21 @@ export class DualTrackScheduler {
     let resets = 0;
     let hotForked = false;
     let shouldParkForPass2 = false;
+    let peakCtxTokens = 0;
+    let exitReason = "completed";
 
-    // 温热总结兜底链：优先在原 Pi 会话上吃满 KV-Cache 提纯，失败/空回退时由无状态 Fallback 提取
-    const concludeWithFallback = async (
-      worker: PiRpcWorker,
-      wid: string,
-      reason: string,
-    ): Promise<void> => {
-      if (store.acceptedFlagCount() >= ch.flag_count) return;
-      let report: unknown = null;
-      if (worker.isRunning() && this.opts.strategy?.warmConclude) {
-        report = await this.opts.strategy.warmConclude(worker, store, reason).catch(() => null);
-      }
-      if (!report && store.acceptedFlagCount() < ch.flag_count && this.opts.strategy?.fallbackConclude) {
-        await this.opts.strategy
-          .fallbackConclude(wid, store, `${reason}:warm_conclude_empty`)
-          .catch(() => undefined);
-      }
-    };
+    const concludeWithFallback = (worker: PiRpcWorker, wid: string, reason: string): Promise<void> =>
+      runConcludeWithFallback({
+        worker, wid, reason, pass: task.pass, challenge: ch, store, strategy: this.opts.strategy,
+        recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
+      });
 
-    // 「宣布下一步但忘调工具」确定性续推（上限 MAX_ANNOUNCED_CONTINUES=3 次）：
-    // 仅在自然 stop、无 tool_call、未触发 abort 且文本匹配计划声明时自动注入轻推，防模型半途停摆
-    const runWorkerWithAnnouncedContinue = async (
-      worker: PiRpcWorker,
-      initialMessage: string,
-    ): Promise<void> => {
-      let msg = initialMessage;
-      for (let cont = 0; cont <= MAX_ANNOUNCED_CONTINUES; cont++) {
-        const budgetMs = computePromptBudgetMs();
-        await worker.promptAndWait(msg, budgetMs);
-        if (
-          cont >= MAX_ANNOUNCED_CONTINUES ||
-          store.acceptedFlagCount() >= ch.flag_count ||
-          !worker.isRunning() ||
-          worker.wasAbortRequested() ||
-          deadlineMs - Date.now() <= 30_000 ||
-          worker.didLastMessageCallTools() ||
-          worker.getLastStopReason() !== "stop" ||
-          !isAnnouncedNextStep(worker.getLastMessageText())
-        ) {
-          break;
-        }
-        this.log(
-          "INFO",
-          ch.unique_code,
-          `[AUTO-CONTINUE] ${worker.workerId} announced next step without tool call (${cont + 1}/${MAX_ANNOUNCED_CONTINUES}) -> nudging`,
-        );
-        msg = ANNOUNCED_NEXT_STEP_NUDGE;
-      }
-    };
+    const runWorkerWithAnnouncedContinue = (worker: PiRpcWorker, initialMessage: string): Promise<void> =>
+      execWorkerWithAnnouncedContinue({
+        worker, initialMessage, challenge: ch, store,
+        getDeadlineMs: () => deadlineMs, computePromptBudgetMs,
+        log: (level, scope, msg, structured) => this.log(level, scope, msg, structured),
+      });
 
     try {
       // --- Phase A：Pass 1 首轮快速突击（K=1，基于无里程碑停滞轮次退出，而非死板计时） ---
@@ -739,33 +742,12 @@ export class DualTrackScheduler {
         }
       }
 
-      // --- Phase C：收敛驱动的正交多路竞速（长安全上限 + 基于图谱新证据的收敛退出） ---
-      const progressScore = (): number => {
-        const a = store.getAssets();
-        const curEpoch = a.instance_epoch;
-        const activePivots = (a.pivots ?? []).filter((p) => p.epoch === curEpoch);
-        const pivotAccessWeight = activePivots.reduce(
-          (sum, p) => sum + (p.access === "root" ? 20 : p.access === "user" ? 15 : 8),
-          0,
-        );
-        return (
-          store.acceptedFlagCount() * 100 +
-          store.currentEpochMilestoneCount() * 20 +
-          pivotAccessWeight +
-          a.credentials.length * 12 +
-          a.internal_hosts.length * 12 +
-          a.pocs.length * 8 +
-          store.confirmedFactCount() * 4 +
-          a.endpoints.length * 2
-        );
-      };
-
+      // --- Phase C：收敛驱动的正交多路竞速（目标进展与知识增长解耦，外部验收唯一决定终态） ---
       let maxWaves = isMultiFlag ? 6 : task.pass === 2 ? 5 : 3;
       let extraWavesGranted = 0;
       let wave = 0;
       let staleWaves = 0;
-      let prevProgress = progressScore();
-      let reasonerDeclaredDone = false;
+      let prevProgress = computeChallengeProgress(store);
 
       while (
         store.acceptedFlagCount() < ch.flag_count &&
@@ -776,8 +758,22 @@ export class DualTrackScheduler {
       ) {
         this.opts.ui?.updateSlot(slotId, { phase: "Reason", lastAction: "consolidate & decide" });
         const decision = await this.opts.strategy.reason(ch, store, hasUnstartedChallenges);
+        const claimConflict = decision.action === "done" && store.acceptedFlagCount() < ch.flag_count;
+        this.recordEvent("INFO", ch.unique_code, `reasoner wave=${wave + 1} action=${decision.action}`, "reasoner", {
+          pass: task.pass, wave: wave + 1, action: decision.action, investment: decision.investment ?? null,
+          intents: decision.intents.length, mark_dead: (decision.consolidate?.markDead ?? []).length,
+          reopened: (decision.reopenedDeadEnds ?? []).length, stale_waves: staleWaves,
+          ...(claimConflict ? { claim_conflict: true } : {}),
+        });
+        // 终态权威分离：外部验收是唯一完成判据；未拿齐旗帜时模型的 done 声明仅视为本轮停止，绝不跳过 Pass 2 兜底
         if (decision.action === "done") {
-          reasonerDeclaredDone = true;
+          if (claimConflict) {
+            this.log("WARN", ch.unique_code, `[AUTHORITY-GATE] Reasoner claimed done with ${store.acceptedFlagCount()}/${ch.flag_count} accepted -> preserving Pass 2`);
+            exitReason = "reasoner_claimed_done_unverified";
+            if (task.pass === 1) shouldParkForPass2 = true;
+          } else {
+            exitReason = "solved";
+          }
           break;
         }
 
@@ -788,6 +784,7 @@ export class DualTrackScheduler {
             ch.unique_code,
             `[PINWHY-GATE] Consolidated graph exhausted (investment=stop, staleWaves=${staleWaves}) -> stopping`,
           );
+          exitReason = "pinwhy_gate_stop";
           if (task.pass === 1) shouldParkForPass2 = true;
           break;
         }
@@ -797,6 +794,7 @@ export class DualTrackScheduler {
         // 仅当刚触发 CTX-RESET 需要立刻续跑时才覆盖首波 park，其余情况直接尊重 `park` 泊入 Pass 2。
         const isContextResetContinuation = wave === 0 && lastRunHitContextReset;
         if (decision.action === "park" && !isContextResetContinuation) {
+          exitReason = "reasoner_park";
           if (task.pass === 1) shouldParkForPass2 = true;
           break;
         }
@@ -897,11 +895,13 @@ export class DualTrackScheduler {
 
         await Promise.all(Array.from({ length: k }, (_, i) => runExplorer(i)));
 
-        const newProgress = progressScore();
-        if (newProgress > prevProgress) {
+        const nextProgress = computeChallengeProgress(store);
+        const goalDelta = nextProgress.goalScore - prevProgress.goalScore;
+        const knowledgeDelta = nextProgress.knowledgeScore - prevProgress.knowledgeScore;
+        prevProgress = nextProgress;
+        // 双维度解耦：仅客观目标/立足点进展（goalDelta > 0）才重置停滞并触发动态加波；纯知识累加不自动续命
+        if (goalDelta > 0) {
           staleWaves = 0;
-          prevProgress = newProgress;
-          // 动态加波：若打满 maxWaves 时仍持续产出新证据，最多额外授予 +2 波，避免机械截断活跃突破链
           if (
             wave >= maxWaves &&
             extraWavesGranted < 2 &&
@@ -910,22 +910,23 @@ export class DualTrackScheduler {
           ) {
             extraWavesGranted += 1;
             maxWaves += 1;
-            this.log(
-              "INFO",
-              ch.unique_code,
-              `[PINWHY-GATE] Active progress at wave ${wave} -> granting extra wave (${extraWavesGranted}/2)`,
-            );
+            this.log("INFO", ch.unique_code, `[PINWHY-GATE] Goal progress (+${goalDelta}) at wave ${wave} -> granting extra wave (${extraWavesGranted}/2)`);
           }
         } else {
           staleWaves += 1;
           if (staleWaves >= 2) {
-            this.log("INFO", ch.unique_code, `[CONVERGED] ${staleWaves} consecutive waves with zero new evidence -> concluding`);
+            this.log("INFO", ch.unique_code, `[CONVERGED] ${staleWaves} consecutive waves with zero goal progress (knowledgeDelta=${knowledgeDelta}) -> concluding`);
           }
         }
       }
 
-      // 兜底泊车：Pass 1 超时未解且 Reasoner 未宣布彻底耗尽时，必须入队 Pass 2 而非静默丢弃
-      if (task.pass === 1 && !reasonerDeclaredDone && store.acceptedFlagCount() < ch.flag_count) {
+      // 兜底泊车：仅当外部验收确认拿齐所有 Flag 才算解决；Pass 1 未解统一泊入 Pass 2
+      if (store.acceptedFlagCount() >= ch.flag_count) {
+        exitReason = "solved";
+      } else if (exitReason === "completed") {
+        exitReason = staleWaves >= 2 ? "converged" : deadlineMs - Date.now() <= 25_000 ? "timeout" : wave >= maxWaves ? "max_waves" : "stopped";
+      }
+      if (task.pass === 1 && store.acceptedFlagCount() < ch.flag_count) {
         shouldParkForPass2 = true;
       }
     } finally {
@@ -971,6 +972,9 @@ export class DualTrackScheduler {
       },
       shouldParkForPass2,
       topMilestone,
+      exitReason,
+      peakCtxTokens,
+      turns: slotTurnCount,
     };
   }
 }

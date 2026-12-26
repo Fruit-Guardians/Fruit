@@ -143,10 +143,19 @@ export function loadProfile(name: string): ProfileConfig {
   const endgameNoNewSec = Math.min(profile.endgameNoNewSec, Math.floor(totalBudgetSec * 0.15));
   const endgameGraceSec = Math.min(profile.endgameGraceSec, Math.floor(totalBudgetSec * 0.08));
 
+  const resolvedModel = process.env.DEEPSEEK_MODEL || profile.model;
+  // 若仅通过 DEEPSEEK_MODEL 切了非默认主模型（如 Qwen）且未显式配置独立 Planner 网关，
+  // 则 plannerModel 默认跟随主模型，避免 Hosted 环境向 Qwen 网关误发 deepseek-flash。
+  const resolvedPlannerModel =
+    process.env.FRUIT_PLANNER_MODEL ||
+    (process.env.DEEPSEEK_MODEL && !process.env.FRUIT_PLANNER_BASE_URL
+      ? process.env.DEEPSEEK_MODEL
+      : profile.plannerModel);
+
   return {
     ...profile,
-    model: process.env.DEEPSEEK_MODEL || profile.model,
-    plannerModel: process.env.FRUIT_PLANNER_MODEL || profile.plannerModel,
+    model: resolvedModel,
+    plannerModel: resolvedPlannerModel,
     contextResetTokens,
     totalBudgetSec,
     endgameNoNewSec,
@@ -326,6 +335,20 @@ async function runCleanOrphans(flags: Record<string, string>): Promise<void> {
   }
 }
 
+function readGitShortSha(): string | undefined {
+  try {
+    const sha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: REPO_ROOT,
+      encoding: "utf-8",
+      timeout: 1500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return sha || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function runReportCommand(targetDir: string | undefined, flags: Record<string, string>): void {
   if (!targetDir) {
     console.error("Usage: npm run report -- <runs/run-id> [--plain]");
@@ -336,8 +359,29 @@ function runReportCommand(targetDir: string | undefined, flags: Record<string, s
     console.error(`Run directory not found (expected a directory): ${absDir}`);
     process.exit(1);
   }
+  // 离线重建报告时保留原 live_status.json 中的配置快照与运行元数据，避免覆盖调参上下文
+  let prevMeta: Record<string, unknown> = {};
+  const prevStatusPath = path.join(absDir, "live_status.json");
+  if (fs.existsSync(prevStatusPath)) {
+    try {
+      prevMeta = JSON.parse(fs.readFileSync(prevStatusPath, "utf-8")) as Record<string, unknown>;
+    } catch {
+      prevMeta = {};
+    }
+  }
   const summaries = reconstructSummariesFromRunDir(absDir);
-  const summaryPath = writeRunSummary(absDir, summaries, { status: "completed" });
+  const summaryPath = writeRunSummary(absDir, summaries, {
+    status: "completed",
+    profile: typeof prevMeta.profile === "string" ? prevMeta.profile : undefined,
+    model: typeof prevMeta.model === "string" ? prevMeta.model : undefined,
+    plannerModel: typeof prevMeta.planner_model === "string" ? prevMeta.planner_model : undefined,
+    gitSha: typeof prevMeta.git_sha === "string" ? prevMeta.git_sha : undefined,
+    effectiveProfile:
+      prevMeta.effective_profile && typeof prevMeta.effective_profile === "object"
+        ? (prevMeta.effective_profile as Record<string, unknown>)
+        : undefined,
+    wallElapsedSec: typeof prevMeta.wall_elapsed_sec === "number" ? prevMeta.wall_elapsed_sec : undefined,
+  });
   const ui = new TerminalUI({
     maxConcurrency: 1,
     totalBudgetSec: 0,
@@ -396,8 +440,9 @@ async function main(): Promise<void> {
   const args = parsed.flags;
   const profileName = args.profile || process.env.FRUIT_PROFILE || "balanced";
   const profile = loadProfile(profileName);
-  if (args["max-concurrency"]) {
-    const n = Number(args["max-concurrency"]);
+  const rawConcurrency = args["max-concurrency"] || process.env.FRUIT_MAX_CONCURRENCY;
+  if (rawConcurrency) {
+    const n = Number(rawConcurrency);
     if (Number.isFinite(n) && n >= 1) profile.maxConcurrency = Math.floor(n);
   }
   const envCodemode = (process.env.FRUIT_ENABLE_CODEMODE ?? "").trim().toLowerCase();
@@ -473,6 +518,9 @@ async function main(): Promise<void> {
   });
 
   const runStartMs = Date.now();
+  const gitSha = readGitShortSha();
+  // 脱敏参数快照：仅记录纯调优数值与配置项，物理隔离任何密钥与敏感 URL
+  const effectiveProfileSnapshot: Record<string, unknown> = { ...profile };
   let latestSummaries: ChallengeRunSummary[] = Array.from(priorSummariesByCode.values());
 
   const mergeAndPersist = (
@@ -487,6 +535,9 @@ async function main(): Promise<void> {
     return writeRunSummary(runsDir, latestSummaries, {
       profile: profileName,
       model: profile.model,
+      plannerModel: profile.plannerModel,
+      gitSha,
+      effectiveProfile: effectiveProfileSnapshot,
       wallElapsedSec: Math.round((Date.now() - runStartMs) / 1000),
       status,
     });

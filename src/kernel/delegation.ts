@@ -10,6 +10,7 @@ import type {
   ProfileConfig,
 } from "./types.js";
 import { sanitizeInlineText, type LogLevel } from "./ui.js";
+import type { RunEventKind } from "./report.js";
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -96,6 +97,7 @@ export interface DelegateHandlerContext {
   proxyPort: number;
   getDeadlineMs: () => number;
   log: (level: LogLevel, scope: string, message: string) => void;
+  recordEvent?: (level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>) => void;
   onAction: (action: string) => void;
   spawnSubagent: (
     subId: string,
@@ -223,11 +225,20 @@ export function createDelegateHandler(
         return { role: item.role, ok: true, summary: "Skipped: all required flags already captured.", flags_found: 0 };
       }
       const cleanTask = sanitizeInlineText(item.task, 72);
+      const t0 = Date.now();
       ctx.log("DELEGATE", ctx.challenge.unique_code, `${ctx.workerId} -> ${item.role}: ${cleanTask}`);
       ctx.onAction(`↳ ${item.role}: ${cleanTask}`);
 
       if (item.role === "advisor") {
-        return await runAdvisor(item, seq);
+        const res = await runAdvisor(item, seq);
+        ctx.recordEvent?.("INFO", ctx.challenge.unique_code, `delegate advisor ok=${res.ok}`, "delegate", {
+          role: "advisor",
+          ok: res.ok,
+          duration_ms: Date.now() - t0,
+          flags_found: 0,
+          ...(res.error ? { error: res.error } : {}),
+        });
+        return res;
       }
 
       const subId = `${ctx.workerId}-sub${seq}`;
@@ -258,11 +269,18 @@ export function createDelegateHandler(
         const subTimeoutMs = Math.min(90_000, Math.max(15_000, ctx.getDeadlineMs() - Date.now()));
         await subWorker.promptAndWait(subPrompt, subTimeoutMs).catch(() => undefined);
         const summary = (subWorker.getLastAssistantText() || "(subagent returned no text)").slice(0, 1800);
+        const flagsFound = Math.max(0, ctx.store.acceptedFlagCount() - flagsBefore);
+        ctx.recordEvent?.("INFO", ctx.challenge.unique_code, `delegate ${item.role} ok=true`, "delegate", {
+          role: item.role,
+          ok: true,
+          duration_ms: Date.now() - t0,
+          flags_found: flagsFound,
+        });
         return {
           ok: true,
           role: item.role,
           summary,
-          flags_found: Math.max(0, ctx.store.acceptedFlagCount() - flagsBefore),
+          flags_found: flagsFound,
         };
       } finally {
         await ctx.cleanupSubagent(subWorker);

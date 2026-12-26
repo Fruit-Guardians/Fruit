@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { stripSensitiveEnv } from "../kernel/utils.js";
 import { checkCommandScope } from "../kernel/verifier_gate.js";
-import { extractTextContent, loadWorkerConfig } from "./common.js";
+import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
 /**
  * Pi 1.11.0 透明扩展（执行链第 4 环，最后执行 `tool_result`，参见 `pi_runner.ts` 与 `docs/postmortems/001`）：
@@ -66,6 +66,11 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     });
 
     if (verdict.forbidden) {
+      void callInternal(cfg, "/internal/asset", "POST", {
+        kind: "telemetry_guard",
+        guard: "scope_block",
+        detail: String(verdict.reason ?? "").slice(0, 80),
+      });
       return {
         block: true,
         reason: `[ScopeGuard BLOCKED] ${verdict.reason}`,

@@ -1,0 +1,497 @@
+/**
+ * 面向调参的离线健康度聚合模块（纯只读、Fail-Open）：
+ * 消费内核源头写入的 `llm_proxy.jsonl`（含 finish_reason / pass）与 `events.jsonl`（含 kind / data），
+ * 精准量化上下文窗口、输出截断、时间窗节奏、Conclude 提纯、门禁降级、护栏熔断与模型工具格式稳定性，
+ * 供 `report.ts` 嵌入 `summary.md` 与 `live_status.json`。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import type { RunEventRecord, RunSummaryMeta } from "./report.js";
+import type { ChallengeRunSummary, LlmUsageRecord } from "./types.js";
+import { formatDuration, formatTokens } from "./ui.js";
+
+export interface RoleLlmStats {
+  requests: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  cacheHitPct: number;
+  lengthTruncations: number;
+  minTruncCompTokens: number | null;
+  maxTruncCompTokens: number | null;
+  truncatedCodes: string[];
+  errors: number;
+  retries: number;
+  fallbacks: number;
+}
+
+export interface RunDiagnostics {
+  context: {
+    peakTokensP50: number | null;
+    peakTokensP95: number | null;
+    peakTokensMax: number | null;
+    resetLimit: number | null;
+    ctxResetCount: number;
+  };
+  llmByRole: Record<string, RoleLlmStats>;
+  streamGuards: Record<string, number>;
+  pacing: {
+    attempts: number;
+    pass2Attempts: number;
+    totalActiveSec: number | null;
+    solvedMedianSec: number | null;
+    solvedP90Sec: number | null;
+    unsolvedPass1AvgSec: number | null;
+    unsolvedPass1MaxSec: number | null;
+    exitReasons: Record<string, number>;
+    reasonerDoneIncompleteCodes: string[];
+  };
+  conclude: {
+    warmOutcomes: Record<string, number>;
+    fallbackOutcomes: Record<string, number>;
+    nonOkCodes: Record<string, string[]>;
+    factsWritten: number;
+    downgraded: number;
+    downgradeRatePct: number | null;
+  };
+  reasoner: {
+    calls: number;
+    markDead: number;
+    reopened: number;
+    actions: Record<string, number>;
+  };
+  guards: {
+    counts: Record<string, number>;
+    flagAccepted: number;
+    flagRejected: number;
+    flagDuplicate: number;
+    flagCircuitOpen: Array<{ code: string; source: string }>;
+  };
+  delegates: Record<string, { calls: number; ok: number; avgMs: number; flagsFound: number }>;
+  alerts: string[];
+}
+
+function percentile(values: number[], p: number): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return sorted[idx];
+}
+
+function pushUniqueCap(arr: string[], item: string, cap = 6): void {
+  if (!arr.includes(item) && arr.length < cap) arr.push(item);
+}
+
+/**
+ * 聚合单次 Run 目录下的全量确定性遥测并生成面向参数调优的健康度诊断与告警列表。
+ */
+export function buildRunDiagnostics(
+  runsDir: string,
+  summaries: ChallengeRunSummary[],
+  meta: RunSummaryMeta = {},
+): RunDiagnostics {
+  const absDir = path.resolve(runsDir);
+  const peakByWorker = new Map<string, number>();
+  const llmByRole: Record<string, RoleLlmStats> = {};
+  const streamGuards: Record<string, number> = {};
+  let totalLlmReqs = 0;
+
+  const ensureRole = (role: string): RoleLlmStats => {
+    if (!llmByRole[role]) {
+      llmByRole[role] = {
+        requests: 0,
+        promptTokens: 0,
+        cachedTokens: 0,
+        completionTokens: 0,
+        cacheHitPct: 0,
+        lengthTruncations: 0,
+        minTruncCompTokens: null,
+        maxTruncCompTokens: null,
+        truncatedCodes: [],
+        errors: 0,
+        retries: 0,
+        fallbacks: 0,
+      };
+    }
+    return llmByRole[role];
+  };
+
+  // 1. 扫描所有题目目录的 llm_proxy.jsonl（兼容历史无 finish_reason 日志）
+  const codeSet = new Set<string>(summaries.map((s) => s.unique_code));
+  if (fs.existsSync(absDir) && fs.statSync(absDir).isDirectory()) {
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.isDirectory() && fs.existsSync(path.join(absDir, entry.name, "llm_proxy.jsonl"))) {
+        codeSet.add(entry.name);
+      }
+    }
+  }
+
+  for (const code of Array.from(codeSet).sort()) {
+    const proxyPath = path.join(absDir, code, "llm_proxy.jsonl");
+    if (!fs.existsSync(proxyPath)) continue;
+    let lines: string[];
+    try {
+      lines = fs.readFileSync(proxyPath, "utf-8").split("\n");
+    } catch {
+      continue;
+    }
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let rec: LlmUsageRecord;
+      try {
+        rec = JSON.parse(line) as LlmUsageRecord;
+      } catch {
+        continue;
+      }
+      totalLlmReqs += 1;
+      const role = rec.role || "executor";
+      const rs = ensureRole(role);
+      rs.requests += 1;
+      rs.promptTokens += rec.prompt_tokens ?? 0;
+      rs.cachedTokens += rec.cached_tokens ?? 0;
+      rs.completionTokens += rec.completion_tokens ?? 0;
+      rs.retries += rec.retries ?? 0;
+      if (rec.fallback) rs.fallbacks += 1;
+      if ((rec.status ?? 0) >= 400 || rec.error) rs.errors += 1;
+
+      if (rec.finish_reason === "length") {
+        rs.lengthTruncations += 1;
+        const comp = rec.completion_tokens ?? 0;
+        if (comp > 0) {
+          rs.minTruncCompTokens = rs.minTruncCompTokens === null ? comp : Math.min(rs.minTruncCompTokens, comp);
+          rs.maxTruncCompTokens = rs.maxTruncCompTokens === null ? comp : Math.max(rs.maxTruncCompTokens, comp);
+        }
+        pushUniqueCap(rs.truncatedCodes, code);
+      }
+
+      if (role !== "reasoner" && role !== "advisor" && (rec.prompt_tokens ?? 0) > 0 && rec.workerId) {
+        const wKey = `${code}::${rec.workerId}`;
+        peakByWorker.set(wKey, Math.max(peakByWorker.get(wKey) ?? 0, rec.prompt_tokens));
+      }
+
+      for (const g of rec.guards ?? []) {
+        streamGuards[g] = (streamGuards[g] ?? 0) + 1;
+      }
+    }
+  }
+
+  for (const rs of Object.values(llmByRole)) {
+    rs.cacheHitPct = rs.promptTokens > 0 ? Number(((rs.cachedTokens / rs.promptTokens) * 100).toFixed(1)) : 0;
+  }
+
+  // 2. 消费结构化 events.jsonl（仅处理带 kind+data 的新事件，零启发式猜测）
+  const exitReasons: Record<string, number> = {};
+  const reasonerDoneIncompleteCodes: string[] = [];
+  const pass1UnsolvedElapsed: number[] = [];
+  const warmOutcomes: Record<string, number> = {};
+  const fallbackOutcomes: Record<string, number> = {};
+  const nonOkCodes: Record<string, string[]> = {};
+  const reasonerActions: Record<string, number> = {};
+  const guardCounts: Record<string, number> = {};
+  const flagCircuitOpen: Array<{ code: string; source: string }> = [];
+  const delegateAccum = new Map<string, { calls: number; ok: number; totalMs: number; flagsFound: number }>();
+
+  let attempts = 0;
+  let pass2Attempts = 0;
+  let totalActiveSec = 0;
+  let hasAttemptElapsed = false;
+  let factsWritten = 0;
+  let downgraded = 0;
+  let reasonerCalls = 0;
+  let reasonerMarkDead = 0;
+  let reasonerReopened = 0;
+  let flagAccepted = 0;
+  let flagRejected = 0;
+  let flagDuplicate = 0;
+
+  const eventsPath = path.join(absDir, "events.jsonl");
+  if (fs.existsSync(eventsPath)) {
+    let lines: string[] = [];
+    try {
+      lines = fs.readFileSync(eventsPath, "utf-8").split("\n");
+    } catch {
+      lines = [];
+    }
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let ev: RunEventRecord;
+      try {
+        ev = JSON.parse(line) as RunEventRecord;
+      } catch {
+        continue;
+      }
+      if (!ev.kind || !ev.data) continue;
+      const d = ev.data;
+      if (ev.kind === "attempt_end") {
+        attempts += 1;
+        const pass = Number(d.pass ?? 1);
+        if (pass >= 2) pass2Attempts += 1;
+        const reason = String(d.exit_reason ?? "unknown");
+        exitReasons[reason] = (exitReasons[reason] ?? 0) + 1;
+        const elapsed = Number(d.elapsed_sec);
+        if (Number.isFinite(elapsed) && elapsed >= 0) {
+          totalActiveSec += elapsed;
+          hasAttemptElapsed = true;
+        }
+        const accepted = Number(d.accepted ?? 0);
+        const expected = Number(d.expected ?? 1);
+        if (pass === 1 && accepted < expected && Number.isFinite(elapsed) && elapsed >= 0) {
+          pass1UnsolvedElapsed.push(elapsed);
+        }
+        if (
+          (reason === "reasoner_done" || reason === "reasoner_claimed_done_unverified") &&
+          accepted < expected
+        ) {
+          pushUniqueCap(reasonerDoneIncompleteCodes, ev.scope);
+        }
+      } else if (ev.kind === "conclude") {
+        const mode = String(d.mode ?? "warm");
+        const outcome = String(d.outcome ?? "unknown");
+        if (mode === "fallback") {
+          fallbackOutcomes[outcome] = (fallbackOutcomes[outcome] ?? 0) + 1;
+        } else {
+          warmOutcomes[outcome] = (warmOutcomes[outcome] ?? 0) + 1;
+          if (outcome !== "ok") {
+            nonOkCodes[outcome] ??= [];
+            pushUniqueCap(nonOkCodes[outcome], ev.scope);
+          }
+        }
+        factsWritten += Number(d.facts ?? 0) || 0;
+        downgraded += Number(d.downgraded ?? 0) || 0;
+      } else if (ev.kind === "reasoner") {
+        reasonerCalls += 1;
+        const action = String(d.action ?? "unknown");
+        reasonerActions[action] = (reasonerActions[action] ?? 0) + 1;
+        reasonerMarkDead += Number(d.mark_dead ?? 0) || 0;
+        reasonerReopened += Number(d.reopened ?? 0) || 0;
+      } else if (ev.kind === "flag") {
+        const st = String(d.status ?? "");
+        if (st === "accepted") flagAccepted += 1;
+        else if (st === "rejected") flagRejected += 1;
+        else if (st === "duplicate") flagDuplicate += 1;
+        else if (st === "circuit_open") {
+          flagCircuitOpen.push({ code: ev.scope, source: String(d.source ?? "unknown") });
+        }
+      } else if (ev.kind === "guard") {
+        const g = String(d.guard ?? "unknown");
+        guardCounts[g] = (guardCounts[g] ?? 0) + 1;
+      } else if (ev.kind === "delegate") {
+        const role = String(d.role ?? "unknown");
+        const cur = delegateAccum.get(role) ?? { calls: 0, ok: 0, totalMs: 0, flagsFound: 0 };
+        cur.calls += 1;
+        if (d.ok) cur.ok += 1;
+        cur.totalMs += Number(d.duration_ms ?? 0) || 0;
+        cur.flagsFound += Number(d.flags_found ?? 0) || 0;
+        delegateAccum.set(role, cur);
+      }
+    }
+  }
+
+  const solvedTimes = summaries
+    .filter((s) => s.accepted_flags >= s.flag_count && s.flag_count > 0 && s.elapsed_sec >= 0)
+    .map((s) => s.elapsed_sec);
+  // 严禁把离线重建的跨 Pass 总跨度（lastTs - firstTs）当成 Pass 1 耗时，仅使用源头 attempt_end(pass=1) 真实值
+  const unsolvedPass1AvgSec =
+    pass1UnsolvedElapsed.length > 0
+      ? Math.round(pass1UnsolvedElapsed.reduce((a, b) => a + b, 0) / pass1UnsolvedElapsed.length)
+      : null;
+  const unsolvedPass1MaxSec = pass1UnsolvedElapsed.length > 0 ? Math.max(...pass1UnsolvedElapsed) : null;
+
+  const workerPeaks = Array.from(peakByWorker.values());
+  const eff = meta.effectiveProfile ?? {};
+  const resetLimit =
+    typeof eff.contextResetTokens === "number" && eff.contextResetTokens > 0 ? eff.contextResetTokens : null;
+  const webTimeout =
+    typeof eff.singleFlagWebTimeoutSec === "number" && eff.singleFlagWebTimeoutSec > 0
+      ? eff.singleFlagWebTimeoutSec
+      : null;
+
+  const peakTokensP50 = percentile(workerPeaks, 0.5);
+  const peakTokensP95 = percentile(workerPeaks, 0.95);
+  const peakTokensMax = workerPeaks.length > 0 ? Math.max(...workerPeaks) : null;
+  const ctxResetCount = guardCounts.ctx_reset ?? 0;
+  const downgradeRatePct =
+    factsWritten > 0 ? Number(((downgraded / factsWritten) * 100).toFixed(1)) : null;
+
+  const delegates: RunDiagnostics["delegates"] = {};
+  for (const [role, st] of delegateAccum.entries()) {
+    delegates[role] = {
+      calls: st.calls,
+      ok: st.ok,
+      avgMs: st.calls > 0 ? Math.round(st.totalMs / st.calls) : 0,
+      flagsFound: st.flagsFound,
+    };
+  }
+
+  // 3. 确定性调参告警（每条告警直接指向具体参数/模块与受影响题号）
+  const alerts: string[] = [];
+  if (flagCircuitOpen.length > 0) {
+    const items = flagCircuitOpen.slice(0, 6).map((x) => `${x.code}(${x.source})`).join(", ");
+    alerts.push(`🚨 [flag-sniffer] 自动提交熔断触发 ${flagCircuitOpen.length} 次：${items}`);
+  }
+  const warmTrunc = warmOutcomes.truncated ?? 0;
+  const concludeRole = llmByRole.conclude;
+  const truncCount = Math.max(warmTrunc, concludeRole?.lengthTruncations ?? 0);
+  if (truncCount > 0) {
+    const codes = (nonOkCodes.truncated?.length ? nonOkCodes.truncated : concludeRole?.truncatedCodes ?? []).join(", ");
+    const tokRange =
+      concludeRole?.minTruncCompTokens !== null && concludeRole?.minTruncCompTokens !== undefined
+        ? `${concludeRole.minTruncCompTokens}${concludeRole.maxTruncCompTokens !== concludeRole.minTruncCompTokens ? `..${concludeRole.maxTruncCompTokens}` : ""} tok`
+        : "finish_reason=length";
+    alerts.push(`⚠️ [max_tokens] Conclude 输出截断 ${truncCount} 次（${tokRange}${codes ? `，题号: ${codes}` : ""}）`);
+  }
+  if ((warmOutcomes.timeout ?? 0) > 0) {
+    const codes = (nonOkCodes.timeout ?? []).join(", ");
+    alerts.push(`⚠️ [warmConclude] 温热总结超时 ${warmOutcomes.timeout} 次（45s 窗口可能偏短${codes ? `，题号: ${codes}` : ""}）`);
+  }
+  if ((warmOutcomes.tool_drift ?? 0) > 0) {
+    const codes = (nonOkCodes.tool_drift ?? []).join(", ");
+    alerts.push(`⚠️ [warmConclude] 总结阶段模型仍调用工具 ${warmOutcomes.tool_drift} 次（${codes || "见 events.jsonl"}）`);
+  }
+  if (reasonerDoneIncompleteCodes.length > 0) {
+    alerts.push(`⚠️ [reasoner] 未拿齐 Flag 却提前声明 done：${reasonerDoneIncompleteCodes.join(", ")}`);
+  }
+  if (resetLimit !== null && peakTokensP95 !== null && (peakTokensP95 >= resetLimit * 0.85 || ctxResetCount > 0)) {
+    alerts.push(
+      `⚠️ [contextResetTokens] 峰值上下文 P95=${formatTokens(peakTokensP95)} / Max=${formatTokens(peakTokensMax ?? peakTokensP95)}（阈值 ${formatTokens(resetLimit)}，触发 ctx_reset ${ctxResetCount} 次）`,
+    );
+  }
+  const execRole = llmByRole.executor;
+  if (execRole && execRole.requests >= 10 && execRole.cacheHitPct < 70) {
+    alerts.push(`⚠️ [prefix-cache] Executor 缓存命中率仅 ${execRole.cacheHitPct}%（< 70%），需排查前缀漂移`);
+  }
+  const toolRepairs = (streamGuards.tool_healed ?? 0) + (streamGuards.leaked_tool_recovered ?? 0);
+  if (totalLlmReqs >= 10 && toolRepairs >= 5 && toolRepairs / totalLlmReqs > 0.05) {
+    const pct = ((toolRepairs / totalLlmReqs) * 100).toFixed(1);
+    alerts.push(`⚠️ [model-tool-format] 工具格式自愈/泄漏还原 ${toolRepairs} 次（占 ${pct}%），当前模型工具调用稳定性偏低`);
+  }
+  if (webTimeout !== null && unsolvedPass1AvgSec !== null && pass1UnsolvedElapsed.length >= 3 && unsolvedPass1AvgSec >= webTimeout * 0.85) {
+    alerts.push(
+      `⚠️ [singleFlagWebTimeoutSec] 未解题 Pass 1 平均耗时 ${unsolvedPass1AvgSec}s（接近上限 ${webTimeout}s），可评估收紧时间窗`,
+    );
+  }
+  if (downgraded >= 10 && downgradeRatePct !== null && downgradeRatePct >= 40) {
+    alerts.push(
+      `⚠️ [VerifierGate] 证据门禁降级率 ${downgradeRatePct}%（${downgraded}/${factsWritten}，Reasoner markDead=${reasonerMarkDead}）`,
+    );
+  }
+
+  return {
+    context: { peakTokensP50, peakTokensP95, peakTokensMax, resetLimit, ctxResetCount },
+    llmByRole,
+    streamGuards,
+    pacing: {
+      attempts,
+      pass2Attempts,
+      totalActiveSec: hasAttemptElapsed ? totalActiveSec : null,
+      solvedMedianSec: percentile(solvedTimes, 0.5),
+      solvedP90Sec: percentile(solvedTimes, 0.9),
+      unsolvedPass1AvgSec,
+      unsolvedPass1MaxSec,
+      exitReasons,
+      reasonerDoneIncompleteCodes,
+    },
+    conclude: {
+      warmOutcomes,
+      fallbackOutcomes,
+      nonOkCodes,
+      factsWritten,
+      downgraded,
+      downgradeRatePct,
+    },
+    reasoner: { calls: reasonerCalls, markDead: reasonerMarkDead, reopened: reasonerReopened, actions: reasonerActions },
+    guards: { counts: guardCounts, flagAccepted, flagRejected, flagDuplicate, flagCircuitOpen },
+    delegates,
+    alerts,
+  };
+}
+
+function formatKvPairs(map: Record<string, number>): string {
+  const entries = Object.entries(map).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+  return entries.length > 0 ? entries.map(([k, v]) => `\`${k}\`: ${v}`).join(" · ") : "none";
+}
+
+export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSummaryMeta): string[] {
+  const out: string[] = ["", "## Harness Diagnostics（参数与瓶颈体检）", ""];
+
+  if (diag.alerts.length > 0) {
+    out.push("### 调参告警", ...diag.alerts.map((a) => `- ${a}`), "");
+  }
+
+  if (meta.effectiveProfile || meta.gitSha) {
+    const eff = meta.effectiveProfile ?? {};
+    const cfgParts = [
+      meta.gitSha ? `git=\`${meta.gitSha}\`` : "",
+      eff.maxConcurrency ? `slots=${eff.maxConcurrency}` : "",
+      eff.contextResetTokens ? `ctxReset=${formatTokens(Number(eff.contextResetTokens))}` : "",
+      eff.singleFlagWebTimeoutSec ? `webTimeout=${eff.singleFlagWebTimeoutSec}s` : "",
+      eff.stage1StallTurns ? `stall=${eff.stage1StallTurns}/${eff.waveStallTurns ?? "?"}` : "",
+      eff.hotForkWorkers ? `K=${eff.hotForkWorkers}/${eff.pass2Workers ?? "?"}` : "",
+    ].filter(Boolean);
+    if (cfgParts.length > 0) {
+      out.push(`- **Effective Config**: ${cfgParts.join(" · ")}`);
+    }
+  }
+
+  const ctx = diag.context;
+  if (ctx.peakTokensMax !== null) {
+    out.push(
+      `- **Context Window**: Worker 峰值 P50=\`${formatTokens(ctx.peakTokensP50 ?? 0)}\` · P95=\`${formatTokens(ctx.peakTokensP95 ?? 0)}\` · Max=\`${formatTokens(ctx.peakTokensMax)}\`${ctx.resetLimit ? ` (limit \`${formatTokens(ctx.resetLimit)}\`)` : ""} · \`ctx_reset\`: ${ctx.ctxResetCount}`,
+    );
+  }
+  const roleEntries = Object.entries(diag.llmByRole).sort((a, b) => b[1].requests - a[1].requests);
+  if (roleEntries.length > 0) {
+    const roleSummary = roleEntries
+      .map(
+        ([role, r]) =>
+          `\`${role}\` ${r.requests} reqs (${r.cacheHitPct}% cache${r.lengthTruncations > 0 ? `, **${r.lengthTruncations} length-trunc**` : ""}${r.errors > 0 ? `, ${r.errors} err` : ""})`,
+      )
+      .join(" · ");
+    out.push(`- **LLM by Role**: ${roleSummary}`);
+  }
+
+  const p = diag.pacing;
+  const pacingBits: string[] = [];
+  if (p.solvedMedianSec !== null) {
+    pacingBits.push(`已解中位 \`${formatDuration(p.solvedMedianSec)}\` / P90 \`${formatDuration(p.solvedP90Sec ?? p.solvedMedianSec)}\``);
+  }
+  if (p.unsolvedPass1AvgSec !== null) {
+    pacingBits.push(`未解 Pass1 均值 \`${formatDuration(p.unsolvedPass1AvgSec)}\` / Max \`${formatDuration(p.unsolvedPass1MaxSec ?? p.unsolvedPass1AvgSec)}\``);
+  }
+  if (p.totalActiveSec !== null) {
+    pacingBits.push(`累计尝试 \`${formatDuration(p.totalActiveSec)}\` (${p.attempts} attempts, ${p.pass2Attempts} pass2)`);
+  }
+  if (pacingBits.length > 0) {
+    out.push(`- **Time Window & Pacing**: ${pacingBits.join(" · ")}`);
+  }
+  if (Object.keys(p.exitReasons).length > 0) {
+    out.push(`- **Exit Reasons**: ${formatKvPairs(p.exitReasons)}`);
+  }
+
+  if (Object.keys(diag.conclude.warmOutcomes).length > 0 || Object.keys(diag.conclude.fallbackOutcomes).length > 0) {
+    out.push(
+      `- **Conclude**: warm (${formatKvPairs(diag.conclude.warmOutcomes)}) · fallback (${formatKvPairs(diag.conclude.fallbackOutcomes)}) · facts=${diag.conclude.factsWritten}, downgraded=${diag.conclude.downgraded}${diag.conclude.downgradeRatePct !== null ? ` (${diag.conclude.downgradeRatePct}%)` : ""}`,
+    );
+  }
+  if (diag.reasoner.calls > 0) {
+    out.push(
+      `- **Reasoner**: ${diag.reasoner.calls} calls (${formatKvPairs(diag.reasoner.actions)}) · markDead=${diag.reasoner.markDead} · reopened=${diag.reasoner.reopened}`,
+    );
+  }
+
+  const hasGuards = Object.keys(diag.guards.counts).length > 0 || Object.keys(diag.streamGuards).length > 0 || diag.guards.flagCircuitOpen.length > 0;
+  if (hasGuards) {
+    out.push(
+      `- **Guards & Breakers**: control (${formatKvPairs(diag.guards.counts)}) · stream (${formatKvPairs(diag.streamGuards)}) · flag_circuit_open=${diag.guards.flagCircuitOpen.length}`,
+    );
+  }
+  const delEntries = Object.entries(diag.delegates);
+  if (delEntries.length > 0) {
+    const delStr = delEntries
+      .map(([r, st]) => `\`${r}\` ${st.ok}/${st.calls} (avg ${st.avgMs}ms, flags=${st.flagsFound})`)
+      .join(" · ");
+    out.push(`- **Delegates**: ${delStr}`);
+  }
+
+  return out;
+}

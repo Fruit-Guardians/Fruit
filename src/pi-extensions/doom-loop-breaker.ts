@@ -202,6 +202,13 @@ export default function doomLoopBreaker(pi: ExtensionAPI): void {
 
     if (verdict.action === "steer") {
       pendingSteerNotice = verdict.notice;
+      if (cfg) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "doom_steer",
+          reason: verdict.reason,
+        });
+      }
       return;
     }
 
