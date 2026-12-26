@@ -9,16 +9,31 @@ const RoleSchema = Type.Union([
   Type.Literal("advisor"),
 ]);
 
+const ContextModeSchema = Type.Union([
+  Type.Literal("clean"),
+  Type.Literal("shared_facts"),
+]);
+
 const TaskItemSchema = Type.Object({
   role: RoleSchema,
   task: Type.String({
     description:
-      "Clear, focused task for this subagent. In chain mode, `{previous}` is replaced with the prior step's summary.",
+      "Clear, focused objective and expected deliverable for this subagent. In chain mode, `{previous}` is replaced with the prior step's summary.",
   }),
+  boundaries: Type.Optional(
+    Type.String({
+      description:
+        "Explicit scope boundaries (what NOT to test or overlap with sibling subagents).",
+    }),
+  ),
+  context_mode: Type.Optional(
+    ContextModeSchema,
+  ),
   focus_paths: Type.Optional(
     Type.Array(
       Type.String({
-        description: "Optional file or directory paths inside the challenge directory to focus on (images supported for advisor).",
+        description:
+          "Optional file paths inside ro/ or artifacts/ to inject into this subagent's initial context (images supported for advisor). In clean mode, peer workers/ dirs are blocked.",
       }),
     ),
   ),
@@ -33,24 +48,31 @@ const DelegateParamsSchema = Type.Object({
   role: Type.Optional(RoleSchema),
   task: Type.Optional(
     Type.String({
-      description: "Single-mode task string (use with `role`).",
+      description: "Single-mode objective & deliverable (use with `role`).",
     }),
   ),
+  boundaries: Type.Optional(
+    Type.String({
+      description: "Optional explicit boundaries (what NOT to touch) for single mode.",
+    }),
+  ),
+  context_mode: Type.Optional(ContextModeSchema),
   focus_paths: Type.Optional(
     Type.Array(
       Type.String({
-        description: "Optional file/dir/image paths inside challenge directory (single mode).",
+        description: "Optional file/image paths inside challenge directory (single mode).",
       }),
     ),
   ),
   max_turns: Type.Optional(
     Type.Number({
-      description: "Optional turn cap for single-mode scout/reverser (default 8, max 12).",
+      description: "Optional turn cap for single-mode scout/reverser (default 8, max 12). Ignored for advisor.",
     }),
   ),
   tasks: Type.Optional(
     Type.Array(TaskItemSchema, {
-      description: "Parallel mode: run up to 3 orthogonal subagents concurrently and return all summaries.",
+      description:
+        "Parallel mode: run 2-3 orthogonal subagents concurrently with distinct boundaries and return summaries + artifact pointers.",
     }),
   ),
   chain: Type.Optional(
@@ -64,7 +86,8 @@ const DelegateParamsSchema = Type.Object({
  * Fruit 原生 Depth=1 同步子智能体委派扩展：
  * - 物理锁死层级深度：仅对顶层 Worker（`!cfg.isSubagent`）注册单一精简工具 `delegate`，子智能体绝不加载此工具；
  * - 支持 Single（`{role, task}`）、Parallel（`{tasks: [...]}` 最多 3 路并发正交探测）与 Chain（`{chain: [...]}` 通过 `{previous}` 串行接力），
- *   实际执行统一经 `POST /internal/delegate` 回落到 L0 控制面的 `delegation.ts`。
+ *   并支持由上层 Agent 按子任务自主指定 `context_mode`（`clean` 防偏见锚定 / `shared_facts` 挂载共享事实）、`boundaries` 与 `focus_paths`；
+ *   每次执行产物由 L0 自动归档为 Artifact 指针（区分模型摘要与原始工具观测）供上层按需核验。
  */
 export default function registerSubagentDelegate(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
@@ -74,7 +97,7 @@ export default function registerSubagentDelegate(pi: ExtensionAPI): void {
     name: "delegate",
     label: "Delegate Subagent (Depth=1)",
     description:
-      "Delegate focused subtasks synchronously to isolated Depth=1 helpers without bloating your context. Supports 3 modes: Single ({role, task}), Parallel ({tasks: [...]} up to 3 concurrent orthogonal probes), or Chain ({chain: [...]} up to 3 sequential steps using {previous}). Roles: 'scout' (static code/JS audit OR active black-box endpoint/module probing), 'reverser' (binary/crypto/script analysis), 'advisor' (strong-model/vision consultation when stuck).",
+      "Delegate focused subtasks synchronously to isolated Depth=1 helpers and receive summaries plus raw-evidence artifact paths. Scaling: handle simple single-path tasks yourself; use 1 subagent for a focused audit/reverse task; use Parallel ({tasks:[...]}) with 2-3 orthogonal subagents and distinct `boundaries` when exploring unclear surfaces or competing hypotheses. Set `context_mode`: 'clean' (default for scout/reverser — independent fresh eyes without prior hypotheses) or 'shared_facts' (mount verified snapshot; default for advisor). Roles: 'scout', 'reverser', 'advisor'.",
     parameters: DelegateParamsSchema,
     async execute(_toolCallId, rawParams) {
       const params = rawParams as DelegateRequest;

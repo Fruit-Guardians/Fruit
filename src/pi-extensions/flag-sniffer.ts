@@ -1,4 +1,5 @@
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import type { MilestoneAsset } from "../kernel/types.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
@@ -178,6 +179,68 @@ export default function flagSniffer(pi: ExtensionAPI): void {
   let lastBashCommand = "";
   let consecutiveRejections = 0;
 
+  // 显式 Flag 提交工具（主通道）：由 Agent 自主判断并提交，直连 L0 平台权威验收，永不受被动正则嗅探熔断影响
+  pi.registerTool({
+    name: "submit_flag",
+    label: "Submit Flag",
+    description:
+      "Submit a verified target flag directly to the platform verifier and get an authoritative receipt (ACCEPTED / DUPLICATE / REJECTED). Always call this when you obtain or decode a real flag.",
+    parameters: Type.Object({
+      flag: Type.String({ description: "The exact candidate flag string to verify and submit." }),
+    }),
+    async execute(_toolCallId, rawParams) {
+      const flag = String((rawParams as { flag?: unknown }).flag ?? "").trim();
+      if (!flag) {
+        return {
+          content: [{ type: "text" as const, text: "[FLAG REJECTED] Empty flag string." }],
+          details: { accepted: false, duplicate: false, completed: false },
+        };
+      }
+      if (!cfg) {
+        return {
+          content: [{ type: "text" as const, text: "[FLAG ERROR] Worker control config unavailable." }],
+          details: { accepted: false, duplicate: false, completed: false },
+        };
+      }
+      submittedFlags.add(flag);
+      const res = await callInternal<{ accepted: boolean; duplicate?: boolean; completed?: boolean }>(
+        cfg,
+        "/internal/flag",
+        "POST",
+        { flag, source: "agent:submit_flag" },
+      );
+      if (!res) {
+        return {
+          content: [{ type: "text" as const, text: `[FLAG ERROR] Failed to reach L0 verifier for ${flag}. Retry submit_flag.` }],
+          details: { accepted: false, duplicate: false, completed: false },
+        };
+      }
+      if (res.accepted) {
+        consecutiveRejections = 0;
+        const doneNote = res.completed ? " All required flags captured!" : "";
+        return {
+          content: [{ type: "text", text: `[FLAG ACCEPTED] ${flag}.${doneNote}` }],
+          details: { accepted: true, duplicate: false, completed: Boolean(res.completed) },
+        };
+      }
+      if (res.duplicate) {
+        return {
+          content: [{ type: "text", text: `[FLAG DUPLICATE] ${flag} was already accepted earlier.` }],
+          details: { accepted: false, duplicate: true, completed: Boolean(res.completed) },
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `[FLAG REJECTED] ${flag} was rejected by the platform verifier. Confirm it is the real target flag (not a template/decoy).`,
+          },
+        ],
+        details: { accepted: false, duplicate: false, completed: false },
+      };
+    },
+  });
+
   pi.on("tool_call", (event) => {
     if (!cfg) return;
     if (isToolCallEventType("bash", event)) {
@@ -266,11 +329,23 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       }
     }
 
-    if (consecutiveRejections >= 2) {
+    // 被动正则嗅探仅作用于动态命令执行输出（bash/pty），禁止对 read/grep 等静态源码读取自动盲交，
+    // 彻底杜绝源码中的示例/诱饵假 Flag 触发熔断；静态文件中发现的真 Flag 由 Agent 自行调用 submit_flag 提交。
+    if (toolName !== "bash" && toolName !== "pty") {
       return null;
     }
 
     const candidates = extractFlagsFromText(text, cfg.flagPattern);
+    if (candidates.length === 0) return null;
+
+    if (consecutiveRejections >= 2) {
+      const unseen = candidates.filter((f) => !submittedFlags.has(f) && !selfWrittenFlags.has(f));
+      if (unseen.length > 0) {
+        return `[FLAG CANDIDATE] Potential flag string observed while passive auto-submit is paused; verify it and call submit_flag(flag) directly.`;
+      }
+      return null;
+    }
+
     const notices: string[] = [];
 
     for (const flag of candidates) {
@@ -292,14 +367,14 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       } else {
         consecutiveRejections += 1;
         if (consecutiveRejections >= 2) {
-          // 纯旁路告警：通知 L0 记录熔断事件，避免静默丢旗无迹可寻
+          // 纯旁路告警：通知 L0 记录被动嗅探熔断事件（不影响 Agent 显式调用 submit_flag）
           void callInternal(cfg, "/internal/asset", "POST", {
             kind: "telemetry_guard",
             guard: "flag_circuit_open",
             source: `sniffer:${toolName}`,
           });
           notices.push(
-            `[FLAG SNIFFER PAUSED] 2 consecutive candidate flags were rejected; verify flags manually before relying on auto-submit.`,
+            `[FLAG SNIFFER PAUSED] Passive auto-submit paused after 2 rejected candidates; verify flags and call submit_flag(flag) directly.`,
           );
           break;
         }

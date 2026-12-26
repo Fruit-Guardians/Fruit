@@ -208,9 +208,15 @@ export interface WorkerConfigFile {
   maxTurns?: number;
 }
 
+export type DelegateContextMode = "clean" | "shared_facts";
+
 export interface DelegateTaskItem {
   role: "scout" | "reverser" | "advisor";
   task: string;
+  /** 显式任务边界（不负责/不重复探测什么），防止并行子 Agent 撞车或越界 */
+  boundaries?: string;
+  /** 上下文组装模式：clean（默认，零历史偏见独立上下文）或 shared_facts（挂载已确认事实快照） */
+  context_mode?: DelegateContextMode;
   focus_paths?: string[];
   max_turns?: number;
 }
@@ -218,6 +224,8 @@ export interface DelegateTaskItem {
 export interface DelegateRequest {
   role?: DelegateTaskItem["role"];
   task?: string;
+  boundaries?: string;
+  context_mode?: DelegateContextMode;
   focus_paths?: string[];
   max_turns?: number;
   tasks?: DelegateTaskItem[];
@@ -233,6 +241,7 @@ export interface DelegateResponse {
     role: DelegateTaskItem["role"];
     ok: boolean;
     summary: string;
+    artifact_path?: string;
     flags_found?: number;
     error?: string;
   }>;

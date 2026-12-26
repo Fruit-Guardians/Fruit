@@ -287,10 +287,10 @@ export class PiRpcWorker {
     ];
 
     const toolsList = this.options.isSubagent
-      ? "read,write,edit,bash,grep,find,ls,pty"
+      ? "read,write,edit,bash,grep,find,ls,pty,submit_flag"
       : codemodePath
-        ? "read,write,edit,bash,grep,find,ls,pty,delegate,codemode"
-        : "read,write,edit,bash,grep,find,ls,pty,delegate";
+        ? "read,write,edit,bash,grep,find,ls,pty,submit_flag,delegate,codemode"
+        : "read,write,edit,bash,grep,find,ls,pty,submit_flag,delegate";
 
     const args = [
       "--mode",

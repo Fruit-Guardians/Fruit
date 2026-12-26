@@ -8,6 +8,7 @@ import {
   computeChallengeProgress,
   mergeCumulativeChallengeSummary,
 } from "../src/kernel/challenge_ipc.js";
+import { readSafeFocusAttachments } from "../src/kernel/delegation.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import {
   appendRunEvent,
@@ -362,6 +363,209 @@ test("P1-5: Waves producing only knowledge facts/endpoints with zero goalScore d
     assert.equal(res.summary.resets, 2);
     assert.equal(res.exitReason, "converged");
     assert.equal(res.shouldParkForPass2, true);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-6: static read never triggers passive flag auto-submit; explicit submit_flag works even after passive sniffer pause", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-submit-flag-"));
+  const mockTsec = new MockTSecServer("test-token");
+  const tsecUrl = await mockTsec.start();
+
+  let step = 0;
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: () => {
+      step += 1;
+      if (step === 1) {
+        // Step 1: read static source file containing 2 decoy flags — must NOT submit!
+        return {
+          toolCalls: [{ id: "rd_1", name: "read", arguments: { path: "../../ro/decoy_src.py" } }],
+        };
+      }
+      if (step === 2) {
+        // Step 2: bash prints 2 decoy flags -> trips passive sniffer circuit breaker
+        return {
+          toolCalls: [{ id: "sh_1", name: "bash", arguments: { command: `echo "flag{decoy_bash_111} flag{decoy_bash_222}"` } }],
+        };
+      }
+      if (step === 3) {
+        // Step 3: even with passive sniffer paused, explicit submit_flag succeeds with authoritative receipt
+        return {
+          toolCalls: [{ id: "sf_1", name: "submit_flag", arguments: { flag: "flag{e2e_plain_ok_42}" } }],
+        };
+      }
+      return { content: "Submitted verified flag." };
+    },
+  });
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "test-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["sk-test-key"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile: makeTestProfile({ model: "fast-worker", singleFlagWebTimeoutSec: 60 }),
+      runsDir: dir,
+      strategy: {
+        preflight: async (_ch, started, store) => {
+          fs.writeFileSync(
+            path.join(store.roDir, "decoy_src.py"),
+            `DECOY_A = "flag{static_decoy_aaa}"\nDECOY_B = "flag{static_decoy_bbb}"\n`,
+          );
+          return { domain: "web", briefing: `Target: ${started.container_addr.join(",")}`, downloadedFiles: [] };
+        },
+        warmConclude: async () => null,
+        fallbackConclude: async () => null,
+        reason: async () => ({ action: "park", intents: [], rationale: "stop" }),
+      },
+    });
+
+    const list = await client.listChallenges();
+    const web = list.find((c) => c.unique_code === "web-01")!;
+    const res = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, false);
+
+    assert.equal(res.summary.accepted_flags, 1);
+    const submittedFlags = mockTsec.submitCalls.map((c) => c.flag);
+    assert.equal(submittedFlags.includes("flag{static_decoy_aaa}"), false, "static read must never auto-submit decoys");
+    assert.equal(submittedFlags.includes("flag{static_decoy_bbb}"), false, "static read must never auto-submit decoys");
+    assert.ok(submittedFlags.includes("flag{e2e_plain_ok_42}"), "explicit submit_flag must succeed after passive pause");
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-7: delegate clean mode isolates peer workers & Pinwhy bias, enforces boundaries, and writes raw+narrative artifact pointer", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-delegate-clean-"));
+  const mockTsec = new MockTSecServer("test-token");
+  const tsecUrl = await mockTsec.start();
+
+  // Unit check: blockPeerWorkers physically blocks workers/, .pinwhy/, .control/ while allowing ro/ and artifacts/
+  const chUnitDir = path.join(dir, "unit-check");
+  fs.mkdirSync(path.join(chUnitDir, "ro"), { recursive: true });
+  fs.mkdirSync(path.join(chUnitDir, "workers", "peer-w1"), { recursive: true });
+  fs.mkdirSync(path.join(chUnitDir, ".pinwhy"), { recursive: true });
+  fs.mkdirSync(path.join(chUnitDir, ".control"), { recursive: true });
+  fs.writeFileSync(path.join(chUnitDir, "ro", "app.py"), "APP_SOURCE_MARKER");
+  fs.writeFileSync(path.join(chUnitDir, "workers", "peer-w1", "bias.txt"), "PEER_BIAS_SECRET");
+  fs.writeFileSync(path.join(chUnitDir, ".pinwhy", "events.jsonl"), "PINWHY_INTERNAL_MARKER");
+  fs.writeFileSync(path.join(chUnitDir, ".control", "w1.json"), "CONTROL_TOKEN_MARKER");
+
+  const cleanAttach = readSafeFocusAttachments(
+    chUnitDir,
+    ["ro/app.py", "workers/peer-w1/bias.txt", ".pinwhy/events.jsonl", ".control/w1.json"],
+    { blockPeerWorkers: true },
+  );
+  assert.match(cleanAttach.textBlock, /APP_SOURCE_MARKER/);
+  assert.doesNotMatch(cleanAttach.textBlock, /PEER_BIAS_SECRET/);
+  assert.doesNotMatch(cleanAttach.textBlock, /PINWHY_INTERNAL_MARKER/);
+  assert.doesNotMatch(cleanAttach.textBlock, /CONTROL_TOKEN_MARKER/);
+
+  // E2E check: Lead delegates a clean scout with boundaries + focus_paths and receives artifact pointer
+  let subPromptSeen = "";
+  let leadReturnText = "";
+  let mainTurn = 0;
+  let subTurn = 0;
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+      if (joined.includes("Subagent Role: scout")) {
+        subTurn += 1;
+        if (subTurn === 1) {
+          subPromptSeen = joined;
+          return {
+            toolCalls: [{ id: "sub_sh_1", name: "bash", arguments: { command: `echo "RAW_OBS_FIRST_HAND_123"` } }],
+          };
+        }
+        return { content: "Scout clean finding: confirmed /api/export route." };
+      }
+      mainTurn += 1;
+      if (mainTurn === 1) {
+        return {
+          toolCalls: [
+            {
+              id: "del_clean_1",
+              name: "delegate",
+              arguments: {
+                role: "scout",
+                task: "Inspect ro/app.py for export routes",
+                boundaries: "Do NOT test /admin endpoints",
+                context_mode: "clean",
+                focus_paths: ["ro/app.py", "workers/peer-w1/bias.txt"],
+              },
+            },
+          ],
+        };
+      }
+      leadReturnText = joined;
+      return {
+        toolCalls: [{ id: "sf_done", name: "submit_flag", arguments: { flag: "flag{e2e_plain_ok_42}" } }],
+      };
+    },
+  });
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "test-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["sk-test-key"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile: makeTestProfile({ model: "fast-worker", singleFlagWebTimeoutSec: 60 }),
+      runsDir: dir,
+      strategy: {
+        preflight: async (_ch, started, store) => {
+          fs.writeFileSync(path.join(store.roDir, "app.py"), "CLEAN_APP_CODE_999");
+          fs.mkdirSync(path.join(store.workersDir, "peer-w1"), { recursive: true });
+          fs.writeFileSync(path.join(store.workersDir, "peer-w1", "bias.txt"), "BIASED_PEER_HYPOTHESIS");
+          store.recordValidatedNode({
+            type: "hypothesis",
+            title: "PRIOR_BIASED_HYPOTHESIS_DO_NOT_INHERIT",
+            status: "open",
+            author: "old-w",
+          });
+          return { domain: "web", briefing: `Target: ${started.container_addr.join(",")}`, downloadedFiles: [] };
+        },
+        warmConclude: async () => null,
+        fallbackConclude: async () => null,
+        reason: async () => ({ action: "park", intents: [], rationale: "stop" }),
+      },
+    });
+
+    const list = await client.listChallenges();
+    const web = list.find((c) => c.unique_code === "web-01")!;
+    const res = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, false);
+    assert.equal(res.summary.accepted_flags, 1);
+
+    // Clean subagent saw objective, boundaries, and ro/app.py, but NOT peer bias or Pinwhy hypothesis
+    assert.match(subPromptSeen, /Boundaries \(do NOT touch\/overlap\): Do NOT test \/admin endpoints/);
+    assert.match(subPromptSeen, /CLEAN_APP_CODE_999/);
+    assert.doesNotMatch(subPromptSeen, /BIASED_PEER_HYPOTHESIS/);
+    assert.doesNotMatch(subPromptSeen, /PRIOR_BIASED_HYPOTHESIS_DO_NOT_INHERIT/);
+
+    // Lead received artifact pointer & artifact cleanly separates narrative vs raw first-hand observations
+    const artMatch = /artifacts\/delegate_[^\s\])]+?\.md/.exec(leadReturnText);
+    assert.ok(artMatch, `Expected delegate artifact pointer in Lead context, got:\n${leadReturnText.slice(-500)}`);
+    const artifactFull = path.join(dir, "web-01", artMatch[0]);
+    assert.ok(fs.existsSync(artifactFull));
+    const artContent = fs.readFileSync(artifactFull, "utf-8");
+    assert.match(artContent, /## 1\. Model Summary/);
+    assert.match(artContent, /Scout clean finding: confirmed \/api\/export route\./);
+    assert.match(artContent, /## 2\. Raw Tool Observations/);
+    assert.match(artContent, /RAW_OBS_FIRST_HAND_123/);
   } finally {
     await proxy.stop();
     await mockLlm.stop();

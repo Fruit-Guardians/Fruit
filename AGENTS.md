@@ -26,7 +26,7 @@
 
 4. **不做过度复杂设计（No Over-Engineering）**
    - **Worker 零记账**：执行期 Worker 专注探测、利用与验证，不调用任何图谱/看板写入工具；知识提纯统一在阶段末通过温热 `Conclude` 与无噪声 `Reasoner / Critic` 异步完成。
-   - **极简工具面**：仅暴露原生文件/命令工具（`read/write/edit/bash/grep/find/ls`）+ 单一复用 `pty` + 单一同步 Depth=1 `delegate`（`scout` / `reverser` / `advisor`）。绝不把工具膨胀成复杂的异步状态机。
+   - **极简工具面**：仅暴露原生文件/命令工具（`read/write/edit/bash/grep/find/ls`）+ 显式平台提旗工具 `submit_flag` + 单一复用 `pty` + 单一同步 Depth=1 `delegate`（`scout` / `reverser` / `advisor`，支持 `clean`/`shared_facts` 上下文隔离、`boundaries` 与自动落盘原始观测 Artifact 指针）。绝不把工具膨胀成复杂的异步状态机。
    - **能用确定性代码解决的，绝不交给 LLM 碰运气**（例如 Flag 嗅探与多编码解码、防越界拦截、输出截断归档、上下文阈值重置、孤儿容器回收）。
 
 5. **算力与缓存优先（Prefix Cache First）**

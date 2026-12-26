@@ -4,6 +4,7 @@ import type { PiRpcWorker } from "./pi_runner.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type {
   Challenge,
+  DelegateContextMode,
   DelegateRequest,
   DelegateResponse,
   DelegateTaskItem,
@@ -33,11 +34,13 @@ export interface FocusAttachments {
 /**
  * 安全读取聚焦附件（文本与图片）：
  * 通过 fs.realpathSync 解析真实路径并严格校验落在 challengeDir 内部，
- * 防止符号链接逃逸或 `../` 路径穿越读取宿主机敏感文件。
+ * 防止符号链接逃逸或 `../` 路径穿越读取宿主机敏感文件；
+ * 当 `blockPeerWorkers: true`（clean 独立上下文模式）时，物理禁止读取其他 Worker 的私人目录（`workers/*`）与控制目录（`.control/`、`.pinwhy/`），防止隐式偏见穿透。
  */
 export function readSafeFocusAttachments(
   challengeDir: string,
   focusPaths: string[] | undefined,
+  opts: { blockPeerWorkers?: boolean } = {},
 ): FocusAttachments {
   if (!focusPaths?.length) return { textBlock: "", images: [] };
   let rootResolved: string;
@@ -61,6 +64,18 @@ export function readSafeFocusAttachments(
       continue;
     }
     if (candidate !== rootResolved && !candidate.startsWith(rootResolved + path.sep)) continue;
+    const relPath = path.relative(rootResolved, candidate);
+    // 始终禁止通过 focus_paths 窥探内部控制凭据目录；clean 模式下额外物理隔离兄弟 workers/ 与 .pinwhy/ 主观图谱
+    if (relPath === ".control" || relPath.startsWith(`.control${path.sep}`)) continue;
+    if (
+      opts.blockPeerWorkers &&
+      (relPath === "workers" ||
+        relPath.startsWith(`workers${path.sep}`) ||
+        relPath === ".pinwhy" ||
+        relPath.startsWith(`.pinwhy${path.sep}`))
+    ) {
+      continue;
+    }
     try {
       const st = fs.statSync(candidate);
       if (!st.isFile()) continue;
@@ -70,7 +85,7 @@ export function readSafeFocusAttachments(
         if (st.size > 0 && st.size <= MAX_FOCUS_IMAGE_BYTES && images.length < 3) {
           const b64 = fs.readFileSync(candidate).toString("base64");
           images.push({
-            relPath: path.relative(rootResolved, candidate),
+            relPath,
             dataUri: `data:${mime};base64,${b64}`,
           });
         }
@@ -80,12 +95,115 @@ export function readSafeFocusAttachments(
       if (remain <= 64) break;
       const content = fs.readFileSync(candidate, "utf-8").slice(0, remain);
       totalBytes += Buffer.byteLength(content, "utf-8");
-      chunks.push(`### File: ${path.relative(rootResolved, candidate)}\n${content}`);
+      chunks.push(`### File: ${relPath}\n${content}`);
     } catch {
       // Ignore unreadable paths
     }
   }
   return { textBlock: chunks.join("\n\n"), images };
+}
+
+/** 列出 ro/ 只读附件目录顶层文件清单（纯客观输入，不含任何主观假设） */
+function listReadOnlyFiles(roDir: string): string[] {
+  if (!fs.existsSync(roDir)) return [];
+  try {
+    return fs
+      .readdirSync(roDir)
+      .filter((n) => !n.startsWith("."))
+      .sort()
+      .slice(0, 20);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 确定性落盘子 Agent 交付物（Artifact Pointer 模式）：
+ * 显式将「模型总结（不可信叙事）」与「从 trace.jsonl 提取的原始工具观测（客观发生记录）」物理分栏保存，
+ * 避免父级上下文膨胀并允许上层按需 `read` 一手原始证据做核验。
+ */
+export function writeDelegateArtifact(opts: {
+  challengeDir: string;
+  artifactsDir: string;
+  tracePath: string;
+  subId: string;
+  role: DelegateTaskItem["role"];
+  contextMode: DelegateContextMode;
+  task: string;
+  boundaries?: string;
+  modelSummary: string;
+  ok: boolean;
+  flagsFound: number;
+}): string | undefined {
+  try {
+    fs.mkdirSync(opts.artifactsDir, { recursive: true });
+    const safeId = opts.subId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const fileName = `delegate_${safeId}.md`;
+    const fullPath = path.join(opts.artifactsDir, fileName);
+
+    const rawObservations: string[] = [];
+    let obsBytes = 0;
+    const MAX_OBS_BYTES = 12_000;
+    if (fs.existsSync(opts.tracePath)) {
+      const lines = fs.readFileSync(opts.tracePath, "utf-8").split("\n");
+      for (const line of lines) {
+        if (!line.includes(opts.subId)) continue;
+        try {
+          const rec = JSON.parse(line) as Record<string, unknown>;
+          if (rec.workerId !== opts.subId) continue;
+          const t = String(rec.type ?? "");
+          if (t === "tool_execution_start") {
+            const toolName = String(rec.toolName ?? rec.name ?? "tool");
+            const argsStr = JSON.stringify(rec.args ?? {}).slice(0, 240);
+            const entry = `- [CALL ${toolName}] \`${argsStr}\``;
+            if (obsBytes + entry.length <= MAX_OBS_BYTES) {
+              rawObservations.push(entry);
+              obsBytes += entry.length;
+            }
+          } else if (t === "message_end") {
+            const msg = rec.message as Record<string, unknown> | undefined;
+            if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
+              const txt = msg.content
+                .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+                .map((b) => b.text)
+                .join("\n")
+                .trim()
+                .slice(0, 600);
+              if (txt) {
+                const entry = `  - [RESULT ${String(msg.toolName ?? "tool")}] ${txt.replace(/\n+/g, " | ")}`;
+                if (obsBytes + entry.length <= MAX_OBS_BYTES) {
+                  rawObservations.push(entry);
+                  obsBytes += entry.length;
+                }
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed lines
+        }
+      }
+    }
+
+    const doc = [
+      `# Delegate Artifact: ${opts.subId}`,
+      "",
+      `- **Role**: \`${opts.role}\` | **Context Mode**: \`${opts.contextMode}\` | **OK**: ${opts.ok} | **Flags Found**: ${opts.flagsFound}`,
+      `- **Objective**: ${sanitizeInlineText(opts.task, 240)}`,
+      ...(opts.boundaries ? [`- **Boundaries**: ${sanitizeInlineText(opts.boundaries, 240)}`] : []),
+      "",
+      "## 1. Model Summary (Narrative — Verify Against Raw Observations Below)",
+      opts.modelSummary.trim().slice(0, 12_000) || "(empty)",
+      "",
+      "## 2. Raw Tool Observations (First-Hand Execution Trace)",
+      ...(rawObservations.length > 0 ? rawObservations : ["- (no tool executions recorded — single-turn or advisor call)"]),
+      "",
+    ].join("\n");
+
+    fs.writeFileSync(fullPath, doc, "utf-8");
+    return path.relative(opts.challengeDir, fullPath);
+  } catch {
+    return undefined;
+  }
 }
 
 export interface DelegateHandlerContext {
@@ -138,17 +256,23 @@ export function createDelegateHandler(
   const runAdvisor = async (
     item: DelegateTaskItem,
     seq: number,
-  ): Promise<{ role: "advisor"; ok: boolean; summary: string; error?: string }> => {
-    const snapshot = ctx.store.renderCompactSnapshot(3500);
+  ): Promise<{ role: "advisor"; ok: boolean; summary: string; artifact_path?: string; error?: string }> => {
+    // advisor 默认用 shared_facts 诊断卡点；若 Lead 显式指定 clean，则剥离 Pinwhy 主观图谱仅看客观输入与聚焦文件
+    const contextMode: DelegateContextMode = item.context_mode ?? "shared_facts";
+    const snapshot = contextMode === "shared_facts" ? ctx.store.renderCompactSnapshot(3500) : "";
     const { textBlock: focusBlock, images: focusImages } = readSafeFocusAttachments(
       ctx.store.challengeDir,
       item.focus_paths,
+      { blockPeerWorkers: contextMode === "clean" },
     );
+    const roList = listReadOnlyFiles(ctx.store.roDir);
     const advisorPrompt = [
       `Challenge: ${ctx.challenge.unique_code} — ${ctx.challenge.name}`,
       `Parent Worker Question: ${item.task}`,
-      "",
-      snapshot,
+      ...(item.boundaries ? [`Boundaries (do NOT duplicate): ${item.boundaries}`] : []),
+      `Active targets: ${ctx.store.getActiveTargets().join(", ") || "none"}`,
+      ...(roList.length ? [`Read-only files in ro/: ${roList.join(", ")}`] : []),
+      ...(snapshot ? ["", snapshot] : []),
       ...(focusBlock ? ["", "## Focused Files", focusBlock] : []),
       "",
       "Provide a concise diagnosis (<= 1500 chars) and 1-2 concrete minimal next experiments.",
@@ -201,7 +325,25 @@ export function createDelegateHandler(
       }
       const body = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
       const content = (body.choices?.[0]?.message?.content ?? "").trim();
-      return { ok: true, role: "advisor", summary: (content || "(empty advisor response)").slice(0, 1800) };
+      const artifactPath = writeDelegateArtifact({
+        challengeDir: ctx.store.challengeDir,
+        artifactsDir: ctx.store.artifactsDir,
+        tracePath: ctx.store.tracePath,
+        subId: `${ctx.workerId}-advisor-${seq}`,
+        role: "advisor",
+        contextMode,
+        task: item.task,
+        boundaries: item.boundaries,
+        modelSummary: content,
+        ok: true,
+        flagsFound: 0,
+      });
+      return {
+        ok: true,
+        role: "advisor",
+        summary: (content || "(empty advisor response)").slice(0, 1800),
+        ...(artifactPath ? { artifact_path: artifactPath } : {}),
+      };
     } catch (err) {
       return {
         ok: false,
@@ -215,7 +357,14 @@ export function createDelegateHandler(
   const runSingle = async (
     item: DelegateTaskItem,
     seq: number,
-  ): Promise<{ role: DelegateTaskItem["role"]; ok: boolean; summary: string; flags_found?: number; error?: string }> => {
+  ): Promise<{
+    role: DelegateTaskItem["role"];
+    ok: boolean;
+    summary: string;
+    artifact_path?: string;
+    flags_found?: number;
+    error?: string;
+  }> => {
     if (ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) {
       return { role: item.role, ok: true, summary: "Skipped: all required flags already captured.", flags_found: 0 };
     }
@@ -243,11 +392,21 @@ export function createDelegateHandler(
 
       const subId = `${ctx.workerId}-sub${seq}`;
       const maxTurns = Math.min(Math.max(Number(item.max_turns ?? 8), 2), 12);
+      // scout / reverser 默认使用 clean 独立干净上下文，不喂 Pinwhy 主观假设/死胡同，防止确认偏误传染
+      const contextMode: DelegateContextMode = item.context_mode ?? "clean";
       const flagsBefore = ctx.store.acceptedFlagCount();
       const roleGuidance =
         item.role === "reverser"
-          ? "You are an isolated Depth=1 Reverser subagent. Focus strictly on binary/crypto/script reverse engineering and return exact offsets, gadgets, keys, or decoded logic in <= 1200 chars."
-          : "You are an isolated Depth=1 Scout subagent. Focus strictly on either static source/JS/config auditing OR targeted active black-box probing of your assigned endpoint/module, and return exact paths, sinks, filter behavior, endpoints, and leads in <= 1200 chars.";
+          ? "You are an isolated Depth=1 Reverser subagent. Focus strictly on binary/crypto/script reverse engineering and return exact offsets, gadgets, keys, or decoded logic in <= 1200 chars. If you verify a real flag, call submit_flag(flag)."
+          : "You are an isolated Depth=1 Scout subagent. Focus strictly on your assigned static audit or active black-box probe and return exact paths, sinks, filter behavior, endpoints, and concrete evidence in <= 1200 chars. If you verify a real flag, call submit_flag(flag).";
+
+      const { textBlock: focusBlock } = readSafeFocusAttachments(
+        ctx.store.challengeDir,
+        item.focus_paths,
+        { blockPeerWorkers: contextMode === "clean" },
+      );
+      const roList = listReadOnlyFiles(ctx.store.roDir);
+      const sharedSnapshot = contextMode === "shared_facts" ? ctx.store.renderCompactSnapshot(3500) : "";
 
       const subWorker = await ctx.spawnSubagent(subId, {
         maxTurns,
@@ -256,30 +415,52 @@ export function createDelegateHandler(
 
       try {
         const subPrompt = [
-          `Subagent Role: ${item.role} (Depth=1, max_turns=${maxTurns})`,
+          `Subagent Role: ${item.role} (Depth=1, context_mode=${contextMode}, max_turns=${maxTurns})`,
           `Task: ${item.task}`,
+          ...(item.boundaries ? [`Boundaries (do NOT touch/overlap): ${item.boundaries}`] : []),
           ...(item.focus_paths?.length ? [`Focus paths: ${item.focus_paths.join(", ")}`] : []),
-          `Read-only shared files: ${ctx.store.roDir}`,
+          `Read-only shared files: ${ctx.store.roDir}${roList.length ? ` (${roList.join(", ")})` : ""}`,
           `Your isolated workspace: ${ctx.store.ensureWorkerDir(subId)}`,
           `Active targets: ${ctx.store.getActiveTargets().join(", ")}`,
+          ...(sharedSnapshot ? ["", sharedSnapshot] : []),
+          ...(focusBlock ? ["", "## Focused Files", focusBlock] : []),
           "",
-          "Complete this focused task and conclude with a concise structured summary (<= 1200 chars).",
+          contextMode === "clean"
+            ? "Work independently from first-hand observations (do NOT browse peer workers/ directories). Conclude with a concise structured summary (<= 1200 chars) citing concrete paths/responses."
+            : "Complete this focused task and conclude with a concise structured summary (<= 1200 chars) citing concrete paths/responses.",
         ].join("\n");
 
         const subTimeoutMs = Math.min(90_000, Math.max(15_000, ctx.getDeadlineMs() - Date.now()));
         await subWorker.promptAndWait(subPrompt, subTimeoutMs).catch(() => undefined);
-        const summary = (subWorker.getLastAssistantText() || "(subagent returned no text)").slice(0, 1800);
+        const fullText = subWorker.getLastAssistantText() || "(subagent returned no text)";
+        const summary = fullText.slice(0, 1800);
         const flagsFound = Math.max(0, ctx.store.acceptedFlagCount() - flagsBefore);
+        const artifactPath = writeDelegateArtifact({
+          challengeDir: ctx.store.challengeDir,
+          artifactsDir: ctx.store.artifactsDir,
+          tracePath: ctx.store.tracePath,
+          subId,
+          role: item.role,
+          contextMode,
+          task: item.task,
+          boundaries: item.boundaries,
+          modelSummary: fullText,
+          ok: true,
+          flagsFound,
+        });
         ctx.recordEvent?.("INFO", ctx.challenge.unique_code, `delegate ${item.role} ok=true`, "delegate", {
           role: item.role,
+          context_mode: contextMode,
           ok: true,
           duration_ms: Date.now() - t0,
           flags_found: flagsFound,
+          ...(artifactPath ? { artifact_path: artifactPath } : {}),
         });
         return {
           ok: true,
           role: item.role,
           summary,
+          ...(artifactPath ? { artifact_path: artifactPath } : {}),
           flags_found: flagsFound,
         };
       } finally {
@@ -307,11 +488,23 @@ export function createDelegateHandler(
       const seqs = items.map(() => ++delegateCount);
       const results = await Promise.all(items.map((item, idx) => runSingle(item, seqs[idx])));
       const totalFlags = results.reduce((acc, r) => acc + (r.flags_found ?? 0), 0);
+      const artifacts = results.map((r) => r.artifact_path).filter((p): p is string => Boolean(p));
       const perItemCap = Math.floor(2100 / Math.max(1, results.length));
       const summary = results
-        .map((r, i) => `### [${i + 1}] ${r.role} (ok=${r.ok})\n${r.summary.slice(0, perItemCap)}`)
+        .map(
+          (r, i) =>
+            `### [${i + 1}] ${r.role} (ok=${r.ok}${r.artifact_path ? `, artifact=${r.artifact_path}` : ""})\n${r.summary.slice(0, perItemCap)}`,
+        )
         .join("\n\n");
-      return { ok: results.some((r) => r.ok), mode: "parallel", role: "batch", summary, results, flags_found: totalFlags };
+      return {
+        ok: results.some((r) => r.ok),
+        mode: "parallel",
+        role: "batch",
+        summary,
+        results,
+        ...(artifacts.length ? { artifacts } : {}),
+        flags_found: totalFlags,
+      };
     }
 
     if (Array.isArray(req.chain) && req.chain.length > 0) {
@@ -320,6 +513,7 @@ export function createDelegateHandler(
         role: DelegateTaskItem["role"];
         ok: boolean;
         summary: string;
+        artifact_path?: string;
         flags_found?: number;
         error?: string;
       }> = [];
@@ -338,11 +532,23 @@ export function createDelegateHandler(
         if (!res.ok || ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) break;
       }
       const totalFlags = results.reduce((acc, r) => acc + (r.flags_found ?? 0), 0);
+      const artifacts = results.map((r) => r.artifact_path).filter((p): p is string => Boolean(p));
       const perItemCap = Math.floor(2100 / Math.max(1, results.length));
       const summary = results
-        .map((r, i) => `### Step ${i + 1}: ${r.role} (ok=${r.ok})\n${r.summary.slice(0, perItemCap)}`)
+        .map(
+          (r, i) =>
+            `### Step ${i + 1}: ${r.role} (ok=${r.ok}${r.artifact_path ? `, artifact=${r.artifact_path}` : ""})\n${r.summary.slice(0, perItemCap)}`,
+        )
         .join("\n\n");
-      return { ok: results.every((r) => r.ok), mode: "chain", role: "batch", summary, results, flags_found: totalFlags };
+      return {
+        ok: results.every((r) => r.ok),
+        mode: "chain",
+        role: "batch",
+        summary,
+        results,
+        ...(artifacts.length ? { artifacts } : {}),
+        flags_found: totalFlags,
+      };
     }
 
     if (!req.role || !req.task) {
@@ -356,9 +562,20 @@ export function createDelegateHandler(
     }
 
     const singleRes = await runSingle(
-      { role: req.role, task: req.task, focus_paths: req.focus_paths, max_turns: req.max_turns },
+      {
+        role: req.role,
+        task: req.task,
+        boundaries: req.boundaries,
+        context_mode: req.context_mode,
+        focus_paths: req.focus_paths,
+        max_turns: req.max_turns,
+      },
       ++delegateCount,
     );
-    return { ...singleRes, mode: "single" };
+    return {
+      ...singleRes,
+      ...(singleRes.artifact_path ? { artifacts: [singleRes.artifact_path] } : {}),
+      mode: "single",
+    };
   };
 }
