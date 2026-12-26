@@ -1,12 +1,4 @@
 import { useMemo, useState } from "react";
-import { Check, Copy } from "lucide-react";
-import { Button } from "@/components/base/buttons/button";
-import {
-  Drawer,
-  DrawerBody,
-  DrawerFooter,
-  DrawerHeader,
-} from "@/components/base/drawer/drawer";
 import type { TargetDetail } from "../../shared/types";
 import { fmtDuration, fmtTokens } from "../api";
 import { PinwhyNativeView } from "./PinwhyNativeView";
@@ -20,16 +12,20 @@ interface TargetWorkbenchProps {
   detail: TargetDetail;
   activeTab: TargetTab;
   onSelectTab: (tab: TargetTab) => void;
-  showReportModal: boolean;
-  onCloseReportModal: () => void;
 }
 
 export function buildTargetMarkdown(detail: TargetDetail): string {
+  // Mission 单一事实源：优先直接返回 Engine 原生生成的 report.md
+  if (detail.nativeReport && detail.nativeReport.trim().length > 0) {
+    return detail.nativeReport;
+  }
   const { summary, assets, pinwhy, telemetry } = detail;
+  if (summary.mode === "mission") return "任务报告尚未生成。";
+  const statusLine = `- **领域**: ${summary.domain} | **目标达成**: ${summary.accepted_flags}/${summary.flag_count}`;
   const lines: string[] = [
-    `# 目标渗透评估报告 — ${summary.unique_code}`,
+    `# 自主安全评估报告 — ${summary.unique_code}`,
     "",
-    `- **领域**: ${summary.domain} | **交付进度**: ${summary.accepted_flags}/${summary.flag_count}`,
+    statusLine,
     `- **耗时**: ${fmtDuration(summary.elapsed_sec)} | **LLM**: ${fmtTokens(telemetry.promptTokens)} prompt（缓存 ${telemetry.cacheRatePct}%，${telemetry.totalRequests} 次请求）`,
     "",
     "## 目标入口",
@@ -53,7 +49,7 @@ export function buildTargetMarkdown(detail: TargetDetail): string {
       "",
       "## 捕获凭据",
       ...assets.credentials.map(
-        (c) => `- [${c.kind}] \`${c.principal}\` / \`${c.secret}\` @ \`${c.scope}\``,
+        (c) => `- [${c.kind}] \`${c.principal}\` @ \`${c.scope}\``,
       ),
     );
   }
@@ -82,7 +78,7 @@ export function buildTargetMarkdown(detail: TargetDetail): string {
   if (assets.flags.length > 0) {
     lines.push(
       "",
-      "## 交付结果",
+      "## 已验收目标成果",
       ...assets.flags.map((f) => `- \`${f.flag_value}\` (${f.status}, source=${f.source})`),
     );
   }
@@ -92,27 +88,22 @@ export function buildTargetMarkdown(detail: TargetDetail): string {
 /**
  * 单目标工作台容器：
  * - 轨迹与 Pinwhy 占满 100% 剩余视口高度，杜绝外层双滚动与无效底边留白；
- * - 报告预览采用 BoardUI 原生浮层 `Drawer` 承接。
  */
 export function TargetWorkbench({
   detail,
   activeTab,
   onSelectTab,
-  showReportModal,
-  onCloseReportModal,
 }: TargetWorkbenchProps) {
   const { summary, assets, pinwhy, telemetry, trajectory, artifacts } = detail;
-  const [copiedReport, setCopiedReport] = useState(false);
   const [jumpRequest, setJumpRequest] = useState<TrajectoryJumpRequest | null>(null);
 
-  const markdown = useMemo(() => buildTargetMarkdown(detail), [detail]);
 
-  // 汇集 Flag 捕获与 Pinwhy 决策检查点，标注到轨迹的耗时分布条上
+  // 汇集目标验收与 Pinwhy 决策检查点，标注到轨迹的耗时分布条上
   const timelineMarkers = useMemo<TrajectoryMarker[]>(() => {
     const out: TrajectoryMarker[] = [];
     for (const f of assets.flags) {
       if (f.status === "accepted" && f.ts > 0) {
-        out.push({ ts: f.ts, kind: "flag", label: `Flag 交付 (${f.source})` });
+        out.push({ ts: f.ts, kind: "flag", label: `目标验收 (${f.source})` });
       }
     }
     for (const cp of pinwhy.checkpoints) {
@@ -132,11 +123,6 @@ export function TargetWorkbench({
     onSelectTab("trajectory");
   };
 
-  const copyReport = () => {
-    void navigator.clipboard.writeText(markdown);
-    setCopiedReport(true);
-    setTimeout(() => setCopiedReport(false), 1800);
-  };
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
@@ -185,39 +171,6 @@ export function TargetWorkbench({
         </div>
       )}
 
-      {/* BoardUI 原生浮层 Drawer：Markdown 渗透评估报告 */}
-      <Drawer
-        isOpen={showReportModal}
-        onOpenChange={(open) => {
-          if (!open) onCloseReportModal();
-        }}
-        placement="end"
-        size="lg"
-        aria-label="目标渗透评估报告"
-      >
-        <DrawerHeader
-          title={`${summary.unique_code} · 评估报告`}
-          description={`${summary.domain} · 交付 ${summary.accepted_flags}/${summary.flag_count}`}
-        />
-        <DrawerBody>
-          <pre className="font-mono-tabular rounded-xl border border-separator-border bg-background-secondary-default p-4 text-xs leading-relaxed whitespace-pre-wrap text-text-secondary">
-            {markdown}
-          </pre>
-        </DrawerBody>
-        <DrawerFooter>
-          <Button
-            variant="secondary"
-            size="small"
-            leadingIcon={copiedReport ? Check : Copy}
-            onClick={copyReport}
-          >
-            {copiedReport ? "已复制全文" : "复制 Markdown"}
-          </Button>
-          <Button variant="primary" size="small" onClick={onCloseReportModal}>
-            关闭
-          </Button>
-        </DrawerFooter>
-      </Drawer>
     </div>
   );
 }

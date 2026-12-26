@@ -6,6 +6,7 @@ dist-server/
 
 # Runtime & benchmark artifacts
 runs/
+.studio/
 .local-xbow/
 .pinwhy/
 *.tar.gz

@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { killPtyServer } from "./pty_tool.js";
+import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
 import { stripSensitiveEnv } from "./utils.js";
 
@@ -24,10 +25,17 @@ export interface PiWorkerSpawnOptions {
   systemPrompt: string;
   allowedTargets: string[];
   forbiddenHosts: string[];
+  /** 可选显式授权主机白名单（mission 模式使用；非空时 Layer 3 执行 Fail-Closed） */
+  allowedHosts?: string[];
+  /** 可选 Layer 2 环境约束（缺省全开；绝不影响 Layer 1 运行时底线） */
+  environmentConstraints?: EnvironmentConstraints;
+  /** 运行模式：benchmark（默认，加载 flag-sniffer + submit_flag）或 mission（加载 finding-recorder + record_finding，无 Flag 语义） */
+  mode?: "benchmark" | "mission";
   domain: ChallengeDomain;
   maxNoProgressTurns: number;
   flagPattern?: string;
   isSubagent?: boolean;
+  isolatePeerWorkers?: boolean;
   enableCodemode?: boolean;
   laneIndex?: number;
   maxTurns?: number;
@@ -141,6 +149,61 @@ export function writeIsolatedModelsJson(
   });
 }
 
+export interface WorkerRuntimeSpec {
+  extensionPaths: string[];
+  toolsList: string;
+}
+
+/**
+ * 解析 Pi Worker 实际装配的扩展管线顺序与工具白名单（纯确定性函数，供运行时与契约测试共用）。
+ * 扩展加载顺序硬不变量（决定了 tool_result 钩子链的执行先后，参见 docs/postmortems/001）：
+ * 1. pty_tool -> 2. flag-sniffer -> 3. output-and-pacing -> 4. doom-loop-breaker
+ * -> 5. env-and-scope-guard -> 6. subagent-delegate（仅主 Worker）-> 7. codemode（可选，仅主 Worker）。
+ */
+export function resolveWorkerRuntimeSpec(opts: {
+  isSubagent?: boolean;
+  enableCodemode?: boolean;
+  mode?: "benchmark" | "mission";
+}): WorkerRuntimeSpec {
+  const mode = opts.mode ?? "benchmark";
+  const codemodePath =
+    !opts.isSubagent && opts.enableCodemode ? resolveCodemodeExtensionPath() : null;
+
+  const isDistRuntime = path.basename(path.dirname(__dirname)) === "dist";
+  const distExtDir = path.join(REPO_ROOT, "dist/pi-extensions");
+  const useCompiledExt =
+    isDistRuntime && fs.existsSync(path.join(distExtDir, "env-and-scope-guard.js"));
+  const extDir = useCompiledExt ? distExtDir : path.join(REPO_ROOT, "src/pi-extensions");
+  const extSuffix = useCompiledExt ? ".js" : ".ts";
+  const ptyToolPath = useCompiledExt
+    ? path.join(REPO_ROOT, "dist/kernel/pty_tool.js")
+    : path.join(REPO_ROOT, "src/kernel/pty_tool.ts");
+
+  const objectiveExt =
+    mode === "mission"
+      ? path.join(extDir, `finding-recorder${extSuffix}`)
+      : path.join(extDir, `flag-sniffer${extSuffix}`);
+  const objectiveTool = mode === "mission" ? "record_finding" : "submit_flag";
+
+  const extensionPaths = [
+    ptyToolPath,
+    objectiveExt,
+    path.join(extDir, `output-and-pacing${extSuffix}`),
+    path.join(extDir, `doom-loop-breaker${extSuffix}`),
+    path.join(extDir, `env-and-scope-guard${extSuffix}`),
+    ...(!opts.isSubagent ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
+    ...(codemodePath ? [codemodePath] : []),
+  ];
+
+  const toolsList = opts.isSubagent
+    ? `read,write,edit,bash,grep,find,ls,pty,${objectiveTool}`
+    : codemodePath
+      ? `read,write,edit,bash,grep,find,ls,pty,${objectiveTool},delegate,codemode`
+      : `read,write,edit,bash,grep,find,ls,pty,${objectiveTool},delegate`;
+
+  return { extensionPaths, toolsList };
+}
+
 /**
  * 单个 Pi 1.11.0 RPC 子进程控制器（执行层运行时封装）：
  * - 物理密钥洁净室：子进程环境变量经 `stripSensitiveEnv` 物理剥离所有真实 API Key 与 `BENCHMARK_TOKEN`；
@@ -170,6 +233,7 @@ export class PiRpcWorker {
   private stderrChunks: string[] = [];
   private exited = false;
   private intentionalShutdown = false;
+  private shutdownPromise: Promise<void> | null = null;
   private lastHeartbeat = Date.now();
   private turnCount = 0;
 
@@ -250,47 +314,22 @@ export class PiRpcWorker {
       artifactsDir: this.options.artifactsDir,
       allowedTargets: this.options.allowedTargets,
       forbiddenHosts: this.options.forbiddenHosts,
+      ...(this.options.allowedHosts?.length ? { allowedHosts: this.options.allowedHosts } : {}),
+      ...(this.options.environmentConstraints ? { environmentConstraints: this.options.environmentConstraints } : {}),
       domain: this.options.domain,
       maxNoProgressTurns: this.options.maxNoProgressTurns,
       flagPattern: this.options.flagPattern,
       isSubagent: this.options.isSubagent,
+      isolatePeerWorkers: this.options.isolatePeerWorkers,
       maxTurns: this.options.maxTurns,
     };
     fs.writeFileSync(this.workerConfigPath, JSON.stringify(workerCfg, null, 2), { mode: 0o600 });
 
-    const codemodePath =
-      !this.options.isSubagent && this.options.enableCodemode ? resolveCodemodeExtensionPath() : null;
-
-    const isDistRuntime = path.basename(path.dirname(__dirname)) === "dist";
-    const distExtDir = path.join(REPO_ROOT, "dist/pi-extensions");
-    const useCompiledExt =
-      isDistRuntime && fs.existsSync(path.join(distExtDir, "env-and-scope-guard.js"));
-    const extDir = useCompiledExt ? distExtDir : path.join(REPO_ROOT, "src/pi-extensions");
-    const extSuffix = useCompiledExt ? ".js" : ".ts";
-    const ptyToolPath = useCompiledExt
-      ? path.join(REPO_ROOT, "dist/kernel/pty_tool.js")
-      : path.join(REPO_ROOT, "src/kernel/pty_tool.ts");
-    // 扩展加载顺序硬不变量（决定了 tool_result 钩子链的执行先后，切勿随意调整，参见 docs/postmortems/001）：
-    // 1. flag-sniffer：最先看到未截断、未包裹的原始输出，保证 Flag 嗅探与自动解码零遗漏；
-    // 2. output-and-pacing：基于原始输出提取 HTTP 资产、归档完整日志、智能截断并在尾部追加 [Budget]/[TEAM SYNC]；
-    // 3. doom-loop-breaker：基于截断前后信号追踪重复命令、无进展轮次与 WAF 连续拦截；
-    // 4. env-and-scope-guard：最后将外部不可信输出包裹进防注入边界标签；
-    // 5. subagent-delegate / codemode：仅对主 Worker 加载，子 Agent（isSubagent=true）物理锁死 Depth=1。
-    const extensionPaths = [
-      ptyToolPath,
-      path.join(extDir, `flag-sniffer${extSuffix}`),
-      path.join(extDir, `output-and-pacing${extSuffix}`),
-      path.join(extDir, `doom-loop-breaker${extSuffix}`),
-      path.join(extDir, `env-and-scope-guard${extSuffix}`),
-      ...(!this.options.isSubagent ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
-      ...(codemodePath ? [codemodePath] : []),
-    ];
-
-    const toolsList = this.options.isSubagent
-      ? "read,write,edit,bash,grep,find,ls,pty,submit_flag"
-      : codemodePath
-        ? "read,write,edit,bash,grep,find,ls,pty,submit_flag,delegate,codemode"
-        : "read,write,edit,bash,grep,find,ls,pty,submit_flag,delegate";
+    const { extensionPaths, toolsList } = resolveWorkerRuntimeSpec({
+      isSubagent: this.options.isSubagent,
+      enableCodemode: this.options.enableCodemode,
+      mode: this.options.mode,
+    });
 
     const args = [
       "--mode",
@@ -372,8 +411,14 @@ export class PiRpcWorker {
       this.options.onExit?.(code, signal, this.intentionalShutdown);
     });
 
-    // 启动后立即通过 get_state 握手，确认 Pi RPC 通道就绪
-    await this.sendCommand({ type: "get_state" }, 20_000);
+    // 启动后立即通过 get_state 握手，确认 Pi RPC 通道就绪；
+    // 若子进程已 spawn 但握手超时/失败，立即自清理子进程与单 Worker PTY，杜绝部分初始化残留。
+    try {
+      await this.sendCommand({ type: "get_state" }, 20_000);
+    } catch (err) {
+      await this.shutdown(2_000).catch(() => undefined);
+      throw err;
+    }
   }
 
   // 纯字节级 LF（0x0a）拆帧：兼容 \r\n，绝不被 JSON 字符串内的 U+2028/U+2029 错误切行
@@ -554,30 +599,41 @@ export class PiRpcWorker {
     }
   }
 
-  async shutdown(graceMs = 5_000): Promise<void> {
+  shutdown(graceMs = 5_000): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
     this.intentionalShutdown = true;
-    if (!this.child || this.exited) {
-      killPtyServer(this.challengeCode, this.workerId);
-      return;
-    }
-    const exitPromise = new Promise<void>((resolve) => {
-      this.child!.once("exit", () => resolve());
-    });
-    try {
-      this.child.stdin?.end();
-      this.child.kill("SIGTERM");
-    } catch {
-      // Ignore already dead
-    }
-    const timer = setTimeout(() => {
-      try {
-        if (!this.exited) this.child?.kill("SIGKILL");
-      } catch {
-        // Ignore
+    this.shutdownPromise = (async () => {
+      if (!this.child || this.exited) {
+        killPtyServer(this.challengeCode, this.workerId);
+        return;
       }
-    }, graceMs);
-    await exitPromise;
-    clearTimeout(timer);
-    killPtyServer(this.challengeCode, this.workerId);
+      const child = this.child;
+      const exitPromise = new Promise<void>((resolve) => {
+        if (this.exited) {
+          resolve();
+          return;
+        }
+        child.once("exit", () => resolve());
+        child.once("error", () => resolve());
+      });
+      try {
+        child.stdin?.end();
+        child.kill("SIGTERM");
+      } catch {
+        // Ignore already dead
+      }
+      const timer = setTimeout(() => {
+        try {
+          if (!this.exited) child.kill("SIGKILL");
+        } catch {
+          // Ignore
+        }
+      }, graceMs);
+      timer.unref();
+      await exitPromise;
+      clearTimeout(timer);
+      killPtyServer(this.challengeCode, this.workerId);
+    })();
+    return this.shutdownPromise;
   }
 }

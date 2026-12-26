@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { sleep } from "./utils.js";
-import { loadWorkerConfig } from "../pi-extensions/common.js";
+import { loadWorkerConfig } from "./worker_config.js";
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;

@@ -1,9 +1,27 @@
 import { useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronRight, Copy, KeyRound, Terminal } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Check,
+  ChevronRight,
+  ClipboardCheck,
+  Copy,
+  ExternalLink,
+  KeyRound,
+  MessageSquare,
+  Terminal,
+} from "lucide-react";
 import { Chip } from "@/components/base/badges/chip";
 import { Counter } from "@/components/base/badges/counter";
 import { StatusDot } from "@/components/base/badges/status-dot";
 import { Button } from "@/components/base/buttons/button";
+import {
+  Drawer,
+  DrawerBody,
+  DrawerFooter,
+  DrawerHeader,
+} from "@/components/base/drawer/drawer";
 import { SearchField } from "@/components/base/search-field/search-field";
 import {
   SegmentedControl,
@@ -11,6 +29,8 @@ import {
 } from "@/components/base/segmented-control/segmented-control";
 import type {
   DashboardData,
+  FindingReviewRecord,
+  FindingReviewStatus,
   GlobalAssetsData,
   GlobalFindingItem,
   RunOverview,
@@ -18,103 +38,195 @@ import type {
 } from "../../shared/types";
 import { DOMAIN_META, fmtBytes, fmtDateTime, fmtRelative, fmtTokens } from "../api";
 
+const REVIEW_STATUS_META: Record<
+  FindingReviewStatus,
+  { label: string; color: "yellow" | "lime" | "neutral" }
+> = {
+  pending: { label: "待复核", color: "yellow" },
+  confirmed: { label: "已确认", color: "lime" },
+  dismissed: { label: "已驳回", color: "neutral" },
+};
+
 /**
- * 1. 战果与发现（Flag / 已验证原语 / 内网跳板 / 里程碑）
+ * 1. 发现与证据中心（Severity × 实证类型 × 人工复核三维度独立展示）：
+ * - 原始证据严格只读不可变，人工复核结论与备注持久化在 Studio 侧 SQLite（绝不改写 runs/）；
+ * - 支持一键跳转至原始轨迹/证据，或针对单条发现发起只读侧问。
  */
 export function FindingsBoardView({
   findings,
   selectedRunId,
+  reviews,
+  onSaveReview,
   onOpenTarget,
+  onAskAboutFinding,
+  pendingOnly = false,
+  benchmark = false,
 }: {
   findings: GlobalFindingItem[];
   selectedRunId: string;
+  reviews: Record<string, FindingReviewRecord>;
+  onSaveReview: (payload: {
+    findingId: string;
+    runId: string;
+    targetCode: string;
+    status: FindingReviewStatus;
+    note: string;
+  }) => Promise<void>;
   onOpenTarget: (runId: string, code: string) => void;
+  onAskAboutFinding?: (finding: GlobalFindingItem) => void;
+  pendingOnly?: boolean;
+  benchmark?: boolean;
 }) {
-  const [scope, setScope] = useState<"run" | "all">("run");
+  const scope = selectedRunId ? "run" : "all";
   const [kind, setKind] = useState<"all" | GlobalFindingItem["kind"]>("all");
+  const [reviewFilter, setReviewFilter] = useState<"all" | FindingReviewStatus>(pendingOnly ? "pending" : "all");
   const [query, setQuery] = useState("");
+
+  const [reviewingFinding, setReviewingFinding] = useState<GlobalFindingItem | null>(null);
+  const [draftStatus, setDraftStatus] = useState<FindingReviewStatus>("pending");
+  const [draftNote, setDraftNote] = useState("");
+  const [savingReview, setSavingReview] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
+  const openReviewDrawer = (f: GlobalFindingItem) => {
+    const existing = reviews[f.id];
+    setReviewingFinding(f);
+    setDraftStatus(existing?.status ?? "pending");
+    setDraftNote(existing?.note ?? "");
+    setReviewError(null);
+  };
+
+  const handleSave = async () => {
+    if (!reviewingFinding) return;
+    setSavingReview(true);
+    setReviewError(null);
+    try {
+      await onSaveReview({
+        findingId: reviewingFinding.id,
+        runId: reviewingFinding.runId,
+        targetCode: reviewingFinding.targetCode,
+        status: draftStatus,
+        note: draftNote,
+      });
+      setReviewingFinding(null);
+    } catch (err) {
+      setReviewError(err instanceof Error ? err.message : "保存复核状态失败");
+    } finally {
+      setSavingReview(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return findings.filter((f) => {
       if (scope === "run" && selectedRunId && f.runId !== selectedRunId) return false;
       if (kind !== "all" && f.kind !== kind) return false;
+      const curStatus: FindingReviewStatus = reviews[f.id]?.status ?? "pending";
+      if (reviewFilter !== "all" && curStatus !== reviewFilter) return false;
       if (q) {
-        const hay = `${f.targetCode} ${f.title} ${f.summary} ${f.source} ${f.runId}`.toLowerCase();
+        const note = reviews[f.id]?.note ?? "";
+        const hay = `${f.targetCode} ${f.title} ${f.summary} ${f.source} ${f.runId} ${note}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [findings, scope, selectedRunId, kind, query]);
+  }, [findings, scope, selectedRunId, kind, reviewFilter, query, reviews]);
+
+  const reviewCounts = useMemo(() => {
+    let pending = 0;
+    let confirmed = 0;
+    let dismissed = 0;
+    for (const f of findings) {
+      if (scope === "run" && selectedRunId && f.runId !== selectedRunId) continue;
+      const st = reviews[f.id]?.status ?? "pending";
+      if (st === "confirmed") confirmed += 1;
+      else if (st === "dismissed") dismissed += 1;
+      else pending += 1;
+    }
+    return { pending, confirmed, dismissed };
+  }, [findings, scope, selectedRunId, reviews]);
 
   const kindMeta: Record<
     GlobalFindingItem["kind"],
     { label: string; color: "lime" | "rose" | "blue" | "yellow" }
   > = {
-    flag: { label: "Flag 交付", color: "lime" },
+    flag: { label: "目标验收", color: "lime" },
     primitive: { label: "利用原语", color: "rose" },
     pivot: { label: "内网跳板", color: "yellow" },
-    milestone: { label: "突破里程碑", color: "blue" },
+    milestone: { label: benchmark ? "里程碑" : "任务发现", color: "blue" },
   };
+
+  const severityColor = (sev: GlobalFindingItem["severity"]) =>
+    sev === "critical" || sev === "high" ? "rose" : sev === "medium" ? "yellow" : "soft";
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
       <div className="mx-auto max-w-[1360px] space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <h1 className="text-title-3-semibold text-text-primary">战果与发现</h1>
+            <h1 className="text-title-3-semibold text-text-primary">{benchmark ? "近期评测记录" : "发现与证据"}</h1>
             <Counter>{filtered.length}</Counter>
           </div>
-          <SegmentedControl
-            aria-label="发现范围"
-            selectedKeys={[scope]}
-            onSelectionChange={(keys) => {
-              const k = Array.from(keys)[0];
-              if (k === "run" || k === "all") setScope(k);
-            }}
-          >
-            <SegmentedControlItem id="run" className="py-0.5 text-body-2-medium">
-              当前批次
-            </SegmentedControlItem>
-            <SegmentedControlItem id="all" className="py-0.5 text-body-2-medium">
-              全部历史
-            </SegmentedControlItem>
-          </SegmentedControl>
+          <span className="text-sm text-text-secondary">{selectedRunId || "全部任务"}</span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <SegmentedControl
-            aria-label="按战果类型筛选"
-            selectedKeys={[kind]}
-            onSelectionChange={(keys) => {
-              const k = Array.from(keys)[0];
-              if (k) setKind(String(k) as typeof kind);
-            }}
-          >
-            <SegmentedControlItem id="all" className="py-0.5 text-body-2-medium">
-              全部
-            </SegmentedControlItem>
-            <SegmentedControlItem id="flag" className="py-0.5 text-body-2-medium">
-              Flag
-            </SegmentedControlItem>
-            <SegmentedControlItem id="primitive" className="py-0.5 text-body-2-medium">
-              利用原语
-            </SegmentedControlItem>
-            <SegmentedControlItem id="pivot" className="py-0.5 text-body-2-medium">
-              跳板
-            </SegmentedControlItem>
-            <SegmentedControlItem id="milestone" className="py-0.5 text-body-2-medium">
-              里程碑
-            </SegmentedControlItem>
-          </SegmentedControl>
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedControl
+              aria-label="按人工复核状态筛选"
+              selectedKeys={[reviewFilter]}
+              onSelectionChange={(keys) => {
+                const k = Array.from(keys)[0];
+                if (k) setReviewFilter(String(k) as typeof reviewFilter);
+              }}
+            >
+              <SegmentedControlItem id="all" className="py-0.5 text-body-2-medium">
+                全部
+              </SegmentedControlItem>
+              <SegmentedControlItem id="pending" className="py-0.5 text-body-2-medium">
+                待复核 ({reviewCounts.pending})
+              </SegmentedControlItem>
+              <SegmentedControlItem id="confirmed" className="py-0.5 text-body-2-medium">
+                已确认 ({reviewCounts.confirmed})
+              </SegmentedControlItem>
+              <SegmentedControlItem id="dismissed" className="py-0.5 text-body-2-medium">
+                已驳回 ({reviewCounts.dismissed})
+              </SegmentedControlItem>
+            </SegmentedControl>
+
+            {benchmark && <SegmentedControl
+              aria-label="按实证类型筛选"
+              selectedKeys={[kind]}
+              onSelectionChange={(keys) => {
+                const k = Array.from(keys)[0];
+                if (k) setKind(String(k) as typeof kind);
+              }}
+            >
+              <SegmentedControlItem id="all" className="py-0.5 text-body-2-medium">
+                全类型
+              </SegmentedControlItem>
+              <SegmentedControlItem id="flag" className="py-0.5 text-body-2-medium">
+                目标验收
+              </SegmentedControlItem>
+              <SegmentedControlItem id="primitive" className="py-0.5 text-body-2-medium">
+                利用原语
+              </SegmentedControlItem>
+              <SegmentedControlItem id="pivot" className="py-0.5 text-body-2-medium">
+                跳板
+              </SegmentedControlItem>
+              <SegmentedControlItem id="milestone" className="py-0.5 text-body-2-medium">
+                里程碑
+              </SegmentedControlItem>
+            </SegmentedControl>}
+          </div>
 
           <SearchField
             size="small"
             shape="pill"
-            placeholder="搜索目标、摘要、Flag..."
+            placeholder="搜索任务、摘要、实证、复核备注..."
             value={query}
             onChange={setQuery}
-            className="w-60"
+            className="w-64"
           />
         </div>
 
@@ -123,34 +235,46 @@ export function FindingsBoardView({
             <table className="bui-table bui-table-sm">
               <thead>
                 <tr>
-                  <th className="ps-4">类型</th>
+                  <th className="ps-4">等级 / 类型</th>
                   <th>目标</th>
-                  <th>标题 / 详情</th>
-                  <th>来源</th>
+                  <th>标题 / 原始证据摘要</th>
+                  <th>人工复核</th>
                   <th className="text-end">时间</th>
-                  <th className="w-8 pe-3" />
+                  <th className="pe-3 text-end">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {filtered.length === 0 ? (
                   <tr>
                     <td colSpan={6} className="py-12 text-center text-body-2-medium text-text-tertiary">
-                      当前筛选条件下暂无战果记录
+                      当前筛选条件下暂无实证记录
                     </td>
                   </tr>
                 ) : (
                   filtered.map((f) => {
                     const meta = kindMeta[f.kind];
+                    const rev = reviews[f.id];
+                    const revStatus: FindingReviewStatus = rev?.status ?? "pending";
+                    const revMeta = REVIEW_STATUS_META[revStatus];
                     return (
                       <tr
                         key={f.id}
-                        onClick={() => onOpenTarget(f.runId, f.targetCode)}
+                        onClick={() => openReviewDrawer(f)}
                         className="cursor-pointer hover:bg-background-primary-hover"
                       >
                         <td className="ps-4 whitespace-nowrap">
-                          <Chip variant="caption" color={meta.color} className="py-0.5">
-                            {meta.label}
-                          </Chip>
+                          <div className="flex items-center gap-1.5">
+                            <Chip
+                              variant="caption"
+                              color={severityColor(f.severity)}
+                              className="py-0.5 uppercase"
+                            >
+                              {f.severity}
+                            </Chip>
+                            <Chip variant="caption" color={meta.color} className="py-0.5">
+                              {meta.label}
+                            </Chip>
+                          </div>
                         </td>
                         <td className="whitespace-nowrap">
                           <div className="font-mono-tabular text-body-2-semibold text-text-primary">
@@ -162,7 +286,7 @@ export function FindingsBoardView({
                             </div>
                           )}
                         </td>
-                        <td className="max-w-[520px]">
+                        <td className="max-w-[440px]">
                           <div className="truncate font-medium text-text-primary" title={f.title}>
                             {f.title}
                           </div>
@@ -175,14 +299,43 @@ export function FindingsBoardView({
                             </div>
                           )}
                         </td>
-                        <td className="font-mono-tabular whitespace-nowrap text-caption-1-medium text-text-tertiary">
-                          {f.source}
+                        <td className="whitespace-nowrap">
+                          <div className="flex items-center gap-1.5" title={rev?.note || undefined}>
+                            <Chip variant="caption" color={revMeta.color} className="py-0.5">
+                              {revMeta.label}
+                            </Chip>
+                            {rev?.note && (
+                              <span className="max-w-[140px] truncate text-caption-1-regular text-text-tertiary">
+                                {rev.note}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="font-mono-tabular whitespace-nowrap text-end text-caption-1-medium text-text-tertiary">
                           {fmtRelative(f.ts)}
                         </td>
-                        <td className="pe-3 text-end text-text-disabled">
-                          <ChevronRight className="inline size-3.5" />
+                        <td
+                          className="pe-3 text-end whitespace-nowrap"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="inline-flex items-center gap-1">
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              leadingIcon={ClipboardCheck}
+                              onClick={() => openReviewDrawer(f)}
+                            >
+                              复核
+                            </Button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenTarget(f.runId, f.targetCode)}
+                              className="cursor-pointer rounded p-1 text-text-disabled hover:text-text-primary"
+                              title="直达原始证据与执行轨迹"
+                            >
+                              <ChevronRight className="size-4" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -193,6 +346,145 @@ export function FindingsBoardView({
           </div>
         </section>
       </div>
+
+      {/* 人工复核抽屉：原始证据只读展示 + 人工状态/备注落盘至 SQLite */}
+      <Drawer
+        isOpen={Boolean(reviewingFinding)}
+        onOpenChange={(open) => {
+          if (!open) setReviewingFinding(null);
+        }}
+        placement="end"
+        size="md"
+        aria-label="发现人工复核"
+      >
+        {reviewingFinding && (
+          <>
+            <DrawerHeader
+              title="人工复核与证据追溯"
+              description={`${reviewingFinding.runId} / ${reviewingFinding.targetCode}`}
+            />
+            <DrawerBody className="space-y-4">
+              <div className="rounded-xl border border-separator-border bg-background-secondary-default p-4">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Chip
+                    variant="caption"
+                    color={severityColor(reviewingFinding.severity)}
+                    className="py-0.5 uppercase"
+                  >
+                    {reviewingFinding.severity}
+                  </Chip>
+                  <Chip
+                    variant="caption"
+                    color={kindMeta[reviewingFinding.kind].color}
+                    className="py-0.5"
+                  >
+                    {kindMeta[reviewingFinding.kind].label}
+                  </Chip>
+                  <span className="ms-auto font-mono-tabular text-caption-1-regular text-text-tertiary">
+                    来源：{reviewingFinding.source}
+                  </span>
+                </div>
+                <h3 className="mt-2.5 text-body-semibold text-text-primary">
+                  {reviewingFinding.title}
+                </h3>
+                {reviewingFinding.summary && (
+                  <p className="mt-1.5 font-mono-tabular text-xs leading-relaxed whitespace-pre-wrap text-text-secondary">
+                    {reviewingFinding.summary}
+                  </p>
+                )}
+                <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-separator-border pt-3">
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    leadingIcon={ExternalLink}
+                    onClick={() => {
+                      const target = reviewingFinding;
+                      setReviewingFinding(null);
+                      onOpenTarget(target.runId, target.targetCode);
+                    }}
+                  >
+                    查看轨迹与原始证据
+                  </Button>
+                  {onAskAboutFinding && (
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      leadingIcon={MessageSquare}
+                      onClick={() => {
+                        const target = reviewingFinding;
+                        setReviewingFinding(null);
+                        onAskAboutFinding(target);
+                      }}
+                    >
+                      讨论这条发现
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="mb-1.5 block text-caption-1-semibold text-text-secondary">
+                    人工复核结论（仅保存在工作区，不改变原始证据）
+                  </label>
+                  <SegmentedControl
+                    aria-label="选择复核状态"
+                    selectedKeys={[draftStatus]}
+                    onSelectionChange={(keys) => {
+                      const first = Array.from(keys)[0];
+                      if (first === "pending" || first === "confirmed" || first === "dismissed") {
+                        setDraftStatus(first);
+                      }
+                    }}
+                  >
+                    <SegmentedControlItem id="pending" className="py-0.5 text-body-2-medium">
+                      待复核
+                    </SegmentedControlItem>
+                    <SegmentedControlItem id="confirmed" className="py-0.5 text-body-2-medium">
+                      已确认
+                    </SegmentedControlItem>
+                    <SegmentedControlItem id="dismissed" className="py-0.5 text-body-2-medium">
+                      已驳回 / 误报
+                    </SegmentedControlItem>
+                  </SegmentedControl>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-caption-1-semibold text-text-secondary">
+                    复核意见与处置备注
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={draftNote}
+                    onChange={(e) => setDraftNote(e.target.value)}
+                    placeholder="记录误报原因、修复建议、工单编号或复现确认说明..."
+                    className="w-full rounded-xl border border-separator-border bg-background-secondary-default p-3 text-body-2-regular text-text-primary outline-none placeholder:text-text-tertiary focus:border-border-button-hover"
+                  />
+                </div>
+
+                {reviewError && (
+                  <div className="rounded-lg bg-status-rose-background px-3 py-2 text-caption-1-medium text-status-rose-text">
+                    {reviewError}
+                  </div>
+                )}
+              </div>
+            </DrawerBody>
+            <DrawerFooter>
+              <Button variant="secondary" size="small" onClick={() => setReviewingFinding(null)}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                size="small"
+                disabled={savingReview}
+                onClick={() => void handleSave()}
+              >
+                {savingReview ? "保存中..." : "保存复核结论"}
+              </Button>
+            </DrawerFooter>
+          </>
+        )}
+      </Drawer>
     </div>
   );
 }
@@ -249,7 +541,7 @@ export function AssetsBoardView({
       <div className="mx-auto max-w-[1360px] space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <h1 className="text-title-3-semibold text-text-primary">资产库</h1>
+            <h1 className="text-title-3-semibold text-text-primary">资产与拓扑</h1>
             <Chip variant="caption" color="soft" className="font-mono-tabular">
               {data.runId}
             </Chip>
@@ -614,7 +906,7 @@ export function RunsCompareView({
                       onClick={() => toggleSort("score")}
                       className="inline-flex cursor-pointer items-center hover:text-text-primary"
                     >
-                      交付进度{sortIcon("score")}
+                      目标达成{sortIcon("score")}
                     </button>
                   </th>
                   <th className="text-end">

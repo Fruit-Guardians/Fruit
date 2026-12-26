@@ -4,6 +4,7 @@
  * Worker 隔离配置、Depth=1 委派协议、L0 遥测与节奏同步响应、以及策略层钩子（`StrategyHooks`）接口。
  */
 import type { PiRpcWorker } from "./pi_runner.js";
+import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeStateStore } from "./state_store.js";
 
 export type ChallengeDomain =
@@ -201,10 +202,16 @@ export interface WorkerConfigFile {
   artifactsDir: string;
   allowedTargets: string[];
   forbiddenHosts: string[];
+  /** 可选显式授权主机白名单（仅由用户可信参数注入，模型输出绝不可修改；非空时执行 Fail-Closed） */
+  allowedHosts?: string[];
+  /** 可选 Layer 2 环境约束覆盖（缺省全开，绝不影响 Layer 1 运行时安全底线） */
+  environmentConstraints?: EnvironmentConstraints;
   domain: ChallengeDomain;
   maxNoProgressTurns: number;
   flagPattern?: string;
   isSubagent?: boolean;
+  /** clean 独立上下文模式下物理隔离其他 Worker 的私人目录与 .pinwhy/ 主观图谱 */
+  isolatePeerWorkers?: boolean;
   maxTurns?: number;
 }
 
@@ -328,22 +335,49 @@ export interface ReasonMarkDeadItem {
   reason?: string;
 }
 
+export type ProgressVerdict = "breakthrough" | "narrowing" | "stagnant";
+
+export interface ReasonIntentSpec {
+  title: string;
+  detail: string;
+  derivedFrom?: string[];
+  category?: string;
+  tier?: "fast" | "sniper";
+  /** 由判断/编排 Agent 为该 Worker 指定的上下文组装模式（clean 去锚定 / shared_facts 共享事实） */
+  context_mode?: DelegateContextMode;
+  /** 显式任务边界（不碰/不重复查什么） */
+  boundaries?: string;
+  /** 判断 Agent 亲自核验后指定装配进该 Worker 初始上下文的关键文件路径 */
+  focus_files?: string[];
+}
+
 export interface ReasonDecision {
   action: "hot_fork" | "continue" | "park" | "done";
   investment?: "stop" | "focus" | "expand";
+  /** 判断 Agent 基于自主查阅一手文件后给出的进展裁决（取代机械加减分） */
+  progress_verdict?: ProgressVerdict;
+  /** 支撑 progress_verdict 的具体一手文件/观测依据 */
+  evidence_basis?: string;
+  /** 实质突破时建议授予单次安全时间窗宽限（受 L0 硬上限约束） */
+  grant_time_extension?: boolean;
+  /** 本次判断 Agent 自主查阅文件的轮次与路径（观测遥测） */
+  files_inspected?: string[];
   consolidate?: {
     markDead?: Array<string | ReasonMarkDeadItem>;
     mergeSummary?: string;
   };
-  intents: Array<{
-    title: string;
-    detail: string;
-    derivedFrom?: string[];
-    category?: string;
-    tier?: "fast" | "sniper";
-  }>;
+  intents: ReasonIntentSpec[];
   reopenedDeadEnds?: string[];
   rationale: string;
+}
+
+export interface ReasonRunMeta {
+  pass: number;
+  wave: number;
+  stagnantWaves: number;
+  remainingSec: number;
+  recentArtifacts: string[];
+  previousPlanSummary?: string;
 }
 
 export interface StrategyHooks {
@@ -351,7 +385,12 @@ export interface StrategyHooks {
   preflight?: (ch: Challenge, started: StartResult, store: ChallengeStateStore) => Promise<PreflightResult>;
   warmConclude?: (worker: PiRpcWorker, store: ChallengeStateStore, reason: string) => Promise<ConcludeReport | null>;
   fallbackConclude?: (workerId: string, store: ChallengeStateStore, crashReason: string) => Promise<ConcludeReport | null>;
-  reason?: (ch: Challenge, store: ChallengeStateStore, hasUnstartedChallenges: boolean) => Promise<ReasonDecision>;
+  reason?: (
+    ch: Challenge,
+    store: ChallengeStateStore,
+    hasUnstartedChallenges: boolean,
+    meta?: ReasonRunMeta,
+  ) => Promise<ReasonDecision>;
 }
 
 export type FailureTag =

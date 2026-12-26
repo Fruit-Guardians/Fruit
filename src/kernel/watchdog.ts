@@ -1,3 +1,4 @@
+import type { AttemptLease } from "./lifecycle.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import { killSharedPtyServer } from "./pty_tool.js";
 import type { TSecClient } from "./tsec_client.js";
@@ -10,16 +11,20 @@ export interface WatchdogCallbacks {
 
 /**
  * L0 确定性看门狗（Watchdog）：
- * - 追踪所有活跃靶机容器与 Pi Worker 子进程；
- * - 捕获 `SIGTERM` / `SIGINT`，在 8 秒时间盒内并行关停 Worker、销毁共享 PTY 并并发 `/close` 所有活跃靶机，防止遗留孤儿容器；
- * - 单个 Worker 异常崩溃时触发 `onWorkerCrash` 回调供上层记录与兜底总结。
+ * - 优先通过共享的 `AttemptLease.release()` 协调清理（与正常/异常 `finally` 共享同一幂等 Promise，杜绝并发双关容器与重复清理）；
+ * - 对未被 Lease 托管的独立 Worker/容器（或 Lease 报告释放未确认的远端容器）兜底关停与 `/close`，防止遗留孤儿容器；
+ * - 捕获 `SIGTERM` / `SIGINT` 后在时间盒内幂等优雅退出。
  */
 export class KernelWatchdog {
   private readonly tsecClient: TSecClient;
   private readonly callbacks: WatchdogCallbacks;
+  private activeLeases = new Map<string, AttemptLease>();
   private activeContainers = new Set<string>();
   private activeWorkers = new Map<string, PiRpcWorker>();
+  /** 关停完成后仍未确认释放的远端容器（诚实保留状态，绝不静默清空伪装已释放） */
+  public readonly unconfirmedContainers = new Set<string>();
   private shuttingDown = false;
+  private shutdownPromise: Promise<void> | null = null;
   private signalHandlersInstalled = false;
 
   constructor(tsecClient: TSecClient, callbacks: WatchdogCallbacks = {}) {
@@ -35,6 +40,14 @@ export class KernelWatchdog {
     };
     process.once("SIGTERM", handle);
     process.once("SIGINT", handle);
+  }
+
+  trackLease(lease: AttemptLease): void {
+    this.activeLeases.set(lease.missionCode, lease);
+  }
+
+  untrackLease(missionCode: string): void {
+    this.activeLeases.delete(missionCode);
   }
 
   trackContainer(uniqueCode: string): void {
@@ -60,34 +73,87 @@ export class KernelWatchdog {
     }
   }
 
-  async gracefulShutdown(timeoutMs = 8_000): Promise<void> {
-    if (this.shuttingDown) return;
+  gracefulShutdown(timeoutMs = 8_000): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;
     this.callbacks.onShutdownStart?.();
 
-    // 1. 并行关停全部活跃 Pi Worker（给足一半预算用于优雅退出）
-    const workerStops = Array.from(this.activeWorkers.values()).map((w) =>
-      w.shutdown(Math.min(3_000, timeoutMs / 2)).catch(() => undefined),
-    );
-    await Promise.race([
-      Promise.allSettled(workerStops),
-      new Promise<void>((r) => setTimeout(r, Math.min(3_500, timeoutMs / 2))),
-    ]);
-    this.activeWorkers.clear();
+    this.shutdownPromise = (async () => {
+      // 1. 优先复用活跃 AttemptLease 的单一幂等 release()；仅对明确确认关闭的资源免除兜底，
+      //    若 Lease 释放失败或超时导致远端容器处于 unconfirmed，仍在第 3 步执行一次兜底关闭。
+      const confirmedLeaseCodes = new Set<string>();
+      const confirmedLeaseWorkers = new Set<string>();
+      const leases = Array.from(this.activeLeases.values());
 
-    // 2. 清理所有跨波次共享 PTY 会话，并并发向平台发送 /close 释放全部靶机槽位
-    const codes = Array.from(this.activeContainers);
-    for (const code of codes) {
-      killSharedPtyServer(code);
-    }
-    const closes = codes.map((code) =>
-      this.tsecClient.closeWithRetry(code).catch(() => undefined),
-    );
-    await Promise.race([
-      Promise.allSettled(closes),
-      new Promise<void>((r) => setTimeout(r, Math.max(2_000, timeoutMs - 3_500))),
-    ]);
-    this.activeContainers.clear();
-    this.callbacks.onShutdownComplete?.();
+      if (leases.length > 0) {
+        const leaseReleaseTasks = leases.map(async (l) => {
+          const workerIds = Array.from(l.activeWorkers).map((w) => w.workerId);
+          const res = await l.release();
+          const containerUnconfirmed = res.unconfirmedResources.includes(`container:${l.missionCode}`);
+          if (!containerUnconfirmed) {
+            confirmedLeaseCodes.add(l.missionCode);
+          }
+          for (const wid of workerIds) {
+            if (!res.unconfirmedResources.includes(`worker:${wid}`)) {
+              confirmedLeaseWorkers.add(wid);
+            }
+          }
+        });
+        const leaseTimer = new Promise<void>((r) => {
+          const t = setTimeout(r, Math.max(2_000, Math.floor(timeoutMs * 0.7)));
+          t.unref();
+        });
+        await Promise.race([Promise.allSettled(leaseReleaseTasks), leaseTimer]);
+      }
+      this.activeLeases.clear();
+
+      // 2. 兜底关停任何未被 Lease 确认停止的活跃 Pi Worker
+      const standaloneWorkers = Array.from(this.activeWorkers.values()).filter(
+        (w) => !confirmedLeaseWorkers.has(w.workerId),
+      );
+      if (standaloneWorkers.length > 0) {
+        const workerStops = standaloneWorkers.map((w) =>
+          w.shutdown(Math.min(3_000, timeoutMs / 2)).catch(() => undefined),
+        );
+        const wTimer = new Promise<void>((r) => {
+          const t = setTimeout(r, Math.min(3_500, timeoutMs / 2));
+          t.unref();
+        });
+        await Promise.race([Promise.allSettled(workerStops), wTimer]);
+      }
+      this.activeWorkers.clear();
+
+      // 3. 对未被 Lease 确认关闭的活跃容器（含 Lease 关闭失败的未确认容器）执行共享 PTY 清理与平台 /close 兜底
+      const remainingCodes = Array.from(this.activeContainers).filter(
+        (code) => !confirmedLeaseCodes.has(code),
+      );
+      if (remainingCodes.length > 0) {
+        for (const code of remainingCodes) {
+          killSharedPtyServer(code);
+        }
+        const closeResults = remainingCodes.map(async (code) => {
+          try {
+            await this.tsecClient.closeWithRetry(code);
+            this.activeContainers.delete(code);
+            this.unconfirmedContainers.delete(code);
+          } catch {
+            // 兜底关闭同样失败时，诚实保留在 unconfirmedContainers 中供诊断与孤儿回收
+            this.unconfirmedContainers.add(code);
+          }
+        });
+        const cTimer = new Promise<void>((r) => {
+          const t = setTimeout(r, Math.max(2_000, timeoutMs - 3_500));
+          t.unref();
+        });
+        await Promise.race([Promise.allSettled(closeResults), cTimer]);
+      }
+      for (const code of confirmedLeaseCodes) {
+        this.activeContainers.delete(code);
+        this.unconfirmedContainers.delete(code);
+      }
+      this.callbacks.onShutdownComplete?.();
+    })();
+
+    return this.shutdownPromise;
   }
 }

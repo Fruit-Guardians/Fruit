@@ -1,0 +1,351 @@
+/**
+ * 客观证据索引与安全只读查阅原语（Evidence Index & Read-Only Inspection）：
+ * - 将 Worker 的一手执行轨迹从 `trace.jsonl` 确定性归档为可读的 `artifacts/exec_*.md`；
+ * - 为判断/编排 Agent（Reasoner）构建零预筛选偏见的客观文件清单（仅路径、大小、行数与元信息）；
+ * - 提供严格锁死在 `challengeDir` 内、物理屏蔽 `.control/` 密钥目录的三项只读工具（list_dir / read_file / grep_files），
+ *   让判断 Agent 自主决定查阅哪些原始文件与执行记录，而非由代码替模型截断内容。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { sanitizeInlineText } from "./ui.js";
+
+const MAX_READ_BYTES = 8192;
+const MAX_GREP_HITS = 40;
+const MAX_LIST_ENTRIES = 80;
+
+function resolveChallengeRoot(challengeDir: string): string {
+  try {
+    return fs.realpathSync(challengeDir);
+  } catch {
+    return path.resolve(challengeDir);
+  }
+}
+
+/**
+ * 校验路径严格落在 `challengeDir` 内且绝不进入 `.control/`（含 workerToken 凭据）。
+ */
+export function resolveSafeChallengePath(
+  challengeDir: string,
+  relOrAbsPath: string,
+): { absPath: string; relPath: string } | null {
+  const root = resolveChallengeRoot(challengeDir);
+  const cleaned = (relOrAbsPath || ".").trim() || ".";
+  const lexical = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned);
+  let real: string;
+  try {
+    real = fs.realpathSync(lexical);
+  } catch {
+    return null;
+  }
+  if (real !== root && !real.startsWith(root + path.sep)) return null;
+  const rel = path.relative(root, real) || ".";
+  if (rel === ".control" || rel.startsWith(`.control${path.sep}`)) return null;
+  return { absPath: real, relPath: rel };
+}
+
+/**
+ * 确定性抽取指定 Worker 的一手工具调用与回显，归档为 `artifacts/exec_<label>_<workerId>.md`，
+ * 供判断 Agent 按需自行查阅，不再强塞进 Prompt 造成上下文膨胀或信息丢失。
+ */
+export function exportWorkerTraceArtifact(opts: {
+  challengeDir: string;
+  artifactsDir: string;
+  tracePath: string;
+  workerId: string;
+  label: string;
+}): string | undefined {
+  try {
+    if (!fs.existsSync(opts.tracePath)) return undefined;
+    fs.mkdirSync(opts.artifactsDir, { recursive: true });
+    const safeLabel = opts.label.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const safeWid = opts.workerId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const fileName = `exec_${safeLabel}_${safeWid}.md`;
+    const fullPath = path.join(opts.artifactsDir, fileName);
+
+    const entries: string[] = [];
+    let toolCalls = 0;
+    let totalBytes = 0;
+    const MAX_ARCHIVE_BYTES = 48_000;
+
+    const lines = fs.readFileSync(opts.tracePath, "utf-8").split("\n");
+    for (const line of lines) {
+      if (!line.includes(opts.workerId)) continue;
+      let rec: Record<string, unknown>;
+      try {
+        rec = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (rec.workerId !== opts.workerId) continue;
+      const t = String(rec.type ?? "");
+      let block = "";
+      if (t === "tool_execution_start") {
+        toolCalls += 1;
+        const toolName = String(rec.toolName ?? rec.name ?? "tool");
+        const argsStr = JSON.stringify(rec.args ?? {}).slice(0, 320);
+        block = `### Step ${toolCalls} — CALL \`${toolName}\`\n\`${argsStr}\``;
+      } else if (t === "message_end") {
+        const msg = rec.message as Record<string, unknown> | undefined;
+        if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
+          const txt = msg.content
+            .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+            .map((b) => b.text)
+            .join("\n")
+            .trim()
+            .slice(0, 1200);
+          if (txt) {
+            block = `**RESULT (${String(msg.toolName ?? "tool")})**:\n\`\`\`\n${txt}\n\`\`\``;
+          }
+        } else if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+          const txt = msg.content
+            .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+            .map((b) => b.text)
+            .join("\n")
+            .trim()
+            .slice(0, 800);
+          if (txt) {
+            block = `**ASSISTANT (${String(msg.stopReason ?? "stop")})**: ${txt}`;
+          }
+        }
+      }
+      if (block) {
+        if (totalBytes + block.length > MAX_ARCHIVE_BYTES) {
+          entries.push("_(truncated older/excess output at 48KB archive cap; see raw trace.jsonl if needed)_");
+          break;
+        }
+        entries.push(block);
+        totalBytes += block.length;
+      }
+    }
+
+    const doc = [
+      `# Execution Record: ${opts.workerId} (${opts.label})`,
+      `- **Tool calls recorded**: ${toolCalls}`,
+      "",
+      ...(entries.length > 0 ? entries : ["_(no tool calls or messages recorded for this worker)_"]),
+      "",
+    ].join("\n\n");
+    fs.writeFileSync(fullPath, doc, "utf-8");
+    return path.relative(opts.challengeDir, fullPath);
+  } catch {
+    return undefined;
+  }
+}
+
+function statSummary(absPath: string): { bytes: number; lines: number } {
+  try {
+    const st = fs.statSync(absPath);
+    if (!st.isFile()) return { bytes: 0, lines: 0 };
+    const bytes = st.size;
+    // 大于 256KB 的文件跳过行数统计避免 I/O 抖动
+    if (bytes > 262_144) return { bytes, lines: -1 };
+    const content = fs.readFileSync(absPath, "utf-8");
+    return { bytes, lines: content ? content.split("\n").length : 0 };
+  } catch {
+    return { bytes: 0, lines: 0 };
+  }
+}
+
+function formatMeta(absPath: string): string {
+  const { bytes, lines } = statSummary(absPath);
+  const kb = bytes >= 1024 ? `${(bytes / 1024).toFixed(1)}KB` : `${bytes}B`;
+  return lines >= 0 ? `${kb}, ${lines}L` : kb;
+}
+
+function walkRelFiles(rootDir: string, subDir: string, maxFiles: number, depthLimit = 3): string[] {
+  const base = path.join(rootDir, subDir);
+  if (!fs.existsSync(base)) return [];
+  const out: string[] = [];
+  const walk = (cur: string, depth: number) => {
+    if (out.length >= maxFiles || depth > depthLimit) return;
+    let items: fs.Dirent[];
+    try {
+      items = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const item of items) {
+      if (out.length >= maxFiles) return;
+      if (item.name.startsWith(".") || item.name === "node_modules" || item.name === ".pi-agent") continue;
+      const full = path.join(cur, item.name);
+      if (item.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (item.isFile()) {
+        out.push(path.relative(rootDir, full));
+      }
+    }
+  };
+  walk(base, 0);
+  return out;
+}
+
+/**
+ * 构建零预筛选偏见的客观文件清单（Evidence Index），供判断 Agent 自行决定查阅哪些一手文件：
+ * 仅列出相对路径、体积与行数，绝不替模型摘要或裁切正文。
+ */
+export function buildChallengeFileIndex(
+  challengeDir: string,
+  options: { recentArtifacts?: string[] } = {},
+): string {
+  const root = resolveChallengeRoot(challengeDir);
+  const recentSet = new Set(options.recentArtifacts ?? []);
+  const sections: string[] = ["## Available Challenge Files (Inspect Freely via read_file / grep_files / list_dir)"];
+
+  // 1. 核心状态与图谱文件
+  const coreFiles = ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl", "trace.jsonl", "llm_proxy.jsonl"];
+  const coreLines: string[] = [];
+  for (const rel of coreFiles) {
+    const abs = path.join(root, rel);
+    if (fs.existsSync(abs)) {
+      coreLines.push(`- \`${rel}\` (${formatMeta(abs)})`);
+    }
+  }
+  if (coreLines.length) {
+    sections.push("### Core State & Logs", ...coreLines);
+  }
+
+  // 2. 本波最新执行记录（优先置顶标注 [LATEST]）
+  if (recentSet.size > 0) {
+    const latestLines: string[] = [];
+    for (const rel of recentSet) {
+      const abs = path.join(root, rel);
+      if (fs.existsSync(abs)) {
+        latestLines.push(`- \`${rel}\` (${formatMeta(abs)}) [LATEST WAVE]`);
+      }
+    }
+    if (latestLines.length) {
+      sections.push("### Latest Execution Records", ...latestLines);
+    }
+  }
+
+  // 3. ro/ 原始只读题目附件
+  const roFiles = walkRelFiles(root, "ro", 30, 3);
+  if (roFiles.length) {
+    sections.push(
+      "### Original Read-Only Inputs (`ro/`)",
+      ...roFiles.map((rel) => `- \`${rel}\` (${formatMeta(path.join(root, rel))})`),
+    );
+  }
+
+  // 4. artifacts/ 历史执行记录、委派报告与工具输出日志
+  const artFiles = walkRelFiles(root, "artifacts", 40, 3).filter(
+    (rel) => rel !== "artifacts/pinwhy_snapshot.md" && !recentSet.has(rel),
+  );
+  if (artFiles.length) {
+    sections.push(
+      "### Artifacts & Archived Logs (`artifacts/`)",
+      ...artFiles.slice(-25).map((rel) => `- \`${rel}\` (${formatMeta(path.join(root, rel))})`),
+    );
+  }
+
+  // 5. workers/ 中各 Worker 产出的脚本与输出文件（不含 .pi-agent / 隐藏目录）
+  const workerFiles = walkRelFiles(root, "workers", 30, 2);
+  if (workerFiles.length) {
+    sections.push(
+      "### Worker Scripts & Outputs (`workers/`)",
+      ...workerFiles.slice(-20).map((rel) => `- \`${rel}\` (${formatMeta(path.join(root, rel))})`),
+    );
+  }
+
+  return sections.join("\n");
+}
+
+/** 只读工具：列出 challengeDir 内指定目录 */
+export function judgeListDir(challengeDir: string, relDir = "."): string {
+  const safe = resolveSafeChallengePath(challengeDir, relDir);
+  if (!safe) return `Error: path outside challenge directory or forbidden: ${relDir}`;
+  try {
+    const st = fs.statSync(safe.absPath);
+    if (!st.isDirectory()) return `Error: not a directory: ${safe.relPath}`;
+    const entries = fs
+      .readdirSync(safe.absPath, { withFileTypes: true })
+      .filter((e) => e.name !== ".control" && e.name !== ".pi-agent")
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .slice(0, MAX_LIST_ENTRIES);
+    if (entries.length === 0) return `(empty directory: ${safe.relPath})`;
+    return entries
+      .map((e) => {
+        const full = path.join(safe.absPath, e.name);
+        return e.isDirectory() ? `${e.name}/` : `${e.name} (${formatMeta(full)})`;
+      })
+      .join("\n");
+  } catch (err) {
+    return `Error listing ${safe.relPath}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+/** 只读工具：按行范围安全读取 challengeDir 内文件（上限 8KB/次） */
+export function judgeReadFile(
+  challengeDir: string,
+  relPath: string,
+  startLine?: number,
+  endLine?: number,
+): string {
+  const safe = resolveSafeChallengePath(challengeDir, relPath);
+  if (!safe) return `Error: path not found, outside challenge directory, or forbidden: ${relPath}`;
+  try {
+    const st = fs.statSync(safe.absPath);
+    if (!st.isFile()) return `Error: not a regular file: ${safe.relPath}`;
+    const raw = fs.readFileSync(safe.absPath, "utf-8");
+    const lines = raw.split("\n");
+    const s = Math.max(1, Number.isFinite(startLine) ? Math.floor(startLine!) : 1);
+    const e = Math.min(
+      lines.length,
+      Number.isFinite(endLine) && endLine! >= s ? Math.floor(endLine!) : s + 199,
+    );
+    const slice = lines
+      .slice(s - 1, e)
+      .map((l, idx) => `${s + idx}: ${l}`)
+      .join("\n");
+    const body = slice.length > MAX_READ_BYTES ? `${slice.slice(0, MAX_READ_BYTES)}\n...[truncated at 8KB]` : slice;
+    return `File: ${safe.relPath} (lines ${s}-${e} of ${lines.length})\n${body}`;
+  } catch (err) {
+    return `Error reading ${safe.relPath}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+}
+
+/** 只读工具：在 challengeDir 内安全搜索关键词/正则（自动跳过 .control/ 与大二进制） */
+export function judgeGrepFiles(challengeDir: string, pattern: string, relTarget = "."): string {
+  const safe = resolveSafeChallengePath(challengeDir, relTarget);
+  if (!safe) return `Error: path outside challenge directory or forbidden: ${relTarget}`;
+  let re: RegExp;
+  try {
+    re = new RegExp(pattern, "i");
+  } catch {
+    re = new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+  }
+  const root = resolveChallengeRoot(challengeDir);
+  const files: string[] = [];
+  try {
+    const st = fs.statSync(safe.absPath);
+    if (st.isFile()) {
+      files.push(safe.relPath);
+    } else if (st.isDirectory()) {
+      const sub = safe.relPath === "." ? "" : safe.relPath;
+      files.push(...walkRelFiles(root, sub, 80, 3));
+    }
+  } catch {
+    return `Error scanning ${safe.relPath}`;
+  }
+
+  const hits: string[] = [];
+  for (const rel of files) {
+    if (hits.length >= MAX_GREP_HITS) break;
+    if (rel === ".control" || rel.startsWith(`.control${path.sep}`)) continue;
+    const abs = path.join(root, rel);
+    try {
+      const st = fs.statSync(abs);
+      if (!st.isFile() || st.size > 2_000_000) continue;
+      const lines = fs.readFileSync(abs, "utf-8").split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        if (re.test(lines[i])) {
+          hits.push(`${rel}:${i + 1}: ${sanitizeInlineText(lines[i], 180)}`);
+          if (hits.length >= MAX_GREP_HITS) break;
+        }
+      }
+    } catch {
+      // Skip unreadable file
+    }
+  }
+  return hits.length > 0 ? hits.join("\n") : `No matches for /${pattern}/i under ${safe.relPath}`;
+}

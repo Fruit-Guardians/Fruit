@@ -3,26 +3,8 @@
  * - 读取 L0 写入 `.control/<workerId>.json` 的隔离配置文件（含 `workerToken`、`proxyPort`、禁区与目录路径）；
  * - 封装带 `x-fruit-worker-token` 鉴权的本地 `/internal/*` IPC 调用（`callInternal`）以及统一文本内容提取。
  */
-import fs from "node:fs";
 import type { WorkerConfigFile } from "../kernel/types.js";
-
-let cachedConfig: WorkerConfigFile | null | undefined;
-
-export function loadWorkerConfig(): WorkerConfigFile | null {
-  if (cachedConfig !== undefined) return cachedConfig;
-  const cfgPath = process.env.FRUIT_WORKER_CONFIG;
-  if (!cfgPath || !fs.existsSync(cfgPath)) {
-    cachedConfig = null;
-    return null;
-  }
-  try {
-    cachedConfig = JSON.parse(fs.readFileSync(cfgPath, "utf-8")) as WorkerConfigFile;
-    return cachedConfig;
-  } catch {
-    cachedConfig = null;
-    return null;
-  }
-}
+export { loadWorkerConfig } from "../kernel/worker_config.js";
 
 export async function callInternal<T = Record<string, unknown>>(
   cfg: WorkerConfigFile,

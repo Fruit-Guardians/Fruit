@@ -15,6 +15,8 @@ import type {
   DiffCategory,
   GlobalAssetsData,
   GlobalFindingItem,
+  MissionFindingDetail,
+  MissionResultSummary,
   PinwhyCheckpointRecord,
   PinwhyEdgeRecord,
   PinwhyGraphData,
@@ -107,12 +109,42 @@ function isRunDirectory(dirPath: string): boolean {
 }
 
 interface RawLiveStatus {
+  mode?: "benchmark" | "mission";
   updated_at?: string;
   status?: string;
   profile?: string;
   model?: string;
   wall_elapsed_sec?: number;
+  mission_outcome?: string;
+  verified_findings?: number;
+  unverified_leads?: number;
   summaries?: Array<Partial<TargetSummary>>;
+}
+
+interface RawMissionResult {
+  missionId?: string;
+  goal?: string;
+  domain?: string;
+  assessmentOutcome?: string;
+  terminationReason?: string;
+  releaseStatus?: string;
+  elapsedSec?: number;
+  promptTokens?: number;
+  cachedTokens?: number;
+  completionTokens?: number;
+  wavesExecuted?: number;
+  verifiedFindings?: Array<{
+    id?: string;
+    title?: string;
+    severity?: "critical" | "high" | "medium" | "low" | "info";
+    target?: string;
+    summary?: string;
+    evidencePath?: string;
+    reproducer?: string;
+    source?: string;
+    ts?: number;
+  }>;
+  unverifiedLeads?: Array<{ title?: string; detail?: string } | string>;
 }
 
 function inferDomainFromCode(code: string, assets?: Partial<TargetAssets> | null): string {
@@ -181,19 +213,33 @@ function buildTargetSummary(
   runDir: string,
   code: string,
   liveEntry?: Partial<TargetSummary>,
+  runMode?: "benchmark" | "mission",
 ): TargetSummary {
   const targetDir = path.join(runDir, code);
   const assetsRaw = readJsonSafe<Record<string, unknown>>(path.join(targetDir, "assets.json"));
   const assets = normalizeAssets(code, assetsRaw);
+  const missionRes = readJsonSafe<RawMissionResult>(path.join(targetDir, "mission_result.json"));
   const hasPinwhy = fs.existsSync(path.join(targetDir, ".pinwhy", "events.jsonl"));
 
-  const acceptedFromAssets = assets.flags.filter((f) => f.status === "accepted").length;
-  const acceptedFlags = Math.max(Number(liveEntry?.accepted_flags ?? 0), acceptedFromAssets);
-  const flagCount = Math.max(Number(liveEntry?.flag_count ?? 0), assets.flag_count || 1);
+  const isMission =
+    runMode === "mission" || liveEntry?.mode === "mission" || missionRes !== null;
 
-  let promptTokens = Number(liveEntry?.prompt_tokens ?? 0);
-  let cachedTokens = Number(liveEntry?.cached_tokens ?? 0);
-  let completionTokens = Number(liveEntry?.completion_tokens ?? 0);
+  // 防御性清洗：历史遗留哨兵值（如 Number.MAX_SAFE_INTEGER）绝不允许污染 Studio 统计
+  const rawAssetFlagCount =
+    Number.isFinite(assets.flag_count) && assets.flag_count >= 0 && assets.flag_count <= 10_000
+      ? assets.flag_count
+      : 0;
+  const acceptedFromAssets = assets.flags.filter((f) => f.status === "accepted").length;
+  const acceptedFlags = isMission
+    ? 0
+    : Math.max(Number(liveEntry?.accepted_flags ?? 0), acceptedFromAssets);
+  const flagCount = isMission
+    ? 0
+    : Math.max(Number(liveEntry?.flag_count ?? 0), rawAssetFlagCount || 1);
+
+  let promptTokens = Number(liveEntry?.prompt_tokens ?? missionRes?.promptTokens ?? 0);
+  let cachedTokens = Number(liveEntry?.cached_tokens ?? missionRes?.cachedTokens ?? 0);
+  let completionTokens = Number(liveEntry?.completion_tokens ?? missionRes?.completionTokens ?? 0);
   if (promptTokens === 0 && fs.existsSync(path.join(targetDir, "llm_proxy.jsonl"))) {
     const totals = readProxyQuickTotals(path.join(targetDir, "llm_proxy.jsonl"));
     promptTokens = totals.prompt;
@@ -209,17 +255,35 @@ function buildTargetSummary(
     // Ignore missing assets.json
   }
 
+  const missionOutcome = liveEntry?.mission_outcome ?? missionRes?.assessmentOutcome;
+  const verifiedFindingsCount =
+    typeof liveEntry?.verified_findings === "number"
+      ? liveEntry.verified_findings
+      : Array.isArray(missionRes?.verifiedFindings)
+        ? missionRes.verifiedFindings.length
+        : undefined;
+  const unverifiedLeadsCount =
+    typeof liveEntry?.unverified_leads === "number"
+      ? liveEntry.unverified_leads
+      : Array.isArray(missionRes?.unverifiedLeads)
+        ? missionRes.unverifiedLeads.length
+        : undefined;
+
   return {
     unique_code: code,
-    name: String(liveEntry?.name ?? code),
-    domain: String(liveEntry?.domain ?? inferDomainFromCode(code, assets)),
+    name: String(liveEntry?.name ?? missionRes?.goal ?? code),
+    domain: String(liveEntry?.domain ?? missionRes?.domain ?? inferDomainFromCode(code, assets)),
+    ...(isMission ? { mode: "mission" as const } : { mode: "benchmark" as const }),
+    ...(missionOutcome ? { mission_outcome: missionOutcome } : {}),
+    ...(verifiedFindingsCount !== undefined ? { verified_findings: verifiedFindingsCount } : {}),
+    ...(unverifiedLeadsCount !== undefined ? { unverified_leads: unverifiedLeadsCount } : {}),
     flag_count: flagCount,
     accepted_flags: acceptedFlags,
-    elapsed_sec: Number(liveEntry?.elapsed_sec ?? 0),
+    elapsed_sec: Number(liveEntry?.elapsed_sec ?? missionRes?.elapsedSec ?? 0),
     prompt_tokens: promptTokens,
     cached_tokens: cachedTokens,
     completion_tokens: completionTokens,
-    resets: Number(liveEntry?.resets ?? 0),
+    resets: Number(liveEntry?.resets ?? missionRes?.wavesExecuted ?? 0),
     hot_forked: Boolean(liveEntry?.hot_forked ?? false),
     failure_tags: Array.isArray(liveEntry?.failure_tags) ? liveEntry.failure_tags : [],
     has_pinwhy: hasPinwhy,
@@ -286,7 +350,10 @@ export function buildRunOverview(runsDir: string, runId: string): {
 
   const targets = Array.from(codeSet)
     .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-    .map((code) => buildTargetSummary(runDir, code, liveMap.get(code)));
+    .map((code) => buildTargetSummary(runDir, code, liveMap.get(code), live?.mode));
+
+  const isMissionRun =
+    live?.mode === "mission" || (targets.length > 0 && targets.every((t) => t.mode === "mission"));
 
   let flagsCaptured = 0;
   let flagsTotal = 0;
@@ -295,6 +362,8 @@ export function buildRunOverview(runsDir: string, runId: string): {
   let promptTokens = 0;
   let cachedTokens = 0;
   let completionTokens = 0;
+  let missionVerifiedFindings = 0;
+  let missionUnverifiedLeads = 0;
   const failureBreakdown: Record<string, number> = {};
   const domainMap = new Map<
     string,
@@ -302,10 +371,21 @@ export function buildRunOverview(runsDir: string, runId: string): {
   >();
 
   for (const t of targets) {
-    flagsCaptured += t.accepted_flags;
-    flagsTotal += t.flag_count;
-    if (t.accepted_flags >= t.flag_count && t.flag_count > 0) targetsSolved += 1;
-    else if (t.accepted_flags > 0) targetsPartial += 1;
+    const missionCompleted =
+      t.mode === "mission" &&
+      (t.mission_outcome === "completed_with_findings" || t.mission_outcome === "completed_no_findings");
+    const missionPartial = t.mode === "mission" && t.mission_outcome === "partial_budget_exhausted";
+    if (t.mode === "mission") {
+      missionVerifiedFindings += t.verified_findings ?? 0;
+      missionUnverifiedLeads += t.unverified_leads ?? 0;
+      if (missionCompleted) targetsSolved += 1;
+      else if (missionPartial) targetsPartial += 1;
+    } else {
+      flagsCaptured += t.accepted_flags;
+      flagsTotal += t.flag_count;
+      if (t.accepted_flags >= t.flag_count && t.flag_count > 0) targetsSolved += 1;
+      else if (t.accepted_flags > 0) targetsPartial += 1;
+    }
 
     promptTokens += t.prompt_tokens;
     cachedTokens += t.cached_tokens;
@@ -323,9 +403,13 @@ export function buildRunOverview(runsDir: string, runId: string): {
       flagsTotal: 0,
     };
     dom.total += 1;
-    if (t.accepted_flags >= t.flag_count && t.flag_count > 0) dom.solved += 1;
-    dom.flagsCaptured += t.accepted_flags;
-    dom.flagsTotal += t.flag_count;
+    if (t.mode === "mission") {
+      if (missionCompleted) dom.solved += 1;
+    } else {
+      if (t.accepted_flags >= t.flag_count && t.flag_count > 0) dom.solved += 1;
+      dom.flagsCaptured += t.accepted_flags;
+      dom.flagsTotal += t.flag_count;
+    }
     domainMap.set(t.domain, dom);
   }
 
@@ -346,6 +430,20 @@ export function buildRunOverview(runsDir: string, runId: string): {
 
   const overview: RunOverview = {
     runId,
+    title: isMissionRun ? targets[0]?.name : undefined,
+    targetCode: isMissionRun && targets.length === 1 ? targets[0].unique_code : undefined,
+    // 只把实际存在的原生报告计入工作空间，评测成绩单仍按需生成。
+    hasReport: isMissionRun && Boolean(missionReportPath(runDir, targets)),
+    mode: isMissionRun ? "mission" : "benchmark",
+    ...(isMissionRun && (live?.mission_outcome || targets[0]?.mission_outcome)
+      ? { missionOutcome: live?.mission_outcome ?? targets[0]?.mission_outcome }
+      : {}),
+    ...(isMissionRun
+      ? {
+          verifiedFindings: live?.verified_findings ?? missionVerifiedFindings,
+          unverifiedLeads: live?.unverified_leads ?? missionUnverifiedLeads,
+        }
+      : {}),
     status,
     profile: live?.profile,
     model: live?.model,
@@ -356,7 +454,13 @@ export function buildRunOverview(runsDir: string, runId: string): {
     targetsPartial,
     flagsCaptured,
     flagsTotal,
-    scorePct: flagsTotal > 0 ? Number(((flagsCaptured / flagsTotal) * 100).toFixed(1)) : 0,
+    scorePct: isMissionRun
+      ? targets.length > 0
+        ? Number(((targetsSolved / targets.length) * 100).toFixed(1))
+        : 0
+      : flagsTotal > 0
+        ? Number(((flagsCaptured / flagsTotal) * 100).toFixed(1))
+        : 0,
     promptTokens,
     cachedTokens,
     completionTokens,
@@ -1316,7 +1420,7 @@ export function getTargetDetail(runsDir: string, runId: string, code: string): T
 
   const live = readJsonSafe<RawLiveStatus>(path.join(runDir, "live_status.json"));
   const liveEntry = live?.summaries?.find((s) => s.unique_code === code);
-  const summary = buildTargetSummary(runDir, code, liveEntry);
+  const summary = buildTargetSummary(runDir, code, liveEntry, live?.mode);
   const assets = normalizeAssets(
     code,
     readJsonSafe<Record<string, unknown>>(path.join(targetDir, "assets.json")),
@@ -1328,7 +1432,77 @@ export function getTargetDetail(runsDir: string, runId: string, code: string): T
   const artifacts = listTargetArtifacts(targetDir, assets.pocs);
   const runEvents = readRunEvents(runDir, 400).filter((e) => e.scope === code);
 
-  return { runId, summary, assets, pinwhy, telemetry, lanes, trajectory, artifacts, runEvents };
+  // Mission 单一事实源：读取 Engine 原生生成的 report.md 与 mission_result.json（如存在）
+  let nativeReport: string | undefined;
+  const nativeReportPath = path.join(targetDir, "report.md");
+  if (fs.existsSync(nativeReportPath)) {
+    try {
+      const st = fs.statSync(nativeReportPath);
+      if (st.isFile() && st.size > 0) {
+        const fd = fs.openSync(nativeReportPath, "r");
+        try {
+          const readLen = Math.min(st.size, MAX_PREVIEW_BYTES);
+          const buf = Buffer.allocUnsafe(readLen);
+          fs.readSync(fd, buf, 0, readLen, 0);
+          nativeReport = buf.toString("utf-8");
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+    } catch {
+      // Ignore unreadable native report
+    }
+  }
+
+  let missionResult: MissionResultSummary | undefined;
+  const rawMission = readJsonSafe<RawMissionResult>(path.join(targetDir, "mission_result.json"));
+  if (rawMission) {
+    const verifiedFindings: MissionFindingDetail[] = (rawMission.verifiedFindings ?? []).map(
+      (f, idx) => ({
+        id: String(f.id ?? `finding-${idx + 1}`),
+        title: String(f.title ?? "Verified Finding"),
+        severity: f.severity ?? "medium",
+        target: f.target,
+        summary: String(f.summary ?? ""),
+        evidencePath: f.evidencePath,
+        reproducer: f.reproducer,
+        source: f.source,
+        ts: f.ts,
+      }),
+    );
+    const unverifiedLeads = (rawMission.unverifiedLeads ?? []).map((lead) =>
+      typeof lead === "string"
+        ? { title: lead }
+        : { title: String(lead?.title ?? "Unverified Lead"), detail: lead?.detail },
+    );
+    missionResult = {
+      missionId: String(rawMission.missionId ?? code),
+      goal: String(rawMission.goal ?? summary.name),
+      domain: String(rawMission.domain ?? summary.domain),
+      assessmentOutcome: String(
+        rawMission.assessmentOutcome ?? summary.mission_outcome ?? "unknown",
+      ),
+      terminationReason: rawMission.terminationReason,
+      releaseStatus: rawMission.releaseStatus,
+      elapsedSec: Number(rawMission.elapsedSec ?? summary.elapsed_sec ?? 0),
+      verifiedFindings,
+      unverifiedLeads,
+    };
+  }
+
+  return {
+    runId,
+    summary,
+    assets,
+    pinwhy,
+    telemetry,
+    lanes,
+    trajectory,
+    artifacts,
+    runEvents,
+    ...(nativeReport ? { nativeReport } : {}),
+    ...(missionResult ? { missionResult } : {}),
+  };
 }
 
 export function readTargetFilePreview(
@@ -1370,8 +1544,25 @@ export function readTargetFilePreview(
   }
 }
 
+function missionReportPath(runDir: string, targets: TargetSummary[]): string | undefined {
+  const files = [...targets.map(t => assertSafeSubpath(runDir, t.unique_code, "report.md")), assertSafeSubpath(runDir, "summary.md")];
+  return files.find(file => {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    return stat?.isFile() && stat.size > 0;
+  });
+}
+
 export function generateRunMarkdownReport(runsDir: string, runId: string): string {
+  const runDir = assertSafeSubpath(runsDir, runId);
   const detail = getRunDetail(runsDir, runId);
+
+  // 单一事实源：Mission 模式优先直接返回 MissionRunner 原生生成的 report.md（或 summary.md），绝不拼装假 Benchmark 成绩单
+  if (detail.mode === "mission") {
+    const file = missionReportPath(runDir, detail.targets);
+    if (!file) throw new Error("任务报告尚未生成");
+    return fs.readFileSync(file, "utf-8");
+  }
+
   const lines: string[] = [
     `# Fruit Studio Assessment Report — ${detail.runId}`,
     "",
@@ -1408,8 +1599,9 @@ export function generateRunMarkdownReport(runsDir: string, runId: string): strin
 /**
  * 聚合跨任务仪表盘数据（全局 KPI、Token 堆叠柱状图、模型统计、活动流与战果/发现列表）。
  */
-export function buildDashboardData(runsDir: string, filterRunId?: string): DashboardData {
-  const allRuns = listRuns(runsDir);
+export function buildDashboardData(runsDir: string, filterRunId?: string, benchmarkOnly = false): DashboardData {
+  const runs = listRuns(runsDir);
+  const allRuns = benchmarkOnly ? runs.filter(r => r.mode !== "mission") : runs;
   const selectedRuns = filterRunId
     ? allRuns.filter((r) => r.runId === filterRunId)
     : allRuns;
@@ -1434,6 +1626,7 @@ export function buildDashboardData(runsDir: string, filterRunId?: string): Dashb
   const tokenChart: DashboardTokenBucket[] = [];
   const recentActivity: RunEventItem[] = [];
   const recentFindings: GlobalFindingItem[] = [];
+  const missionFindings: GlobalFindingItem[] = [];
 
   for (const r of selectedRuns) {
     if (r.status === "running" && now - Date.parse(r.updatedAt) < 30 * 60 * 1000) {
@@ -1441,8 +1634,11 @@ export function buildDashboardData(runsDir: string, filterRunId?: string): Dashb
     }
     totalTargetsCount += r.targetsTotal;
     solvedTargetsCount += r.targetsSolved;
-    totalFlagsCaptured += r.flagsCaptured;
-    totalFlagsCount += r.flagsTotal;
+    // 严格隔离 Benchmark 计分与 Mission 任务：仅 Benchmark 批次计入 Flag 验收聚合，杜绝跨模式口径污染
+    if (r.mode !== "mission") {
+      totalFlagsCaptured += r.flagsCaptured;
+      totalFlagsCount += r.flagsTotal;
+    }
     totalPromptTokens += r.promptTokens;
     totalCachedTokens += r.cachedTokens;
     totalCompletionTokens += r.completionTokens;
@@ -1484,13 +1680,25 @@ export function buildDashboardData(runsDir: string, filterRunId?: string): Dashb
     for (const t of targets) {
       totalCredentials += t.credentials_count ?? 0;
       totalAssetNodes += (t.internal_hosts_count ?? 0) + 1;
-      if (recentFindings.length < 180) {
-        const assetsRaw = readJsonSafe<Record<string, unknown>>(
-          path.join(runDir, t.unique_code, "assets.json"),
-        );
+      // 人工复核按任务完整读取，不能被首页最近活动的条数限制截断。
+      if (t.mode === "mission") {
+        const result = readJsonSafe<RawMissionResult>(path.join(runDir, t.unique_code, "mission_result.json"));
+        for (const mf of result?.verifiedFindings ?? []) {
+          if (!mf?.title) continue;
+          const item: GlobalFindingItem = {
+            id: `mission-finding-${r.runId}-${t.unique_code}-${mf.id ?? mf.title.slice(0, 24)}`,
+            runId: r.runId, targetCode: t.unique_code, domain: t.domain,
+            kind: "milestone", severity: mf.severity ?? "info", title: mf.title,
+            summary: mf.summary || mf.target || "", source: mf.source || "mission",
+            ts: mf.ts || t.updated_at || Date.parse(r.updatedAt),
+          };
+          missionFindings.push(item);
+          recentFindings.push(item);
+        }
+      } else if (recentFindings.length < 180) {
+        const assetsRaw = readJsonSafe<Record<string, unknown>>(path.join(runDir, t.unique_code, "assets.json"));
         const assets = normalizeAssets(t.unique_code, assetsRaw);
         totalPivots += assets.pivots.length;
-
         for (const f of assets.flags) {
           if (f.status !== "accepted") continue;
           recentFindings.push({
@@ -1499,7 +1707,7 @@ export function buildDashboardData(runsDir: string, filterRunId?: string): Dashb
             targetCode: t.unique_code,
             domain: t.domain,
             kind: "flag",
-            severity: "critical",
+            severity: "info",
             title: `交付验证通过 · ${t.unique_code}`,
             summary: f.flag_value,
             source: f.source,
@@ -1575,6 +1783,7 @@ export function buildDashboardData(runsDir: string, filterRunId?: string): Dashb
     tokenChart: tokenChart.slice(0, 10).reverse(),
     recentActivity: recentActivity.slice(0, 60),
     recentFindings: recentFindings.slice(0, 120),
+    missionFindings: missionFindings.sort((a, b) => b.ts - a.ts),
     runs: allRuns,
   };
 }

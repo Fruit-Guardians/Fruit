@@ -17,6 +17,10 @@ export interface TargetSummary {
   unique_code: string;
   name: string;
   domain: string;
+  mode?: "benchmark" | "mission";
+  mission_outcome?: string;
+  verified_findings?: number;
+  unverified_leads?: number;
   flag_count: number;
   accepted_flags: number;
   elapsed_sec: number;
@@ -36,6 +40,13 @@ export interface TargetSummary {
 
 export interface RunOverview {
   runId: string;
+  title?: string;
+  targetCode?: string;
+  hasReport?: boolean;
+  mode?: "benchmark" | "mission";
+  missionOutcome?: string;
+  verifiedFindings?: number;
+  unverifiedLeads?: number;
   status: "running" | "completed" | "interrupted" | "unknown";
   profile?: string;
   model?: string;
@@ -174,7 +185,7 @@ export interface RunTriageData {
   items: TriageTargetItem[];
 }
 
-export type LauncherAction = "run" | "doctor" | "clean";
+export type LauncherAction = "run" | "mission" | "doctor" | "clean";
 
 export interface LauncherRunRequest {
   action: LauncherAction;
@@ -186,6 +197,15 @@ export interface LauncherRunRequest {
   baseUrl?: string;
   /** 仅注入子进程内存环境变量，绝不落盘、绝不记录日志、绝不回显给前端 */
   token?: string;
+  /** 实战自主评估任务参数（action === "mission" 时使用） */
+  target?: string;
+  repo?: string;
+  goal?: string;
+  domain?: "web" | "binary_pwn" | "java_audit" | "intranet_pivot" | "cloud_k8s" | "waf_evasion";
+  allowHosts?: string;
+  denyHosts?: string;
+  budgetSec?: number;
+  maxWaves?: number;
 }
 
 export interface LauncherJobSummary {
@@ -233,7 +253,7 @@ export interface GlobalFindingItem {
   targetCode: string;
   domain: string;
   kind: "flag" | "milestone" | "primitive" | "pivot";
-  severity: "critical" | "high" | "medium" | "info";
+  severity: "critical" | "high" | "medium" | "low" | "info";
   title: string;
   summary: string;
   source: string;
@@ -265,6 +285,7 @@ export interface DashboardData {
   tokenChart: DashboardTokenBucket[];
   recentActivity: RunEventItem[];
   recentFindings: GlobalFindingItem[];
+  missionFindings: GlobalFindingItem[];
   runs: RunOverview[];
 }
 
@@ -571,6 +592,30 @@ export interface ArtifactEntry {
   mtimeMs: number;
 }
 
+export interface MissionFindingDetail {
+  id: string;
+  title: string;
+  severity: "critical" | "high" | "medium" | "low" | "info";
+  target?: string;
+  summary: string;
+  evidencePath?: string;
+  reproducer?: string;
+  source?: string;
+  ts?: number;
+}
+
+export interface MissionResultSummary {
+  missionId: string;
+  goal: string;
+  domain: string;
+  assessmentOutcome: string;
+  terminationReason?: string;
+  releaseStatus?: string;
+  elapsedSec: number;
+  verifiedFindings: MissionFindingDetail[];
+  unverifiedLeads: Array<{ title: string; detail?: string }>;
+}
+
 export interface TargetDetail {
   runId: string;
   summary: TargetSummary;
@@ -591,4 +636,60 @@ export interface TargetDetail {
   };
   artifacts: ArtifactEntry[];
   runEvents: RunEventItem[];
+  /** Mission 模式下由 Engine 原生生成的 report.md（单一事实源） */
+  nativeReport?: string;
+  /** Mission 模式下由 Engine 落盘的结构化评估结果 */
+  missionResult?: MissionResultSummary;
+}
+
+export type FindingReviewStatus = "pending" | "confirmed" | "dismissed";
+
+export interface FindingReviewRecord {
+  findingId: string;
+  runId: string;
+  targetCode: string;
+  status: FindingReviewStatus;
+  note: string;
+  reviewer: string;
+  updatedAt: number;
+}
+
+export interface ChatCitation {
+  runId: string;
+  targetCode: string;
+  label: string;
+}
+
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  runId?: string;
+  targetCode?: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant";
+  content: string;
+  citations: ChatCitation[];
+  model?: string;
+  createdAt: number;
+}
+
+export interface ChatSessionDetail {
+  session: ChatSessionSummary;
+  messages: ChatMessageRecord[];
+}
+
+export interface AuditLogEntry {
+  id: number;
+  ts: number;
+  actor: string;
+  action: string;
+  resource: string;
+  detail: Record<string, unknown>;
 }

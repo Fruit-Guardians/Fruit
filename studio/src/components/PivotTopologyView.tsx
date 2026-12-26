@@ -195,8 +195,8 @@ export function PivotTopologyView({ runId, targetCode, assets, artifacts }: Pivo
       type: "topo",
       position: { x: 24, y: centerY },
       data: {
-        label: "Fruit 沙箱入口",
-        sublabel: `Epoch ${assets.instance_epoch} · 交付 ${assets.flags.filter((f) => f.status === "accepted").length}/${assets.flag_count}`,
+        label: "Agent 执行沙箱",
+        sublabel: `Epoch ${assets.instance_epoch} · 目标达成 ${assets.flags.filter((f) => f.status === "accepted").length}/${assets.flag_count}`,
         role: "operator",
       },
     });
@@ -244,7 +244,7 @@ export function PivotTopologyView({ runId, targetCode, assets, artifacts }: Pivo
           sublabel: p.note || p.via || "已建立立足点",
           meta: [
             p.pty_session ? `PTY ${p.pty_session}` : "",
-            p.flags_claimed ? `旗标 ${p.flags_claimed}` : "",
+            p.flags_claimed ? `成果 ${p.flags_claimed}` : "",
           ]
             .filter(Boolean)
             .join(" · "),
@@ -356,7 +356,7 @@ export function PivotTopologyView({ runId, targetCode, assets, artifacts }: Pivo
               原语 ({assets.primitives.length})
             </SegmentedControlItem>
             <SegmentedControlItem id="deliverables" className="py-0.5 text-body-2-medium">
-              交付 ({assets.flags.length})
+              已验收成果 ({assets.flags.length})
             </SegmentedControlItem>
             <SegmentedControlItem id="files" className="py-0.5 text-body-2-medium">
               PoC 与归档 ({artifacts.length})

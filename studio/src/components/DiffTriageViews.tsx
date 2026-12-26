@@ -31,12 +31,12 @@ const DIFF_BADGE: Record<
   DiffCategory,
   { label: string; color: "lime" | "rose" | "blue" | "yellow" | "neutral" }
 > = {
-  fixed: { label: "新增通过", color: "lime" },
-  improved: { label: "多旗进步", color: "blue" },
+  fixed: { label: "新增达标", color: "lime" },
+  improved: { label: "进展提升", color: "blue" },
   regressed: { label: "发生回归", color: "rose" },
-  degraded: { label: "多旗退步", color: "yellow" },
-  same_solved: { label: "保持通过", color: "neutral" },
-  same_unsolved: { label: "共同未解", color: "neutral" },
+  degraded: { label: "进展回退", color: "yellow" },
+  same_solved: { label: "保持达标", color: "neutral" },
+  same_unsolved: { label: "共同未达标", color: "neutral" },
   base_only: { label: "仅 Base", color: "neutral" },
   head_only: { label: "仅 Head", color: "neutral" },
 };
@@ -200,13 +200,13 @@ export function RunDiffPanel({
                   +{diff.summary.fixedCount + diff.summary.improvedCount}
                 </span>
                 <span className="text-caption-1-regular text-text-tertiary">
-                  共同 {diff.summary.commonTargets} 题
+                  共同 {diff.summary.commonTargets} 项任务
                 </span>
               </div>
             </div>
 
             <div className="border-s border-b border-separator-border p-4 lg:border-b-0">
-              <div className="text-caption-1-medium text-text-tertiary">发生回归 / 退步</div>
+              <div className="text-caption-1-medium text-text-tertiary">发生回归 / 回退</div>
               <div className="mt-1 flex items-baseline gap-2">
                 <span
                   className={`font-mono-tabular text-title-2-semibold ${
@@ -218,13 +218,13 @@ export function RunDiffPanel({
                   -{diff.summary.regressedCount + diff.summary.degradedCount}
                 </span>
                 <span className="text-caption-1-regular text-text-tertiary">
-                  共同未解 {diff.summary.bothUnsolvedCount}
+                  共同未达标 {diff.summary.bothUnsolvedCount}
                 </span>
               </div>
             </div>
 
             <div className="border-separator-border p-4 lg:border-s">
-              <div className="text-caption-1-medium text-text-tertiary">Flag / 得分率变化</div>
+              <div className="text-caption-1-medium text-text-tertiary">目标达成变化</div>
               <div className="mt-1 flex items-baseline gap-2">
                 <span className="font-mono-tabular text-title-2-semibold text-text-primary">
                   {diff.summary.deltaFlags >= 0 ? `+${diff.summary.deltaFlags}` : diff.summary.deltaFlags}
@@ -285,7 +285,7 @@ export function RunDiffPanel({
                 发生回归 ({diff.summary.regressedCount + diff.summary.degradedCount})
               </SegmentedControlItem>
               <SegmentedControlItem id="unsolved" className="py-0.5 text-body-2-medium">
-                共同未解 ({diff.summary.bothUnsolvedCount})
+                共同未达标 ({diff.summary.bothUnsolvedCount})
               </SegmentedControlItem>
             </SegmentedControl>
           </div>
@@ -424,7 +424,7 @@ export function TriageBoardView({
     return (
       <div className="flex flex-1 items-center justify-center gap-2 text-body-2-medium text-text-tertiary">
         <Spinner size="sm" />
-        正在聚类分析未满分题根因...
+        正在聚类分析未达标任务根因...
       </div>
     );
   }
@@ -432,7 +432,7 @@ export function TriageBoardView({
   if (!data) {
     return (
       <div className="flex flex-1 items-center justify-center text-body-2-medium text-text-tertiary">
-        暂无失败诊断数据
+        暂无异常诊断数据
       </div>
     );
   }
@@ -442,14 +442,14 @@ export function TriageBoardView({
       <div className="mx-auto max-w-[1360px] space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-title-3-semibold text-text-primary">失败根因聚类诊断</h1>
+            <h1 className="text-title-3-semibold text-text-primary">异常与阻断根因聚类</h1>
             <Chip variant="caption" color="soft" className="font-mono-tabular">
               {data.runId}
             </Chip>
-            <Counter>{data.unsolvedCount} 未满分</Counter>
+            <Counter>{data.unsolvedCount} 未达标</Counter>
             {data.partialCount > 0 && (
               <Chip variant="caption" color="yellow" className="py-0.5">
-                其中 {data.partialCount} 题部分拿旗
+                其中 {data.partialCount} 项有部分进展
               </Chip>
             )}
           </div>
@@ -457,7 +457,7 @@ export function TriageBoardView({
           <SearchField
             size="small"
             shape="pill"
-            placeholder="过滤编号或诊断线索..."
+            placeholder="过滤任务或诊断线索..."
             value={query}
             onChange={setQuery}
             className="w-56"
@@ -467,7 +467,7 @@ export function TriageBoardView({
         {data.unsolvedCount === 0 ? (
           <div className="panel-box flex flex-col items-center justify-center gap-2 py-16 text-text-secondary">
             <StatusDot color="green" halo />
-            <p className="text-body-medium text-text-primary">当前批次全部目标已满分交付</p>
+            <p className="text-body-medium text-text-primary">当前批次全部任务已达标完成</p>
           </div>
         ) : (
           <>
@@ -478,7 +478,7 @@ export function TriageBoardView({
                 size="small"
                 onClick={() => setReasonFilter("all")}
               >
-                全部未满分 ({data.unsolvedCount})
+                全部未达标 ({data.unsolvedCount})
               </Button>
               {data.clusters.map((c) => {
                 const active = reasonFilter === c.reason;
@@ -517,7 +517,7 @@ export function TriageBoardView({
                         color={it.accepted_flags > 0 ? "yellow" : "rose"}
                         className="font-mono-tabular py-0.5"
                       >
-                        交付 {it.accepted_flags}/{it.flag_count}
+                        目标 {it.accepted_flags}/{it.flag_count}
                       </Chip>
                       <Chip variant="caption" color="blue" className="py-0.5">
                         {it.primaryLabel}

@@ -1,0 +1,251 @@
+/**
+ * 四层执行生命周期模型（Run / Mission / Attempt / Worker）、三维度终态语义与单点幂等资源所有权：
+ *
+ * 1. 三维度终态分离：
+ *    - `ExecutionState`：程序是否仍在运行（pending / running / settling / finished）；
+ *    - `TerminationReason`：为什么停止（normal / objective_met / converged / strategy_stop / budget_exhausted / max_waves / cancelled / error）；
+ *    - `ObjectiveResult`：目标是否达成（met / partial / unmet / unknown）。
+ * 2. 资源释放诚实状态（`ReleaseStatus`）：
+ *    - 显式区分 `not_started` / `releasing` / `confirmed` / `failed`，并记录 `unconfirmedResources`；
+ *    - 幂等性保证重复调用不产生额外副作用，但绝不把远端关闭失败伪装成 `confirmed`；
+ *    - 当远端容器关闭失败时，保留 Watchdog 追踪与未确认标记，供外层或孤儿回收兜底。
+ */
+import { killSharedPtyServer } from "./pty_tool.js";
+
+export type ExecutionState = "pending" | "running" | "settling" | "finished";
+
+export type TerminationReason =
+  | "normal"
+  | "objective_met"
+  | "converged"
+  | "strategy_stop"
+  | "budget_exhausted"
+  | "max_waves"
+  | "cancelled"
+  | "error";
+
+export type ObjectiveResult = "met" | "partial" | "unmet" | "unknown";
+
+export type ReleaseStatus = "not_started" | "releasing" | "confirmed" | "failed";
+
+export interface ReleaseResult {
+  status: "confirmed" | "failed";
+  errors: string[];
+  unconfirmedResources: string[];
+}
+
+export interface AttemptOutcome {
+  executionState: ExecutionState;
+  terminationReason: TerminationReason;
+  objectiveResult: ObjectiveResult;
+  releaseStatus: ReleaseStatus;
+}
+
+export interface StoppableWorker {
+  readonly workerId: string;
+  isRunning(): boolean;
+  abort(): Promise<void>;
+  shutdown(graceMs?: number): Promise<void>;
+}
+
+/** 根据已验收成果与目标总数计算客观目标结果维度 */
+export function resolveObjectiveResult(accepted: number, expected: number, errored = false): ObjectiveResult {
+  if (expected > 0 && accepted >= expected) return "met";
+  if (accepted > 0) return "partial";
+  if (errored) return "unknown";
+  return "unmet";
+}
+
+/** 将历史向后兼容的 exitReason 映射为规范的 TerminationReason（区分策略主动停止与外部取消） */
+export function mapExitReasonToTerminationReason(exitReason: string): TerminationReason {
+  switch (exitReason) {
+    case "solved":
+      return "objective_met";
+    case "converged":
+      return "converged";
+    case "stopped":
+    case "pinwhy_gate_stop":
+    case "reasoner_park":
+    case "reasoner_claimed_done_unverified":
+      return "strategy_stop";
+    case "timeout":
+      return "budget_exhausted";
+    case "max_waves":
+      return "max_waves";
+    case "cancelled":
+      return "cancelled";
+    case "error":
+      return "error";
+    default:
+      return "normal";
+  }
+}
+
+export interface AttemptLeaseHooks {
+  missionCode: string;
+  slotId: number;
+  runningMissions: Set<string>;
+  activeTargetIpsByMission: Map<string, Set<string>>;
+  activeWorkersByMission: Map<string, Set<StoppableWorker>>;
+  closeContainer: (missionCode: string) => Promise<void>;
+  untrackContainer: (missionCode: string) => void;
+  clearUiSlot?: (slotId: number) => void;
+  killSharedPty?: (missionCode: string) => void;
+  onStopSurvivingWorker?: (worker: StoppableWorker) => Promise<void>;
+}
+
+/**
+ * 单次 Attempt 的唯一资源所有者（同时由 Scheduler 与 KernelWatchdog 共享同一释放 Promise）：
+ * 任何初始化失败、运行中异常、外部 SIGTERM/SIGINT 取消或正常结束，统一经 `release()` 幂等执行，
+ * 并诚实汇报释放是否全部确认（`confirmed` vs `failed` + `unconfirmedResources`）。
+ */
+export class AttemptLease {
+  public readonly missionCode: string;
+  public readonly activeWorkers = new Set<StoppableWorker>();
+  private readonly hooks: AttemptLeaseHooks;
+  private executionState: ExecutionState = "pending";
+  private _releaseStatus: ReleaseStatus = "not_started";
+  private _unconfirmedResources: string[] = [];
+  private containerAttempted = false;
+  private containerTracked = false;
+  private releasePromise: Promise<ReleaseResult> | null = null;
+
+  constructor(hooks: AttemptLeaseHooks) {
+    this.hooks = hooks;
+    this.missionCode = hooks.missionCode;
+  }
+
+  get state(): ExecutionState {
+    return this.executionState;
+  }
+
+  get releaseStatus(): ReleaseStatus {
+    return this._releaseStatus;
+  }
+
+  get unconfirmedResources(): readonly string[] {
+    return this._unconfirmedResources;
+  }
+
+  get isReleased(): boolean {
+    return this._releaseStatus === "confirmed" || this._releaseStatus === "failed";
+  }
+
+  /** 登记本 Attempt 进入运行态并注册活跃 Worker 集合与任务占用 */
+  begin(): void {
+    this.executionState = "running";
+    this.hooks.runningMissions.add(this.hooks.missionCode);
+    this.hooks.activeWorkersByMission.set(this.hooks.missionCode, this.activeWorkers);
+  }
+
+  /** 在发起容器启动请求前立即标记，确保即使启动中途超时/抛错也会执行一次幂等清理 */
+  markContainerAttempted(): void {
+    this.containerAttempted = true;
+  }
+
+  markContainerTracked(): void {
+    this.containerAttempted = true;
+    this.containerTracked = true;
+  }
+
+  setTargetIps(ips: Set<string>): void {
+    this.hooks.activeTargetIpsByMission.set(this.hooks.missionCode, ips);
+  }
+
+  attachWorker(worker: StoppableWorker): void {
+    this.activeWorkers.add(worker);
+  }
+
+  detachWorker(worker: StoppableWorker): void {
+    this.activeWorkers.delete(worker);
+  }
+
+  abortAllWorkers(): void {
+    for (const w of this.activeWorkers) {
+      void w.abort().catch(() => undefined);
+    }
+  }
+
+  /**
+   * 幂等单点释放本 Attempt 持有的全部资源：
+   * 1. 强制停止所有仍在注册表内的残留 Worker 子进程（含部分初始化失败已登记的 Worker）；
+   * 2. 摘除活跃 Worker / 邻槽 IP 注册与 UI 槽位；
+   * 3. 销毁整题共享 PTY Server；
+   * 4. 若本 Attempt 发起过容器启动，仅执行一次远端容器关闭；仅在关闭成功确认后才解除 Watchdog 追踪；
+   * 5. 释放任务运行占槽标记，并诚实输出 `confirmed` 或 `failed`（附 `unconfirmedResources`）。
+   */
+  release(): Promise<ReleaseResult> {
+    if (this.releasePromise) return this.releasePromise;
+    this.executionState = "settling";
+    this._releaseStatus = "releasing";
+
+    this.releasePromise = (async () => {
+      const errors: string[] = [];
+      const unconfirmed: string[] = [];
+      const code = this.hooks.missionCode;
+      const runStep = async (
+        name: string,
+        resourceId: string | null,
+        fn: () => unknown | Promise<unknown>,
+      ): Promise<boolean> => {
+        try {
+          await fn();
+          return true;
+        } catch (err) {
+          errors.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
+          if (resourceId) unconfirmed.push(resourceId);
+          return false;
+        }
+      };
+
+      // 1. 兜底停止所有未退出的残留 Worker 子进程与代理注册
+      const surviving = Array.from(this.activeWorkers);
+      for (const w of surviving) {
+        await runStep(`stop_worker(${w.workerId})`, `worker:${w.workerId}`, async () => {
+          if (this.hooks.onStopSurvivingWorker) {
+            await this.hooks.onStopSurvivingWorker(w);
+          } else {
+            await w.shutdown();
+          }
+        });
+      }
+      this.activeWorkers.clear();
+
+      // 2. 摘除内存注册与 UI 槽位
+      await runStep("clear_registries", null, () => {
+        this.hooks.activeWorkersByMission.delete(code);
+        this.hooks.activeTargetIpsByMission.delete(code);
+        this.hooks.clearUiSlot?.(this.hooks.slotId);
+      });
+
+      // 3. 销毁共享 PTY Server（仅在整次 Attempt 结束时销毁一次）
+      await runStep("kill_shared_pty", `shared_pty:${code}`, () => {
+        const killer = this.hooks.killSharedPty ?? killSharedPtyServer;
+        killer(code);
+      });
+
+      // 4. 若尝试启动过容器，执行单次远端关闭；仅在关闭成功确认后才解除 Watchdog 追踪
+      let containerCloseConfirmed = true;
+      if (this.containerAttempted) {
+        containerCloseConfirmed = await runStep(
+          "close_container",
+          `container:${code}`,
+          () => this.hooks.closeContainer(code),
+        );
+      }
+      if (containerCloseConfirmed && (this.containerTracked || this.containerAttempted)) {
+        await runStep("untrack_container", null, () => this.hooks.untrackContainer(code));
+      }
+
+      // 5. 释放占槽标记，并诚实记录释放是否确认完成（不将失败伪装成 confirmed）
+      this.hooks.runningMissions.delete(code);
+      this._unconfirmedResources = unconfirmed;
+      const status: "confirmed" | "failed" = errors.length === 0 ? "confirmed" : "failed";
+      this._releaseStatus = status;
+      this.executionState = "finished";
+      return { status, errors, unconfirmedResources: [...unconfirmed] };
+    })();
+
+    return this.releasePromise;
+  }
+}

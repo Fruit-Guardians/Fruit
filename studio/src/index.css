@@ -3,8 +3,9 @@
 
 /* 桥接 BoardUI 语义令牌，使自定义画布、轨迹面板与 BoardUI ThemeToggle 完全同步 */
 :root {
-  --font-inter: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
-    "Hiragino Sans GB", "Microsoft YaHei";
+  --font-inter:
+    "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei";
   --font-mono-source: "JetBrains Mono", "SF Mono";
 
   --surface-page: var(--color-background-secondary-default);
@@ -62,4 +63,146 @@ body,
 
 .react-flow__attribution {
   display: none !important;
+}
+
+.studio-link,
+.studio-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.studio-action {
+  padding: 0.6rem 0.85rem;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border-line);
+  background: var(--surface-card);
+}
+.studio-action:hover {
+  background: var(--surface-hover);
+}
+.studio-nav {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  width: 100%;
+  border-radius: 0.55rem;
+  padding: 0.56rem 0.72rem;
+  font-size: 0.875rem;
+  text-align: left;
+  color: var(--ink-secondary);
+}
+.studio-nav:hover {
+  background: var(--surface-subtle);
+  color: var(--ink-primary);
+}
+.studio-nav[aria-current] {
+  background: var(--surface-card);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 4px #0001;
+}
+.studio-nav[aria-current] svg {
+  color: var(--color-accent-500);
+}
+.studio-link:hover,
+.fruit-prose a[href] {
+  color: var(--color-accent-500);
+  text-decoration: underline;
+}
+button:enabled {
+  cursor: pointer;
+}
+.user-bubble {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 0.65rem 1rem;
+  background: var(--surface-page);
+  border-radius: 1.1rem;
+  font-size: 0.94rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.fruit-prose {
+  line-height: 1.8;
+  font-size: 0.94rem;
+  overflow-wrap: anywhere;
+}
+.fruit-prose > * + * {
+  margin-top: 0.85em;
+}
+.fruit-prose :is(h1, h2, h3, h4, h5, h6) {
+  margin-block: 1.35em 0.45em;
+  line-height: 1.4;
+  font-weight: 600;
+}
+.fruit-prose > :first-child {
+  margin-top: 0;
+}
+.fruit-prose h1 {
+  font-size: 1.65em;
+}
+.fruit-prose h2 {
+  font-size: 1.32em;
+}
+.fruit-prose h3 {
+  font-size: 1.12em;
+}
+.fruit-prose ul,
+.fruit-prose ol {
+  padding-left: 1.5em;
+  list-style: disc;
+}
+.fruit-prose ol {
+  list-style: decimal;
+}
+.fruit-prose li + li {
+  margin-top: 0.3em;
+}
+.fruit-prose blockquote {
+  border-left: 3px solid var(--border-strong);
+  padding-left: 1rem;
+  color: var(--ink-secondary);
+}
+.fruit-prose pre,
+.fruit-prose table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+.fruit-prose pre {
+  padding: 1rem;
+  border-radius: 0.75rem;
+  background: var(--surface-page);
+}
+.fruit-prose code {
+  font-size: 0.88em;
+  font-family: var(--font-mono);
+}
+.fruit-prose :not(pre) > code {
+  background: var(--surface-page);
+  padding: 0.1em 0.3em;
+  border-radius: 0.3rem;
+}
+.fruit-prose button {
+  font-size: 0.78rem;
+  color: var(--ink-secondary);
+}
+.fruit-prose button + pre {
+  margin-top: 0.3rem;
+}
+.fruit-prose td,
+.fruit-prose th {
+  padding: 0.4em 0.8em;
+  border: 1px solid var(--border-line);
+  text-align: left;
+}
+.fruit-prose th {
+  background: var(--surface-page);
+}
+.fruit-prose table {
+  font-size: 0.9em;
+  border-collapse: collapse;
 }

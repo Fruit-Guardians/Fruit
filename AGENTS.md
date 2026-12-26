@@ -39,11 +39,12 @@
 
 | 目录 | 定位 | 改动原则 |
 | :--- | :--- | :--- |
-| `src/kernel/` | **冻结微内核**（`llm_proxy.ts`、`sse_bridge.ts`、`stream_guards.ts`、`pi_runner.ts`、`scheduler.ts`、`delegation.ts`、`challenge_ipc.ts`、`state_store.ts`、`snapshot_renderer.ts`、`verifier_gate.ts`、`pty_tool.ts`、`tsec_client.ts`、`watchdog.ts`、`report.ts`、`diagnostics.ts`、`ui.ts`、`utils.ts`、`main.ts`） | 保持精简与确定性（单文件严控 `< 1000` 行）。仅在修复真实缺陷、补强硬不变量或经明确架构决策时修改，修改必须附带回归测试。 |
+| `src/kernel/` | **运行时微内核**（`llm_proxy.ts`、`sse_bridge.ts`、`stream_guards.ts`、`pi_runner.ts`、`lifecycle.ts`、`scheduler.ts`、`attempt_control.ts`、`mission_accounting.ts`、`wave_context.ts`、`delegation.ts`、`challenge_ipc.ts`、`evidence_index.ts`、`state_store.ts`、`snapshot_renderer.ts`、`scope_policy.ts`、`evidence_gate.ts`、`verifier_gate.ts`、`pty_tool.ts`、`worker_config.ts`、`tsec_client.ts`、`watchdog.ts`、`report.ts`、`diagnostics.ts`、`ui.ts`、`utils.ts`） | 保持精简、单向依赖与确定性（单文件严控 `< 1000` 行；严禁反向导入 `strategy/`、`runners/` 或 `pi-extensions/`）。仅在修复真实缺陷、补强硬不变量或经明确架构决策时修改，修改必须附带回归测试。 |
+| `src/runners/` | **产品入口与装配根**（`cli.ts` 及未来独立 Runner） | 组合 `kernel/` 与 `strategy/` 承接具体产品入口与业务语义，不反向污染运行时内核。 |
 | `src/pi-extensions/` | **透明拦截扩展**（`env-and-scope-guard.ts`、`output-and-pacing.ts`、`flag-sniffer.ts`、`doom-loop-breaker.ts`、`subagent-delegate.ts`） | 对 Worker 透明、零缓存破坏、零多余工具 Schema；子 Agent（`isSubagent: true`）物理锁死 Depth=1，绝不加载 `subagent-delegate.ts`。 |
-| `src/strategy/` & `skills/` | **可演化策略层**（`preflight/`、`pacing.ts`、`conclude.ts`、`reasoner.ts`、`skills/*.md`） | 日常迭代与提分的主战场。所有 `skills/*.md` SOP 严格控制在 `<= 1536` 字节以内，只写高密度通用攻防方法论。 |
+| `src/strategy/` & `skills/` | **可演化策略层**（`preflight/`、`pacing.ts`、`conclude.ts`、`reasoner.ts`、`skills/*.md`） | 日常迭代与提分的主战场（仅单向依赖 `kernel/` 与 `vendor/pinwhy-core/`）。所有 `skills/*.md` SOP 严格控制在 `<= 1536` 字节以内，只写高密度通用攻防方法论。 |
 | `vendor/pinwhy-core/` | **离线图谱内核** | 零依赖纯 ESM；严禁引入 HTTP Server、CLI 或联网依赖。 |
-| `studio/` | **物理隔离只读伴生面板** | 独立 `studio/package.json`；严禁 `import` 任何 `src/*` 或改写 `runs/` 状态文件；在 `.dockerignore` 与根 `tsconfig.json` 彻底排除，绝不污染内核与 Hosted 镜像。 |
+| `studio/` | **物理隔离伴生台（L1 只读数据面 + L2 受管 CLI 启动器）** | 独立 `studio/package.json`；严禁 `import` 任何 `src/*` 或改写 `runs/` 状态文件；L2 进程控制面默认仅允许回环监听并对写操作校验 `Host`/`Origin`（未配置显式远程开关与强令牌时拒绝非回环绑定）；在 `.dockerignore` 与根 `tsconfig.json` 彻底排除。 |
 | `config/`、`docker/`、`scripts/`、`tests/`、`docs/` | 配置、Hosted 打包、复盘工具、模块化测试与 `docs/postmortems/` 事故归档 | `Dockerfile.hosted` 必须保持精简（非 root、`linux/amd64`、`.tar.gz <= 3GB`、无 DinD）；改动内核前先查阅相关 postmortem。 |
 
 ---
@@ -53,12 +54,13 @@
 1. **物理密钥洁净室**
    - 真实 `BENCHMARK_TOKEN`、`DEEPSEEK_API_KEY*`、`FRUIT_PLANNER_API_KEY` 等密钥只存在于 L0 控制面，子进程环境变量必须物理剥离。
    - 严禁在 CLI Banner、`doctor` 输出、日志、`summary.md`、`live_status.json` 或仓库代码中打印或提交真实密钥；执行 `scripts/package_hosted.sh` 前必须移除本地 `.env`。
-2. **严格作用域与反作弊边界**
-   - 始终拦截对 Docker 默认网关（`.1`/`.254`）、宿主机管理端口（`2375`/`6443`/`10250`）、评测平台 API 与 L0 本地代理端口的探测；同时放行其他 `127.0.0.1:<高位端口>` 用于本地隧道/调试。
-   - `advisor` 等读取本地文件的能力必须严格校验路径落在当前 `challengeDir` 内，防止路径穿越。
+2. **三层安全边界（Fail-Closed / Deny Overrides）**
+   - **Layer 1（不可关闭的运行时安全底线，`scope_policy.ts`）**：任何模式下均不可关闭——强制拦截 L0 本地代理端口、控制面密钥变量、`.control/` 目录读取（含符号链接穿越）、云元数据端点与本机代理 Fake-IP；同时放行其他 `127.0.0.1:<高位端口>` 用于本地隧道/调试。
+   - **Layer 2（环境约束，默认保守全开）**：拦截 Docker 默认网关（`.1`/`.254`）、宿主机管理端口（`2375`/`2376`/`6443`/`10250`）与评测平台 API（`/api/v1/ranges`、`.tsecbench.gw`）。
+   - **Layer 3（显式授权与禁止名单）**：`extraForbidden` 永远优先于 `allowedHosts`（Deny Overrides）；`advisor` 与文件查阅型判断 Agent（`evidence_index.ts`）严格限制在 `challengeDir` 内且封锁 `.control/`；`clean` 模式 Worker 额外物理隔离兄弟 `workers/<other>` 与 `.pinwhy/`。
 3. **证据门槛与终态权威分离（Evidence Gate & Acceptance Authority）**
    - 没有真实证据支撑的 `fact` 或 `dead` 写入必须由 `verifier_gate.ts` 降级或拦截（包括 Reasoner 关停假设必须统一走 `ChallengeStateStore.retireHypothesis()`，严禁绕过门禁裸调 `patchNode`）。
-   - **外部验收唯一权威**：模型声明（如 `Reasoner action="done"`）永远不能覆盖平台外部验收结果，未拿齐 Flag 时不得跳过 Pass 2 兜底；同时「客观目标进展（`goalScore`）」与「知识前沿增长（`knowledgeScore`）」必须解耦，纯知识累加不得重置停滞或触发动态加波。
+   - **外部验收唯一权威与自主进展裁决**：模型声明（如 `Reasoner action="done"`）永远不能覆盖平台外部验收结果，未拿齐 Flag 时不得跳过 Pass 2 兜底；波次进展由判断 Agent（`reasoner.ts`）基于客观文件索引自主调用只读工具核验并输出 `progress_verdict`（取代机械 `goalScore` / `poc` 文件名加分），同时保留 `knowledgeScore` 与 `goalScore` 解耦不变量。
    - 靶机返回的所有外部文本一律视为不可信数据，严禁当作系统指令执行。
 4. **活靶机、共享状态与统一记账（Accounting Integrity）**
    - 多旗题（`flag_count > 1`）推进多波次期间绝不中途 `/close` 靶机。

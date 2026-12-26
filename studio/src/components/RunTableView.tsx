@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, ChevronRight, Clock, Cpu, Flag, Radio, Zap } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, ChevronRight, Clock, Cpu, Radio, ShieldCheck, Zap } from "lucide-react";
 import { StatCards, type Stat } from "@/components/application/dashboard/stat-cards";
 import { Chip } from "@/components/base/badges/chip";
 import { Counter } from "@/components/base/badges/counter";
@@ -12,7 +12,7 @@ import {
   SegmentedControlItem,
 } from "@/components/base/segmented-control/segmented-control";
 import type { RunDetail, RunEventItem, TargetSummary } from "../../shared/types";
-import { DOMAIN_META, fmtDuration, fmtTime, fmtTokens } from "../api";
+import { DOMAIN_META, fmtDuration, fmtTime, fmtTokens, formatMissionOutcome } from "../api";
 
 interface RunTableViewProps {
   run: RunDetail;
@@ -68,17 +68,33 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
     const tokenSeries = sample.map((t) => Math.round((t.prompt_tokens + t.completion_tokens) / 1000));
     const elapsedSeries = sample.map((t) => Math.round(t.elapsed_sec || 0));
 
+    const firstCard: Stat =
+      run.mode === "mission"
+        ? (() => {
+            const meta = formatMissionOutcome(run.missionOutcome);
+            const vf = run.verifiedFindings ?? 0;
+            const ul = run.unverifiedLeads ?? 0;
+            return {
+              icon: ShieldCheck,
+              label: "安全评估结论",
+              value: meta.label,
+              delta: `已验证发现 ${vf} 项${ul > 0 ? ` · 未证实线索 ${ul}` : ""}`,
+              deltaColor: meta.chip === "lime" ? "lime" : meta.chip === "rose" ? "rose" : "neutral",
+            };
+          })()
+        : {
+            icon: ShieldCheck,
+            label: "目标验收进度",
+            value: `${run.targetsSolved}/${run.targetsTotal}`,
+            delta: `子目标 ${run.flagsCaptured}/${run.flagsTotal} (${run.scorePct}%)`,
+            deltaColor: run.scorePct >= 60 ? "lime" : run.scorePct > 0 ? "neutral" : "rose",
+            series: flagSeries.length > 1 ? flagSeries : undefined,
+            seriesLabels: labels,
+            format: (v) => `累计 ${v} 项达标`,
+          };
+
     return [
-      {
-        icon: Flag,
-        label: "交付进度",
-        value: `${run.flagsCaptured}/${run.flagsTotal}`,
-        delta: `${run.scorePct}%`,
-        deltaColor: run.scorePct >= 60 ? "lime" : run.scorePct > 0 ? "neutral" : "rose",
-        series: flagSeries.length > 1 ? flagSeries : undefined,
-        seriesLabels: labels,
-        format: (v) => `累计 ${v} 旗`,
-      },
+      firstCard,
       {
         icon: Zap,
         label: "KV-Cache 命中率",
@@ -101,9 +117,9 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
       },
       {
         icon: Clock,
-        label: "平均单题耗时",
+        label: "平均任务耗时",
         value: fmtDuration(avgElapsedSec),
-        delta: `${run.targetsSolved}/${run.targetsTotal} 题`,
+        delta: `${run.targetsSolved}/${run.targetsTotal} 达标`,
         deltaColor: run.targetsSolved > 0 ? "lime" : "neutral",
         series: elapsedSeries.length > 1 ? elapsedSeries : undefined,
         seriesLabels: labels,
@@ -116,8 +132,13 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
     const q = query.trim().toLowerCase();
     const list = run.targets.filter((t) => {
       if (domainFilter !== "all" && t.domain !== domainFilter) return false;
-      const solved = t.accepted_flags >= t.flag_count && t.flag_count > 0;
-      const partial = !solved && t.accepted_flags > 0;
+      const isMission = t.mode === "mission";
+      const solved = isMission
+        ? t.mission_outcome === "completed_with_findings" || t.mission_outcome === "completed_no_findings"
+        : t.accepted_flags >= t.flag_count && t.flag_count > 0;
+      const partial = isMission
+        ? t.mission_outcome === "partial_budget_exhausted"
+        : !solved && t.accepted_flags > 0;
       if (statusFilter === "solved" && !solved) return false;
       if (statusFilter === "partial" && !partial) return false;
       if (statusFilter === "unsolved" && (solved || partial)) return false;
@@ -131,6 +152,9 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
     const factor = sortDir === "asc" ? 1 : -1;
     return [...list].sort((a, b) => {
       if (sortBy === "flags") {
+        if (a.mode === "mission" || b.mode === "mission") {
+          return ((a.verified_findings ?? 0) - (b.verified_findings ?? 0)) * factor;
+        }
         const ra = a.flag_count > 0 ? a.accepted_flags / a.flag_count : 0;
         const rb = b.flag_count > 0 ? b.accepted_flags / b.flag_count : 0;
         return (ra - rb || a.accepted_flags - b.accepted_flags) * factor;
@@ -178,6 +202,27 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
   };
 
   const renderStatusCell = (t: TargetSummary) => {
+    if (t.mode === "mission") {
+      const meta = formatMissionOutcome(t.mission_outcome);
+      const vf = t.verified_findings ?? 0;
+      return (
+        <div className="flex items-center gap-1.5">
+          <Chip variant="caption" color={meta.chip} className="gap-1.5 py-0.5">
+            {meta.isError ? (
+              <span className="size-1.5 rounded-full bg-rose-500" />
+            ) : (
+              <StatusDot color={meta.dot} halo={false} />
+            )}
+            <span>{meta.label}</span>
+          </Chip>
+          {vf > 0 && (
+            <span className="font-mono-tabular text-caption-1-medium text-status-lime-text">
+              {vf} 发现
+            </span>
+          )}
+        </div>
+      );
+    }
     const solved = t.accepted_flags >= t.flag_count && t.flag_count > 0;
     const partial = !solved && t.accepted_flags > 0;
     const pct = t.flag_count > 0 ? Math.min(100, Math.round((t.accepted_flags / t.flag_count) * 100)) : 0;
@@ -356,7 +401,7 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
 
           <div className="flex flex-wrap items-center gap-2">
             <SegmentedControl
-              aria-label="按交付状态筛选"
+              aria-label="按目标达标状态筛选"
               selectedKeys={[statusFilter]}
               onSelectionChange={(keys) => {
                 const first = Array.from(keys)[0];
@@ -367,13 +412,13 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
                 全部
               </SegmentedControlItem>
               <SegmentedControlItem id="solved" className="py-0.5 text-body-2-medium">
-                已完成
+                已达标
               </SegmentedControlItem>
               <SegmentedControlItem id="partial" className="py-0.5 text-body-2-medium">
-                部分
+                部分进展
               </SegmentedControlItem>
               <SegmentedControlItem id="unsolved" className="py-0.5 text-body-2-medium">
-                未完成
+                未达标
               </SegmentedControlItem>
             </SegmentedControl>
 
@@ -410,7 +455,7 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
                       onClick={() => toggleSort("flags")}
                       className="inline-flex cursor-pointer items-center hover:text-text-primary"
                     >
-                      交付{renderSortIcon("flags")}
+                      目标达成{renderSortIcon("flags")}
                     </button>
                   </th>
                   <th className="text-end">

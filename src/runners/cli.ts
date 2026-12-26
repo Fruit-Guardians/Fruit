@@ -11,14 +11,17 @@ import { fileURLToPath } from "node:url";
 import YAML from "yaml";
 import { createDefaultStrategyHooks } from "../strategy/index.js";
 import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
-import { LocalLlmProxy } from "./llm_proxy.js";
-import { resolveCodemodeExtensionPath, resolvePiBinary } from "./pi_runner.js";
-import { formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "./report.js";
-import { DualTrackScheduler } from "./scheduler.js";
-import { TSecClient } from "./tsec_client.js";
-import type { ChallengeRunSummary, ProfileConfig } from "./types.js";
-import { maskSecret, TerminalUI } from "./ui.js";
-import { KernelWatchdog } from "./watchdog.js";
+import { LocalLlmProxy } from "../kernel/llm_proxy.js";
+import { resolveCodemodeExtensionPath, resolvePiBinary } from "../kernel/pi_runner.js";
+import { formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "../kernel/report.js";
+import { DualTrackScheduler } from "../kernel/scheduler.js";
+import { TSecClient } from "../kernel/tsec_client.js";
+import type { ChallengeDomain, ChallengeRunSummary, ProfileConfig } from "../kernel/types.js";
+import { maskSecret, TerminalUI } from "../kernel/ui.js";
+import { KernelWatchdog } from "../kernel/watchdog.js";
+import { extractExplicitHosts, runSecurityMission } from "./mission/runner.js";
+import type { MissionSpec } from "./mission/types.js";
+import { readStdinUtf8, runReadOnlyAsk, type AskRequestPayload } from "./ask.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
@@ -33,7 +36,7 @@ const VERSION = (() => {
   }
 })();
 
-const BOOLEAN_FLAGS = new Set(["help", "h", "plain", "all"]);
+const BOOLEAN_FLAGS = new Set(["help", "h", "plain", "all", "allow-private-gateways"]);
 
 interface ParsedCli {
   command: string;
@@ -70,7 +73,7 @@ export function parseCliArgs(argv: string[]): ParsedCli {
     positionals.push(a);
   }
 
-  const knownCommands = new Set(["run", "doctor", "clean", "report", "inspect"]);
+  const knownCommands = new Set(["run", "mission", "ask", "doctor", "clean", "report", "inspect"]);
   let command = "run";
   if (positionals.length > 0 && knownCommands.has(positionals[0])) {
     command = positionals.shift()!;
@@ -84,10 +87,23 @@ Fruit v${VERSION} — Autonomous Offensive Security Agent Harness for TSecBench
 
 Usage:
   npm start -- [options]                      Run benchmark evaluation (default)
+  npm run mission -- --target <u|ip> --goal "<text>"
+                                              Run autonomous security assessment (no benchmark platform required)
   npm run doctor                              Pre-flight environment & connectivity check
   npm run clean-orphans                       Reclaim orphaned live containers on platform
   npm run report -- <runs/run-id> [--plain]   Rebuild & display scorecard for a run dir
   npm run inspect -- <runs/run-id/code>       Inspect single challenge timeline, guards & graph
+
+Mission Options (for \`mission\` command):
+  --target <u1,u2,...>      Authorized target URL(s) or host:port (explicit scope)
+  --repo <path>             Local codebase directory/file to mount read-only into ro/
+  --goal <text>             Security assessment objective (required)
+  --domain <name>           web | binary_pwn | java_audit | intranet_pivot | cloud_k8s | waf_evasion
+  --allow-host <h1,h2,...>  Additional explicitly authorized hostnames
+  --deny-host <h1,h2,...>   Explicitly denied hostnames (Deny Overrides)
+  --budget-sec <N>          Time budget in seconds (default 900)
+  --max-waves <N>           Follow-up deep-dive waves after Phase A (default 2)
+  --allow-private-gateways  Explicitly allow RFC1918 .1/.254 gateways in authorized internal pentests
 
 Options:
   --profile <name>          Profile from config/profiles.yaml (eco | balanced | max | debug)
@@ -403,6 +419,175 @@ function runInspectCommand(targetDir: string | undefined, flags: Record<string, 
   process.stdout.write(output);
 }
 
+const VALID_DOMAINS = new Set<ChallengeDomain>([
+  "web",
+  "binary_pwn",
+  "java_audit",
+  "intranet_pivot",
+  "cloud_k8s",
+  "waf_evasion",
+]);
+
+async function runMissionCommand(flags: Record<string, string>): Promise<void> {
+  const goal = (flags.goal || "").trim();
+  const targets = (flags.target || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const repoPath = flags.repo ? path.resolve(flags.repo) : undefined;
+  if (!goal) {
+    console.error("Missing required --goal \"<assessment objective>\"");
+    process.exit(1);
+  }
+  if (targets.length === 0 && !repoPath) {
+    console.error("Mission requires at least one explicit --target <url|host:port> or --repo <dir>");
+    process.exit(1);
+  }
+
+  const profileName = flags.profile || process.env.FRUIT_PROFILE || "balanced";
+  const profile = loadProfile(profileName);
+  const rawDomain = (flags.domain || (repoPath && targets.length === 0 ? "java_audit" : "web")).trim() as ChallengeDomain;
+  const domain: ChallengeDomain = VALID_DOMAINS.has(rawDomain) ? rawDomain : "web";
+
+  const apiKeys = [process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_API_KEY_2].filter(
+    (k): k is string => Boolean(k && k.trim()),
+  );
+  if (apiKeys.length === 0) {
+    console.error("Missing DEEPSEEK_API_KEY");
+    process.exit(1);
+  }
+
+  const extraAllow = (flags["allow-host"] || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const deniedHosts = (flags["deny-host"] || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowedHosts = Array.from(new Set([...extractExplicitHosts(targets), ...extractExplicitHosts(extraAllow)]));
+
+  const budgetSecRaw = Number(flags["budget-sec"] ?? 900);
+  const budgetSec = Number.isFinite(budgetSecRaw) && budgetSecRaw >= 60 ? Math.floor(budgetSecRaw) : 900;
+  const maxWavesRaw = Number(flags["max-waves"] ?? 2);
+  const maxWaves = Number.isFinite(maxWavesRaw) && maxWavesRaw >= 0 ? Math.min(6, Math.floor(maxWavesRaw)) : 2;
+
+  const runId = flags["run-id"] || `mission-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  const runDir = path.resolve(flags["runs-dir"] || path.join(REPO_ROOT, "runs", runId));
+  const missionId = (flags["mission-id"] || runId).replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 48);
+
+  const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || undefined;
+  const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || undefined;
+  const advisorModel = process.env.FRUIT_ADVISOR_MODEL || profile.plannerModel;
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1",
+    apiKeys,
+    plannerModel: profile.plannerModel,
+    plannerBaseUrl,
+    plannerApiKey,
+    advisorModel,
+  });
+
+  await proxy.start();
+  const strategy = createDefaultStrategyHooks({
+    proxyPort: () => proxy.getPort(),
+    modelId: profile.model,
+  });
+
+  const spec: MissionSpec = {
+    missionId,
+    goal,
+    domain,
+    targets,
+    allowedHosts,
+    deniedHosts,
+    repoPath,
+    budgetSec,
+    maxWaves,
+    maxWaveWorkers: Math.max(1, profile.hotForkWorkers),
+    profileName,
+    environmentConstraints: {
+      blockPlatformApis: true,
+      blockInfraPorts: true,
+      blockPrivateGateways: flags["allow-private-gateways"] !== "true",
+    },
+  };
+
+  console.log(`\nFruit v${VERSION} — Autonomous Security Mission`);
+  console.log(`Mission: ${missionId} · Domain: ${domain} · Profile: ${profileName} (${profile.model})`);
+  console.log(`Scope:   targets=[${targets.join(", ") || "repo-only"}] allowedHosts=[${allowedHosts.join(", ") || "none"}] denied=[${deniedHosts.join(", ") || "none"}]`);
+  if (repoPath) console.log(`Repo:    ${repoPath} (read-only)`);
+  console.log(`Output:  ${runDir}\n`);
+
+  try {
+    const res = await runSecurityMission(spec, {
+      proxy,
+      profile,
+      runDir,
+      runId,
+      strategy,
+    });
+    console.log(`\n[Fruit][Mission] Outcome: ${res.assessmentOutcome} (termination=${res.terminationReason}, release=${res.releaseStatus})`);
+    console.log(`[Fruit][Mission] Verified findings: ${res.verifiedFindings.length} · Unverified leads: ${res.unverifiedLeads.length} · Elapsed: ${res.elapsedSec}s`);
+    console.log(`[Fruit][Mission] Report: ${res.reportPath}`);
+    // 业务结果与进程退出码保持一致：执行异常或资源释放未确认时返回非零退出码，防止外层启动器误判为正常退出
+    if (res.assessmentOutcome === "error" || res.releaseStatus === "failed") {
+      process.exitCode = 1;
+    }
+  } finally {
+    await proxy.stop();
+  }
+}
+
+async function runAskCommand(flags: Record<string, string>): Promise<void> {
+  const profileName = flags.profile || process.env.FRUIT_PROFILE || "balanced";
+  const profile = loadProfile(profileName);
+
+  const usePlannerEndpoint = Boolean(
+    process.env.FRUIT_PLANNER_BASE_URL && process.env.FRUIT_PLANNER_API_KEY,
+  );
+  const baseUrl = usePlannerEndpoint
+    ? process.env.FRUIT_PLANNER_BASE_URL!
+    : process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1";
+  const apiKeys = usePlannerEndpoint
+    ? [process.env.FRUIT_PLANNER_API_KEY!]
+    : [process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_API_KEY_2].filter(
+        (k): k is string => Boolean(k && k.trim()),
+      );
+  const defaultModel = usePlannerEndpoint
+    ? process.env.FRUIT_ADVISOR_MODEL || profile.plannerModel
+    : profile.model;
+
+  let payload: AskRequestPayload;
+  if (flags.question) {
+    payload = { question: flags.question, model: flags.model };
+  } else {
+    const raw = (await readStdinUtf8()).trim();
+    if (!raw) {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: "Empty ask payload on stdin" })}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      payload = JSON.parse(raw) as AskRequestPayload;
+    } catch {
+      process.stdout.write(`${JSON.stringify({ ok: false, error: "Invalid JSON ask payload on stdin" })}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const result = await runReadOnlyAsk(payload, {
+    baseUrl,
+    apiKeys,
+    model: flags.model || defaultModel,
+  });
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+  if (!result.ok) {
+    process.exitCode = 1;
+  }
+}
+
 async function main(): Promise<void> {
   // 全局兜底未捕获 Promise 异常，防止单槽瞬态网络抖动把整个多槽评测进程打挂
   process.on("unhandledRejection", (reason) => {
@@ -414,6 +599,16 @@ async function main(): Promise<void> {
 
   if (parsed.flags.help === "true") {
     printHelp();
+    return;
+  }
+
+  if (parsed.command === "mission") {
+    await runMissionCommand(parsed.flags);
+    return;
+  }
+
+  if (parsed.command === "ask") {
+    await runAskCommand(parsed.flags);
     return;
   }
 

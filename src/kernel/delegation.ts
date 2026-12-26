@@ -219,7 +219,7 @@ export interface DelegateHandlerContext {
   onAction: (action: string) => void;
   spawnSubagent: (
     subId: string,
-    opts: { maxTurns: number; systemPromptOverride: string },
+    opts: { maxTurns: number; systemPromptOverride: string; isolatePeerWorkers?: boolean },
   ) => Promise<PiRpcWorker>;
   cleanupSubagent: (worker: PiRpcWorker) => Promise<void>;
 }
@@ -411,6 +411,7 @@ export function createDelegateHandler(
       const subWorker = await ctx.spawnSubagent(subId, {
         maxTurns,
         systemPromptOverride: `${ctx.systemPrompt}\n\n---\n\n${roleGuidance}`,
+        isolatePeerWorkers: contextMode === "clean",
       });
 
       try {

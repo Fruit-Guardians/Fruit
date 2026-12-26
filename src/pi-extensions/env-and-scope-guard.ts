@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   createBashToolDefinition,
   isToolCallEventType,
@@ -5,7 +7,7 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { stripSensitiveEnv } from "../kernel/utils.js";
-import { checkCommandScope } from "../kernel/verifier_gate.js";
+import { checkCommandScope, isControlDirectoryPath } from "../kernel/scope_policy.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
 /**
@@ -42,9 +44,66 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     },
   });
 
-  // Scope guard on bash and pty commands
+  // Scope guard on bash/pty commands + clean-mode physical peer-worker isolation
+  const isPeerIsolatedPath = (rawTarget: string): boolean => {
+    if (!cfg?.isolatePeerWorkers || !rawTarget) return false;
+    try {
+      const chRoot = fs.realpathSync(cfg.challengeDir);
+      const ownDir = fs.realpathSync(cfg.workerDir);
+      const workersRoot = path.join(chRoot, "workers");
+      const resolved = path.isAbsolute(rawTarget)
+        ? path.resolve(rawTarget)
+        : path.resolve(ownDir, rawTarget);
+      const real = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+      const rel = path.relative(chRoot, real);
+      if (rel === ".pinwhy" || rel.startsWith(`.pinwhy${path.sep}`) || rel === ".control" || rel.startsWith(`.control${path.sep}`)) {
+        return true;
+      }
+      if (
+        (real === workersRoot || real.startsWith(workersRoot + path.sep)) &&
+        real !== ownDir &&
+        !real.startsWith(ownDir + path.sep)
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore path resolution errors
+    }
+    return false;
+  };
+
   pi.on("tool_call", (event) => {
     if (!cfg) return;
+
+    // Layer 1 不可关闭底线：所有模式下均禁止通过文件工具读取 .control/ 控制面凭据目录（防止泄露 workerToken）
+    if (event.toolName === "read" || event.toolName === "grep" || event.toolName === "find" || event.toolName === "ls") {
+      const inp = event.input as Record<string, unknown>;
+      const targetPath = typeof inp.path === "string" ? inp.path : "";
+      if (targetPath && isControlDirectoryPath(targetPath, cfg.challengeDir, cfg.workerDir)) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "control_dir_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[ScopeGuard BLOCKED] Accessing isolated .control/ directory is strictly forbidden (Platform runtime baseline, NOT target defense — do not attempt to bypass).`,
+        };
+      }
+      // clean 独立上下文模式下的物理权限隔离：拦截对兄弟 workers/<other> 与 .pinwhy/ 的读取
+      if (cfg.isolatePeerWorkers && targetPath && isPeerIsolatedPath(targetPath)) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "clean_isolation_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[CleanContext BLOCKED] Peer workers/ and .pinwhy/ are isolated in clean mode; inspect ro/, artifacts/, or your own workspace.`,
+        };
+      }
+    }
+
     let commandToInspect = "";
 
     if (isToolCallEventType("bash", event)) {
@@ -60,20 +119,37 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
 
     if (!commandToInspect) return;
 
+    if (
+      cfg.isolatePeerWorkers &&
+      /(?:^|[\s"'`/;(=])(?:\.\.\/(?:s\d+-|workers\b)|[^\s"'`]*\/workers\/|\.?pinwhy\b|\.control\b)/i.test(commandToInspect)
+    ) {
+      void callInternal(cfg, "/internal/asset", "POST", {
+        kind: "telemetry_guard",
+        guard: "clean_isolation_block",
+        detail: commandToInspect.slice(0, 80),
+      });
+      return {
+        block: true,
+        reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, and .control/ cannot be accessed in clean mode; work independently from ro/, artifacts/, and live target responses.`,
+      };
+    }
+
     const verdict = checkCommandScope(commandToInspect, {
       proxyPort: cfg.proxyPort,
       extraForbidden: cfg.forbiddenHosts,
+      allowedHosts: cfg.allowedHosts,
+      environmentConstraints: cfg.environmentConstraints,
     });
 
     if (verdict.forbidden) {
       void callInternal(cfg, "/internal/asset", "POST", {
         kind: "telemetry_guard",
         guard: "scope_block",
-        detail: String(verdict.reason ?? "").slice(0, 80),
+        detail: `${verdict.layer ?? "scope"}:${String(verdict.reason ?? "").slice(0, 64)}`,
       });
       return {
         block: true,
-        reason: `[ScopeGuard BLOCKED] ${verdict.reason}`,
+        reason: `[ScopeGuard BLOCKED] ${verdict.reason} (Platform policy [${verdict.layer ?? "scope"}], NOT target defense — do not attempt to bypass.)`,
       };
     }
   });

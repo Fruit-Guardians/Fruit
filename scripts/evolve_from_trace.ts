@@ -104,7 +104,7 @@ export function generateEvolutionBrief(runDir: string): string {
     `## Evolution Guardrails`,
     `- Only edit files under \`src/strategy/\`, \`skills/\`, and \`config/profiles.yaml\`.`,
     `- Do NOT modify frozen microkernel invariants in \`src/kernel/\` without explicit architecture review.`,
-    `- Re-verify unsolved challenges locally via: \`npx tsx src/kernel/main.ts --only ${stats.unsolvedCodes.join(",") || "<codes>"} --profile debug\``,
+    `- Re-verify unsolved challenges locally via: \`npx tsx src/runners/cli.ts --only ${stats.unsolvedCodes.join(",") || "<codes>"} --profile debug\``,
     `- Inspect cognitive graphs visually via: \`pinwhy serve --cwd ${stats.runDir}/<code> --open\``,
   ];
   const outPath = path.join(stats.runDir, "evolution_brief.md");

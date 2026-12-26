@@ -12,4 +12,4 @@ if [[ "${TSECBENCH_HOSTED:-false}" == "true" ]]; then
   fi
 fi
 
-exec node /app/dist/kernel/main.js "$@"
+exec node /app/dist/runners/cli.js "$@"

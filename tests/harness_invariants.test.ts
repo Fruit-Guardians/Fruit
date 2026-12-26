@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { replay as replayPinwhy } from "../vendor/pinwhy-core/lib/core.js";
-import {
-  computeChallengeProgress,
-  mergeCumulativeChallengeSummary,
-} from "../src/kernel/challenge_ipc.js";
+import { createWorkerIpcCallbacks } from "../src/kernel/challenge_ipc.js";
+import { computeChallengeProgress, mergeCumulativeChallengeSummary } from "../src/kernel/mission_accounting.js";
+import { extractIntentContextSpec } from "../src/kernel/wave_context.js";
 import { readSafeFocusAttachments } from "../src/kernel/delegation.js";
+import { buildChallengeFileIndex, judgeReadFile } from "../src/kernel/evidence_index.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import {
   appendRunEvent,
@@ -20,7 +22,7 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge, ChallengeRunSummary } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
-import { parseReasonDecision } from "../src/strategy/reasoner.js";
+import { parseReasonDecision, runReasoner } from "../src/strategy/reasoner.js";
 import { makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
@@ -571,5 +573,263 @@ test("P1-7: delegate clean mode isolates peer workers & Pinwhy bias, enforces bo
     await mockLlm.stop();
     await mockTsec.stop();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-8: File-exploring Judge Agent inspects file index via read-only tools, blocks .control/, and emits verdict + clean context spec", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-judge-"));
+  const ch: Challenge = {
+    unique_code: "judge-01",
+    name: "Judge File Exploration",
+    description: "Generic multi-file evaluation",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(dir, ch);
+  store.registerContainerEpoch(["10.0.0.5:8080"]);
+  fs.writeFileSync(path.join(store.roDir, "app.py"), "SECRET_ROUTE = '/internal/export'\n");
+  fs.writeFileSync(
+    path.join(store.artifactsDir, "exec_phase_a_s1-p1-w1.md"),
+    "# Execution Record\nHTTP 200 on /internal/export -> confirmed reachable\n",
+  );
+  fs.mkdirSync(path.join(dir, ".control"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".control", "w1.json"), `{"workerToken":"TOP_SECRET_TOKEN"}`);
+
+  // Verify index lists files objectively without dumping .control/
+  const index = buildChallengeFileIndex(dir, { recentArtifacts: ["artifacts/exec_phase_a_s1-p1-w1.md"] });
+  assert.match(index, /artifacts\/exec_phase_a_s1-p1-w1\.md.*\[LATEST WAVE\]/);
+  assert.match(index, /ro\/app\.py/);
+  assert.doesNotMatch(index, /\.control/);
+  assert.match(judgeReadFile(dir, ".control/w1.json"), /forbidden|outside/i);
+
+  // Mock LLM that first calls read_file + grep_files + attempts .control/ read, then returns final JSON
+  let round = 0;
+  let sawBlockedControl = false;
+  let sawRealTraceContent = false;
+  const upstream = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c.toString("utf-8"); });
+    req.on("end", () => {
+      round += 1;
+      const body = JSON.parse(raw) as { messages: Array<{ role: string; content: string }> };
+      if (round === 1) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    { id: "tc1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "artifacts/exec_phase_a_s1-p1-w1.md" }) } },
+                    { id: "tc2", type: "function", function: { name: "grep_files", arguments: JSON.stringify({ pattern: "SECRET_ROUTE", path: "ro" }) } },
+                    { id: "tc3", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: ".control/w1.json" }) } },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 400, completion_tokens: 60 },
+          }),
+        );
+        return;
+      }
+      const toolTexts = body.messages.filter((m) => m.role === "tool").map((m) => m.content).join("\n");
+      if (toolTexts.includes("confirmed reachable")) sawRealTraceContent = true;
+      if (!toolTexts.includes("TOP_SECRET_TOKEN") && /forbidden|outside/i.test(toolTexts)) sawBlockedControl = true;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              finish_reason: "stop",
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  progress_verdict: "breakthrough",
+                  evidence_basis: "artifacts/exec_phase_a_s1-p1-w1.md confirmed HTTP 200 on /internal/export",
+                  grant_time_extension: true,
+                  action: "hot_fork",
+                  investment: "expand",
+                  intents: [
+                    {
+                      title: "Clean audit of /internal/export",
+                      detail: "Inspect export handler independently",
+                      context_mode: "clean",
+                      boundaries: "Do not re-test /login",
+                      focus_files: ["ro/app.py"],
+                    },
+                  ],
+                  rationale: "First-hand trace confirmed export endpoint; run clean lane on app.py.",
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 650, completion_tokens: 120 },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", () => resolve()));
+  const upPort = (upstream.address() as AddressInfo).port;
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKeys: ["sk-dummy"],
+    hosted: false,
+  });
+  await proxy.start();
+
+  try {
+    const decision = await runReasoner(ch, store, {
+      proxyPort: proxy.getPort(),
+      modelId: "judge-model",
+      hasUnstartedChallenges: false,
+      meta: {
+        pass: 1,
+        wave: 1,
+        stagnantWaves: 0,
+        remainingSec: 1200,
+        recentArtifacts: ["artifacts/exec_phase_a_s1-p1-w1.md"],
+      },
+    });
+    assert.equal(round, 2);
+    assert.equal(sawRealTraceContent, true);
+    assert.equal(sawBlockedControl, true);
+    assert.equal(decision.progress_verdict, "breakthrough");
+    assert.equal(decision.grant_time_extension, true);
+    assert.ok(decision.files_inspected?.includes("artifacts/exec_phase_a_s1-p1-w1.md"));
+
+    // Created Pinwhy intent preserves context_mode=clean, boundaries, and focus_files
+    const g = replayPinwhy(dir);
+    const createdIntent = Object.values(g.nodes).find((n) => n.type === "intent");
+    assert.ok(createdIntent);
+    const spec = extractIntentContextSpec(String(createdIntent.detail ?? ""));
+    assert.equal(spec.contextMode, "clean");
+    assert.equal(spec.boundaries, "Do not re-test /login");
+    assert.deepEqual(spec.focusFiles, ["ro/app.py"]);
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant converges, and clean Explorer physically blocks sibling workers/", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-poc-clean-"));
+  const ch: Challenge = {
+    unique_code: "poc-01",
+    name: "No Fake PoC Bonus",
+    description: "Generic",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(dir, ch);
+  let stallResets = 0;
+  let bonuses = 0;
+  const { onAsset } = createWorkerIpcCallbacks({
+    worker: { abort: async () => undefined } as never,
+    workerId: "w1",
+    challenge: ch,
+    effectiveDomain: "web",
+    isMultiFlag: false,
+    store,
+    client: {} as never,
+    proxyPort: 9999,
+    siblingTargetIps: () => [],
+    submittingFlags: new Set(),
+    doomReasons: new Set(),
+    log: () => undefined,
+    onFlagsUpdated: () => undefined,
+    onMilestoneResetStall: () => { stallResets += 1; },
+    extendMultiFlagDeadline: () => undefined,
+    grantSingleFlagMilestoneBonus: () => { bonuses += 1; },
+    abortAllChallengeWorkers: () => undefined,
+  });
+
+  await onAsset({ kind: "poc", path: "solve_attempt_1.py" });
+  await onAsset({ kind: "poc", path: "poc_attempt_2.py" });
+  assert.equal(store.getAssets().pocs.length, 2);
+  assert.equal(computeChallengeProgress(store).goalScore, 0, "scratch poc filenames must NOT inflate goalScore");
+  assert.equal(stallResets, 0, "scratch poc filenames must NOT reset stall");
+  assert.equal(bonuses, 0, "scratch poc filenames must NOT grant +600s bonus");
+
+  // E2E check: clean Explorer physically blocks bash access to ../s1-p1-w1 and Judge stagnant converges after 2 waves
+  const e2eDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-clean-iso-"));
+  const mockTsec = new MockTSecServer("test-token");
+  const tsecUrl = await mockTsec.start();
+
+  let sawCleanBlocked = false;
+  let cleanAttempted = false;
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+      if (joined.includes("[CleanContext BLOCKED]")) {
+        sawCleanBlocked = true;
+        return { content: "Acknowledged clean isolation." };
+      }
+      if (joined.includes("mode=clean") && !cleanAttempted) {
+        cleanAttempted = true;
+        return {
+          toolCalls: [{ id: "peek_1", name: "bash", arguments: { command: "cat ../s1-p1-w1/notes.txt" } }],
+        };
+      }
+      return { content: "No breakthrough." };
+    },
+  });
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "test-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["sk-test"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  let judgeCalls = 0;
+  try {
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile: makeTestProfile({ model: "fast-worker", singleFlagWebTimeoutSec: 90, hotForkWorkers: 1 }),
+      runsDir: e2eDir,
+      strategy: {
+        preflight: async (_c, started) => ({
+          domain: "web",
+          briefing: `Target: ${started.container_addr.join(",")}`,
+          downloadedFiles: [],
+        }),
+        warmConclude: async () => null,
+        fallbackConclude: async () => null,
+        reason: async (_c, st) => {
+          judgeCalls += 1;
+          if (judgeCalls === 1) {
+            st.createIntent("Clean independent probe", "[context_mode=clean] Probe independently");
+          }
+          return {
+            action: "continue",
+            investment: "focus",
+            progress_verdict: "stagnant",
+            evidence_basis: "artifacts/exec_phase_a_s1-p1-w1.md showed zero new attack surface",
+            intents: [],
+            rationale: "Stagnant",
+          };
+        },
+      },
+    });
+
+    const list = await client.listChallenges();
+    const web = list.find((c) => c.unique_code === "web-01")!;
+    const res = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, true);
+
+    assert.equal(sawCleanBlocked, true, "clean mode Explorer must physically block bash access to sibling worker dir");
+    assert.equal(res.exitReason, "converged", "2 consecutive stagnant Judge verdicts must converge cleanly");
+    assert.equal(res.summary.resets, 2);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(e2eDir, { recursive: true, force: true });
   }
 });

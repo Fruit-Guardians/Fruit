@@ -19,8 +19,17 @@ import type {
 } from "../shared/types.js";
 
 const VALID_PROFILES = new Set(["eco", "balanced", "max", "debug"]);
+const VALID_DOMAINS = new Set([
+  "web",
+  "binary_pwn",
+  "java_audit",
+  "intranet_pivot",
+  "cloud_k8s",
+  "waf_evasion",
+]);
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const SAFE_ONLY_RE = /^[a-zA-Z0-9._,-]{1,256}$/;
+const SAFE_HOST_LIST_RE = /^[a-zA-Z0-9._,:\/\[\]-]{1,500}$/;
 const MAX_JOBS = 15;
 const MAX_LOG_LINES = 800;
 
@@ -126,22 +135,22 @@ export class SubprocessLauncher {
 
   startJob(req: LauncherRunRequest): LauncherJobSummary {
     const action: LauncherAction = req.action;
-    if (action !== "run" && action !== "doctor" && action !== "clean") {
+    if (action !== "run" && action !== "mission" && action !== "doctor" && action !== "clean") {
       throw new Error(`Unsupported launcher action: ${String(action)}`);
     }
 
-    // 防止并发拉起多个评测主进程造成端口/容器争抢
-    if (action === "run") {
-      const runningRun = Array.from(this.jobs.values()).find(
-        (j) => j.summary.action === "run" && j.summary.status === "running",
+    // 防止并发拉起多个评测/评估主进程造成端口或资源争抢
+    if (action === "run" || action === "mission") {
+      const runningMain = Array.from(this.jobs.values()).find(
+        (j) => (j.summary.action === "run" || j.summary.action === "mission") && j.summary.status === "running",
       );
-      if (runningRun) {
-        throw new Error(`已有运行中的评测进程 (${runningRun.summary.id})，请先停止后再新建`);
+      if (runningMain) {
+        throw new Error(`已有运行中的主进程 (${runningMain.summary.id})，请先停止后再新建`);
       }
     }
 
-    const mainTs = path.join(this.fruitRoot, "src", "kernel", "main.ts");
-    const mainJs = path.join(this.fruitRoot, "dist", "kernel", "main.js");
+    const mainTs = path.join(this.fruitRoot, "src", "runners", "cli.ts");
+    const mainJs = path.join(this.fruitRoot, "dist", "runners", "cli.js");
     if (!fs.existsSync(mainTs) && !fs.existsSync(mainJs)) {
       throw new Error("未在仓库根目录检测到 Fruit CLI 入口文件");
     }
@@ -151,6 +160,56 @@ export class SubprocessLauncher {
       cliArgs.push("doctor", "--plain");
     } else if (action === "clean") {
       cliArgs.push("clean", "--plain");
+    } else if (action === "mission") {
+      const goal = (req.goal ?? "").trim();
+      const target = (req.target ?? "").trim();
+      const repo = (req.repo ?? "").trim();
+      if (!goal || goal.length > 500) {
+        throw new Error("Mission 模式必须填写评估目标 (--goal, 1-500 字符)");
+      }
+      if (!target && !repo) {
+        throw new Error("Mission 模式必须提供至少一个显式授权 --target 或本地 --repo");
+      }
+      cliArgs.push("mission", "--plain", "--goal", goal);
+      if (target) {
+        if (!SAFE_HOST_LIST_RE.test(target)) throw new Error("Invalid --target format");
+        cliArgs.push("--target", target);
+      }
+      if (repo) {
+        if (repo.includes("\0") || repo.length > 400) throw new Error("Invalid --repo path");
+        cliArgs.push("--repo", repo);
+      }
+      if (req.domain) {
+        if (!VALID_DOMAINS.has(req.domain)) throw new Error(`Invalid domain: ${req.domain}`);
+        cliArgs.push("--domain", req.domain);
+      }
+      if (req.profile) {
+        if (!VALID_PROFILES.has(req.profile)) throw new Error(`Invalid profile: ${req.profile}`);
+        cliArgs.push("--profile", req.profile);
+      }
+      if (req.runId?.trim()) {
+        const rid = req.runId.trim();
+        if (!SAFE_ID_RE.test(rid)) throw new Error("Invalid runId (仅允许字母/数字/._-)");
+        cliArgs.push("--run-id", rid);
+      }
+      if (req.allowHosts?.trim()) {
+        if (!SAFE_HOST_LIST_RE.test(req.allowHosts.trim())) throw new Error("Invalid --allow-host");
+        cliArgs.push("--allow-host", req.allowHosts.trim());
+      }
+      if (req.denyHosts?.trim()) {
+        if (!SAFE_HOST_LIST_RE.test(req.denyHosts.trim())) throw new Error("Invalid --deny-host");
+        cliArgs.push("--deny-host", req.denyHosts.trim());
+      }
+      if (req.budgetSec !== undefined && req.budgetSec !== null) {
+        const b = Number(req.budgetSec);
+        if (!Number.isInteger(b) || b < 60 || b > 14400) throw new Error("budgetSec 必须为 60–14400 秒");
+        cliArgs.push("--budget-sec", String(b));
+      }
+      if (req.maxWaves !== undefined && req.maxWaves !== null) {
+        const w = Number(req.maxWaves);
+        if (!Number.isInteger(w) || w < 0 || w > 6) throw new Error("maxWaves 必须为 0–6");
+        cliArgs.push("--max-waves", String(w));
+      }
     } else {
       cliArgs.push("--plain");
       if (req.profile) {

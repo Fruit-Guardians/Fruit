@@ -1,5 +1,11 @@
 import type {
+  AuditLogEntry,
+  ChatMessageRecord,
+  ChatSessionDetail,
+  ChatSessionSummary,
   DashboardData,
+  FindingReviewRecord,
+  FindingReviewStatus,
   GlobalAssetsData,
   LauncherEnvHints,
   LauncherJobDetail,
@@ -14,21 +20,80 @@ import type {
   TargetDetail,
 } from "../shared/types";
 
+const STUDIO_TOKEN_STORAGE_KEY = "fruit_studio_auth_token";
+
+export class StudioApiError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "StudioApiError";
+    this.status = status;
+  }
+}
+
+export function getStudioAuthToken(): string | null {
+  try {
+    const sp = new URLSearchParams(window.location.search);
+    const fromQuery = sp.get("studio_token")?.trim();
+    if (fromQuery) {
+      window.sessionStorage.setItem(STUDIO_TOKEN_STORAGE_KEY, fromQuery);
+      sp.delete("studio_token");
+      const next = sp.toString();
+      window.history.replaceState(null, "", next ? `${window.location.pathname}?${next}` : window.location.pathname);
+      return fromQuery;
+    }
+    return window.sessionStorage.getItem(STUDIO_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStudioAuthToken(token: string): void {
+  try {
+    const trimmed = token.trim();
+    if (trimmed) {
+      window.sessionStorage.setItem(STUDIO_TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      window.sessionStorage.removeItem(STUDIO_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function clearStudioAuthToken(): void {
+  try {
+    window.sessionStorage.removeItem(STUDIO_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const token = getStudioAuthToken();
+  const headers = new Headers(init?.headers);
+  if (token && !headers.has("authorization")) {
+    headers.set("authorization", `Bearer ${token}`);
+  }
+  const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-    throw new Error(String((body as { error?: string }).error ?? `HTTP ${res.status}`));
+    throw new StudioApiError(
+      String((body as { error?: string }).error ?? `HTTP ${res.status}`),
+      res.status,
+    );
   }
   return (await res.json()) as T;
 }
 
 export const studioApi = {
   getHealth: () => fetchJson<StudioHealth>("/api/health"),
-  getDashboard: (runId?: string) =>
-    fetchJson<DashboardData>(
-      runId ? `/api/dashboard?runId=${encodeURIComponent(runId)}` : "/api/dashboard",
-    ),
+  getDashboard: (runId?: string, benchmarkOnly = false) => {
+    const params = new URLSearchParams();
+    if (runId) params.set('runId', runId);
+    if (benchmarkOnly) params.set('mode', 'benchmark');
+    return fetchJson<DashboardData>(`/api/dashboard?${params}`);
+  },
   getGlobalAssets: (runId?: string) =>
     fetchJson<GlobalAssetsData>(
       runId ? `/api/assets?runId=${encodeURIComponent(runId)}` : "/api/assets",
@@ -56,6 +121,55 @@ export const studioApi = {
     fetchJson<LauncherJobSummary>(`/api/launcher/jobs/${encodeURIComponent(id)}/stop`, {
       method: "POST",
     }),
+  listFindingReviews: (runId?: string) =>
+    fetchJson<{ reviews: FindingReviewRecord[] }>(
+      runId ? `/api/findings/reviews?runId=${encodeURIComponent(runId)}` : "/api/findings/reviews",
+    ),
+  saveFindingReview: (payload: {
+    findingId: string;
+    runId: string;
+    targetCode: string;
+    status: FindingReviewStatus;
+    note?: string;
+  }) =>
+    fetchJson<FindingReviewRecord>("/api/findings/review", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  listChatSessions: (scope?: { runId?: string; targetCode?: string }) => {
+    const sp = new URLSearchParams();
+    if (scope?.runId) sp.set("runId", scope.runId);
+    if (scope?.targetCode) sp.set("targetCode", scope.targetCode);
+    const qs = sp.toString();
+    return fetchJson<{ sessions: ChatSessionSummary[] }>(
+      qs ? `/api/chat/sessions?${qs}` : "/api/chat/sessions",
+    );
+  },
+  createChatSession: (payload: { title?: string; runId?: string; targetCode?: string }) =>
+    fetchJson<ChatSessionSummary>("/api/chat/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  getChatSession: (id: string) =>
+    fetchJson<ChatSessionDetail>(`/api/chat/sessions/${encodeURIComponent(id)}`),
+  deleteChatSession: (id: string) =>
+    fetchJson<{ ok: boolean }>(`/api/chat/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  askInChatSession: (sessionId: string, question: string, workspace = false) =>
+    fetchJson<{
+      session: ChatSessionSummary;
+      userMessage: ChatMessageRecord;
+      assistantMessage: ChatMessageRecord;
+    }>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ question, workspace }),
+    }),
+  listAuditLogs: (limit = 100) =>
+    fetchJson<{ entries: AuditLogEntry[] }>(`/api/audit?limit=${encodeURIComponent(String(limit))}`),
   getTarget: (runId: string, code: string) =>
     fetchJson<TargetDetail>(
       `/api/runs/${encodeURIComponent(runId)}/targets/${encodeURIComponent(code)}`,
@@ -64,8 +178,30 @@ export const studioApi = {
     fetchJson<{ relPath: string; content: string; truncated: boolean; sizeBytes: number }>(
       `/api/runs/${encodeURIComponent(runId)}/targets/${encodeURIComponent(code)}/file?path=${encodeURIComponent(relPath)}`,
     ),
-  reportDownloadUrl: (runId: string) => `/api/runs/${encodeURIComponent(runId)}/report`,
-  streamUrl: (runId: string) => `/api/runs/${encodeURIComponent(runId)}/stream`,
+  getReportMarkdown: async (runId: string, signal?: AbortSignal): Promise<string> => {
+    const token = getStudioAuthToken();
+    const headers = new Headers();
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/report`, { headers, signal });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      throw new StudioApiError(
+        String((body as { error?: string }).error ?? `HTTP ${res.status}`),
+        res.status,
+      );
+    }
+    return await res.text();
+  },
+  reportDownloadUrl: (runId: string) => {
+    const token = getStudioAuthToken();
+    const base = `/api/runs/${encodeURIComponent(runId)}/report`;
+    return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+  },
+  streamUrl: (runId: string) => {
+    const token = getStudioAuthToken();
+    const base = `/api/runs/${encodeURIComponent(runId)}/stream`;
+    return token ? `${base}?token=${encodeURIComponent(token)}` : base;
+  },
 };
 
 export function fmtTokens(n: number): string {
@@ -122,6 +258,26 @@ export function fmtBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatMissionOutcome(outcome?: string): {
+  label: string;
+  isError: boolean;
+  dot: "green" | "yellow" | "indigo";
+  chip: "lime" | "blue" | "yellow" | "rose" | "neutral";
+} {
+  switch (outcome) {
+    case "completed_with_findings":
+      return { label: "已验证发现", isError: false, dot: "green", chip: "lime" };
+    case "completed_no_findings":
+      return { label: "无已验证发现", isError: false, dot: "indigo", chip: "blue" };
+    case "partial_budget_exhausted":
+      return { label: "预算耗尽", isError: false, dot: "yellow", chip: "yellow" };
+    case "error":
+      return { label: "执行异常", isError: true, dot: "yellow", chip: "rose" };
+    default:
+      return { label: "自主评估", isError: false, dot: "yellow", chip: "neutral" };
+  }
 }
 
 export const DOMAIN_META: Record<string, { label: string; dot: string; badge: string }> = {

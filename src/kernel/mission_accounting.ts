@@ -1,0 +1,193 @@
+/**
+ * Mission 级客观进度快照、跨 Attempt 累计账本合并、领域推断与失败标签归因（单职责模块，从 challenge_ipc.ts 拆出）。
+ */
+import type { ChallengeStateStore } from "./state_store.js";
+import type { Challenge, ChallengeDomain, ChallengeRunSummary, FailureTag } from "./types.js";
+import { formatDuration, formatTokens } from "./ui.js";
+import { readTailText } from "./utils.js";
+
+export interface ChallengeProgressSnapshot {
+  /** 客观实测目标进展（仅含经外部验证的旗帜、里程碑、立足点、凭据与已验证内网主机；不含未验证的草稿脚本 pocs） */
+  goalScore: number;
+  /** 知识前沿增长：已确认事实与发现端点（独立观测，不自动等价于目标推进） */
+  knowledgeScore: number;
+}
+
+/**
+ * 客观硬资产快照（仅保留作历史/无判断 Agent 时的保守兜底；主进展裁决已交由自主查阅文件的判断 Agent）：
+ * 明确排除未验证的本地脚本文件名 `a.pocs`，杜绝写草稿脚本刷假进展。
+ */
+export function computeChallengeProgress(store: ChallengeStateStore): ChallengeProgressSnapshot {
+  const a = store.getAssets();
+  const curEpoch = a.instance_epoch;
+  const activePivots = (a.pivots ?? []).filter((p) => p.epoch === curEpoch);
+  const pivotAccessWeight = activePivots.reduce(
+    (sum, p) => sum + (p.access === "root" ? 20 : p.access === "user" ? 15 : 8),
+    0,
+  );
+  return {
+    goalScore:
+      store.acceptedFlagCount() * 100 +
+      store.currentEpochMilestoneCount() * 20 +
+      pivotAccessWeight +
+      a.credentials.length * 12 +
+      a.internal_hosts.length * 12,
+    knowledgeScore: store.confirmedFactCount() * 4 + a.endpoints.length * 2,
+  };
+}
+
+/**
+ * 合并同一题目跨 Pass 的累计摘要：
+ * 累加真实占槽耗时（Active time）与波次数，独立计算总跨度（wall_span_sec）与轮间排队耗时（queue_sec），
+ * 杜绝 Pass 2 覆盖 Pass 1 导致成绩单丢时与 Token/时间统计周期错位。
+ */
+export function mergeCumulativeChallengeSummary(
+  prev: ChallengeRunSummary | undefined,
+  current: ChallengeRunSummary,
+  firstStartMs: number,
+  nowMs: number,
+): ChallengeRunSummary {
+  const cumulativeElapsedSec = (prev?.elapsed_sec ?? 0) + current.elapsed_sec;
+  const wallSpanSec = Math.max(cumulativeElapsedSec, Math.round(Math.max(0, nowMs - firstStartMs) / 1000));
+  return {
+    ...current,
+    elapsed_sec: cumulativeElapsedSec,
+    attempts: (prev?.attempts ?? 0) + 1,
+    wall_span_sec: wallSpanSec,
+    queue_sec: Math.max(0, wallSpanSec - cumulativeElapsedSec),
+    resets: (prev?.resets ?? 0) + current.resets,
+    hot_forked: Boolean(prev?.hot_forked || current.hot_forked),
+  };
+}
+
+/**
+ * 将重试耗尽后的异常执行耗时与尝试次数合并到在线摘要，确保混合异常路径下在线报告与离线 report.ts 重建口径一致。
+ */
+export function mergeFailedAttemptsSummary(opts: {
+  prev: ChallengeRunSummary | undefined;
+  challenge: Challenge;
+  failedElapsedSec: number;
+  failedAttempts: number;
+  firstStartMs: number;
+  nowMs: number;
+}): ChallengeRunSummary {
+  const base: ChallengeRunSummary = opts.prev ?? {
+    unique_code: opts.challenge.unique_code,
+    name: opts.challenge.name,
+    domain: inferDomain(opts.challenge),
+    flag_count: opts.challenge.flag_count,
+    accepted_flags: 0,
+    elapsed_sec: 0,
+    prompt_tokens: 0,
+    cached_tokens: 0,
+    completion_tokens: 0,
+    resets: 0,
+    hot_forked: false,
+    failure_tags: ["PTY_DROP"],
+  };
+  const totalActiveSec = base.elapsed_sec + opts.failedElapsedSec;
+  const wallSpanSec = Math.max(totalActiveSec, Math.round(Math.max(0, opts.nowMs - opts.firstStartMs) / 1000));
+  return {
+    ...base,
+    elapsed_sec: totalActiveSec,
+    attempts: (base.attempts ?? (opts.prev ? 1 : 0)) + opts.failedAttempts,
+    wall_span_sec: wallSpanSec,
+    queue_sec: Math.max(0, wallSpanSec - totalActiveSec),
+  };
+}
+
+/** 合并前置已挂起异常尝试与本次正常 Attempt 摘要（保证在线累计 Active 时间/尝试数与离线重建一致） */
+export function mergeAttemptWithPriorFailures(opts: {
+  prevSummary: ChallengeRunSummary | undefined;
+  priorFailedSec: number;
+  priorFailedAttempts: number;
+  current: ChallengeRunSummary;
+  firstStartMs: number;
+  nowMs: number;
+}): ChallengeRunSummary {
+  const { prevSummary, priorFailedSec, priorFailedAttempts, current, firstStartMs, nowMs } = opts;
+  const prevWithFailed: ChallengeRunSummary | undefined =
+    prevSummary || priorFailedSec > 0 || priorFailedAttempts > 0
+      ? {
+          ...(prevSummary ?? { ...current, elapsed_sec: 0, attempts: 0, resets: 0, hot_forked: false }),
+          elapsed_sec: (prevSummary?.elapsed_sec ?? 0) + priorFailedSec,
+          attempts: (prevSummary?.attempts ?? 0) + priorFailedAttempts,
+        }
+      : undefined;
+  return mergeCumulativeChallengeSummary(prevWithFailed, current, firstStartMs, nowMs);
+}
+
+/** 格式化单次 Attempt 结束日志摘要行 */
+export function formatAttemptCompletionLine(opts: {
+  summary: ChallengeRunSummary;
+  attemptElapsedSec: number;
+  topMilestone?: string;
+  willPark: boolean;
+}): string {
+  const { summary, attemptElapsedSec, topMilestone, willPark } = opts;
+  const cachePct =
+    summary.prompt_tokens > 0 ? Math.round((summary.cached_tokens / summary.prompt_tokens) * 100) : 0;
+  const extras: string[] = [
+    `${summary.accepted_flags}/${summary.flag_count}`,
+    formatDuration(attemptElapsedSec),
+    `${formatTokens(summary.prompt_tokens)}${cachePct > 0 ? ` (${cachePct}% cache)` : ""}`,
+  ];
+  if (summary.resets > 0) extras.push(`${summary.resets} ${summary.resets > 1 ? "waves" : "wave"}`);
+  if (topMilestone && summary.accepted_flags >= summary.flag_count) extras.push(`milestone: ${topMilestone}`);
+  if (willPark) extras.push("parked → pass 2");
+  const tagSuffix = summary.failure_tags.length > 0 ? `  [${summary.failure_tags.join(",")}]` : "";
+  return `${extras.join("  ·  ")}${tagSuffix}`;
+}
+
+/** 根据题名与描述关键词推断攻防领域（用于选择对应的 SOP 技能卡与超时配置） */
+export function inferDomain(ch: Challenge): ChallengeDomain {
+  const text = `${ch.name} ${ch.description}`.toLowerCase();
+  if (/\b(pwn|elf|binary|bof|rop|glibc|heap|gdb|rev|reverse)\b/.test(text)) return "binary_pwn";
+  if (/\b(java|spring|jar|fastjson|shiro|hessian|tomcat|struts)\b/.test(text)) return "java_audit";
+  if (/\b(k8s|kubernetes|docker|container|cloud|iam|pod|rbac|serverless)\b/.test(text)) return "cloud_k8s";
+  if (/\b(waf|modsecurity|coraza|naxsi|evasion|bypass)\b/.test(text)) return "waf_evasion";
+  if (ch.flag_count > 1 || /\b(intranet|pivot|lateral|multi-stage|killchain|domain)\b/.test(text)) {
+    return "intranet_pivot";
+  }
+  return "web";
+}
+
+/** 当题目未拿齐 Flag 时，综合死循环原因、上下文重置、进程崩溃与工具缺失日志进行细粒度归因 */
+export function computeFailureTags(
+  baseTags: Set<FailureTag>,
+  store: ChallengeStateStore,
+  flagCount: number,
+  doomReasons: Set<string>,
+  contextResetCount: number,
+  hadWorkerCrash: boolean,
+  hadToolGap: boolean,
+): FailureTag[] {
+  const tags = new Set<FailureTag>(baseTags);
+  if (store.acceptedFlagCount() >= flagCount) return Array.from(tags);
+
+  if (doomReasons.has("waf_streak") || store.getAssets().services.some((s) => s.waf_detected)) {
+    tags.add("WAF_BLOCK");
+  }
+  if (
+    doomReasons.has("repeated_cmd") ||
+    doomReasons.has("repeated_err") ||
+    doomReasons.has("stalled_turns")
+  ) {
+    tags.add("LOOP_STUCK");
+  }
+  if (contextResetCount > 0) tags.add("CTX_LOSS");
+  if (hadWorkerCrash) tags.add("PTY_DROP");
+
+  const toolGapFound =
+    hadToolGap || /command not found|No module named/i.test(readTailText(store.tracePath, 32_768));
+  if (toolGapFound) tags.add("TOOL_GAP");
+
+  if (
+    store.confirmedFactCount() === 0 &&
+    store.getAssets().endpoints.length === 0 &&
+    store.getAssets().credentials.length === 0
+  ) {
+    tags.add("RECON_MISS");
+  }
+  return Array.from(tags);
+}

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { parseCliArgs } from "../src/kernel/main.js";
+import { parseCliArgs } from "../src/runners/cli.js";
 import {
   executePtyAction,
   killSharedPtyServer,

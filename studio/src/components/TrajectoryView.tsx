@@ -402,7 +402,7 @@ export function TrajectoryView({
             </span>
             {timelineMarkers.length > 0 && (
               <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-emerald-500" /> Flag / 节点
+                <span className="h-2 w-2 rounded-full bg-emerald-500" /> 目标验收 / 决策节点
               </span>
             )}
           </div>

@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { loadProfile } from "../src/kernel/main.js";
+import { loadProfile } from "../src/runners/cli.js";
 import { rewriteHostedUrl, TSecClient } from "../src/kernel/tsec_client.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";

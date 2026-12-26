@@ -41,11 +41,12 @@ export function createDefaultStrategyHooks(options: {
         workerId,
         crashReason,
       ),
-    reason: async (ch, store, hasUnstartedChallenges) =>
+    reason: async (ch, store, hasUnstartedChallenges, meta) =>
       runReasoner(ch, store, {
         proxyPort: options.proxyPort(),
         modelId: options.modelId,
         hasUnstartedChallenges,
+        meta,
       }),
   };
 }

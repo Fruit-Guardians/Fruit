@@ -19,8 +19,8 @@ import {
   ArrowUpRight,
   Cpu,
   Database,
-  Flag,
   Layers,
+  ShieldCheck,
   Zap,
 } from "lucide-react";
 import { StatCards, type Stat } from "@/components/application/dashboard/stat-cards";
@@ -64,20 +64,24 @@ export function OverviewHomeView({
     const solvedSeries = recentRuns.map((r) => r.targetsSolved);
 
     const overallPct =
+      dashboard.totalTargetsCount > 0
+        ? Math.round((dashboard.solvedTargetsCount / dashboard.totalTargetsCount) * 100)
+        : 0;
+    const objectivePct =
       dashboard.totalFlagsCount > 0
         ? Math.round((dashboard.totalFlagsCaptured / dashboard.totalFlagsCount) * 100)
         : 0;
 
     return [
       {
-        icon: Flag,
-        label: "累计捕获 Flag",
-        value: `${dashboard.totalFlagsCaptured}/${dashboard.totalFlagsCount}`,
-        delta: `${overallPct}%`,
+        icon: ShieldCheck,
+        label: "任务达标与验收",
+        value: `${dashboard.solvedTargetsCount}/${dashboard.totalTargetsCount}`,
+        delta: `子目标验收 ${objectivePct}% (${dashboard.totalFlagsCaptured}/${dashboard.totalFlagsCount})`,
         deltaColor: overallPct >= 50 ? "lime" : "neutral",
-        series: flagSeries.length > 1 ? flagSeries : undefined,
+        series: solvedSeries.length > 1 ? solvedSeries : undefined,
         seriesLabels: labels,
-        format: (v) => `${v} Flags`,
+        format: (v) => `${v} 项达标`,
       },
       {
         icon: Zap,
@@ -91,7 +95,7 @@ export function OverviewHomeView({
       },
       {
         icon: Cpu,
-        label: "累计推理消耗",
+        label: "推理预算消耗",
         value: fmtTokens(dashboard.totalPromptTokens + dashboard.totalCompletionTokens),
         delta: `${dashboard.totalRunsCount} 批次`,
         deltaColor: "neutral",
@@ -101,13 +105,10 @@ export function OverviewHomeView({
       },
       {
         icon: Database,
-        label: "沉淀资产与目标",
-        value: `${dashboard.solvedTargetsCount}/${dashboard.totalTargetsCount}`,
+        label: "沉淀安全资产",
+        value: `${dashboard.totalAssetNodes}`,
         delta: `${dashboard.totalCredentials} 凭据 · ${dashboard.totalPivots} 跳板`,
-        deltaColor: dashboard.solvedTargetsCount > 0 ? "lime" : "neutral",
-        series: solvedSeries.length > 1 ? solvedSeries : undefined,
-        seriesLabels: labels,
-        format: (v) => `${v} 题通过`,
+        deltaColor: dashboard.totalAssetNodes > 0 ? "lime" : "neutral",
       },
     ];
   }, [dashboard]);
@@ -141,61 +142,89 @@ export function OverviewHomeView({
     }));
   }, [activeRun]);
 
-  // 雷达图数据：当前批次 6 维实战攻防能力画像
+  // 雷达图数据：严格基于实际存在的样本计算（0% 如实显示为 0%，无样本的维度直接省略而不回退到整体得分率）
   const radarData = useMemo(() => {
     const run = activeRun;
     if (!run) return [];
     const byDom = new Map(run.domainBreakdown.map((d) => [d.domain, d]));
-    const domRate = (key: string) => {
+    const domStat = (key: string): { rate: number; detail: string } | null => {
       const d = byDom.get(key);
-      if (!d || d.flagsTotal === 0) return 0;
-      return Math.round((d.flagsCaptured / d.flagsTotal) * 100);
+      if (!d || d.flagsTotal <= 0) return null;
+      return {
+        rate: Math.round((d.flagsCaptured / d.flagsTotal) * 100),
+        detail: `${d.flagsCaptured}/${d.flagsTotal} 验收`,
+      };
     };
-    const multiFlag = run.targets.filter((t) => t.flag_count > 1);
-    const multiRate =
-      multiFlag.length > 0
-        ? Math.round(
-            (multiFlag.reduce((s, t) => s + t.accepted_flags, 0) /
-              Math.max(1, multiFlag.reduce((s, t) => s + t.flag_count, 0))) *
-              100,
-          )
-        : run.scorePct;
-    const fastSolved = run.targets.filter(
-      (t) => t.flag_count > 0 && t.accepted_flags >= t.flag_count && t.elapsed_sec <= 600,
-    ).length;
-    const speedRate =
-      run.targetsSolved > 0 ? Math.round((fastSolved / run.targetsSolved) * 100) : 0;
 
-    return [
-      { metric: "交付率", value: Math.round(run.scorePct) },
-      { metric: "Web 攻防", value: domRate("web") || Math.round(run.scorePct) },
-      { metric: "缓存效率", value: Math.round(run.cacheHitRatePct) },
-      { metric: "速通占比", value: speedRate },
-      { metric: "多旗收口", value: multiRate },
+    const items: Array<{ metric: string; value: number; detail: string }> = [
       {
-        metric: "专项突破",
-        value: Math.max(
-          domRate("intranet_pivot"),
-          domRate("waf_evasion"),
-          domRate("cloud_k8s"),
-          domRate("binary_pwn"),
-        ),
+        metric: "验收达成率",
+        value: Math.round(run.scorePct),
+        detail: `${run.flagsCaptured}/${run.flagsTotal} 验收`,
+      },
+      {
+        metric: "缓存命中率",
+        value: Math.round(run.cacheHitRatePct),
+        detail: `${fmtTokens(run.cachedTokens)} cached`,
       },
     ];
+
+    if (run.targetsSolved > 0) {
+      const fastSolved = run.targets.filter(
+        (t) => t.flag_count > 0 && t.accepted_flags >= t.flag_count && t.elapsed_sec <= 600,
+      ).length;
+      items.push({
+        metric: "10m 内收敛",
+        value: Math.round((fastSolved / run.targetsSolved) * 100),
+        detail: `${fastSolved}/${run.targetsSolved} 达标任务 ≤10m`,
+      });
+    }
+
+    const web = domStat("web");
+    if (web !== null) {
+      items.push({ metric: "Web 达成", value: web.rate, detail: web.detail });
+    }
+
+    const multiTarget = run.targets.filter((t) => t.flag_count > 1);
+    if (multiTarget.length > 0) {
+      const multiCaptured = multiTarget.reduce((s, t) => s + t.accepted_flags, 0);
+      const multiTotal = multiTarget.reduce((s, t) => s + t.flag_count, 0);
+      items.push({
+        metric: "多目标达成",
+        value: multiTotal > 0 ? Math.round((multiCaptured / multiTotal) * 100) : 0,
+        detail: `${multiCaptured}/${multiTotal} (${multiTarget.length} 项)`,
+      });
+    }
+
+    const specialKeys = ["intranet_pivot", "waf_evasion", "cloud_k8s", "binary_pwn", "java_audit"];
+    const specialRows = specialKeys
+      .map((k) => byDom.get(k))
+      .filter((d): d is NonNullable<typeof d> => Boolean(d && d.flagsTotal > 0));
+    if (specialRows.length > 0) {
+      const spCaptured = specialRows.reduce((s, d) => s + d.flagsCaptured, 0);
+      const spTotal = specialRows.reduce((s, d) => s + d.flagsTotal, 0);
+      items.push({
+        metric: "专项领域",
+        value: Math.round((spCaptured / spTotal) * 100),
+        detail: `${spCaptured}/${spTotal} (${specialRows.length} 类)`,
+      });
+    }
+
+    return items;
   }, [activeRun]);
 
   const recentFindings = useMemo(() => {
     const runFiltered = activeRun
       ? dashboard.recentFindings.filter((f) => f.runId === activeRun.runId)
       : dashboard.recentFindings;
-    return (runFiltered.length > 0 ? runFiltered : dashboard.recentFindings).slice(0, 7);
+    return runFiltered.slice(0, 7);
   }, [dashboard.recentFindings, activeRun]);
 
   const kindTag: Record<string, { label: string; color: "lime" | "rose" | "yellow" | "blue" }> = {
-    flag: { label: "Flag", color: "lime" },
-    primitive: { label: "原语", color: "rose" },
-    pivot: { label: "跳板", color: "yellow" },
-    milestone: { label: "突破", color: "blue" },
+    flag: { label: "目标验收", color: "lime" },
+    primitive: { label: "利用原语", color: "rose" },
+    pivot: { label: "跳板立足", color: "yellow" },
+    milestone: { label: "关键突破", color: "blue" },
   };
 
   return (
@@ -204,7 +233,7 @@ export function OverviewHomeView({
         {/* 顶行标题与快捷动作 */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-title-3-semibold text-text-primary">全局作战概览</h1>
+            <h1 className="text-title-3-semibold text-text-primary">Agent 运行总览</h1>
             {activeRun && (
               <Chip variant="caption" color="blue" className="font-mono-tabular gap-1.5 py-0.5">
                 <StatusDot
@@ -222,14 +251,14 @@ export function OverviewHomeView({
               size="small"
               onClick={() => onNavigate("triage")}
             >
-              失败诊断
+              异常与阻断
             </Button>
             <Button
               variant="secondary"
               size="small"
               onClick={() => onNavigate("compare")}
             >
-              A/B Diff
+              A/B 回归
             </Button>
             <Button
               variant="primary"
@@ -237,7 +266,7 @@ export function OverviewHomeView({
               trailingIcon={ArrowUpRight}
               onClick={() => onNavigate("targets")}
             >
-              进入目标表
+              进入任务列表
             </Button>
           </div>
         </div>
@@ -340,18 +369,18 @@ export function OverviewHomeView({
             </div>
           </section>
 
-          {/* 领域攻克环形图（Donut） */}
+          {/* 领域任务分布环形图（Donut） */}
           <section className="panel-box flex flex-col p-4">
             <div className="mb-2 flex items-center justify-between">
               <div>
-                <h2 className="text-body-medium text-text-primary">领域攻克分布</h2>
+                <h2 className="text-body-medium text-text-primary">领域任务分布</h2>
                 <p className="font-mono-tabular text-caption-1-regular text-text-tertiary">
                   {activeRun?.runId ?? "—"}
                 </p>
               </div>
               {activeRun && (
                 <Chip variant="caption" color="lime" className="font-mono-tabular py-0.5">
-                  {activeRun.targetsSolved}/{activeRun.targetsTotal} 题
+                  {activeRun.targetsSolved}/{activeRun.targetsTotal} 达标
                 </Chip>
               )}
             </div>
@@ -390,7 +419,7 @@ export function OverviewHomeView({
                         }}
                         formatter={(_v: unknown, _n: unknown, item: { payload?: (typeof donutData)[number] }) => {
                           const p = item?.payload;
-                          return p ? [`${p.solved}/${p.total} 题 (${p.ratePct}%)`, p.name] : ["", ""];
+                          return p ? [`${p.solved}/${p.total} 达标 (${p.ratePct}%)`, p.name] : ["", ""];
                         }}
                       />
                     </PieChart>
@@ -399,7 +428,7 @@ export function OverviewHomeView({
                     <span className="font-mono-tabular text-title-2-semibold text-text-primary">
                       {activeRun?.scorePct ?? 0}%
                     </span>
-                    <span className="text-[10.5px] text-text-tertiary">综合得分率</span>
+                    <span className="text-[10.5px] text-text-tertiary">目标达成率</span>
                   </div>
                 </div>
 
@@ -432,10 +461,10 @@ export function OverviewHomeView({
 
         {/* Row 3：三形态组合 —— 左 能力雷达图 + 中 答题卡目标热力矩阵 + 右 最新战果流 */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[0.95fr_1.15fr_1fr]">
-          {/* 1. 多维能力雷达图 */}
+          {/* 1. Agent 能力画像雷达图 */}
           <section className="panel-box flex flex-col p-4">
             <div className="mb-1 flex items-center justify-between">
-              <h2 className="text-body-medium text-text-primary">多维能力雷达</h2>
+              <h2 className="text-body-medium text-text-primary">Agent 能力画像</h2>
               <span className="text-caption-1-regular text-text-tertiary">0–100 标度</span>
             </div>
             <div className="h-[224px] w-full">
@@ -453,7 +482,14 @@ export function OverviewHomeView({
                       borderRadius: "10px",
                       fontSize: "12px",
                     }}
-                    formatter={(v: unknown) => [`${String(v)}%`, "指标"]}
+                    formatter={(
+                      v: unknown,
+                      _name: unknown,
+                      item: { payload?: { detail?: string } },
+                    ) => [
+                      item?.payload?.detail ? `${String(v)}% (${item.payload.detail})` : `${String(v)}%`,
+                      "实测指标",
+                    ]}
                   />
                   <Radar
                     dataKey="value"
@@ -468,30 +504,30 @@ export function OverviewHomeView({
             </div>
           </section>
 
-          {/* 2. 答题卡式目标矩阵（点击任意小方块直达单目标工作台） */}
+          {/* 2. 任务执行矩阵（点击任意节点直达单任务工作台） */}
           <section className="panel-box flex flex-col p-4">
             <div className="mb-2.5 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Layers className="size-4 text-text-tertiary" />
-                <h2 className="text-body-medium text-text-primary">目标矩阵快览</h2>
+                <h2 className="text-body-medium text-text-primary">任务执行矩阵</h2>
                 <Counter>{activeRun?.targets.length ?? 0}</Counter>
               </div>
               <div className="flex items-center gap-2 text-[10.5px] text-text-tertiary">
                 <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-[3px] bg-emerald-500" /> 满分
+                  <span className="size-2 rounded-[3px] bg-emerald-500" /> 达标
                 </span>
                 <span className="inline-flex items-center gap-1">
                   <span className="size-2 rounded-[3px] bg-amber-400" /> 部分
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-[3px] bg-neutral-200 dark:bg-neutral-700" /> 未解
+                  <span className="size-2 rounded-[3px] bg-neutral-200 dark:bg-neutral-700" /> 未达标
                 </span>
               </div>
             </div>
 
             {!activeRun || activeRun.targets.length === 0 ? (
               <div className="flex flex-1 items-center justify-center text-body-2-medium text-text-tertiary">
-                暂无目标数据
+                暂无任务数据
               </div>
             ) : (
               <div className="grid max-h-[224px] grid-cols-6 gap-1.5 overflow-y-auto pr-0.5 sm:grid-cols-8">
@@ -503,7 +539,7 @@ export function OverviewHomeView({
                       key={t.unique_code}
                       type="button"
                       onClick={() => onOpenTarget(activeRun.runId, t.unique_code, "trajectory")}
-                      title={`${t.unique_code} · ${DOMAIN_META[t.domain]?.label ?? t.domain}\n交付 ${t.accepted_flags}/${t.flag_count} · 耗时 ${fmtDuration(t.elapsed_sec)} · ${fmtTokens(t.prompt_tokens)} tok`}
+                      title={`${t.unique_code} · ${DOMAIN_META[t.domain]?.label ?? t.domain}\n目标达成 ${t.accepted_flags}/${t.flag_count} · 耗时 ${fmtDuration(t.elapsed_sec)} · ${fmtTokens(t.prompt_tokens)} tok`}
                       className={`font-mono-tabular flex h-8 cursor-pointer items-center justify-center rounded-md border text-[10.5px] font-semibold transition-transform hover:scale-[1.04] ${
                         solved
                           ? "border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-400"
@@ -520,10 +556,10 @@ export function OverviewHomeView({
             )}
           </section>
 
-          {/* 3. 最新战果突破流 */}
+          {/* 3. 最新实证与突破流 */}
           <section className="panel-box flex flex-col p-4">
             <div className="mb-2.5 flex items-center justify-between">
-              <h2 className="text-body-medium text-text-primary">最新战果与突破</h2>
+              <h2 className="text-body-medium text-text-primary">最新实证与突破</h2>
               <button
                 type="button"
                 onClick={() => onNavigate("findings")}
@@ -535,7 +571,7 @@ export function OverviewHomeView({
 
             {recentFindings.length === 0 ? (
               <div className="flex flex-1 items-center justify-center text-body-2-medium text-text-tertiary">
-                暂无战果记录
+                暂无实证记录
               </div>
             ) : (
               <div className="max-h-[224px] divide-y divide-separator-border overflow-y-auto pr-0.5">
