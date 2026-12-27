@@ -12,16 +12,21 @@ import { extractIntentContextSpec } from "../src/kernel/wave_context.js";
 import { readSafeFocusAttachments } from "../src/kernel/delegation.js";
 import { buildChallengeFileIndex, judgeReadFile } from "../src/kernel/evidence_index.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { PiRpcWorker } from "../src/kernel/pi_runner.js";
+import { hasPeerIsolatedCommandReference } from "../src/kernel/scope_policy.js";
 import {
   appendRunEvent,
+  buildRunDiagnostics,
   reconcileAttemptTimingFromEvents,
   reconstructSummariesFromRunDir,
+  writeRunSummary,
 } from "../src/kernel/report.js";
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge, ChallengeRunSummary } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
+import { createDefaultStrategyHooks } from "../src/strategy/index.js";
 import { parseReasonDecision, runReasoner } from "../src/strategy/reasoner.js";
 import { makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
@@ -831,5 +836,392 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
     await mockTsec.stop();
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(e2eDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-10: Live Lead Studio Collaboration E2E fans out 3 workers, wakes on first finisher, reads artifact, stops slow peer, steers live worker to capture flag, and logs diagnostics", async () => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-lead-live-"));
+  const mockTsec = new MockTSecServer("lead-live-token");
+  const tsecUrl = await mockTsec.start();
+
+  let leadTurn = 0;
+  let w1ArtifactPath = "";
+  let w3SawLeadSteer = false;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+      const last = messages.at(-1);
+      const lastText = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
+      const isLead = String(messages[0]?.content ?? "").includes("Lead Orchestrator");
+
+      if (isLead) {
+        leadTurn += 1;
+        if (leadTurn === 1) {
+          // Turn 1: Lead sees multi-surface challenge and immediately fans out 3 concurrent workers (no rigid Phase A!)
+          return {
+            toolCalls: [
+              {
+                id: "lead_spawn_1",
+                name: "spawn_workers",
+                arguments: {
+                  workers: [
+                    { title: "Fast Recon A", task: "Discover internal endpoint quickly", context_mode: "clean", boundaries: "Only recon A" },
+                    { title: "Slow Probe B", task: "Run slow scan on secondary port", context_mode: "clean", boundaries: "Only port B" },
+                    { title: "Exploit Partner C", task: "Stand by for endpoint exploit", context_mode: "clean", boundaries: "Wait and exploit" },
+                  ],
+                },
+              },
+            ],
+            promptTokens: 800,
+            cachedTokens: 0,
+            completionTokens: 80,
+          };
+        }
+        if (leadTurn === 2) {
+          return {
+            toolCalls: [{ id: "lead_wait_1", name: "wait_events", arguments: { mode: "any", timeout_sec: 30 } }],
+            promptTokens: 900,
+            cachedTokens: 700,
+            completionTokens: 20,
+          };
+        }
+        if (leadTurn === 3) {
+          // Extract w1's archived artifact path from wait_events result
+          const m = lastText.match(/artifacts\/exec_live_s1-p1-w1\.md/);
+          w1ArtifactPath = m ? m[0] : "artifacts/exec_live_s1-p1-w1.md";
+          return {
+            toolCalls: [
+              { id: "lead_read_1", name: "read_file", arguments: { path: w1ArtifactPath, start_line: 1, end_line: 60 } },
+              { id: "lead_stop_2", name: "stop_worker", arguments: { worker_id: "s1-p1-w2", reason: "slow dead branch" } },
+              {
+                id: "lead_steer_3",
+                name: "steer_worker",
+                arguments: {
+                  worker_id: "s1-p1-w3",
+                  instruction: "Switch immediately to /secret-flag discovered by Fast Recon A and submit the flag.",
+                  attach_files: [w1ArtifactPath],
+                },
+              },
+            ],
+            promptTokens: 1100,
+            cachedTokens: 850,
+            completionTokens: 70,
+          };
+        }
+        if (leadTurn === 4 || (leadTurn <= 6 && !lastText.includes(`"accepted_flags":1`))) {
+          return {
+            toolCalls: [{ id: `lead_wait_${leadTurn}`, name: "wait_events", arguments: { mode: "any", timeout_sec: 20 } }],
+            promptTokens: 1300,
+            cachedTokens: 1000,
+            completionTokens: 20,
+          };
+        }
+        return {
+          toolCalls: [
+            {
+              id: "lead_done",
+              name: "finish_session",
+              arguments: { status: "done", rationale: "Verified platform accepted 1/1 flag after live steer." },
+            },
+          ],
+          promptTokens: 1400,
+          cachedTokens: 1100,
+          completionTokens: 30,
+        };
+      }
+
+      if (lastText.includes("STOP calling any tools")) {
+        return {
+          content: JSON.stringify({ confirmed_facts: [], credentials: [], internal_hosts: [], dead_ends: [], open_leads: [], artifact_refs: [] }),
+          promptTokens: 600,
+          cachedTokens: 400,
+          completionTokens: 20,
+        };
+      }
+
+      // Worker 1: fast recon finishes right away with concrete evidence
+      if (joined.includes("Assigned Mission: Fast Recon A")) {
+        if (!joined.includes("FOUND_ADMIN_ENDPOINT")) {
+          return {
+            toolCalls: [{ id: "w1_b1", name: "bash", arguments: { command: `echo "FOUND_ADMIN_ENDPOINT=/secret-flag"` } }],
+            promptTokens: 500,
+            cachedTokens: 0,
+            completionTokens: 20,
+          };
+        }
+        return { content: "Recon A complete: FOUND_ADMIN_ENDPOINT=/secret-flag", promptTokens: 550, cachedTokens: 400, completionTokens: 15 };
+      }
+
+      // Worker 2: slow probe so it is still running when Lead calls stop_worker
+      if (joined.includes("Assigned Mission: Slow Probe B")) {
+        if (!joined.includes("SLOW_DONE")) {
+          return {
+            toolCalls: [{ id: "w2_b1", name: "bash", arguments: { command: `sleep 6 && echo "SLOW_DONE"` } }],
+            promptTokens: 500,
+            cachedTokens: 0,
+            completionTokens: 20,
+          };
+        }
+        return { content: "Slow probe finished.", promptTokens: 550, cachedTokens: 400, completionTokens: 10 };
+      }
+
+      // Worker 3: alive long enough to receive Lead's live steer + attached artifact excerpt, then submits flag!
+      if (joined.includes("Assigned Mission: Exploit Partner C")) {
+        if (joined.includes("[LEAD LIVE STEER") && joined.includes("FOUND_ADMIN_ENDPOINT=/secret-flag")) {
+          w3SawLeadSteer = true;
+          if (!joined.includes("[FLAG ACCEPTED]") && !joined.includes("FLAG ACCEPTED")) {
+            return {
+              toolCalls: [{ id: "w3_submit", name: "submit_flag", arguments: { flag: "flag{e2e_plain_ok_42}" } }],
+              promptTokens: 700,
+              cachedTokens: 500,
+              completionTokens: 20,
+            };
+          }
+          return { content: "Submitted flag after live steer.", promptTokens: 750, cachedTokens: 600, completionTokens: 10 };
+        }
+        return {
+          toolCalls: [{ id: `w3_wait_${messages.length}`, name: "bash", arguments: { command: `sleep 1 && echo "PROBE_TICK_${messages.length}"` } }],
+          promptTokens: 500,
+          cachedTokens: 300,
+          completionTokens: 20,
+        };
+      }
+
+      return { content: "Done.", promptTokens: 400, cachedTokens: 200, completionTokens: 10 };
+    },
+  });
+
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "lead-live-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["sk-test"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const profile = makeTestProfile({
+      model: "fast-worker",
+      plannerModel: "fast-worker",
+      orchestration: "lead",
+      maxLiveWorkers: 4,
+      singleFlagWebTimeoutSec: 120,
+    });
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile,
+      runsDir,
+      onlyCodes: ["web-01"],
+      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
+    });
+
+    const summaries = await scheduler.runAll();
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].accepted_flags, 1, "Live steered worker must capture and submit the flag");
+    assert.equal(summaries[0].hot_forked, true, "Parallel 3-worker fan-out must set hot_forked=true");
+    assert.equal(w3SawLeadSteer, true, "Running worker w3 must receive Lead's live steer + attached w1 artifact excerpt");
+    assert.ok(w1ArtifactPath.includes("exec_live_s1-p1-w1.md"));
+
+    const summaryPath = writeRunSummary(runsDir, summaries, {
+      profile: "balanced",
+      model: profile.model,
+      effectiveProfile: { ...profile },
+      status: "completed",
+    });
+    const diag = buildRunDiagnostics(runsDir, summaries, { effectiveProfile: { ...profile } });
+    assert.equal(diag.lead.sessions, 1);
+    assert.equal(diag.lead.spawns, 3);
+    assert.ok(diag.lead.maxConcurrent >= 2, `Expected maxConcurrent>=2, got ${diag.lead.maxConcurrent}`);
+    assert.ok(diag.lead.steersDelivered >= 1, `Expected steersDelivered>=1, got ${diag.lead.steersDelivered}`);
+    assert.ok(diag.lead.earlyStops >= 1, `Expected earlyStops>=1, got ${diag.lead.earlyStops}`);
+    assert.ok(diag.lead.filesInspected >= 1, `Expected filesInspected>=1, got ${diag.lead.filesInspected}`);
+    const summaryMd = fs.readFileSync(summaryPath, "utf-8");
+    assert.match(summaryMd, /Lead Collaboration/);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-11: Live Lead mode enforces external acceptance authority gate on false done claim and isolates clean workers", async () => {
+  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-lead-auth-"));
+  const mockTsec = new MockTSecServer("lead-auth-token");
+  const tsecUrl = await mockTsec.start();
+
+  // Pre-seed a sibling worker directory to verify clean-mode physical isolation inside LiveWorkerPool
+  const siblingDir = path.join(runsDir, "web-01", "workers", "s1-p1-peer");
+  fs.mkdirSync(siblingDir, { recursive: true });
+  fs.writeFileSync(path.join(siblingDir, "secret.txt"), "SHOULD_BE_BLOCKED_IN_CLEAN_MODE\n");
+
+  let leadTurn = 0;
+  let sawCleanBlocked = false;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+      const isLead = String(messages[0]?.content ?? "").includes("Lead Orchestrator");
+      if (isLead) {
+        leadTurn += 1;
+        if (leadTurn === 1) {
+          return {
+            toolCalls: [
+              {
+                id: "auth_spawn",
+                name: "spawn_workers",
+                arguments: { workers: [{ title: "Clean Isolation Check", task: "Check isolation", context_mode: "clean" }] },
+              },
+            ],
+            promptTokens: 500,
+            cachedTokens: 0,
+            completionTokens: 40,
+          };
+        }
+        if (leadTurn === 2) {
+          return {
+            toolCalls: [{ id: "auth_wait", name: "wait_events", arguments: { mode: "all", timeout_sec: 20 } }],
+            promptTokens: 600,
+            cachedTokens: 400,
+            completionTokens: 20,
+          };
+        }
+        // Lead falsely claims done even though external_acceptance is 0/1!
+        return {
+          toolCalls: [
+            {
+              id: "auth_false_done",
+              name: "finish_session",
+              arguments: { status: "done", rationale: "False claim without accepted flag" },
+            },
+          ],
+          promptTokens: 700,
+          cachedTokens: 500,
+          completionTokens: 25,
+        };
+      }
+
+      if (joined.includes("[CleanContext BLOCKED]")) {
+        sawCleanBlocked = true;
+        return { content: "Blocked as expected.", promptTokens: 500, cachedTokens: 300, completionTokens: 10 };
+      }
+      if (joined.includes("Assigned Mission: Clean Isolation Check")) {
+        return {
+          toolCalls: [{ id: "clean_cat", name: "bash", arguments: { command: "cat ../s1-p1-peer/secret.txt" } }],
+          promptTokens: 450,
+          cachedTokens: 0,
+          completionTokens: 20,
+        };
+      }
+      return { content: "Done.", promptTokens: 400, cachedTokens: 200, completionTokens: 10 };
+    },
+  });
+
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: tsecUrl, token: "lead-auth-token", hosted: false, closeBackoffMs: [10] });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["sk-test"], hosted: false });
+  await proxy.start();
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    const profile = makeTestProfile({
+      model: "fast-worker",
+      plannerModel: "fast-worker",
+      orchestration: "lead",
+      maxLiveWorkers: 3,
+      singleFlagWebTimeoutSec: 90,
+    });
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      profile,
+      runsDir,
+      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
+    });
+
+    const list = await client.listChallenges();
+    const web = list.find((c) => c.unique_code === "web-01")!;
+    const res = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, true);
+
+    assert.equal(sawCleanBlocked, true, "LiveWorkerPool clean worker must physically block sibling worker dir");
+    assert.equal(res.summary.accepted_flags, 0);
+    assert.equal(res.exitReason, "reasoner_claimed_done_unverified", "L0 Authority Gate must catch Lead false done claim");
+    assert.equal(res.shouldParkForPass2, true, "Pass 1 false done claim must preserve Pass 2 parking");
+
+    const diag = buildRunDiagnostics(runsDir, [res.summary], { effectiveProfile: { ...profile } });
+    assert.equal(diag.lead.claimConflicts, 1);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-12: clean-mode bash guard allows own workerDir & target /workers URLs while blocking peers/.pinwhy/.control", () => {
+  const own = "s1-p1-w1";
+  // Must ALLOW own workspace, ro/, and HTTP target /workers/ routes
+  assert.equal(hasPeerIsolatedCommandReference(`cd /tmp/run/ch/workers/${own} && ls`, own), false);
+  assert.equal(hasPeerIsolatedCommandReference(`mkdir -p /tmp/run/ch/workers/${own}/art`, own), false);
+  assert.equal(hasPeerIsolatedCommandReference(`W=/tmp/run/ch/workers/${own} && curl http://10.0.0.2/workers/status -o $W/out.txt`, own), false);
+  assert.equal(hasPeerIsolatedCommandReference(`ls -la /tmp/run/ch/ro/`, own), false);
+  assert.equal(hasPeerIsolatedCommandReference(`cat ../${own}/notes.txt`, own), false);
+
+  // Must BLOCK peer worker dirs, bare /workers/ listing, .pinwhy, and .control
+  assert.equal(hasPeerIsolatedCommandReference(`cat /tmp/run/ch/workers/s1-p1-w2/notes.txt`, own), true);
+  assert.equal(hasPeerIsolatedCommandReference(`ls -la /tmp/run/ch/workers/`, own), true);
+  assert.equal(hasPeerIsolatedCommandReference(`ls /tmp/run/ch/workers`, own), true);
+  assert.equal(hasPeerIsolatedCommandReference(`cat ../s1-p1-w2/secret.txt`, own), true);
+  assert.equal(hasPeerIsolatedCommandReference(`ls ../workers`, own), true);
+  assert.equal(hasPeerIsolatedCommandReference(`cat ../.pinwhy/events.jsonl`, own), true);
+  assert.equal(hasPeerIsolatedCommandReference(`cat ../.control/token`, own), true);
+});
+
+test("P1-13: concurrent abort/steer/sendCommand during PiRpcWorker shutdown never emits unhandled ERR_STREAM_WRITE_AFTER_END", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-stdin-race-"));
+  const chDir = path.join(dir, "web-01");
+  const wDir = path.join(chDir, "workers", "s1-p1-w1");
+  const roDir = path.join(chDir, "ro");
+  const artDir = path.join(chDir, "artifacts");
+  fs.mkdirSync(wDir, { recursive: true });
+  fs.mkdirSync(roDir, { recursive: true });
+  fs.mkdirSync(artDir, { recursive: true });
+
+  const mockLlm = new MockLlmServer([{ content: "ok" }]);
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  await proxy.start();
+
+  try {
+    const worker = new PiRpcWorker({
+      workerId: "s1-p1-w1",
+      challengeCode: "web-01",
+      challengeDir: chDir,
+      workerDir: wDir,
+      roDir,
+      artifactsDir: artDir,
+      proxyPort: proxy.getPort(),
+      modelId: "deepseek-flash",
+      systemPrompt: "Test worker",
+      allowedTargets: ["127.0.0.1:8080"],
+      forbiddenHosts: [],
+      domain: "web",
+      maxNoProgressTurns: 8,
+    });
+    await worker.start();
+    const shut = worker.shutdown();
+    await Promise.all([
+      worker.abort(),
+      worker.steer("late steer after shutdown"),
+      worker.sendCommand({ type: "abort" }).catch(() => "caught"),
+      shut,
+    ]);
+    assert.equal(worker.isRunning(), false);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

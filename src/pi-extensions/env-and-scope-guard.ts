@@ -7,7 +7,11 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { stripSensitiveEnv } from "../kernel/utils.js";
-import { checkCommandScope, isControlDirectoryPath } from "../kernel/scope_policy.js";
+import {
+  checkCommandScope,
+  hasPeerIsolatedCommandReference,
+  isControlDirectoryPath,
+} from "../kernel/scope_policy.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
 /**
@@ -119,10 +123,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
 
     if (!commandToInspect) return;
 
-    if (
-      cfg.isolatePeerWorkers &&
-      /(?:^|[\s"'`/;(=])(?:\.\.\/(?:s\d+-|workers\b)|[^\s"'`]*\/workers\/|\.?pinwhy\b|\.control\b)/i.test(commandToInspect)
-    ) {
+    if (cfg.isolatePeerWorkers && hasPeerIsolatedCommandReference(commandToInspect, cfg.workerId)) {
       void callInternal(cfg, "/internal/asset", "POST", {
         kind: "telemetry_guard",
         guard: "clean_isolation_block",
@@ -130,7 +131,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       });
       return {
         block: true,
-        reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, and .control/ cannot be accessed in clean mode; work independently from ro/, artifacts/, and live target responses.`,
+        reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, and .control/ cannot be accessed in clean mode; work independently from ro/, artifacts/, and your own workspace.`,
       };
     }
 

@@ -81,6 +81,30 @@ function parseHostAndPort(target: string): { host: string; port: number | null }
 /**
  * Layer 1（不可关闭）：校验任意路径是否指向或穿越进入 `.control/` 控制面凭据目录（含符号链接解析）。
  */
+/**
+ * clean 独立上下文模式下校验 bash/pty 命令是否企图越界读取兄弟 Worker 目录、.pinwhy/ 或 .control/：
+ * - 精确放行当前 Worker 自身的工作目录（`/workers/<ownWorkerId>` 与 `../<ownWorkerId>`）以及 HTTP URL 路径（如 `http://target/workers/api`）；
+ * - 严格拦截任何其他 `/workers/<other>`、裸 `/workers/` 列目录、`../workers`、`../s<N>-<other>`、`.pinwhy` 与 `.control`。
+ */
+export function hasPeerIsolatedCommandReference(command: string, ownWorkerId: string): boolean {
+  if (!command) return false;
+  // 先剥离 http(s):// URL，防止靶机自身的 `/workers/...` Web 路由触发误拦
+  const stripped = command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
+  if (/(?:^|[\s"'`/;(=])(?:\.pinwhy|\.control)(?:$|[\s"'`/;|&)])/i.test(stripped)) {
+    return true;
+  }
+  for (const m of stripped.matchAll(/(?:^|[\s"'`/;(=])\.\.\/([A-Za-z0-9._-]+)/g)) {
+    const seg = m[1];
+    if (seg === "workers") return true;
+    if (/^s\d+-/i.test(seg) && seg !== ownWorkerId) return true;
+  }
+  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])[^\s"'`;()]*\/workers(?:\/([A-Za-z0-9._-]+))?/gi)) {
+    const seg = m[1];
+    if (!seg || seg !== ownWorkerId) return true;
+  }
+  return false;
+}
+
 export function isControlDirectoryPath(
   rawTarget: string,
   challengeDir: string,

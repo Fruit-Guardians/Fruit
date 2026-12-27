@@ -1,0 +1,732 @@
+/**
+ * L0 实时并发 Worker 池（Live Worker Pool）：
+ * 为持续在线的 Lead 编排 Agent 提供确定性进程托管原语（spawn / wait / steer / stop），
+ * 将「什么时候派人、派多少人、给谁什么上下文、何时中途纠偏或止损」完全交还给 Lead，
+ * 同时由 L0 严守并发上限、物理隔离（clean 模式）、外部验收事件唤醒、热总结落盘与零僵尸进程回收。
+ */
+import type { ChallengeStateStore } from "./state_store.js";
+import type {
+  Challenge,
+  DelegateContextMode,
+  LivePoolEvent,
+  LivePoolHandle,
+  LiveWorkerSpawnSpec,
+  LiveWorkerStatusSnapshot,
+  PreflightResult,
+} from "./types.js";
+import type { PiRpcWorker } from "./pi_runner.js";
+import { exportWorkerTraceArtifact, judgeReadFile } from "./evidence_index.js";
+
+export interface LiveWorkerSpawnCallbacks {
+  spawnWorker: (
+    workerId: string,
+    opts: {
+      role: "executor" | "sniper";
+      laneIndex: number;
+      isolatePeerWorkers: boolean;
+      stallTurnLimit: number;
+      maxTurns: number;
+    },
+  ) => Promise<PiRpcWorker>;
+  runWorker: (worker: PiRpcWorker, initialPrompt: string) => Promise<void>;
+  concludeWorker: (worker: PiRpcWorker, wid: string, reason: string) => Promise<void>;
+  cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
+  onWorkerErrorTag?: () => void;
+  onPoolEventLog?: (action: string, data: Record<string, unknown>) => void;
+}
+
+export interface LiveWorkerPoolOptions {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  slotId: number;
+  pass: 1 | 2;
+  maxActiveWorkers: number;
+  maxTotalSpawns?: number;
+  defaultStallTurns: number;
+  getDeadlineMs: () => number;
+  pass2ForceSniper?: boolean;
+  callbacks: LiveWorkerSpawnCallbacks;
+}
+
+interface ManagedWorkerEntry {
+  workerId: string;
+  title: string;
+  tier: "fast" | "sniper";
+  contextMode: DelegateContextMode;
+  startedAtMs: number;
+  status: "running" | "completed" | "stopped" | "error";
+  worker?: PiRpcWorker;
+  intentId?: string;
+  stopRequested: boolean;
+  stopReason?: string;
+  /** 若由 Lead 同步调用 stop_worker 回收，结果已直接返回给 Lead，避免再向 eventQueue 推重复唤醒事件 */
+  suppressFinishEvent?: boolean;
+  artifactPath?: string;
+  finishReason?: string;
+  lastAction?: string;
+  recentActions: string[];
+  turns: number;
+  donePromise: Promise<void>;
+}
+
+/**
+ * 为 Lead 动态派发的 Worker 组装初始提示词：
+ * - `clean` 模式：刻意不挂载 Pinwhy 主观图谱并开启物理目录隔离，防止群体确认偏误；
+ * - `shared_facts` 模式：挂载压缩后的已确认事实快照与 Lead 精选的一手文件摘录，用于接力攻坚。
+ */
+export function buildLiveWorkerPrompt(opts: {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  workerId: string;
+  spec: LiveWorkerSpawnSpec;
+  tier: "fast" | "sniper";
+}): { prompt: string; isCleanMode: boolean } {
+  const { challenge, challengeDir, store, preflight, workerId, spec, tier } = opts;
+  const contextMode: DelegateContextMode = spec.context_mode === "shared_facts" ? "shared_facts" : "clean";
+  const isCleanMode = contextMode === "clean";
+  const workerDir = store.ensureWorkerDir(workerId);
+
+  const lines: string[] = [
+    `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
+    `Worker ID: ${workerId} | Role Tier: ${tier} | Context Mode: ${contextMode}`,
+    `Read-only shared files (attachments/SourceMaps): ${store.roDir}`,
+    `Your isolated writable workspace: ${workerDir}`,
+    "",
+    "## Preflight Briefing",
+    preflight.briefing,
+    "",
+    `## Assigned Mission: ${spec.title}`,
+    spec.task,
+  ];
+
+  if (spec.boundaries?.trim()) {
+    lines.push("", `## Explicit Scope Boundaries (DO NOT duplicate or touch)\n${spec.boundaries.trim()}`);
+  }
+
+  if (spec.focus_files?.length) {
+    const excerpts: string[] = [];
+    for (const rel of spec.focus_files.slice(0, 6)) {
+      const content = judgeReadFile(challengeDir, rel, 1, 100);
+      if (!content.startsWith("Error:")) {
+        excerpts.push(content);
+      }
+    }
+    if (excerpts.length > 0) {
+      lines.push("", "## Lead-Curated Focus Files (First-Hand Excerpts)", ...excerpts);
+    }
+  }
+
+  if (isCleanMode) {
+    lines.push(
+      "",
+      "## Independent Clean Context",
+      "You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Verify any candidate flag with `submit_flag`.",
+    );
+  } else {
+    lines.push(
+      "",
+      "## Shared Confirmed Facts & Assets Snapshot",
+      store.renderCompactSnapshot(2800),
+      "",
+      "Build directly on verified facts/credentials/pivots above, avoid already-refuted dead ends, and submit any verified flag with `submit_flag`.",
+    );
+  }
+
+  return { prompt: lines.join("\n"), isCleanMode };
+}
+
+export class LiveWorkerPool implements LivePoolHandle {
+  readonly maxActiveWorkers: number;
+  readonly maxTotalSpawns: number;
+  private readonly opts: LiveWorkerPoolOptions;
+  private readonly entries = new Map<string, ManagedWorkerEntry>();
+  private readonly eventQueue: LivePoolEvent[] = [];
+  private readonly waiters = new Set<() => void>();
+  private eventSeq = 0;
+  private readCursor = 0;
+  private spawnSeq = 0;
+  private maxConcurrentObserved = 0;
+  private steersDelivered = 0;
+  private earlyStops = 0;
+  private shuttingDown = false;
+
+  constructor(opts: LiveWorkerPoolOptions) {
+    this.opts = opts;
+    this.maxActiveWorkers = Math.max(1, Math.min(8, opts.maxActiveWorkers));
+    this.maxTotalSpawns = Math.max(this.maxActiveWorkers, opts.maxTotalSpawns ?? 24);
+  }
+
+  /** 由 L0 IPC 回调在运行时主动推送外部验收/里程碑/凭据事件，立刻唤醒正在 wait 的 Lead */
+  notifyExternalEvent(
+    kind: LivePoolEvent["kind"],
+    summary: string,
+    workerId?: string,
+  ): void {
+    this.pushEvent({ kind, summary, worker_id: workerId });
+    if (kind === "all_flags_captured" || this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+      for (const entry of this.entries.values()) {
+        if (entry.status === "running" && entry.worker?.isRunning()) {
+          entry.stopRequested = true;
+          entry.stopReason = "all_flags_captured";
+          void entry.worker.abort();
+        }
+      }
+    }
+  }
+
+  /** 记录运行中 Worker 的最新工具动作与轮次（更新轮次时绝不用空值或 turn_end 覆盖真实动作） */
+  updateWorkerActivity(workerId: string, action?: string, turns?: number): void {
+    const entry = this.entries.get(workerId);
+    if (!entry) return;
+    if (action && action !== "turn_end") {
+      const compact = action.slice(0, 110);
+      entry.lastAction = compact;
+      entry.recentActions.push(compact);
+      if (entry.recentActions.length > 3) {
+        entry.recentActions.splice(0, entry.recentActions.length - 3);
+      }
+    }
+    if (typeof turns === "number") entry.turns = turns;
+  }
+
+  private pushEvent(ev: Omit<LivePoolEvent, "seq" | "ts">): void {
+    this.eventQueue.push({ seq: ++this.eventSeq, ts: Date.now(), ...ev });
+    if (this.eventQueue.length > 200) {
+      this.eventQueue.splice(0, this.eventQueue.length - 200);
+    }
+    for (const wake of Array.from(this.waiters)) {
+      wake();
+    }
+  }
+
+  private activeEntries(): ManagedWorkerEntry[] {
+    return Array.from(this.entries.values()).filter((e) => e.status === "running");
+  }
+
+  getExternalStatus(): { accepted_flags: number; flag_count: number; remaining_sec: number } {
+    return {
+      accepted_flags: this.opts.store.acceptedFlagCount(),
+      flag_count: this.opts.challenge.flag_count,
+      remaining_sec: Math.max(0, Math.round((this.opts.getDeadlineMs() - Date.now()) / 1000)),
+    };
+  }
+
+  getStats(): { totalSpawns: number; maxConcurrent: number; steersDelivered: number; earlyStops: number } {
+    return {
+      totalSpawns: this.spawnSeq,
+      maxConcurrent: this.maxConcurrentObserved,
+      steersDelivered: this.steersDelivered,
+      earlyStops: this.earlyStops,
+    };
+  }
+
+  listWorkers(): LiveWorkerStatusSnapshot[] {
+    const now = Date.now();
+    return Array.from(this.entries.values()).map((e) => ({
+      worker_id: e.workerId,
+      title: e.title,
+      status: e.status,
+      tier: e.tier,
+      context_mode: e.contextMode,
+      turns: e.worker ? Math.max(e.turns, e.worker.getTurnCount()) : e.turns,
+      elapsed_sec: Math.max(0, Math.round((now - e.startedAtMs) / 1000)),
+      ...(e.lastAction ? { last_action: e.lastAction } : {}),
+      ...(e.recentActions.length > 0 ? { recent_actions: [...e.recentActions] } : {}),
+      ...(e.artifactPath ? { artifact_path: e.artifactPath } : {}),
+      ...(e.finishReason ? { finish_reason: e.finishReason } : {}),
+    }));
+  }
+
+  async spawnWorkers(specs: LiveWorkerSpawnSpec[]): Promise<{
+    spawned: Array<{ ok: boolean; worker_id?: string; title: string; error?: string }>;
+    active_count: number;
+    total_spawns: number;
+  }> {
+    const spawned: Array<{ ok: boolean; worker_id?: string; title: string; error?: string }> = [];
+    for (const rawSpec of specs.slice(0, this.maxActiveWorkers)) {
+      const title = String(rawSpec.title ?? rawSpec.task ?? "Worker").trim().slice(0, 120) || "Worker";
+      const task = String(rawSpec.task ?? rawSpec.title ?? "").trim();
+      if (!task) {
+        spawned.push({ ok: false, title, error: "Empty task description." });
+        continue;
+      }
+      if (this.shuttingDown) {
+        spawned.push({ ok: false, title, error: "Pool is shutting down." });
+        continue;
+      }
+      if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+        spawned.push({ ok: false, title, error: "All flags already accepted." });
+        continue;
+      }
+      if (this.opts.getDeadlineMs() - Date.now() <= 20_000) {
+        spawned.push({ ok: false, title, error: "Insufficient challenge time remaining (<20s)." });
+        continue;
+      }
+      if (this.spawnSeq >= this.maxTotalSpawns) {
+        spawned.push({ ok: false, title, error: `Total spawn limit reached (${this.maxTotalSpawns}).` });
+        continue;
+      }
+      if (this.activeEntries().length >= this.maxActiveWorkers) {
+        spawned.push({
+          ok: false,
+          title,
+          error: `Max concurrent active workers reached (${this.maxActiveWorkers}). Stop or wait for an active worker first.`,
+        });
+        continue;
+      }
+
+      const seq = ++this.spawnSeq;
+      const workerId = `s${this.opts.slotId}-p${this.opts.pass}-w${seq}`;
+      const tier: "fast" | "sniper" =
+        this.opts.pass2ForceSniper || rawSpec.tier === "sniper" ? "sniper" : "fast";
+      const contextMode: DelegateContextMode =
+        rawSpec.context_mode === "shared_facts" ? "shared_facts" : "clean";
+      const maxTurns = Math.max(6, Math.min(45, Number(rawSpec.max_turns) || 28));
+
+      const intent = this.opts.store.createIntent(
+        title,
+        `[context_mode=${contextMode}] [tier=${tier}] ${task.slice(0, 320)}`,
+      );
+      const { prompt, isCleanMode } = buildLiveWorkerPrompt({
+        challenge: this.opts.challenge,
+        challengeDir: this.opts.challengeDir,
+        store: this.opts.store,
+        preflight: this.opts.preflight,
+        workerId,
+        spec: { ...rawSpec, title, task, context_mode: contextMode, tier },
+        tier,
+      });
+
+      const entry: ManagedWorkerEntry = {
+        workerId,
+        title,
+        tier,
+        contextMode,
+        startedAtMs: Date.now(),
+        status: "running",
+        intentId: intent.id,
+        stopRequested: false,
+        recentActions: [],
+        turns: 0,
+        donePromise: Promise.resolve(),
+      };
+      this.entries.set(workerId, entry);
+      const activeNow = this.activeEntries().length;
+      this.maxConcurrentObserved = Math.max(this.maxConcurrentObserved, activeNow);
+
+      try {
+        const w = await this.opts.callbacks.spawnWorker(workerId, {
+          role: tier === "sniper" ? "sniper" : "executor",
+          laneIndex: (seq - 1) % this.maxActiveWorkers,
+          isolatePeerWorkers: isCleanMode,
+          stallTurnLimit: this.opts.defaultStallTurns,
+          maxTurns,
+        });
+        entry.worker = w;
+        this.opts.callbacks.onPoolEventLog?.("lead_spawn", {
+          worker_id: workerId,
+          title,
+          context_mode: contextMode,
+          tier,
+          focus_files: rawSpec.focus_files?.length ?? 0,
+          active_count: activeNow,
+        });
+
+        // 后台异步执行 Worker，完成/中止/异常后统一温热总结、归档一手轨迹并唤醒 Lead
+        entry.donePromise = (async () => {
+          let finishReason = "completed";
+          let hadError = false;
+          try {
+            await this.opts.callbacks.runWorker(w, prompt);
+          } catch (err) {
+            hadError = true;
+            finishReason = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
+            if (!entry.stopRequested && this.opts.store.acceptedFlagCount() < this.opts.challenge.flag_count) {
+              this.opts.callbacks.onWorkerErrorTag?.();
+            }
+            if (w.isRunning()) await w.abort().catch(() => undefined);
+          } finally {
+            entry.turns = Math.max(entry.turns, w.getTurnCount());
+            const allSolved = this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
+            if (!allSolved && !this.shuttingDown && (!entry.stopRequested || entry.turns >= 2)) {
+              await this.opts.callbacks
+                .concludeWorker(w, workerId, entry.stopRequested ? `lead_stop:${entry.stopReason ?? "stopped"}` : "live_worker_done")
+                .catch(() => undefined);
+            }
+            const artPath = exportWorkerTraceArtifact({
+              challengeDir: this.opts.challengeDir,
+              artifactsDir: this.opts.store.artifactsDir,
+              tracePath: this.opts.store.tracePath,
+              workerId,
+              label: "live",
+            });
+            if (artPath) entry.artifactPath = artPath;
+            await this.opts.callbacks.cleanupWorker(w).catch(() => undefined);
+
+            entry.status = entry.stopRequested ? "stopped" : hadError ? "error" : "completed";
+            entry.finishReason = entry.stopRequested ? entry.stopReason ?? "lead_stopped" : finishReason;
+            if (entry.intentId) {
+              try {
+                this.opts.store.finishIntent(
+                  entry.intentId,
+                  "done",
+                  `${entry.status}${entry.stopReason ? ` (${entry.stopReason})` : ""} by ${workerId} (${entry.turns} turns)`,
+                );
+              } catch {
+                // Ignore intent state update failure during teardown
+              }
+            }
+            if (!entry.suppressFinishEvent) {
+              this.pushEvent({
+                kind: "worker_finished",
+                worker_id: workerId,
+                summary: `${workerId} (${title}) ${entry.status} after ${entry.turns} turn(s)${entry.artifactPath ? ` — inspect ${entry.artifactPath}` : ""}`,
+                artifact_path: entry.artifactPath,
+              });
+            }
+          }
+        })();
+        entry.donePromise.catch(() => undefined);
+        spawned.push({ ok: true, worker_id: workerId, title });
+      } catch (err) {
+        entry.status = "error";
+        entry.finishReason = err instanceof Error ? err.message : String(err);
+        spawned.push({ ok: false, title, error: entry.finishReason });
+      }
+    }
+
+    return {
+      spawned,
+      active_count: this.activeEntries().length,
+      total_spawns: this.spawnSeq,
+    };
+  }
+
+  async waitEvents(opts?: {
+    mode?: "any" | "all";
+    timeout_sec?: number;
+    worker_ids?: string[];
+  }): Promise<{
+    woke_by: "events" | "all_done" | "all_flags_captured" | "timeout" | "no_active_workers";
+    events: LivePoolEvent[];
+    workers: LiveWorkerStatusSnapshot[];
+    external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
+  }> {
+    const mode = opts?.mode === "all" ? "all" : "any";
+    const targetIds = opts?.worker_ids?.length ? new Set(opts.worker_ids) : null;
+
+    const drainUnread = (): LivePoolEvent[] => {
+      const unread = this.eventQueue.filter((e) => e.seq > this.readCursor);
+      if (unread.length > 0) {
+        this.readCursor = unread[unread.length - 1].seq;
+      }
+      return unread;
+    };
+
+    const hasRunningTargets = (): boolean =>
+      this.activeEntries().some((e) => !targetIds || targetIds.has(e.workerId));
+
+    const finishWait = (
+      wokeBy: "events" | "all_done" | "all_flags_captured" | "timeout" | "no_active_workers",
+      events: LivePoolEvent[],
+    ) => {
+      this.opts.callbacks.onPoolEventLog?.("lead_wait", {
+        mode,
+        woke_by: wokeBy,
+        events_count: events.length,
+        active_count: this.activeEntries().length,
+      });
+      return {
+        woke_by: wokeBy,
+        events,
+        workers: this.listWorkers(),
+        external_acceptance: this.getExternalStatus(),
+      };
+    };
+
+    if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+      return finishWait("all_flags_captured", drainUnread());
+    }
+
+    // 零丢事件保证：若在 Lead 翻文件期间已有新事件到达，mode="any" 立刻返回
+    if (mode === "any") {
+      const pending = drainUnread();
+      if (pending.length > 0) return finishWait("events", pending);
+    }
+
+    if (!hasRunningTargets()) {
+      const pending = drainUnread();
+      return finishWait(pending.length > 0 ? "events" : "no_active_workers", pending);
+    }
+
+    const remMs = Math.max(2_000, this.opts.getDeadlineMs() - Date.now() - 12_000);
+    const requestedMs = Math.max(5_000, Math.min(240_000, (opts?.timeout_sec ?? 90) * 1000));
+    const waitMs = Math.min(requestedMs, remMs);
+
+    const wokeReason = await new Promise<"events" | "all_done" | "all_flags_captured" | "timeout">((resolve) => {
+      let settled = false;
+      const done = (r: "events" | "all_done" | "all_flags_captured" | "timeout") => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        resolve(r);
+      };
+      const check = () => {
+        if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+          done("all_flags_captured");
+          return;
+        }
+        if (mode === "any") {
+          const hasNew = this.eventQueue.some((e) => e.seq > this.readCursor);
+          if (hasNew) {
+            done("events");
+            return;
+          }
+          if (!hasRunningTargets()) {
+            done("all_done");
+            return;
+          }
+        } else {
+          if (!hasRunningTargets()) {
+            done("all_done");
+            return;
+          }
+        }
+      };
+      const timer = setTimeout(() => done("timeout"), waitMs);
+      timer.unref?.();
+      this.waiters.add(check);
+      check();
+    });
+
+    return finishWait(wokeReason, drainUnread());
+  }
+
+  async steerWorker(opts: {
+    worker_id: string;
+    instruction: string;
+    attach_files?: string[];
+  }): Promise<{ ok: boolean; worker_id: string; status: string; message: string }> {
+    const entry = this.entries.get(opts.worker_id);
+    if (!entry) {
+      return { ok: false, worker_id: opts.worker_id, status: "unknown", message: `Unknown worker_id '${opts.worker_id}'.` };
+    }
+    if (entry.status !== "running" || !entry.worker?.isRunning()) {
+      return {
+        ok: false,
+        worker_id: opts.worker_id,
+        status: entry.status,
+        message: `Worker ${opts.worker_id} is no longer running (status=${entry.status}${entry.artifactPath ? `, artifact=${entry.artifactPath}` : ""}). Spawn a new worker if follow-up is needed.`,
+      };
+    }
+
+    const blocks: string[] = [
+      "[LEAD LIVE STEER — New verified intelligence from Lead Orchestrator]",
+      opts.instruction.trim(),
+    ];
+    let attachedCount = 0;
+    for (const rel of (opts.attach_files ?? []).slice(0, 4)) {
+      const excerpt = judgeReadFile(this.opts.challengeDir, rel, 1, 80);
+      if (!excerpt.startsWith("Error:")) {
+        blocks.push("", excerpt);
+        attachedCount += 1;
+      }
+    }
+
+    try {
+      await entry.worker.steer(blocks.join("\n"));
+      this.steersDelivered += 1;
+      this.opts.callbacks.onPoolEventLog?.("lead_steer", {
+        worker_id: opts.worker_id,
+        attach_files: attachedCount,
+        delivered: true,
+      });
+      return {
+        ok: true,
+        worker_id: opts.worker_id,
+        status: "running",
+        message: `Live steer delivered to ${opts.worker_id} (attached ${attachedCount} file excerpt(s)).`,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.opts.callbacks.onPoolEventLog?.("lead_steer", {
+        worker_id: opts.worker_id,
+        attach_files: attachedCount,
+        delivered: false,
+      });
+      return { ok: false, worker_id: opts.worker_id, status: entry.status, message: `Steer failed: ${msg}` };
+    }
+  }
+
+  async stopWorker(opts: {
+    worker_id: string;
+    reason?: string;
+  }): Promise<{ ok: boolean; worker_id: string; status: string; artifact_path?: string; message: string }> {
+    const entry = this.entries.get(opts.worker_id);
+    if (!entry) {
+      return { ok: false, worker_id: opts.worker_id, status: "unknown", message: `Unknown worker_id '${opts.worker_id}'.` };
+    }
+    if (entry.status !== "running") {
+      return {
+        ok: true,
+        worker_id: opts.worker_id,
+        status: entry.status,
+        artifact_path: entry.artifactPath,
+        message: `Worker ${opts.worker_id} already finished (${entry.status}).`,
+      };
+    }
+
+    entry.stopRequested = true;
+    entry.suppressFinishEvent = true;
+    entry.stopReason = (opts.reason ?? "lead_stopped").slice(0, 120);
+    this.earlyStops += 1;
+    await entry.worker?.abort().catch(() => undefined);
+    await Promise.race([
+      entry.donePromise,
+      new Promise<void>((r) => {
+        const t = setTimeout(r, 15_000);
+        t.unref?.();
+      }),
+    ]);
+    this.opts.callbacks.onPoolEventLog?.("lead_stop", {
+      worker_id: opts.worker_id,
+      reason: entry.stopReason,
+      artifact_path: entry.artifactPath ?? null,
+    });
+    return {
+      ok: true,
+      worker_id: opts.worker_id,
+      status: entry.status,
+      artifact_path: entry.artifactPath,
+      message: `Stopped ${opts.worker_id}.${entry.artifactPath ? ` Trace archived at ${entry.artifactPath}.` : ""}`,
+    };
+  }
+
+  /** 终态强制回收：中止并等待全部残留 Worker 干净退出，杜绝僵尸进程泄漏 */
+  async shutdownAll(): Promise<void> {
+    this.shuttingDown = true;
+    for (const entry of this.entries.values()) {
+      if (entry.status === "running") {
+        entry.stopRequested = true;
+        entry.stopReason = entry.stopReason ?? "session_end";
+        await entry.worker?.abort().catch(() => undefined);
+      }
+    }
+    await Promise.race([
+      Promise.allSettled(Array.from(this.entries.values()).map((e) => e.donePromise)),
+      new Promise<void>((r) => {
+        const t = setTimeout(r, 20_000);
+        t.unref?.();
+      }),
+    ]);
+  }
+}
+
+/**
+ * 调度器桥接函数：在 L0 LiveWorkerPool 上运行持续在线 Lead 编排会话，
+ * 统一执行终态权威门禁（外部验收永远高于模型 done 声明）、结构化观测落盘与全量 Worker 回收。
+ */
+export async function executeLeadSessionOnPool(opts: {
+  poolOptions: LiveWorkerPoolOptions;
+  hasUnstartedChallenges: boolean;
+  runLeadSession: NonNullable<import("./types.js").StrategyHooks["runLeadSession"]>;
+  setActivePool: (pool: LiveWorkerPool | null) => void;
+  onUiPhase: (phase: string, action: string) => void;
+  log: (level: import("./ui.js").LogLevel, scope: string, msg: string) => void;
+  recordEvent: (
+    level: import("./ui.js").LogLevel,
+    scope: string,
+    msg: string,
+    kind: import("./report.js").RunEventKind,
+    data?: Record<string, unknown>,
+  ) => void;
+}): Promise<{
+  exitReason: string;
+  shouldParkForPass2: boolean;
+  hotForked: boolean;
+  spawns: number;
+}> {
+  const { poolOptions, hasUnstartedChallenges, runLeadSession, setActivePool, onUiPhase, log, recordEvent } = opts;
+  const { challenge: ch, store, pass } = poolOptions;
+  const pool = new LiveWorkerPool({
+    ...poolOptions,
+    callbacks: {
+      ...poolOptions.callbacks,
+      onPoolEventLog: (action, data) => {
+        poolOptions.callbacks.onPoolEventLog?.(action, data);
+        recordEvent("INFO", ch.unique_code, `${action}`, "lead", { pass, action, ...data });
+        const activeNow = pool.listWorkers().filter((w) => w.status === "running").length;
+        onUiPhase(activeNow > 0 ? `Lead (${activeNow} live)` : "Lead", action.replace(/^lead_/, ""));
+      },
+    },
+  });
+  setActivePool(pool);
+  onUiPhase("Lead", "live orchestration");
+
+  let exitReason = "completed";
+  let shouldParkForPass2 = false;
+  let hotForked = false;
+  let spawns = 0;
+
+  try {
+    const res = await runLeadSession({
+      challenge: ch,
+      store,
+      preflight: poolOptions.preflight,
+      pool,
+      pass,
+      hasUnstartedChallenges,
+      onLeadEvent: (action, data) => {
+        recordEvent("INFO", ch.unique_code, action, "lead", { pass, action, ...(data ?? {}) });
+      },
+    });
+    const stats = pool.getStats();
+    spawns = stats.totalSpawns;
+    hotForked = stats.maxConcurrent > 1;
+
+    const accepted = store.acceptedFlagCount();
+    const claimConflict = res.status === "done" && accepted < ch.flag_count;
+    recordEvent("INFO", ch.unique_code, `lead_finish status=${res.status} spawns=${stats.totalSpawns} maxK=${stats.maxConcurrent}`, "lead", {
+      pass,
+      action: "lead_finish",
+      status: res.status,
+      turns: res.turns,
+      files_inspected: res.files_inspected.length,
+      total_spawns: stats.totalSpawns,
+      max_concurrent: stats.maxConcurrent,
+      steers_delivered: stats.steersDelivered,
+      early_stops: stats.earlyStops,
+      ...(claimConflict ? { claim_conflict: true } : {}),
+    });
+
+    if (accepted >= ch.flag_count) {
+      exitReason = "solved";
+    } else if (claimConflict) {
+      log("WARN", ch.unique_code, `[AUTHORITY-GATE] Lead claimed done with ${accepted}/${ch.flag_count} accepted -> preserving Pass 2`);
+      exitReason = "reasoner_claimed_done_unverified";
+      if (pass === 1) shouldParkForPass2 = true;
+    } else if (res.status === "park") {
+      exitReason = "lead_park";
+      if (pass === 1) shouldParkForPass2 = true;
+    } else if (res.status === "timeout") {
+      exitReason = "timeout";
+      if (pass === 1) shouldParkForPass2 = true;
+    } else if (res.status === "error") {
+      exitReason = "lead_error";
+      if (pass === 1) shouldParkForPass2 = true;
+    } else {
+      exitReason = "lead_exhausted";
+      if (pass === 1) shouldParkForPass2 = true;
+    }
+  } finally {
+    await pool.shutdownAll();
+    setActivePool(null);
+  }
+
+  return { exitReason, shouldParkForPass2, hotForked, spawns };
+}

@@ -269,6 +269,10 @@ export class PiRpcWorker {
     return this.lastAssistantOutputTokens;
   }
 
+  getTurnCount(): number {
+    return this.turnCount;
+  }
+
   didLastMessageCallTools(): boolean {
     return this.lastAssistantHadToolCalls;
   }
@@ -282,7 +286,13 @@ export class PiRpcWorker {
   }
 
   isRunning(): boolean {
-    return this.child !== null && !this.exited;
+    const stdin = this.child?.stdin;
+    return (
+      this.child !== null &&
+      !this.exited &&
+      !this.intentionalShutdown &&
+      Boolean(stdin && !stdin.destroyed && !stdin.writableEnded && stdin.writable)
+    );
   }
 
   isIntentionalShutdown(): boolean {
@@ -366,6 +376,11 @@ export class PiRpcWorker {
       cwd: this.options.workerDir,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    // 防御子进程关闭瞬间并发写入触发 EPIPE / ERR_STREAM_WRITE_AFTER_END 未捕获 error 事件导致主进程崩溃
+    this.child.stdin?.on("error", () => {
+      // Handled deterministically via sendCommand / exit cleanup
     });
 
     this.child.stdout?.on("data", (chunk: Buffer) => {
@@ -512,7 +527,16 @@ export class PiRpcWorker {
   }
 
   async sendCommand(cmd: Record<string, unknown>, timeoutMs = 30_000): Promise<Record<string, unknown>> {
-    if (!this.child || this.exited || !this.child.stdin) {
+    const stdin = this.child?.stdin;
+    if (
+      !this.child ||
+      this.exited ||
+      this.intentionalShutdown ||
+      !stdin ||
+      stdin.destroyed ||
+      stdin.writableEnded ||
+      !stdin.writable
+    ) {
       throw new Error(`Pi worker ${this.workerId} is not running`);
     }
     const id = `req-${++this.reqCounter}`;
@@ -523,6 +547,12 @@ export class PiRpcWorker {
         this.pending.delete(id);
         reject(new Error(`RPC command ${String(cmd.type)} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+
+      const failPending = (err: Error) => {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      };
 
       this.pending.set(id, {
         resolve: (data) => {
@@ -535,7 +565,13 @@ export class PiRpcWorker {
         },
       });
 
-      this.child!.stdin!.write(payload, "utf-8");
+      try {
+        stdin.write(payload, "utf-8", (writeErr) => {
+          if (writeErr) failPending(writeErr);
+        });
+      } catch (err) {
+        failPending(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 

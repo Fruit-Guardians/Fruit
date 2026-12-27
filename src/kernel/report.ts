@@ -44,6 +44,7 @@ export type RunEventKind =
   | "attempt_end"
   | "conclude"
   | "reasoner"
+  | "lead"
   | "flag"
   | "guard"
   | "delegate";

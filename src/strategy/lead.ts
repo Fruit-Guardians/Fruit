@@ -1,0 +1,515 @@
+/**
+ * 持续在线 Lead 活协作编排 Agent（Persistent Live Lead Orchestrator）：
+ * - 彻底打破「Phase A -> Reasoner -> Promise.all(Wave)」固定批处理流水线；
+ * - Lead 本身不持有 bash/write，只在整题生命周期内维持一条前缀缓存友好的长会话，
+ *   自主组合只读查证（list_dir / read_file / grep_files）与实时进程池原语
+ *   （spawn_workers / wait_events / steer_worker / stop_worker / finish_session）；
+ * - 发现多方向/多面时可一次并发派发多个 Worker；任一 Worker 结束或 L0 捕获硬事件时立刻唤醒，
+ *   由 Lead 翻看一手 Artifact 后决定动态 steer 活队友、止损废分支或派专人接力；
+ * - 终态权威永远由外部平台验收（external_acceptance）决定，模型无法伪造完成。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import {
+  buildChallengeFileIndex,
+  judgeGrepFiles,
+  judgeListDir,
+  judgeReadFile,
+} from "../kernel/evidence_index.js";
+import type {
+  LiveLeadContext,
+  LiveLeadResult,
+  LiveWorkerSpawnSpec,
+} from "../kernel/types.js";
+import { sleep } from "../kernel/utils.js";
+
+const MAX_LEAD_TURNS = 80;
+
+const LEAD_SYSTEM_PROMPT = `You are the Lead Orchestrator of an autonomous offensive security studio.
+You do NOT have a shell or bash tool. Instead, you collaborate with real execution workers through a live worker pool and inspect objective files directly.
+
+Core Operating Philosophy (Live Studio Collaboration — NOT Rigid Batches):
+1. NO FIXED SCRIPT: Decide dynamically what this challenge needs right now.
+   - If ro/ has source code, binaries, or artifacts, you may quickly inspect key files yourself (list_dir / read_file / grep_files) to form a sharp initial attack map, OR immediately dispatch workers.
+   - If the target has a single narrow surface, start with 1 focused worker.
+   - If the target has multiple endpoints, services, files, or competing vulnerability hypotheses, IMMEDIATELY fan out 2 to max_concurrent_workers parallel workers with explicit non-overlapping boundaries!
+2. LIVE EVENT-DRIVEN COLLABORATION (Do NOT wait blindly for everyone to finish):
+   - Prefer wait_events(mode="any", timeout_sec=60..120) so you wake up the instant ANY worker finishes OR L0 detects a flag, milestone, credential, or pivot.
+   - When woken, inspect the newly produced artifact_path with read_file to verify first-hand tool outputs (never trust bare claims without checking evidence).
+   - Act immediately on verified discoveries:
+     * Use steer_worker(worker_id, instruction, attach_files) to hand newly verified code/creds/endpoints directly to a LIVE running teammate mid-flight!
+     * Use stop_worker(worker_id, reason) to terminate a teammate stuck on a refuted/low-value path and immediately free its slot for a stronger hypothesis!
+     * Use spawn_workers(...) to launch a targeted follow-up or sniper worker (tier="sniper", context_mode="shared_facts", focus_files=[...]) on a confirmed breakthrough!
+3. ANTI-GROUPTHINK CONTEXT ASSEMBLY:
+   - Use context_mode="clean" (physically isolated from peer workers & .pinwhy/ bias) when testing independent hypotheses or breaking out of a rut.
+   - Use context_mode="shared_facts" + focus_files when handing verified artifacts/credentials from Worker A to Worker B for exploitation or multi-flag pivoting.
+   - Always set concise non-overlapping boundaries when running parallel workers so they do not duplicate the exact same probe.
+4. HONEST AUTHORITY & CONVERGENCE:
+   - External acceptance (external_acceptance.accepted_flags >= flag_count) is the ONLY proof of completion. Never declare status="done" unless accepted_flags >= flag_count.
+   - If all flags are accepted, call finish_session(status="done", rationale=...) immediately.
+   - If remaining time is low or all genuinely distinct attack vectors have been tested without breakthrough, call finish_session(status="park" or "exhausted", rationale=...) cleanly (on Pass 1 with other unstarted challenges remaining, parking early after genuine stagnation saves budget for Pass 2).
+   - You may call multiple read-only tools or spawn_workers in a single turn to stay crisp and responsive.`;
+
+const LEAD_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "list_dir",
+      description: "List files and directories inside the challenge workspace (e.g., '.', 'ro', 'artifacts', 'workers').",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative path inside challengeDir (default '.')." },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "Read a line slice of any file inside challengeDir (e.g. 'artifacts/exec_live_s1-p1-w1.md', 'artifacts/pinwhy_snapshot.md', 'assets.json', 'ro/app.py').",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative file path inside challengeDir." },
+          start_line: { type: "integer", description: "1-based start line (default 1)." },
+          end_line: { type: "integer", description: "1-based end line inclusive (max 200 lines per call)." },
+        },
+        required: ["path"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "grep_files",
+      description: "Search text/regex across files inside challengeDir (e.g. 'ro', 'artifacts', 'workers').",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: { type: "string", description: "Case-insensitive regex or substring pattern." },
+          path: { type: "string", description: "Relative directory or file path (default '.')." },
+        },
+        required: ["pattern"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "spawn_workers",
+      description: "Spawn 1 or more execution workers to run concurrently right now. Each worker runs asynchronously in the live pool; call wait_events afterwards to monitor them.",
+      parameters: {
+        type: "object",
+        properties: {
+          workers: {
+            type: "array",
+            minItems: 1,
+            maxItems: 6,
+            items: {
+              type: "object",
+              properties: {
+                title: { type: "string", description: "Short mission label (<=80 chars)." },
+                task: { type: "string", description: "Concrete, actionable investigation or exploitation brief." },
+                context_mode: {
+                  type: "string",
+                  enum: ["clean", "shared_facts"],
+                  description: "'clean' isolates peer workers & .pinwhy/ bias (default for independent hypotheses); 'shared_facts' mounts confirmed facts & assets (best for follow-up/pivoting).",
+                },
+                boundaries: { type: "string", description: "Explicit scope boundaries / what NOT to duplicate." },
+                focus_files: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "Optional relative file paths in challengeDir whose excerpts will be mounted into this worker's starting prompt.",
+                },
+                tier: {
+                  type: "string",
+                  enum: ["fast", "sniper"],
+                  description: "'fast' for recon/broad exploration, 'sniper' for hard exploitation/deep analysis.",
+                },
+                max_turns: { type: "integer", description: "Turn cap for this worker (6..45, default 28)." },
+              },
+              required: ["title", "task"],
+            },
+          },
+        },
+        required: ["workers"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "wait_events",
+      description: "Wait for live pool events (any worker finishing, flag accepted, milestone, credential/pivot discovered, or timeout). Returns new events, all worker statuses, and external flag acceptance counts.",
+      parameters: {
+        type: "object",
+        properties: {
+          mode: {
+            type: "string",
+            enum: ["any", "all"],
+            description: "'any' (default, recommended) wakes on the very next event; 'all' waits until all targeted active workers finish.",
+          },
+          timeout_sec: { type: "integer", description: "Max seconds to wait before checking in (10..240, default 90)." },
+          worker_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional subset of worker_ids to wait on.",
+          },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "steer_worker",
+      description: "Send a live mid-flight directive (and optional verified file excerpts) to a currently running worker without killing its context.",
+      parameters: {
+        type: "object",
+        properties: {
+          worker_id: { type: "string", description: "Target running worker_id." },
+          instruction: { type: "string", description: "Concise, high-signal new direction or verified finding to act on." },
+          attach_files: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional relative file paths in challengeDir to attach as verified excerpts.",
+          },
+        },
+        required: ["worker_id", "instruction"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "stop_worker",
+      description: "Gracefully stop an unproductive running worker, archive its execution trace, and immediately free its concurrency slot.",
+      parameters: {
+        type: "object",
+        properties: {
+          worker_id: { type: "string", description: "Target running worker_id to stop." },
+          reason: { type: "string", description: "Concise reason for stopping." },
+        },
+        required: ["worker_id"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "finish_session",
+      description: "End the Lead orchestration session cleanly when all flags are accepted, or when avenues are exhausted / Pass 2 parking is optimal.",
+      parameters: {
+        type: "object",
+        properties: {
+          status: {
+            type: "string",
+            enum: ["done", "park", "exhausted"],
+            description: "Use 'done' ONLY when external_acceptance confirms accepted_flags >= flag_count; otherwise 'park' (Pass 1) or 'exhausted'.",
+          },
+          rationale: { type: "string", description: "Evidence-backed summary of what was verified or why stopping." },
+        },
+        required: ["status", "rationale"],
+      },
+    },
+  },
+] as const;
+
+interface LeadToolCall {
+  id: string;
+  function?: { name?: string; arguments?: string };
+}
+
+function refreshPinwhySnapshotFile(ctx: LiveLeadContext): void {
+  try {
+    ctx.store.consolidateGraph("lead_snapshot");
+    fs.mkdirSync(ctx.store.artifactsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(ctx.store.artifactsDir, "pinwhy_snapshot.md"),
+      ctx.store.renderCompactSnapshot(8000),
+      "utf-8",
+    );
+  } catch {
+    // 快照落盘失败不阻断 Lead 编排主循环
+  }
+}
+
+export async function runLeadOrchestrator(
+  ctx: LiveLeadContext,
+  llmCfg: { proxyPort: number; modelId: string },
+): Promise<LiveLeadResult> {
+  const { challenge: ch, store, preflight, pool } = ctx;
+  const inspectedPaths = new Set<string>();
+
+  if (store.acceptedFlagCount() >= ch.flag_count) {
+    return { status: "done", rationale: "All flags already accepted.", files_inspected: [], turns: 0 };
+  }
+
+  refreshPinwhySnapshotFile(ctx);
+  const initialFileIndex = buildChallengeFileIndex(store.challengeDir);
+  const extInit = pool.getExternalStatus();
+
+  const initialUserPrompt = [
+    `Challenge: ${ch.unique_code} — ${ch.name}`,
+    `Description: ${ch.description}`,
+    `External Acceptance: ${extInit.accepted_flags}/${extInit.flag_count} flags accepted | Pass: ${ctx.pass} | Multi-flag: ${ch.flag_count > 1} | Unstarted challenges remaining: ${ctx.hasUnstartedChallenges}`,
+    `Live Pool Capacity: max_concurrent_workers=${pool.maxActiveWorkers} | max_total_spawns=${pool.maxTotalSpawns} | remaining_sec=${extInit.remaining_sec}s`,
+    "",
+    "## Preflight Briefing (Passive)",
+    preflight.briefing,
+    "",
+    initialFileIndex,
+    "",
+    "You are now live. Inspect any files you want and/or call spawn_workers to dispatch 1 or more parallel workers, then coordinate them dynamically with wait_events / steer_worker / stop_worker.",
+  ].join("\n");
+
+  const messages: Array<Record<string, unknown>> = [
+    { role: "system", content: LEAD_SYSTEM_PROMPT },
+    { role: "user", content: initialUserPrompt },
+  ];
+
+  const callLeadLlm = async (): Promise<{ ok: boolean; body?: Record<string, unknown>; err?: string }> => {
+    let lastErr = "";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${llmCfg.proxyPort}/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: "Bearer local-proxy",
+            "x-fruit-worker-id": "lead",
+            "x-fruit-role": "reasoner",
+            "x-fruit-challenge-code": ch.unique_code,
+          },
+          body: JSON.stringify({
+            model: llmCfg.modelId,
+            stream: false,
+            messages,
+            tools: LEAD_TOOLS,
+            tool_choice: "auto",
+          }),
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (res.ok) {
+          return { ok: true, body: (await res.json()) as Record<string, unknown> };
+        }
+        lastErr = `HTTP ${res.status}`;
+        await res.text().catch(() => undefined);
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+      }
+      if (attempt === 0) await sleep(1500);
+    }
+    return { ok: false, err: lastErr };
+  };
+
+  let turns = 0;
+  let consecutiveNoToolTurns = 0;
+
+  while (turns < MAX_LEAD_TURNS) {
+    const extNow = pool.getExternalStatus();
+    if (extNow.accepted_flags >= extNow.flag_count) {
+      return {
+        status: "done",
+        rationale: "All flags confirmed by external platform acceptance.",
+        files_inspected: Array.from(inspectedPaths),
+        turns,
+      };
+    }
+    if (extNow.remaining_sec <= 15) {
+      return {
+        status: "timeout",
+        rationale: "Challenge time budget exhausted.",
+        files_inspected: Array.from(inspectedPaths),
+        turns,
+      };
+    }
+
+    turns += 1;
+    const resp = await callLeadLlm();
+    if (!resp.ok || !resp.body) {
+      // 若 Lead 请求异常但仍有活 Worker 在跑，先等一轮活事件避免白白浪费正在执行的探索
+      if (pool.listWorkers().some((w) => w.status === "running")) {
+        await pool.waitEvents({ mode: "all", timeout_sec: 45 });
+      }
+      return {
+        status: store.acceptedFlagCount() >= ch.flag_count ? "done" : "error",
+        rationale: `Lead LLM error: ${resp.err ?? "unknown"}`,
+        files_inspected: Array.from(inspectedPaths),
+        turns,
+      };
+    }
+
+    const choices = Array.isArray(resp.body.choices)
+      ? (resp.body.choices as Array<{ message?: { content?: string; tool_calls?: LeadToolCall[] } }>)
+      : [];
+    const msg = choices[0]?.message;
+    const toolCalls = Array.isArray(msg?.tool_calls) ? msg!.tool_calls : [];
+
+    if (toolCalls.length === 0) {
+      consecutiveNoToolTurns += 1;
+      const textContent = String(msg?.content ?? "");
+      messages.push({ role: "assistant", content: textContent });
+
+      const activeNow = pool.listWorkers().filter((w) => w.status === "running").length;
+      if (activeNow > 0 && consecutiveNoToolTurns <= 2) {
+        messages.push({
+          role: "user",
+          content: `${activeNow} worker(s) are still running. Do NOT stop with plain text — call wait_events, read_file, steer_worker, stop_worker, spawn_workers, or finish_session.`,
+        });
+        continue;
+      }
+      if (pool.getStats().totalSpawns === 0 && consecutiveNoToolTurns === 1) {
+        messages.push({
+          role: "user",
+          content: "You have not spawned any execution workers yet. Use spawn_workers to dispatch 1+ workers against the target, or call finish_session if genuinely impossible.",
+        });
+        continue;
+      }
+      return {
+        status: store.acceptedFlagCount() >= ch.flag_count ? "done" : ctx.pass === 1 ? "park" : "exhausted",
+        rationale: textContent.slice(0, 240) || "Lead stopped without further tool calls.",
+        files_inspected: Array.from(inspectedPaths),
+        turns,
+      };
+    }
+
+    consecutiveNoToolTurns = 0;
+    messages.push({
+      role: "assistant",
+      content: msg?.content ?? null,
+      tool_calls: toolCalls,
+    });
+
+    let finishedResult: LiveLeadResult | null = null;
+
+    for (const tc of toolCalls.slice(0, 8)) {
+      const fnName = String(tc.function?.name ?? "");
+      let args: Record<string, unknown> = {};
+      try {
+        args = (JSON.parse(String(tc.function?.arguments ?? "{}")) as Record<string, unknown>) ?? {};
+      } catch {
+        args = {};
+      }
+
+      let toolOutput = "";
+      if (fnName === "list_dir") {
+        const p = typeof args.path === "string" ? args.path : ".";
+        inspectedPaths.add(`ls:${p}`);
+        toolOutput = judgeListDir(store.challengeDir, p);
+      } else if (fnName === "read_file") {
+        const p = typeof args.path === "string" ? args.path : "";
+        if (!p) {
+          toolOutput = "Error: read_file requires 'path'.";
+        } else {
+          inspectedPaths.add(p);
+          toolOutput = judgeReadFile(
+            store.challengeDir,
+            p,
+            typeof args.start_line === "number" ? args.start_line : undefined,
+            typeof args.end_line === "number" ? args.end_line : undefined,
+          );
+        }
+      } else if (fnName === "grep_files") {
+        const pat = typeof args.pattern === "string" ? args.pattern : "";
+        const p = typeof args.path === "string" ? args.path : ".";
+        if (!pat) {
+          toolOutput = "Error: grep_files requires 'pattern'.";
+        } else {
+          inspectedPaths.add(`grep:${p}`);
+          toolOutput = judgeGrepFiles(store.challengeDir, pat, p);
+        }
+      } else if (fnName === "spawn_workers") {
+        const rawWorkers = Array.isArray(args.workers) ? (args.workers as LiveWorkerSpawnSpec[]) : [];
+        if (rawWorkers.length === 0) {
+          toolOutput = JSON.stringify({ error: "workers array must contain at least 1 worker spec." });
+        } else {
+          const res = await pool.spawnWorkers(rawWorkers);
+          toolOutput = JSON.stringify(res);
+        }
+      } else if (fnName === "wait_events") {
+        const mode = args.mode === "all" ? "all" : "any";
+        const timeoutSec = typeof args.timeout_sec === "number" ? args.timeout_sec : undefined;
+        const workerIds = Array.isArray(args.worker_ids)
+          ? args.worker_ids.filter((id): id is string => typeof id === "string")
+          : undefined;
+        const res = await pool.waitEvents({ mode, timeout_sec: timeoutSec, worker_ids: workerIds });
+        refreshPinwhySnapshotFile(ctx);
+        toolOutput = JSON.stringify(res);
+      } else if (fnName === "steer_worker") {
+        const wid = typeof args.worker_id === "string" ? args.worker_id : "";
+        const instruction = typeof args.instruction === "string" ? args.instruction : "";
+        const attachFiles = Array.isArray(args.attach_files)
+          ? args.attach_files.filter((p): p is string => typeof p === "string")
+          : undefined;
+        if (!wid || !instruction) {
+          toolOutput = JSON.stringify({ ok: false, message: "steer_worker requires worker_id and instruction." });
+        } else {
+          const res = await pool.steerWorker({ worker_id: wid, instruction, attach_files: attachFiles });
+          toolOutput = JSON.stringify(res);
+        }
+      } else if (fnName === "stop_worker") {
+        const wid = typeof args.worker_id === "string" ? args.worker_id : "";
+        const reason = typeof args.reason === "string" ? args.reason : undefined;
+        if (!wid) {
+          toolOutput = JSON.stringify({ ok: false, message: "stop_worker requires worker_id." });
+        } else {
+          const res = await pool.stopWorker({ worker_id: wid, reason });
+          refreshPinwhySnapshotFile(ctx);
+          toolOutput = JSON.stringify(res);
+        }
+      } else if (fnName === "finish_session") {
+        const rawStatus = String(args.status ?? "park");
+        const status: LiveLeadResult["status"] =
+          rawStatus === "done" || rawStatus === "park" || rawStatus === "exhausted" ? rawStatus : "park";
+        const rationale = String(args.rationale ?? "").slice(0, 320);
+        ctx.onLeadEvent?.("lead_finish_requested", { status, rationale });
+        toolOutput = JSON.stringify({
+          acknowledged: true,
+          status,
+          external_acceptance: pool.getExternalStatus(),
+        });
+        finishedResult = {
+          status,
+          rationale,
+          files_inspected: Array.from(inspectedPaths),
+          turns,
+        };
+      } else {
+        toolOutput = `Error: unknown tool '${fnName}'.`;
+      }
+
+      messages.push({
+        role: "tool",
+        tool_call_id: tc.id || `lead_tc_${turns}`,
+        content: toolOutput,
+      });
+    }
+
+    if (finishedResult) {
+      store.addGlobalCheckpoint(
+        `Lead finished (status=${finishedResult.status}, turns=${turns}, inspected=${inspectedPaths.size}, spawns=${pool.getStats().totalSpawns}): ${finishedResult.rationale}`,
+        "lead",
+      );
+      return finishedResult;
+    }
+  }
+
+  // 若触达最大编排轮次时池内仍有刚派出的活 Worker，先等待一轮收口避免白白掐断最后一路探索
+  if (
+    store.acceptedFlagCount() < ch.flag_count &&
+    pool.getExternalStatus().remaining_sec > 25 &&
+    pool.listWorkers().some((w) => w.status === "running")
+  ) {
+    await pool.waitEvents({ mode: "all", timeout_sec: 120 });
+  }
+
+  return {
+    status: store.acceptedFlagCount() >= ch.flag_count ? "done" : "exhausted",
+    rationale: `Reached max Lead turns (${MAX_LEAD_TURNS}).`,
+    files_inspected: Array.from(inspectedPaths),
+    turns,
+  };
+}

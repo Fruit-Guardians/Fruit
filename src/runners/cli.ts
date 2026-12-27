@@ -112,6 +112,8 @@ Options:
   --run-id <id>             Custom run directory name under runs/
   --runs-dir <path>         Explicit absolute/relative output directory
   --max-concurrency <N>     Override profile maxConcurrency slots
+  --orchestration <mode>    Orchestration mode: lead (live studio pool, default) | waves (batch)
+  --max-live-workers <N>    Max concurrent workers per challenge in lead mode
   --base-url <url>          Override BENCHMARK_BASE_URL
   --token <token>           Override BENCHMARK_TOKEN
   --plain                   Disable ANSI colors & live TTY footer (plain timestamped logs)
@@ -639,6 +641,15 @@ async function main(): Promise<void> {
   if (rawConcurrency) {
     const n = Number(rawConcurrency);
     if (Number.isFinite(n) && n >= 1) profile.maxConcurrency = Math.floor(n);
+  }
+  const rawOrch = (args.orchestration || process.env.FRUIT_ORCHESTRATION || "").trim().toLowerCase();
+  if (rawOrch === "lead" || rawOrch === "waves") {
+    profile.orchestration = rawOrch;
+  }
+  const rawLiveWorkers = args["max-live-workers"] || process.env.FRUIT_MAX_LIVE_WORKERS;
+  if (rawLiveWorkers) {
+    const n = Number(rawLiveWorkers);
+    if (Number.isFinite(n) && n >= 1 && n <= 8) profile.maxLiveWorkers = Math.floor(n);
   }
   const envCodemode = (process.env.FRUIT_ENABLE_CODEMODE ?? "").trim().toLowerCase();
   if (envCodemode === "false" || envCodemode === "0") {

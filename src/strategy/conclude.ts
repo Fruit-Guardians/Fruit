@@ -162,7 +162,7 @@ export async function runWarmConclude(
   store: ChallengeStateStore,
   scopeCtx: ScopeCheckContext,
   reason: string,
-  timeoutMs = 45_000,
+  timeoutMs = 60_000,
 ): Promise<ConcludeReport | null> {
   if (!worker.isRunning()) return null;
   const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, timeoutMs);

@@ -178,6 +178,10 @@ export interface ProfileConfig {
   multiFlagMaxTimeoutSec: number;
   hotForkWorkers: number;
   pass2Workers: number;
+  /** 编排模式：lead（持续在线 Lead 活协作池）或 waves（传统双阶段波次接力，保留用于对照实验） */
+  orchestration?: "lead" | "waves";
+  /** Lead 活协作模式下单题允许同时运行的执行 Worker 硬上限（默认 5） */
+  maxLiveWorkers?: number;
   contextResetTokens: number;
   maxTurnsWeb: number;
   maxTurnsBinary: number;
@@ -380,6 +384,94 @@ export interface ReasonRunMeta {
   previousPlanSummary?: string;
 }
 
+export interface LiveWorkerSpawnSpec {
+  title: string;
+  task: string;
+  context_mode?: DelegateContextMode;
+  boundaries?: string;
+  focus_files?: string[];
+  tier?: "fast" | "sniper";
+  max_turns?: number;
+}
+
+export interface LiveWorkerStatusSnapshot {
+  worker_id: string;
+  title: string;
+  status: "running" | "completed" | "stopped" | "error";
+  tier: "fast" | "sniper";
+  context_mode: DelegateContextMode;
+  turns: number;
+  elapsed_sec: number;
+  last_action?: string;
+  /** 最近 3 条真实工具动作摘要，供 Lead 在 wait_events 时识别空转或进展以便果断 steer/stop */
+  recent_actions?: string[];
+  artifact_path?: string;
+  finish_reason?: string;
+}
+
+export interface LivePoolEvent {
+  seq: number;
+  ts: number;
+  kind: "worker_finished" | "flag_accepted" | "milestone" | "credential" | "pivot" | "all_flags_captured";
+  worker_id?: string;
+  summary: string;
+  artifact_path?: string;
+}
+
+export interface LivePoolHandle {
+  maxActiveWorkers: number;
+  maxTotalSpawns: number;
+  spawnWorkers: (specs: LiveWorkerSpawnSpec[]) => Promise<{
+    spawned: Array<{ ok: boolean; worker_id?: string; title: string; error?: string }>;
+    active_count: number;
+    total_spawns: number;
+  }>;
+  waitEvents: (opts?: {
+    mode?: "any" | "all";
+    timeout_sec?: number;
+    worker_ids?: string[];
+  }) => Promise<{
+    woke_by: "events" | "all_done" | "all_flags_captured" | "timeout" | "no_active_workers";
+    events: LivePoolEvent[];
+    workers: LiveWorkerStatusSnapshot[];
+    external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
+  }>;
+  steerWorker: (opts: {
+    worker_id: string;
+    instruction: string;
+    attach_files?: string[];
+  }) => Promise<{ ok: boolean; worker_id: string; status: string; message: string }>;
+  stopWorker: (opts: {
+    worker_id: string;
+    reason?: string;
+  }) => Promise<{ ok: boolean; worker_id: string; status: string; artifact_path?: string; message: string }>;
+  listWorkers: () => LiveWorkerStatusSnapshot[];
+  getExternalStatus: () => { accepted_flags: number; flag_count: number; remaining_sec: number };
+  getStats: () => {
+    totalSpawns: number;
+    maxConcurrent: number;
+    steersDelivered: number;
+    earlyStops: number;
+  };
+}
+
+export interface LiveLeadContext {
+  challenge: Challenge;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  pool: LivePoolHandle;
+  pass: 1 | 2;
+  hasUnstartedChallenges: boolean;
+  onLeadEvent?: (action: string, data?: Record<string, unknown>) => void;
+}
+
+export interface LiveLeadResult {
+  status: "done" | "park" | "exhausted" | "timeout" | "error";
+  rationale: string;
+  files_inspected: string[];
+  turns: number;
+}
+
 export interface StrategyHooks {
   buildSystemPrompt?: (domain: ChallengeDomain) => string;
   preflight?: (ch: Challenge, started: StartResult, store: ChallengeStateStore) => Promise<PreflightResult>;
@@ -391,6 +483,8 @@ export interface StrategyHooks {
     hasUnstartedChallenges: boolean,
     meta?: ReasonRunMeta,
   ) => Promise<ReasonDecision>;
+  /** 持续在线 Lead 活协作入口（由 Lead 自主驱动 spawn / wait / steer / stop / read_file） */
+  runLeadSession?: (ctx: LiveLeadContext) => Promise<LiveLeadResult>;
 }
 
 export type FailureTag =

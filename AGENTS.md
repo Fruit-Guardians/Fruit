@@ -39,10 +39,10 @@
 
 | 目录 | 定位 | 改动原则 |
 | :--- | :--- | :--- |
-| `src/kernel/` | **运行时微内核**（`llm_proxy.ts`、`sse_bridge.ts`、`stream_guards.ts`、`pi_runner.ts`、`lifecycle.ts`、`scheduler.ts`、`attempt_control.ts`、`mission_accounting.ts`、`wave_context.ts`、`delegation.ts`、`challenge_ipc.ts`、`evidence_index.ts`、`state_store.ts`、`snapshot_renderer.ts`、`scope_policy.ts`、`evidence_gate.ts`、`verifier_gate.ts`、`pty_tool.ts`、`worker_config.ts`、`tsec_client.ts`、`watchdog.ts`、`report.ts`、`diagnostics.ts`、`ui.ts`、`utils.ts`） | 保持精简、单向依赖与确定性（单文件严控 `< 1000` 行；严禁反向导入 `strategy/`、`runners/` 或 `pi-extensions/`）。仅在修复真实缺陷、补强硬不变量或经明确架构决策时修改，修改必须附带回归测试。 |
+| `src/kernel/` | **运行时微内核**（`llm_proxy.ts`、`sse_bridge.ts`、`stream_guards.ts`、`pi_runner.ts`、`lifecycle.ts`、`scheduler.ts`、`worker_pool.ts`、`attempt_control.ts`、`mission_accounting.ts`、`wave_context.ts`、`delegation.ts`、`challenge_ipc.ts`、`evidence_index.ts`、`state_store.ts`、`snapshot_renderer.ts`、`scope_policy.ts`、`evidence_gate.ts`、`verifier_gate.ts`、`pty_tool.ts`、`worker_config.ts`、`tsec_client.ts`、`watchdog.ts`、`report.ts`、`diagnostics.ts`、`ui.ts`、`utils.ts`） | 保持精简、单向依赖与确定性（单文件严控 `< 1000` 行；严禁反向导入 `strategy/`、`runners/` 或 `pi-extensions/`）。仅在修复真实缺陷、补强硬不变量或经明确架构决策时修改，修改必须附带回归测试。 |
 | `src/runners/` | **产品入口与装配根**（`cli.ts` 及未来独立 Runner） | 组合 `kernel/` 与 `strategy/` 承接具体产品入口与业务语义，不反向污染运行时内核。 |
 | `src/pi-extensions/` | **透明拦截扩展**（`env-and-scope-guard.ts`、`output-and-pacing.ts`、`flag-sniffer.ts`、`doom-loop-breaker.ts`、`subagent-delegate.ts`） | 对 Worker 透明、零缓存破坏、零多余工具 Schema；子 Agent（`isSubagent: true`）物理锁死 Depth=1，绝不加载 `subagent-delegate.ts`。 |
-| `src/strategy/` & `skills/` | **可演化策略层**（`preflight/`、`pacing.ts`、`conclude.ts`、`reasoner.ts`、`skills/*.md`） | 日常迭代与提分的主战场（仅单向依赖 `kernel/` 与 `vendor/pinwhy-core/`）。所有 `skills/*.md` SOP 严格控制在 `<= 1536` 字节以内，只写高密度通用攻防方法论。 |
+| `src/strategy/` & `skills/` | **可演化策略层**（`preflight/`、`pacing.ts`、`conclude.ts`、`lead.ts`、`reasoner.ts`、`skills/*.md`） | 日常迭代与提分的主战场（仅单向依赖 `kernel/` 与 `vendor/pinwhy-core/`）。所有 `skills/*.md` SOP 严格控制在 `<= 1536` 字节以内，只写高密度通用攻防方法论。 |
 | `vendor/pinwhy-core/` | **离线图谱内核** | 零依赖纯 ESM；严禁引入 HTTP Server、CLI 或联网依赖。 |
 | `studio/` | **物理隔离伴生台（L1 只读数据面 + L2 受管 CLI 启动器）** | 独立 `studio/package.json`；严禁 `import` 任何 `src/*` 或改写 `runs/` 状态文件；L2 进程控制面默认仅允许回环监听并对写操作校验 `Host`/`Origin`（未配置显式远程开关与强令牌时拒绝非回环绑定）；在 `.dockerignore` 与根 `tsconfig.json` 彻底排除。 |
 | `config/`、`docker/`、`scripts/`、`tests/`、`docs/` | 配置、Hosted 打包、复盘工具、模块化测试与 `docs/postmortems/` 事故归档 | `Dockerfile.hosted` 必须保持精简（非 root、`linux/amd64`、`.tar.gz <= 3GB`、无 DinD）；改动内核前先查阅相关 postmortem。 |

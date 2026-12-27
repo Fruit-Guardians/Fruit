@@ -60,6 +60,16 @@ export interface RunDiagnostics {
     reopened: number;
     actions: Record<string, number>;
   };
+  lead: {
+    sessions: number;
+    spawns: number;
+    maxConcurrent: number;
+    steersDelivered: number;
+    earlyStops: number;
+    filesInspected: number;
+    claimConflicts: number;
+    statuses: Record<string, number>;
+  };
   guards: {
     counts: Record<string, number>;
     flagAccepted: number;
@@ -187,6 +197,7 @@ export function buildRunDiagnostics(
   const fallbackOutcomes: Record<string, number> = {};
   const nonOkCodes: Record<string, string[]> = {};
   const reasonerActions: Record<string, number> = {};
+  const leadStatuses: Record<string, number> = {};
   const guardCounts: Record<string, number> = {};
   const flagCircuitOpen: Array<{ code: string; source: string }> = [];
   const delegateAccum = new Map<string, { calls: number; ok: number; totalMs: number; flagsFound: number }>();
@@ -200,6 +211,13 @@ export function buildRunDiagnostics(
   let reasonerCalls = 0;
   let reasonerMarkDead = 0;
   let reasonerReopened = 0;
+  let leadSessions = 0;
+  let leadSpawns = 0;
+  let leadMaxConcurrent = 0;
+  let leadSteersDelivered = 0;
+  let leadEarlyStops = 0;
+  let leadFilesInspected = 0;
+  let leadClaimConflicts = 0;
   let flagAccepted = 0;
   let flagRejected = 0;
   let flagDuplicate = 0;
@@ -264,6 +282,19 @@ export function buildRunDiagnostics(
         reasonerActions[action] = (reasonerActions[action] ?? 0) + 1;
         reasonerMarkDead += Number(d.mark_dead ?? 0) || 0;
         reasonerReopened += Number(d.reopened ?? 0) || 0;
+      } else if (ev.kind === "lead") {
+        const act = String(d.action ?? "");
+        if (act === "lead_finish") {
+          leadSessions += 1;
+          const st = String(d.status ?? "unknown");
+          leadStatuses[st] = (leadStatuses[st] ?? 0) + 1;
+          leadSpawns += Number(d.total_spawns ?? 0) || 0;
+          leadMaxConcurrent = Math.max(leadMaxConcurrent, Number(d.max_concurrent ?? 0) || 0);
+          leadSteersDelivered += Number(d.steers_delivered ?? 0) || 0;
+          leadEarlyStops += Number(d.early_stops ?? 0) || 0;
+          leadFilesInspected += Number(d.files_inspected ?? 0) || 0;
+          if (d.claim_conflict) leadClaimConflicts += 1;
+        }
       } else if (ev.kind === "flag") {
         const st = String(d.status ?? "");
         if (st === "accepted") flagAccepted += 1;
@@ -400,6 +431,16 @@ export function buildRunDiagnostics(
       downgradeRatePct,
     },
     reasoner: { calls: reasonerCalls, markDead: reasonerMarkDead, reopened: reasonerReopened, actions: reasonerActions },
+    lead: {
+      sessions: leadSessions,
+      spawns: leadSpawns,
+      maxConcurrent: leadMaxConcurrent,
+      steersDelivered: leadSteersDelivered,
+      earlyStops: leadEarlyStops,
+      filesInspected: leadFilesInspected,
+      claimConflicts: leadClaimConflicts,
+      statuses: leadStatuses,
+    },
     guards: { counts: guardCounts, flagAccepted, flagRejected, flagDuplicate, flagCircuitOpen },
     delegates,
     alerts,
@@ -422,7 +463,9 @@ export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSumm
     const eff = meta.effectiveProfile ?? {};
     const cfgParts = [
       meta.gitSha ? `git=\`${meta.gitSha}\`` : "",
+      eff.orchestration ? `orch=\`${eff.orchestration}\`` : "",
       eff.maxConcurrency ? `slots=${eff.maxConcurrency}` : "",
+      eff.maxLiveWorkers ? `maxLive=${eff.maxLiveWorkers}` : "",
       eff.contextResetTokens ? `ctxReset=${formatTokens(Number(eff.contextResetTokens))}` : "",
       eff.singleFlagWebTimeoutSec ? `webTimeout=${eff.singleFlagWebTimeoutSec}s` : "",
       eff.stage1StallTurns ? `stall=${eff.stage1StallTurns}/${eff.waveStallTurns ?? "?"}` : "",
@@ -476,6 +519,11 @@ export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSumm
   if (diag.reasoner.calls > 0) {
     out.push(
       `- **Reasoner**: ${diag.reasoner.calls} calls (${formatKvPairs(diag.reasoner.actions)}) · markDead=${diag.reasoner.markDead} · reopened=${diag.reasoner.reopened}`,
+    );
+  }
+  if (diag.lead.sessions > 0) {
+    out.push(
+      `- **Lead Collaboration**: ${diag.lead.sessions} session(s) (${formatKvPairs(diag.lead.statuses)}) · spawns=${diag.lead.spawns} (maxConcurrent=${diag.lead.maxConcurrent}) · steers=${diag.lead.steersDelivered} · earlyStops=${diag.lead.earlyStops} · filesInspected=${diag.lead.filesInspected}${diag.lead.claimConflicts > 0 ? ` · **claimConflicts=${diag.lead.claimConflicts}**` : ""}`,
     );
   }
 
