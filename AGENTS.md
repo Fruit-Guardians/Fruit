@@ -91,4 +91,5 @@ npm run verify
 - **中文注释规范（Review 友好）**：关键模块入口、核心函数、非直观不变量（如扩展加载顺序、防越界/防逃逸校验、熔断阈值、并发去重、跨波次状态迁移）以及复杂条件分支**必须编写简洁高密度的中文注释**，重点解释「为什么这么设计（Why）」和边界约束，方便 Code Review 快速核对意图；注释一律以**中文为主**（必要的技术术语/协议名如 `SSE`、`KV-Cache`、`SIGTERM` 可保留英文）。
 - 修复 Bug 或修改 `src/kernel/`、`src/pi-extensions/` 行为时，必须在 `tests/` 中补充最小化回归测试。
 - 异步定时器（如 UI 刷新器）必须调用 `.unref()` 并在退出时清理，避免阻塞测试或进程退出。
+- **文档与 ADR 同步（One Home Per Fact）**：改动 `src/kernel/`、`src/strategy/`、`src/pi-extensions/`、`studio/` 或配置契约时，按 [docs/adr/README.md](docs/adr/README.md) 的同步矩阵更新唯一权威文档，关键架构取舍必须沉淀或修订对应 ADR。
 - 写入 `summary.md` / `live_status.json` 等状态文件必须采用原子写入（临时文件 + `rename`）。

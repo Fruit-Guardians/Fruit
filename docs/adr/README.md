@@ -1,0 +1,59 @@
+# 架构决策记录（Architecture Decision Records）
+
+本目录记录 Fruit 在 `src/kernel/`、`src/strategy/`、`src/pi-extensions/` 与 `studio/` 上的关键架构取舍——重点沉淀 **为什么这么做（Why）、放弃了什么备选、以及代码锚点**，避免后续演进时反复踩坑或破坏不变量。
+
+## ADR 索引
+
+| 编号 | 决策主题 | 状态 | 核心代码锚点 |
+| :--- | :--- | :--- | :--- |
+| [0001](0001-live-lead-pool-over-batch-waves.md) | 用持续在线 Lead + `LiveWorkerPool` 取代固定批处理 Waves | Accepted | `src/strategy/lead.ts`, `src/kernel/worker_pool.ts`, `src/kernel/evidence_index.ts` |
+| [0002](0002-worker-zero-bookkeeping-and-authority-separation.md) | Worker 零记账、外部验收唯一权威与禁止 Worker 间私聊 | Accepted | `src/strategy/conclude.ts`, `src/kernel/scheduler.ts`, `src/kernel/lifecycle.ts` |
+| [0003](0003-prefix-cache-first-and-four-tier-compression.md) | Prefix Cache First 与四级确定性上下文压缩（禁用内置 compact） | Accepted | `src/kernel/llm_proxy.ts`, `src/pi-extensions/output-and-pacing.ts`, `src/pi-extensions/env-and-scope-guard.ts` |
+| [0004](0004-single-source-of-truth-and-evidence-gate.md) | Pinwhy + `assets.json` 双投影、统一证据门禁与进展/知识解耦 | Accepted | `src/kernel/state_store.ts`, `src/kernel/evidence_gate.ts`, `src/kernel/snapshot_renderer.ts`, `src/kernel/mission_accounting.ts` |
+| [0005](0005-three-layer-scope-policy-and-clean-room.md) | 双重密钥洁净室、三层 Fail-Closed 安全边界与 5 环扩展顺序 | Accepted | `src/kernel/scope_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/` |
+| [0006](0006-studio-physical-isolation.md) | Fruit Studio 物理隔离架构（L1 只读数据面 + L2 受管启动器） | Accepted | `studio/server/index.ts`, `studio/server/security.ts`, `studio/server/launcher.ts`, `studio/server/workspace_db.ts` |
+| [0007](0007-local-llm-proxy-stream-guards-and-accounting.md) | L0 本地 LLM 代理、确定性流式护栏与同源三时间记账 | Accepted | `src/kernel/llm_proxy.ts`, `src/kernel/sse_bridge.ts`, `src/kernel/stream_guards.ts`, `src/kernel/diagnostics.ts` |
+
+---
+
+## 代码变更与文档同步矩阵（防文档漂移）
+
+改动代码时按下列映射同步更新唯一权威文档（遵循 **One Home Per Fact**，不在别处复制）：
+
+| 改动区域 | 必须检查同步的文档 | 何时必须新增 / 修订 ADR |
+| :--- | :--- | :--- |
+| `src/strategy/lead.ts`、`src/kernel/worker_pool.ts`、`src/kernel/delegation.ts` | [Learn](../learn/architecture.md) | 变更 Agent 角色边界、通信通道、早醒策略或并发隔离模型 |
+| `src/kernel/llm_proxy.ts`、`sse_bridge.ts`、`stream_guards.ts`、`pi_runner.ts` | [Learn](../learn/architecture.md)、[Reference](../reference/configuration-and-cli.md) | 变更压缩水位线/策略、扩展加载顺序、Failover 或流控契约 |
+| `src/kernel/state_store.ts`、`evidence_gate.ts`、`scope_policy.ts` | [Learn](../learn/architecture.md) | 变更图谱存储契约、证据门禁或三层安全策略 |
+| `src/runners/cli.ts`、`config/profiles.yaml`、`.env.example`、`report.ts` | [Reference](../reference/configuration-and-cli.md) | 新增运行模式或修改落盘协议时 |
+| `docker/`、`scripts/package_hosted.sh` | [Hosted Guide](../guides/hosted-deployment.md) | 变更托管容器基座或打包硬约束时 |
+| `studio/` | [Studio Guide](../guides/studio.md) | 变更 Studio 隔离边界、持久化方案或鉴权模型时 |
+| 修复真实线上/评测事故 | [Postmortems](../postmortems/README.md) | 若同时改变架构取舍，双向链接对应 ADR |
+
+---
+
+## 新建 ADR 模板
+
+文件命名：`docs/adr/NNNN-short-kebab-title.md`
+
+```markdown
+# ADR-NNNN：简短明确的决策标题
+
+- **状态**：Proposed | Accepted | Superseded by ADR-XXXX
+- **日期**：YYYY-MM-DD
+- **代码锚点**：`src/...`
+- **验证测试**：`tests/...`
+
+## 背景（Context）
+促使做出此决策的真实问题、约束与观测事实。
+
+## 决策（Decision）
+具体的架构设计与落地边界。
+
+## 放弃的备选（Alternatives Considered）
+列出 1–3 个曾认真考虑的方案及放弃原因。
+
+## 后果与演进边界（Consequences）
+- 正面收益；
+- 已知代价或刻意留白的边界（供未来重构评估）。
+```

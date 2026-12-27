@@ -28,11 +28,7 @@
 
 ---
 
-## 核心架构
-
-- **持续在线 Lead 活协作（`src/strategy/lead.ts` + `src/kernel/worker_pool.ts`）**：无 `bash` 权的 Lead 长会话统筹，按需并发派发 1～N 个零记账执行 Worker，支持事件早唤醒（`wait_events`）、运行中活纠偏（`steer_worker`）、提前止损（`stop_worker`）与自主查阅一手文件（`read_file` / `grep_files`）。
-- **物理隔离与确定性底线（`src/kernel/scope_policy.ts`）**：物理剥离控制面密钥、`clean` 上下文目录隔离、三层作用域拦截与外部平台唯一验收权威（`[AUTHORITY-GATE]`）。
-- **源头可观测性（`src/kernel/diagnostics.ts`）**：自动汇总 `summary.md` 与 `Harness Diagnostics`（上下文峰值、分角色缓存率、`finish_reason` 截断、Lead 协作指标与调参告警）。
+> 内核工作原理（Lead 活协作、上下文组装、四级压缩、三层安全边界与源头自观测）统一沉淀在 [docs/learn/architecture.md](docs/learn/architecture.md)，不再在此重复展开。
 
 ---
 
@@ -77,4 +73,11 @@ npm run studio:start
 npm run studio:dev
 ```
 
-> 详细工程约定、分层红线与编码纪律请参阅 [AGENTS.md](AGENTS.md)。
+---
+
+## 文档导航（One Home Per Fact）
+
+- **Learn（内核原理）**：[Agent 内核工作原理](docs/learn/architecture.md) — 角色拓扑、上下文组装、消息管道、四级压缩、记忆门禁与协作循环
+- **Guides（专项指南）**：[TSecBench Hosted 镜像上线](docs/guides/hosted-deployment.md) · [Fruit Studio 运行与安全配置](docs/guides/studio.md)
+- **Reference（唯一事实速查）**：[CLI、配置档、环境变量与落盘契约](docs/reference/configuration-and-cli.md)
+- **ADRs & 复盘**：[架构决策记录与代码同步矩阵](docs/adr/README.md) · [事故复盘归档（Postmortems）](docs/postmortems/README.md) · [工程红线（AGENTS.md）](AGENTS.md)

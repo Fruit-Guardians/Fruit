@@ -1,0 +1,96 @@
+# Reference：CLI、配置档、环境变量与落盘契约
+
+本页是 Fruit 所有**命令参数、配置档、环境变量、`runs/` 落盘结构与事件契约的唯一权威事实源（One Home Per Fact）**。工作原理见 [Learn](../learn/architecture.md)。
+
+---
+
+## CLI 命令与全量参数（`src/runners/cli.ts`）
+
+| 命令 | 支持参数 | 用途 |
+| :--- | :--- | :--- |
+| `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <lead\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--base-url <url>` `--token <tok>` `--plain` | 运行评测批次（默认 `balanced` + `lead` 模式） |
+| `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域） |
+| `npm run ask -- [opts]` | `--question "<text>"` `--model <id>` `--profile <name>`，或通过 stdin 传入 JSON `{ question, history?, contextSummary?, model? }` | 零工具纯只读分析通道（供 CLI 与 Studio Chat 调用） |
+| `npm run doctor` | `[--base-url <url>] [--token <tok>] [--plain]` | 6 项起跑前体检（Node 22、Pi/codemode、tmux/微传感器、LLM 连通性、平台与孤儿预警） |
+| `npm run clean-orphans` | `[--base-url <url>] [--token <tok>]` | 一键回收评测平台上残留的孤儿活容器 |
+| `npm run report -- <runs/id>` | `[--plain]` | 基于 `events.jsonl` 与 `llm_proxy.jsonl` 同源离线重建 `summary.md` 与 `live_status.json` |
+| `npm run inspect -- <runs/id/code>` | `[--limit <N>] [--all]` | 输出单题时间线、`finish_reason` 分布、护栏计数与图谱摘要 |
+| `npm run evolve -- <runs/id>` | — | 基于全批次 Trace 生成策略复盘与演化建议简报 |
+| `npm run verify` / `verify:all` | — | `hygiene + typecheck + build + npm test`（`verify:all` 额外执行 Studio typecheck 与测试） |
+
+---
+
+## 内置 Profile 配置档（`config/profiles.yaml`）
+
+| 字段 | `eco` | `balanced`（默认） | `max` | `debug` |
+| :--- | :---: | :---: | :---: | :---: |
+| `model` / `plannerModel` | `deepseek-flash` / `deepseek-flash` | `deepseek-flash` / `deepseek-flash` | `deepseek-flash` / `deepseek-v4-pro` | `deepseek-flash` / `deepseek-flash` |
+| `orchestration` / `maxLiveWorkers` | `lead` / `3` | `lead` / `5` | `lead` / `6` | `lead` / `4` |
+| `maxConcurrency` | `3` | `3` | `3` | `2` |
+| `hotForkWorkers` / `pass2Workers`（Waves） | `1` / `1` | `2` / `3` | `3` / `4` | `2` / `3` |
+| `singleFlagWebTimeoutSec` / `Binary` | `1200` / `1800` | `1800` / `2400` | `1800` / `2400` | `180` / `240` |
+| `singleFlagProgressBonusSec` | `300` | `600` | `600` | `180` |
+| `multiFlagInitial` / `Bonus` / `MaxTimeoutSec` | `1800` / `600` / `3600` | `2400` / `720` / `4200` | `2400` / `720` / `4200` | `300` / `120` / `600` |
+| `maxTurnsWeb` / `maxTurnsBinary` | `8` / `12` | `8` / `12` | `8` / `12` | `8` / `12` |
+| `stage1StallTurns` / `waveStallTurns` | `22` / `24` | `22` / `24` | `22` / `24` | `22` / `24` |
+| `contextResetTokens` / `enableCodemode` | `200000` / `true` | `200000` / `true` | `200000` / `true` | `200000` / `true` |
+| `totalBudgetSec` / `endgameNoNewSec` / `endgameGraceSec` | `28200` / `600` / `300` | `28200` / `600` / `300` | `28200` / `600` / `300` | `3600` / `120` / `60` |
+| `allowHint` | `"false"` | `"false"` | `"false"` | `"false"` |
+
+> 若仅通过 `DEEPSEEK_MODEL` 切换主模型且未配置独立 `FRUIT_PLANNER_BASE_URL`，`plannerModel` 自动跟随 `DEEPSEEK_MODEL`。
+
+---
+
+## 环境变量参考
+
+### Engine 环境变量（样本见 `.env.example`）
+
+| 变量 | 默认值 / 说明 |
+| :--- | :--- |
+| `BENCHMARK_BASE_URL` / `BENCHMARK_TOKEN` | TSecBench 平台地址与会话令牌 |
+| `TSECBENCH_HOSTED` | `false`；`true` 时自动启用 `https → http://*.tsecbench.gw` 降级与 `NO_PROXY` |
+| `DEEPSEEK_BASE_URL` / `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEY_2` / `DEEPSEEK_MODEL` | 主 OpenAI 兼容端点、双 Key 轮转与执行模型 ID |
+| `FRUIT_PLANNER_BASE_URL` / `FRUIT_PLANNER_API_KEY` / `FRUIT_PLANNER_MODEL` | 可选独立强模型端点与模型（用于 `reasoner` / `lead` / `advisor`） |
+| `FRUIT_ADVISOR_MODEL` | 单独覆盖 `advisor` 子智能体模型 |
+| `FRUIT_SNIPER_MODEL` / `FRUIT_SNIPER_MODELS` | Sniper 模型或逗号分隔的跨家族轮转模型池 |
+| `FRUIT_FALLBACK_BASE_URL` / `FRUIT_FALLBACK_API_KEY` / `FRUIT_FALLBACK_MODEL` | 首字节前无损 Failover 备用上游（遇 `401/402/429/5xx` 或 Header 超时切换） |
+| `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式、活 Worker 上限与并发槽数 |
+| `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
+| `FRUIT_MAX_TOKENS` | 单轮输出 token 上限（默认 DeepSeek `16384`，其他 `8192`） |
+| `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（默认 `200000`，下限 `16000`）与粘性观测掩码水位线（默认 `60000`） |
+| `FRUIT_LLM_HEADERS_TIMEOUT_MS` / `FRUIT_LLM_STREAM_IDLE_TIMEOUT_MS` | 首响头超时（默认 `120000ms`）与 Keepalive 感知流静默超时（默认 `90000ms`） |
+| `FRUIT_TOTAL_BUDGET_SEC` / `ALLOW_HINT` | 总限时覆盖（下限 `600s`，按比例缩放收尾安全垫）与终局 Hint 开关（`false` \| `endgame_ev`） |
+| `NO_COLOR` / `CI` / `FRUIT_DEBUG` | 禁用 ANSI、自动退化纯文本日志、开启调试日志 |
+
+### Studio 环境变量
+
+| 变量 | 默认值 / 说明 |
+| :--- | :--- |
+| `STUDIO_HOST` / `STUDIO_PORT` | 监听地址（默认 `127.0.0.1`）与端口（默认 `4318`） |
+| `FRUIT_RUNS_DIR` | 只读挂载的 `runs/` 目录（默认 `../runs`，亦可用 `--runs-dir` 参数覆盖） |
+| `STUDIO_DB_PATH` | 本地 SQLite 元数据路径（默认 `<repo>/.studio/workspace.db`） |
+| `STUDIO_ALLOW_REMOTE` / `STUDIO_AUTH_TOKEN` | 非回环监听显式开关与 `>= 16` 字符 Bearer 令牌（须同时配置） |
+
+---
+
+## 落盘协议与事件契约（`runs/<run-id>/`）
+
+```text
+runs/<run-id>/
+├── summary.md                 # 原子写入：总成绩单 + Harness Diagnostics 体检表
+├── live_status.json           # 原子写入：实时槽位快照 + effective_profile + diagnostics + 累计指标
+├── events.jsonl               # 全批次结构化事件流
+└── <challenge-code>/
+    ├── assets.json            # 硬资产单一事实源（targets/epoch, services, endpoints, creds, pivots, milestones, flags）
+    ├── .pinwhy/events.jsonl   # Pinwhy 事件溯源图谱
+    ├── .control/<wid>.json    # 0700 隔离凭据（Layer 1 全面封锁）
+    ├── ro/                    # 只读附件（Preflight 下载或 mission --repo 拷贝）
+    ├── workers/<wid>/         # Worker 独占可写目录（含隔离 .pi-agent/models.json）
+    ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · pinwhy_snapshot.md · <wid>/step_*.log
+    ├── trace.jsonl            # 全量 Pi RPC 事件流
+    └── llm_proxy.jsonl        # 全量 L0 LLM 遥测（role, pass, model, prompt/cached/comp tokens, finish_reason, guards）
+```
+
+- **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`flag`、`guard`、`delegate`。
+- **三时间记账口径**：`elapsed_sec`（Active 跨 Pass 累计占槽）、`wall_span_sec`（首尾自然跨度）、`queue_sec`（`max(0, wall_span_sec - elapsed_sec)` 轮间排队）。
+- **Mission 模式附加产物**：`mission_report.md`、`mission_result.json`。

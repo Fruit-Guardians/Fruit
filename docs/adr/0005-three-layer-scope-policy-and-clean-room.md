@@ -1,0 +1,28 @@
+# ADR-0005：双重密钥洁净室、三层安全边界与 5 环扩展加载顺序
+
+- **状态**：Accepted
+- **日期**：2026-12-27
+- **代码锚点**：`src/kernel/scope_policy.ts`、`src/kernel/pi_runner.ts`、`src/kernel/llm_proxy.ts`、`src/pi-extensions/`
+- **验证测试**：`tests/security_boundaries.test.ts`、`tests/runtime_and_extensions.test.ts`（真实 Pi RPC 管道顺序与洁净室）、`tests/harness_invariants.test.ts`（`P1-6`、`P1-7`、`P1-12`）
+
+## 背景（Context）
+自主攻防 Agent 会直接读取不可信靶机响应并执行任意 `bash` 命令。若仅靠提示词约束或单点拦截，面临三类高危风险：
+1. 靶机提示词注入或误操作泄露 `BENCHMARK_TOKEN` / LLM API Key 或读取 Worker 鉴权配置；
+2. 误扫 Docker 默认网关（`.1`/`.254`）、宿主机管理端口、云元数据或邻槽靶机触发平台反作弊违规；
+3. Pi 扩展顺序错误会提前截断输出，吞掉隐藏在 HTML 中段的 Flag 或 HTTP 头（[PM-001](../postmortems/001-extension-pipeline-order-and-token-isolation.md)）。
+
+## 决策（Decision）
+1. **双重物理密钥洁净室**：真实密钥仅留 L0 内存；Worker 进程经 `stripSensitiveEnv` + `BashSpawnHook` 双重剥离；模型请求全走 `127.0.0.1` 本地代理；Worker 凭据外置在 `challengeDir/.control/<wid>.json`（`0700`），所有 `/internal/*` IPC 强验随机 `x-fruit-worker-token`。
+2. **三层 Fail-Closed 安全边界（`scope_policy.ts`）**：
+   - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、敏感密钥变量名、`.control/`（含 symlink 穿越）、云元数据、本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；
+   - **Layer 2 `env_constraint`（默认全开）**：平台 API（`/api/v1/ranges`、`.tsecbench.gw`）、宿主机端口（`2375`/`2376`/`6443`/`10250`）、私网默认网桥网关（`.1`/`.254`）；
+   - **Layer 3 `authorization_policy`（Deny Overrides）**：`extraForbidden`（含邻槽 IP）永远优先于 `allowedHosts`；`clean` 模式额外物理封锁兄弟 `workers/<other>` 与 `.pinwhy/`。
+3. **锁死 5 环扩展顺序（`pi_runner.ts`）**：`pty_tool` → `flag-sniffer`/`finding-recorder`（最先见未截断原文且跳过静态 `read`）→ `output-and-pacing` → `doom-loop-breaker` → `env-and-scope-guard`（最末包 `<untrusted_tool_output>`）。
+
+## 放弃的备选（Alternatives Considered）
+- **将真实 API Key 传入子进程仅靠 Hook 擦除**：一旦 Hook 漏拦或子进程派生方式变化即发生真实泄密。
+- **在本地强制引入 macOS `sandbox-exec` / 嵌套容器沙箱**：运维复杂度与跨平台维护成本过高，当前阶段优先把 Hosted 单容器与确定性三层策略守牢。
+
+## 后果与演进边界（Consequences）
+- **收益**：在全部测试与实战跑测中实现零密钥泄露与可控越界拦截，且由 `tests/security_boundaries.test.ts` 与 `tests/runtime_and_extensions.test.ts` 锁死回归。
+- **已知代价与边界**：本地非容器模式下仍属工具/策略级隔离而非 OS 内核级沙箱，未来如需执行完全不可信本地负载，可在 `PiRpcWorker` 边界叠加外置沙箱。

@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史归档文档**：本文档为项目早期（PiSec v2.0 阶段）的初始架构规格书，仅保留作设计演进参考。当前 **Fruit v0.3.0** 的权威内核原理与架构决策请查阅 **[docs/learn/architecture.md](docs/learn/architecture.md)** 与 **[docs/adr/README.md](docs/adr/README.md)**。
+
 # PiSec v2.0：面向 TSecBench Top-1 冲榜的自主攻防 Agent Harness 架构规格书
 
 > **文档版本**：v2.0.1（终审锁版 — 已补齐 Pi 1.11.0 Schema、温热 Conclude 缓存保活、L3↔L0 本地 IPC 与并发工作目录隔离 4 项实现级边界）  
