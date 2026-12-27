@@ -10,7 +10,12 @@ import { createWorkerIpcCallbacks } from "../src/kernel/challenge_ipc.js";
 import { computeChallengeProgress, mergeCumulativeChallengeSummary } from "../src/kernel/mission_accounting.js";
 import { extractIntentContextSpec } from "../src/kernel/wave_context.js";
 import { readSafeFocusAttachments } from "../src/kernel/delegation.js";
-import { buildChallengeFileIndex, judgeReadFile } from "../src/kernel/evidence_index.js";
+import {
+  buildChallengeFileIndex,
+  exportLiveWorkerTailArtifact,
+  judgeReadFile,
+  judgeReadFileRef,
+} from "../src/kernel/evidence_index.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import { hasPeerIsolatedCommandReference } from "../src/kernel/scope_policy.js";
@@ -26,6 +31,7 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge, ChallengeRunSummary } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
+import { LiveWorkerPool } from "../src/kernel/worker_pool.js";
 import { createDefaultStrategyHooks } from "../src/strategy/index.js";
 import { parseReasonDecision, runReasoner } from "../src/strategy/reasoner.js";
 import { makeTestProfile } from "./helpers.js";
@@ -1223,5 +1229,130 @@ test("P1-13: concurrent abort/steer/sendCommand during PiRpcWorker shutdown neve
     await proxy.stop();
     await mockLlm.stop();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-14: judgeReadFileRef supports path:start-end slices, defaults trace refs to tail, and exportLiveWorkerTailArtifact writes running tail", () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-refs-"));
+  const artDir = path.join(chDir, "artifacts");
+  fs.mkdirSync(artDir, { recursive: true });
+  try {
+    // 250-line execution trace where breakthrough is at line 220 (past old 1..100 cutoff)
+    const traceDocLines = Array.from({ length: 250 }, (_, i) =>
+      i + 1 === 220 ? "BREAKTHROUGH_LINE_220: discovered /internal/admin" : `line ${i + 1} routine recon`,
+    );
+    fs.writeFileSync(path.join(artDir, "exec_live_s1-p1-w1.md"), traceDocLines.join("\n"));
+
+    // 1. Plain exec_live_*.md ref must default to TAIL (last 100 lines -> includes line 220!)
+    const tailRead = judgeReadFileRef(chDir, "artifacts/exec_live_s1-p1-w1.md", 100);
+    assert.match(tailRead, /BREAKTHROUGH_LINE_220/);
+    assert.match(tailRead, /\[Ref: artifacts\/exec_live_s1-p1-w1\.md:151-250\]/);
+
+    // 2. Explicit path:start-end slice returns exact requested lines
+    const exactRead = judgeReadFileRef(chDir, "artifacts/exec_live_s1-p1-w1.md:218-222", 100);
+    assert.match(exactRead, /220: BREAKTHROUGH_LINE_220/);
+    assert.match(exactRead, /\[Ref: artifacts\/exec_live_s1-p1-w1\.md:218-222\]/);
+    assert.doesNotMatch(exactRead, /line 1 routine/);
+
+    // 3. exportLiveWorkerTailArtifact exports running worker's recent calls from trace.jsonl
+    const tracePath = path.join(chDir, "trace.jsonl");
+    fs.writeFileSync(
+      tracePath,
+      [
+        JSON.stringify({ workerId: "s1-p1-w2", type: "tool_execution_start", toolName: "bash", args: { command: "curl /step1" } }),
+        JSON.stringify({ workerId: "s1-p1-w2", type: "message_end", message: { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "HTTP/1.1 403 Forbidden" }] } }),
+      ].join("\n") + "\n",
+    );
+    const liveRel = exportLiveWorkerTailArtifact({
+      challengeDir: chDir,
+      artifactsDir: artDir,
+      tracePath,
+      workerId: "s1-p1-w2",
+    });
+    assert.equal(liveRel, "artifacts/live_s1-p1-w2.md");
+    const liveContent = judgeReadFile(chDir, liveRel!, 1, 50);
+    assert.match(liveContent, /HTTP\/1\.1 403 Forbidden/);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-15: LiveWorkerPool exposes vital signs (last_result_preview, turns_since_milestone, doom_steers) and wakes Lead early on worker_struggling", async () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-vitals-"));
+  const ch: Challenge = {
+    unique_code: "web-vitals",
+    name: "Vitals Test",
+    description: "Test vital signs",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  let releaseWorker!: () => void;
+  const holdWorker = new Promise<void>((r) => {
+    releaseWorker = r;
+  });
+
+  const pool = new LiveWorkerPool({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 3,
+    defaultStallTurns: 20,
+    getDeadlineMs: () => Date.now() + 120_000,
+    callbacks: {
+      spawnWorker: async (wid) =>
+        ({
+          workerId: wid,
+          isRunning: () => true,
+          getTurnCount: () => 0,
+          abort: async () => releaseWorker(),
+          steer: async () => undefined,
+        }) as unknown as PiRpcWorker,
+      runWorker: async () => holdWorker,
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+    },
+  });
+
+  try {
+    const sp = await pool.spawnWorkers([{ title: "Probe stuck endpoint", task: "Test /admin" }]);
+    const wid = sp.spawned[0].worker_id!;
+    assert.ok(wid);
+
+    // Record tool output with untrusted wrapper & budget footer -> preview strips both cleanly
+    pool.recordToolResult(
+      wid,
+      "bash",
+      `<untrusted_tool_output tool="bash">\nHTTP/1.1 403 Forbidden\nAccess denied\n</untrusted_tool_output>\n\n[Budget: 5m left]`,
+      false,
+    );
+    pool.recordDoomSteer(wid, "repeated_cmd");
+
+    // waitEvents(mode="any") must wake immediately with worker_struggling + vital signs!
+    const woke = await pool.waitEvents({ mode: "any", timeout_sec: 10 });
+    assert.equal(woke.woke_by, "events");
+    assert.ok(woke.events.some((e) => e.kind === "worker_struggling" && e.worker_id === wid));
+    const snap = woke.workers.find((w) => w.worker_id === wid)!;
+    assert.equal(snap.doom_steers, 1);
+    assert.match(snap.last_result_preview ?? "", /HTTP\/1\.1 403 Forbidden/);
+    assert.doesNotMatch(snap.last_result_preview ?? "", /Budget:/);
+
+    // Halfway stall (10 of 20 turns w/o milestone) also triggers worker_struggling wakeup
+    pool.updateWorkerActivity(wid, "bash: curl /admin", 10);
+    const woke2 = await pool.waitEvents({ mode: "any", timeout_sec: 10 });
+    assert.ok(woke2.events.some((e) => e.kind === "worker_struggling" && e.summary.includes("10/20")));
+
+    // Milestone resets turns_since_milestone cleanly
+    pool.recordMilestone(wid);
+    assert.equal(pool.listWorkers().find((w) => w.worker_id === wid)?.turns_since_milestone, 0);
+  } finally {
+    releaseWorker();
+    await pool.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
   }
 });

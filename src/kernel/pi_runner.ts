@@ -635,6 +635,27 @@ export class PiRpcWorker {
     }
   }
 
+  /**
+   * 仅在 `abort()` 之后供 warmConclude 调用：短暂轮询 Pi RPC 状态直至上一轮流式输出完全结算为空闲态，
+   * 避免 abort 尚未落地就发总结指令导致撞上 `stop=aborted, outTok=0` 竞态。
+   */
+  async waitForIdleAfterAbort(timeoutMs = 2_500): Promise<void> {
+    if (!this.isRunning()) return;
+    const deadline = Date.now() + Math.max(200, timeoutMs);
+    while (this.isRunning() && Date.now() < deadline) {
+      try {
+        const st = await this.sendCommand({ type: "get_state" }, 2_000);
+        if (st.isStreaming !== true && st.isCompacting !== true) return;
+      } catch {
+        return;
+      }
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, 120);
+        t.unref?.();
+      });
+    }
+  }
+
   shutdown(graceMs = 5_000): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.intentionalShutdown = true;

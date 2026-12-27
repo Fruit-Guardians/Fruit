@@ -556,6 +556,12 @@ export class DualTrackScheduler {
                   contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
                 });
                 activeLivePool?.updateWorkerActivity(workerId, action);
+              } else if (rec.type === "message_end") {
+                const msg = rec.message as { role?: string; toolName?: string; isError?: boolean; content?: Array<{ type?: string; text?: string }> } | undefined;
+                if (activeLivePool && msg?.role === "toolResult" && Array.isArray(msg.content)) {
+                  const txt = msg.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+                  if (txt) activeLivePool.recordToolResult(workerId, String(msg.toolName ?? "tool"), txt, Boolean(msg.isError));
+                }
               } else if (rec.type === "turn_end") {
                 slotTurnCount += 1;
                 turnsSinceMilestone += 1;
@@ -604,50 +610,33 @@ export class DualTrackScheduler {
 
       const handleDelegate = !isSubagent
         ? createDelegateHandler({
-            workerId,
-            challenge: ch,
-            store,
-            profile: this.opts.profile,
-            systemPrompt,
-            proxyPort: this.opts.proxy.getPort(),
-            getDeadlineMs: () => budget.getDeadlineMs(),
+            workerId, challenge: ch, store, profile: this.opts.profile, systemPrompt,
+            proxyPort: this.opts.proxy.getPort(), getDeadlineMs: () => budget.getDeadlineMs(),
             log: (level, scope, msg) => this.log(level, scope, msg),
             recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
-            onAction: (action) =>
-              this.opts.ui?.upsertSlotLane(slotId, {
-                workerId,
-                label: laneLabel,
-                tier: laneTier,
-                action,
-                contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
-              }),
-            spawnSubagent: (subId, subOpts) =>
-              spawnAndRegisterWorker(subId, {
-                isSubagent: true,
-                isolatePeerWorkers: subOpts.isolatePeerWorkers,
-                role: "subagent",
-                maxTurns: subOpts.maxTurns,
-                systemPromptOverride: subOpts.systemPromptOverride,
-              }),
+            onAction: (action) => this.opts.ui?.upsertSlotLane(slotId, {
+              workerId, label: laneLabel, tier: laneTier, action,
+              contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
+            }),
+            spawnSubagent: (subId, subOpts) => spawnAndRegisterWorker(subId, {
+              isSubagent: true, isolatePeerWorkers: subOpts.isolatePeerWorkers, role: "subagent",
+              maxTurns: subOpts.maxTurns, systemPromptOverride: subOpts.systemPromptOverride,
+            }),
             cleanupSubagent: (subWorker) => cleanupWorker(subWorker),
           })
         : undefined;
 
       const { onFlag, onAsset } = createWorkerIpcCallbacks({
-        worker,
-        workerId,
-        challenge: ch,
-        effectiveDomain,
-        isMultiFlag,
-        store,
-        client: this.opts.client,
-        proxyPort: this.opts.proxy.getPort(),
-        benchmarkHost: this.benchmarkHost(),
-        siblingTargetIps: () => this.getSiblingTargetIps(ch.unique_code),
-        submittingFlags,
-        doomReasons,
+        worker, workerId, challenge: ch, effectiveDomain, isMultiFlag, store, client: this.opts.client,
+        proxyPort: this.opts.proxy.getPort(), benchmarkHost: this.benchmarkHost(),
+        siblingTargetIps: () => this.getSiblingTargetIps(ch.unique_code), submittingFlags, doomReasons,
         log: (level, scope, msg, structured) => this.log(level, scope, msg, structured),
-        recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
+        recordEvent: (level, scope, msg, kind, data) => {
+          this.recordEvent(level, scope, msg, kind, data);
+          if (kind === "guard" && data?.guard === "doom_steer") {
+            activeLivePool?.recordDoomSteer(workerId, String(data.detail ?? "doom_steer"));
+          }
+        },
         onFlagsUpdated: (collected) => {
           this.opts.ui?.updateSlot(slotId, { flagsCollected: collected });
           activeLivePool?.notifyExternalEvent(
@@ -659,11 +648,10 @@ export class DualTrackScheduler {
         onGraphChanged: syncSlotGraphStats,
         onMilestoneResetStall: () => {
           turnsSinceMilestone = 0;
+          activeLivePool?.recordMilestone(workerId);
           activeLivePool?.notifyExternalEvent("milestone", `Milestone observed on ${workerId}`, workerId);
         },
-        extendMultiFlagDeadline,
-        grantSingleFlagMilestoneBonus,
-        abortAllChallengeWorkers,
+        extendMultiFlagDeadline, grantSingleFlagMilestoneBonus, abortAllChallengeWorkers,
       });
 
       this.opts.proxy.registerWorker({

@@ -132,6 +132,93 @@ export function exportWorkerTraceArtifact(opts: {
   }
 }
 
+/**
+ * 轻量实时尾部导出（Live Tail）：在 Worker 仍在运行时截取 `trace.jsonl` 末尾最近 192KB，
+ * 抽取该 Worker 最近 N 步（默认 6 步）的工具调用与真实输出落盘至 `artifacts/live_<workerId>.md`，
+ * 让 Lead 无需新增工具、直接用 `read_file` 就能透视活 Worker 是否在空转或已接近突破。
+ */
+export function exportLiveWorkerTailArtifact(opts: {
+  challengeDir: string;
+  artifactsDir: string;
+  tracePath: string;
+  workerId: string;
+  maxSteps?: number;
+}): string | undefined {
+  try {
+    if (!fs.existsSync(opts.tracePath)) return undefined;
+    const st = fs.statSync(opts.tracePath);
+    if (!st.isFile() || st.size === 0) return undefined;
+    const tailBytes = Math.min(st.size, 196_608);
+    const fd = fs.openSync(opts.tracePath, "r");
+    let rawTail = "";
+    try {
+      const buf = Buffer.allocUnsafe(tailBytes);
+      fs.readSync(fd, buf, 0, tailBytes, st.size - tailBytes);
+      rawTail = buf.toString("utf-8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    const lines = rawTail.split("\n");
+    if (st.size > tailBytes && lines.length > 0) lines.shift();
+
+    const blocks: string[] = [];
+    let stepNum = 0;
+    for (const line of lines) {
+      if (!line.includes(opts.workerId)) continue;
+      let rec: Record<string, unknown>;
+      try {
+        rec = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (rec.workerId !== opts.workerId) continue;
+      const t = String(rec.type ?? "");
+      if (t === "tool_execution_start") {
+        stepNum += 1;
+        const toolName = String(rec.toolName ?? rec.name ?? "tool");
+        const argsStr = JSON.stringify(rec.args ?? {}).slice(0, 260);
+        blocks.push(`### Recent Call ${stepNum} — \`${toolName}\`\n\`${argsStr}\``);
+      } else if (t === "message_end") {
+        const msg = rec.message as Record<string, unknown> | undefined;
+        if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
+          const txt = msg.content
+            .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+            .map((b) => b.text)
+            .join("\n")
+            .trim()
+            .slice(0, 900);
+          if (txt) blocks.push(`**RESULT (${String(msg.toolName ?? "tool")})**:\n\`\`\`\n${txt}\n\`\`\``);
+        }
+      }
+    }
+    if (blocks.length === 0) return undefined;
+
+    const maxBlocks = Math.max(4, (opts.maxSteps ?? 6) * 2);
+    const recent = blocks.slice(-maxBlocks);
+    fs.mkdirSync(opts.artifactsDir, { recursive: true });
+    const safeWid = opts.workerId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const fullPath = path.join(opts.artifactsDir, `live_${safeWid}.md`);
+    const doc = [
+      `# Live Tail Snapshot: ${opts.workerId} (running)`,
+      `- **Recent tool calls shown**: ${Math.min(stepNum, opts.maxSteps ?? 6)}`,
+      "",
+      ...recent,
+      "",
+    ].join("\n\n");
+    fs.writeFileSync(fullPath, doc, "utf-8");
+    return path.relative(opts.challengeDir, fullPath);
+  } catch {
+    return undefined;
+  }
+}
+
+export function countSafeFileLines(challengeDir: string, relPath: string): number | undefined {
+  const safe = resolveSafeChallengePath(challengeDir, relPath);
+  if (!safe) return undefined;
+  const { lines } = statSummary(safe.absPath);
+  return lines >= 0 ? lines : undefined;
+}
+
 function statSummary(absPath: string): { bytes: number; lines: number } {
   try {
     const st = fs.statSync(absPath);
@@ -298,10 +385,41 @@ export function judgeReadFile(
       .map((l, idx) => `${s + idx}: ${l}`)
       .join("\n");
     const body = slice.length > MAX_READ_BYTES ? `${slice.slice(0, MAX_READ_BYTES)}\n...[truncated at 8KB]` : slice;
-    return `File: ${safe.relPath} (lines ${s}-${e} of ${lines.length})\n${body}`;
+    return `File: ${safe.relPath} (lines ${s}-${e} of ${lines.length}) [Ref: ${safe.relPath}:${s}-${e}]\n${body}`;
   } catch (err) {
     return `Error reading ${safe.relPath}: ${err instanceof Error ? err.message : String(err)}`;
   }
+}
+
+/**
+ * 解析并读取带行号切片的文件指针（支持 `path:start-end`、`path:start` 或纯 `path`）：
+ * - 当未指定行号且目标为执行轨迹/日志（`exec_*.md` / `live_*.md` / `*.log` / `*.jsonl`）时，
+ *   默认取尾部最近 `defaultMaxLines` 行（关键结论通常在后半段），避免像旧版那样死截前 100 行丢掉突破证据。
+ */
+export function judgeReadFileRef(
+  challengeDir: string,
+  refSpec: string,
+  defaultMaxLines = 100,
+): string {
+  const trimmed = String(refSpec ?? "").trim();
+  if (!trimmed) return "Error: empty file reference.";
+  const rangeMatch = trimmed.match(/^(.+?):(\d+)(?:-(\d+))?$/);
+  if (rangeMatch) {
+    const [, rawPath, sStr, eStr] = rangeMatch;
+    const s = Math.max(1, Number(sStr));
+    const e = eStr ? Math.min(s + 199, Math.max(s, Number(eStr))) : s + defaultMaxLines - 1;
+    return judgeReadFile(challengeDir, rawPath, s, e);
+  }
+  const safe = resolveSafeChallengePath(challengeDir, trimmed);
+  if (!safe) return `Error: path not found, outside challenge directory, or forbidden: ${trimmed}`;
+  const isTraceOrLog = /(?:^|\/)(?:exec_|live_)[^/]+\.md$|\.(?:log|jsonl)$/i.test(safe.relPath);
+  if (isTraceOrLog) {
+    const total = countSafeFileLines(challengeDir, safe.relPath);
+    if (typeof total === "number" && total > defaultMaxLines) {
+      return judgeReadFile(challengeDir, safe.relPath, total - defaultMaxLines + 1, total);
+    }
+  }
+  return judgeReadFile(challengeDir, safe.relPath, 1, defaultMaxLines);
 }
 
 /** 只读工具：在 challengeDir 内安全搜索关键词/正则（自动跳过 .control/ 与大二进制） */

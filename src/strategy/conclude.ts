@@ -165,6 +165,10 @@ export async function runWarmConclude(
   timeoutMs = 60_000,
 ): Promise<ConcludeReport | null> {
   if (!worker.isRunning()) return null;
+  if (worker.wasAbortRequested()) {
+    await worker.waitForIdleAfterAbort(2_500);
+    if (!worker.isRunning()) return null;
+  }
   const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, timeoutMs);
   const report = parseConcludeJson(reply);
   if (!report) return null;

@@ -373,7 +373,7 @@ export function buildRunDiagnostics(
   }
   if ((warmOutcomes.timeout ?? 0) > 0) {
     const codes = (nonOkCodes.timeout ?? []).join(", ");
-    alerts.push(`⚠️ [warmConclude] 温热总结超时 ${warmOutcomes.timeout} 次（45s 窗口可能偏短${codes ? `，题号: ${codes}` : ""}）`);
+    alerts.push(`⚠️ [warmConclude] 温热总结超时 ${warmOutcomes.timeout} 次（60s 窗口可能偏短${codes ? `，题号: ${codes}` : ""}）`);
   }
   if ((warmOutcomes.tool_drift ?? 0) > 0) {
     const codes = (nonOkCodes.tool_drift ?? []).join(", ");

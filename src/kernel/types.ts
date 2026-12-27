@@ -401,18 +401,34 @@ export interface LiveWorkerStatusSnapshot {
   tier: "fast" | "sniper";
   context_mode: DelegateContextMode;
   turns: number;
+  /** 距离上一次里程碑/有效突破已经空跑的轮次，帮助 Lead 识别卡死分支 */
+  turns_since_milestone?: number;
+  /** 本 Worker 已触发的 doom_steer 次数（>0 说明正在重复撞墙） */
+  doom_steers?: number;
   elapsed_sec: number;
   last_action?: string;
   /** 最近 3 条真实工具动作摘要，供 Lead 在 wait_events 时识别空转或进展以便果断 steer/stop */
   recent_actions?: string[];
+  /** 最后一次工具调用的真实输出微摘要（<=140字），让 Lead 无需猜就能看清活 Worker 是否卡死 */
+  last_result_preview?: string;
+  /** 运行中 Worker 的实时最近 6 步轨迹文件（可用 read_file 直接透视） */
+  live_trace_path?: string;
   artifact_path?: string;
+  artifact_lines?: number;
   finish_reason?: string;
 }
 
 export interface LivePoolEvent {
   seq: number;
   ts: number;
-  kind: "worker_finished" | "flag_accepted" | "milestone" | "credential" | "pivot" | "all_flags_captured";
+  kind:
+    | "worker_finished"
+    | "worker_struggling"
+    | "flag_accepted"
+    | "milestone"
+    | "credential"
+    | "pivot"
+    | "all_flags_captured";
   worker_id?: string;
   summary: string;
   artifact_path?: string;

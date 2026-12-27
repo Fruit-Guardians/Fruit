@@ -15,7 +15,12 @@ import type {
   PreflightResult,
 } from "./types.js";
 import type { PiRpcWorker } from "./pi_runner.js";
-import { exportWorkerTraceArtifact, judgeReadFile } from "./evidence_index.js";
+import {
+  countSafeFileLines,
+  exportLiveWorkerTailArtifact,
+  exportWorkerTraceArtifact,
+  judgeReadFileRef,
+} from "./evidence_index.js";
 
 export interface LiveWorkerSpawnCallbacks {
   spawnWorker: (
@@ -64,11 +69,37 @@ interface ManagedWorkerEntry {
   /** 若由 Lead 同步调用 stop_worker 回收，结果已直接返回给 Lead，避免再向 eventQueue 推重复唤醒事件 */
   suppressFinishEvent?: boolean;
   artifactPath?: string;
+  artifactLines?: number;
+  liveTracePath?: string;
   finishReason?: string;
   lastAction?: string;
   recentActions: string[];
+  lastResultPreview?: string;
   turns: number;
+  turnsSinceMilestone: number;
+  doomSteers: number;
+  halfwayAlerted: boolean;
   donePromise: Promise<void>;
+}
+
+/** 剥离不可信标签与 L0 预算尾部，提取 <=140 字的单行工具结果摘要供 Lead 实时判断活 Worker 状态 */
+function formatConciseResultPreview(toolName: string, rawText: string, isError?: boolean): string {
+  const cleaned = rawText
+    .replace(/^<untrusted_tool_output[^>]*>\s*/i, "")
+    .replace(/\s*<\/untrusted_tool_output>[\s\S]*$/i, "")
+    .replace(/\n\n\[(?:Budget:|TEAM SYNC|FLAG |DOOM-LOOP)[\s\S]*$/i, "")
+    .trim();
+  const lines = cleaned
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return `${toolName}: (empty${isError ? ", error" : ""})`;
+  // 优先挑含 HTTP 状态码 / 报错 / 关键命中信息的行，否则取末行（最新输出）
+  const signal =
+    lines.find((l) => /(?:HTTP\/\d|status[=: ]+\d{3}|403|404|500|Traceback|Error:|Exception|FLAG|ACCEPTED|blocked)/i.test(l)) ??
+    lines[lines.length - 1];
+  const compact = signal.replace(/\s+/g, " ").slice(0, 120);
+  return `${toolName}${isError ? "[err]" : ""}: ${compact}`;
 }
 
 /**
@@ -110,7 +141,7 @@ export function buildLiveWorkerPrompt(opts: {
   if (spec.focus_files?.length) {
     const excerpts: string[] = [];
     for (const rel of spec.focus_files.slice(0, 6)) {
-      const content = judgeReadFile(challengeDir, rel, 1, 100);
+      const content = judgeReadFileRef(challengeDir, rel, 100);
       if (!content.startsWith("Error:")) {
         excerpts.push(content);
       }
@@ -178,7 +209,7 @@ export class LiveWorkerPool implements LivePoolHandle {
     }
   }
 
-  /** 记录运行中 Worker 的最新工具动作与轮次（更新轮次时绝不用空值或 turn_end 覆盖真实动作） */
+  /** 记录运行中 Worker 的最新工具动作与轮次（更新轮次时绝不用空值或 turn_end 覆盖真实动作），并在半程停滞时主动早唤醒 Lead */
   updateWorkerActivity(workerId: string, action?: string, turns?: number): void {
     const entry = this.entries.get(workerId);
     if (!entry) return;
@@ -190,7 +221,68 @@ export class LiveWorkerPool implements LivePoolHandle {
         entry.recentActions.splice(0, entry.recentActions.length - 3);
       }
     }
-    if (typeof turns === "number") entry.turns = turns;
+    if (typeof turns === "number" && turns > entry.turns) {
+      const delta = turns - entry.turns;
+      entry.turns = turns;
+      entry.turnsSinceMilestone += delta;
+      const halfway = Math.max(10, Math.floor(this.opts.defaultStallTurns / 2));
+      if (
+        entry.status === "running" &&
+        !entry.halfwayAlerted &&
+        entry.turnsSinceMilestone >= halfway &&
+        this.opts.store.acceptedFlagCount() < this.opts.challenge.flag_count
+      ) {
+        entry.halfwayAlerted = true;
+        const livePath = this.refreshLiveTail(entry);
+        this.pushEvent({
+          kind: "worker_struggling",
+          worker_id: workerId,
+          summary: `${workerId} (${entry.title}) reached ${entry.turnsSinceMilestone}/${this.opts.defaultStallTurns} turns w/o milestone${entry.lastResultPreview ? ` (${entry.lastResultPreview})` : ""}${livePath ? ` — inspect ${livePath} to steer or stop` : ""}`,
+          artifact_path: livePath,
+        });
+      }
+    }
+  }
+
+  /** 记录运行中 Worker 的最新工具结果微摘要，零额外 LLM 成本为 Lead 提供实时透视 */
+  recordToolResult(workerId: string, toolName: string, rawText: string, isError?: boolean): void {
+    const entry = this.entries.get(workerId);
+    if (!entry) return;
+    entry.lastResultPreview = formatConciseResultPreview(toolName, rawText, isError);
+  }
+
+  /** 里程碑重置该 Worker 的无进展计数与半程告警标记 */
+  recordMilestone(workerId: string): void {
+    const entry = this.entries.get(workerId);
+    if (!entry) return;
+    entry.turnsSinceMilestone = 0;
+    entry.halfwayAlerted = false;
+  }
+
+  /** Worker 触发 doom_steer（重复命令/WAF 撞墙）时立刻推一条 worker_struggling 早唤醒 Lead 介入会诊 */
+  recordDoomSteer(workerId: string, reason: string): void {
+    const entry = this.entries.get(workerId);
+    if (!entry || entry.status !== "running") return;
+    entry.doomSteers += 1;
+    const livePath = this.refreshLiveTail(entry);
+    this.pushEvent({
+      kind: "worker_struggling",
+      worker_id: workerId,
+      summary: `${workerId} (${entry.title}) hit doom_steer (${reason}, #${entry.doomSteers})${livePath ? ` — inspect ${livePath} to steer or stop` : ""}`,
+      artifact_path: livePath,
+    });
+  }
+
+  private refreshLiveTail(entry: ManagedWorkerEntry): string | undefined {
+    const p = exportLiveWorkerTailArtifact({
+      challengeDir: this.opts.challengeDir,
+      artifactsDir: this.opts.store.artifactsDir,
+      tracePath: this.opts.store.tracePath,
+      workerId: entry.workerId,
+      maxSteps: 6,
+    });
+    if (p) entry.liveTracePath = p;
+    return entry.liveTracePath;
   }
 
   private pushEvent(ev: Omit<LivePoolEvent, "seq" | "ts">): void {
@@ -233,10 +325,15 @@ export class LiveWorkerPool implements LivePoolHandle {
       tier: e.tier,
       context_mode: e.contextMode,
       turns: e.worker ? Math.max(e.turns, e.worker.getTurnCount()) : e.turns,
+      turns_since_milestone: e.turnsSinceMilestone,
+      ...(e.doomSteers > 0 ? { doom_steers: e.doomSteers } : {}),
       elapsed_sec: Math.max(0, Math.round((now - e.startedAtMs) / 1000)),
       ...(e.lastAction ? { last_action: e.lastAction } : {}),
       ...(e.recentActions.length > 0 ? { recent_actions: [...e.recentActions] } : {}),
+      ...(e.lastResultPreview ? { last_result_preview: e.lastResultPreview } : {}),
+      ...(e.status === "running" && e.liveTracePath ? { live_trace_path: e.liveTracePath } : {}),
       ...(e.artifactPath ? { artifact_path: e.artifactPath } : {}),
+      ...(typeof e.artifactLines === "number" ? { artifact_lines: e.artifactLines } : {}),
       ...(e.finishReason ? { finish_reason: e.finishReason } : {}),
     }));
   }
@@ -312,6 +409,9 @@ export class LiveWorkerPool implements LivePoolHandle {
         stopRequested: false,
         recentActions: [],
         turns: 0,
+        turnsSinceMilestone: 0,
+        doomSteers: 0,
+        halfwayAlerted: false,
         donePromise: Promise.resolve(),
       };
       this.entries.set(workerId, entry);
@@ -364,7 +464,10 @@ export class LiveWorkerPool implements LivePoolHandle {
               workerId,
               label: "live",
             });
-            if (artPath) entry.artifactPath = artPath;
+            if (artPath) {
+              entry.artifactPath = artPath;
+              entry.artifactLines = countSafeFileLines(this.opts.challengeDir, artPath);
+            }
             await this.opts.callbacks.cleanupWorker(w).catch(() => undefined);
 
             entry.status = entry.stopRequested ? "stopped" : hadError ? "error" : "completed";
@@ -381,10 +484,11 @@ export class LiveWorkerPool implements LivePoolHandle {
               }
             }
             if (!entry.suppressFinishEvent) {
+              const lineNote = typeof entry.artifactLines === "number" ? ` (${entry.artifactLines} lines)` : "";
               this.pushEvent({
                 kind: "worker_finished",
                 worker_id: workerId,
-                summary: `${workerId} (${title}) ${entry.status} after ${entry.turns} turn(s)${entry.artifactPath ? ` — inspect ${entry.artifactPath}` : ""}`,
+                summary: `${workerId} (${title}) ${entry.status} after ${entry.turns} turn(s)${entry.artifactPath ? ` — inspect ${entry.artifactPath}${lineNote}` : ""}`,
                 artifact_path: entry.artifactPath,
               });
             }
@@ -434,6 +538,10 @@ export class LiveWorkerPool implements LivePoolHandle {
       wokeBy: "events" | "all_done" | "all_flags_captured" | "timeout" | "no_active_workers",
       events: LivePoolEvent[],
     ) => {
+      // 每次唤醒 Lead 前为仍在运行的活 Worker 增量刷新最近 6 步实时轨迹，供 Lead 直接 read_file 透视
+      for (const e of this.activeEntries()) {
+        this.refreshLiveTail(e);
+      }
       this.opts.callbacks.onPoolEventLog?.("lead_wait", {
         mode,
         woke_by: wokeBy,
@@ -531,7 +639,7 @@ export class LiveWorkerPool implements LivePoolHandle {
     ];
     let attachedCount = 0;
     for (const rel of (opts.attach_files ?? []).slice(0, 4)) {
-      const excerpt = judgeReadFile(this.opts.challengeDir, rel, 1, 80);
+      const excerpt = judgeReadFileRef(this.opts.challengeDir, rel, 80);
       if (!excerpt.startsWith("Error:")) {
         blocks.push("", excerpt);
         attachedCount += 1;
