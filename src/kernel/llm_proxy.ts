@@ -61,24 +61,28 @@ export interface LlmProxyOptions {
 }
 
 const HIGH_SIGNAL_TOOL_RE = /\[FLAG ACCEPTED\]|\[SYSTEM\]|\buid=\d+\(|root:[^:\n]*:0:0:|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/;
+/** Lead 长会话的历史 read_file 切片已带无损 [Ref: ...] 指针，仅强制豁免已验收与系统级指令，避免含 uid=/root: 的旧切片永久撑爆上下文 */
+const LEAD_CRITICAL_SIGNAL_RE = /\[FLAG ACCEPTED\]|\[SYSTEM\]/;
 const ARCHIVED_PATH_RE = /archived at ([^\s\]—]+)/;
 const SLICE_REF_RE = /\[Ref:\s*([^\]]+)\]/;
 
 /**
  * 确定性观测掩码（Observation Masking）：
  * 将 `idx < cutIndexExclusive` 的历史冗长 `tool` 返回体折叠为单行归档指针，
- * 同时保留最近输出、Assistant 推理链以及高信号突破（Flag/UID/私钥/[TEAM SYNC]）。
+ * 同时保留最近输出、Assistant 推理链以及高信号突破（Worker 保留 Flag/UID/私钥；Lead 仅豁免 Flag/SYSTEM 并保留无损 `[Ref: ...]` 指针）。
  * 配合 `LocalLlmProxy` 的粘性水位线使用，可大幅延长上下文寿命且不破坏后续轮次的 KV-Cache 前缀。
  */
 export function applyObservationMasking(
   messages: Array<Record<string, unknown>>,
   cutIndexExclusive: number,
   minCharsToMask = 600,
+  opts?: { leadSession?: boolean },
 ): { messages: Array<Record<string, unknown>>; maskedCount: number; savedChars: number } {
   if (cutIndexExclusive <= 0 || !Array.isArray(messages) || messages.length === 0) {
     return { messages, maskedCount: 0, savedChars: 0 };
   }
 
+  const keepSignalRe = opts?.leadSession ? LEAD_CRITICAL_SIGNAL_RE : HIGH_SIGNAL_TOOL_RE;
   let maskedCount = 0;
   let savedChars = 0;
   const limit = Math.min(cutIndexExclusive, messages.length);
@@ -91,7 +95,7 @@ export function applyObservationMasking(
     if (
       content.length < minCharsToMask ||
       content.startsWith("[masked-observation:") ||
-      HIGH_SIGNAL_TOOL_RE.test(content)
+      keepSignalRe.test(content)
     ) {
       return msg;
     }
@@ -235,7 +239,7 @@ export class LocalLlmProxy {
     const envWatermark = Number(process.env.FRUIT_MASK_WATERMARK_TOKENS ?? "");
     this.observationMaskWatermarkTokens =
       options.observationMaskWatermarkTokens ??
-      (Number.isFinite(envWatermark) && envWatermark > 0 ? envWatermark : 60_000);
+      (Number.isFinite(envWatermark) && envWatermark > 0 ? envWatermark : 120_000);
     const envHeadersTimeout = Number(process.env.FRUIT_LLM_HEADERS_TIMEOUT_MS ?? "");
     this.upstreamHeadersTimeoutMs =
       options.upstreamHeadersTimeoutMs ??
@@ -523,7 +527,7 @@ export class LocalLlmProxy {
           }
 
           if (cutIndex > 0) {
-            const masked = applyObservationMasking(msgs, cutIndex);
+            const masked = applyObservationMasking(msgs, cutIndex, 600, { leadSession: isLeadSession });
             if (masked.maskedCount > 0) {
               parsed.messages = masked.messages;
               modified = true;

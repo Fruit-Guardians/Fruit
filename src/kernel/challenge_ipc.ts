@@ -28,7 +28,7 @@ export interface WorkerIpcContext {
   recordEvent?: (level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>) => void;
   onFlagsUpdated: (collected: number) => void;
   onGraphChanged?: () => void;
-  onMilestoneResetStall: () => void;
+  onMilestoneResetStall: (milestoneKind?: string) => void;
   extendMultiFlagDeadline: () => void;
   grantSingleFlagMilestoneBonus: (reason: string) => void;
   abortAllChallengeWorkers: () => void;
@@ -125,7 +125,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
         });
       }
       if (added) {
-        ctx.onMilestoneResetStall();
+        ctx.onMilestoneResetStall(mKind);
         ctx.onGraphChanged?.();
         ctx.extendMultiFlagDeadline();
         if (mKind === "rce_or_shell" || mKind === "file_leak" || mKind === "flag_file") {
@@ -135,6 +135,16 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       return { accepted: added };
     }
     if (payload.kind === "http_obs" && typeof payload.path === "string") {
+      // 过滤非目标公网 FQDN（如外部文档/搜索引擎 URL），防噪声挤占 Discovered Endpoints
+      const obsHost = typeof payload.host === "string" ? payload.host.trim().toLowerCase() : "";
+      if (obsHost && obsHost.includes(".") && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(obsHost) && !obsHost.includes(":") && !/\.(?:local|internal|lan|corp|test|home|arpa|svc|cluster)$/i.test(obsHost)) {
+        const targetHosts = new Set(
+          store.getActiveTargets().map((t) => t.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0].toLowerCase()),
+        );
+        if (!targetHosts.has(obsHost)) {
+          return { accepted: false, reason: "off_scope_public_host" };
+        }
+      }
       const method = String(payload.method ?? "GET").toUpperCase();
       const status = typeof payload.status === "number" ? payload.status : undefined;
       const bodyLen = typeof payload.bodyLen === "number" ? payload.bodyLen : undefined;

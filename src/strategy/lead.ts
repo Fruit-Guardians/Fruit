@@ -23,16 +23,46 @@ import type {
 } from "../kernel/types.js";
 import { sleep } from "../kernel/utils.js";
 
-const MAX_LEAD_TURNS = 80;
+const BASE_LEAD_TURNS = 80;
+const EXTRA_TURNS_PER_FLAG = 40;
+const MAX_BASE_LEAD_TURNS = 260;
+const PROGRESS_BONUS_LEAD_TURNS = 30;
+const HARD_CAP_LEAD_TURNS = 320;
+
+/** 池内无活跃 Worker 时连续纯读轮次的提醒/软门禁阈值（一旦有活 Worker 运行即不受此限） */
+export const IDLE_READ_WARN_TURNS = 4;
+export const IDLE_READ_GATE_TURNS = 10;
+
+const READ_ONLY_TOOLS = new Set(["list_dir", "read_file", "grep_files"]);
+
+/**
+ * 按任务目标规模计算 Lead 编排轮次预算：
+ * - 单目标维持 80 轮防失控空转；多目标按目标数线性放大，避免多段纵深任务在时间充裕时被 80 轮硬切；
+ * - 外部平台每新增确认一枚目标，追加 +30 轮进度顺延（总硬上限 320），与 `attempt_control.ts` 时间顺延对齐。
+ */
+export function computeLeadTurnBudget(flagCount: number): {
+  baseMaxTurns: number;
+  progressBonusTurns: number;
+  hardCapTurns: number;
+} {
+  const safeCount = Math.max(1, Math.floor(flagCount || 1));
+  const baseMaxTurns = Math.min(MAX_BASE_LEAD_TURNS, BASE_LEAD_TURNS + (safeCount - 1) * EXTRA_TURNS_PER_FLAG);
+  return {
+    baseMaxTurns,
+    progressBonusTurns: PROGRESS_BONUS_LEAD_TURNS,
+    hardCapTurns: Math.max(baseMaxTurns, HARD_CAP_LEAD_TURNS),
+  };
+}
 
 const LEAD_SYSTEM_PROMPT = `You are the Lead Orchestrator of an autonomous offensive security studio.
 You do NOT have a shell or bash tool. Instead, you collaborate with real execution workers through a live worker pool and inspect objective files directly.
 
 Core Operating Philosophy (Live Studio Collaboration — NOT Rigid Batches):
-1. ADAPTIVE CONCURRENCY (No fixed script, no blind over-spawning):
-   - If ro/ has source code, binaries, or artifacts, inspect key files first (list_dir / read_file / grep_files) to form a sharp attack map.
-   - If the target has a single narrow surface with no source attachments, start with 1–2 focused workers; expand to 3–max_concurrent_workers once multiple endpoints, services, or competing hypotheses emerge.
-   - When multiple distinct services, modules, or hypotheses ARE already visible, fan out parallel workers immediately with explicit non-overlapping boundaries.
+1. ADAPTIVE CONCURRENCY (No fixed script, no blind over-spawning, no serial reading stalls):
+   - If ro/ has source code, binaries, or artifacts, inspect key files first by BATCHING up to 6–8 independent list_dir / grep_files / read_file calls in a SINGLE turn (use grep_files to jump to exact lines instead of paging 200 lines at a time).
+   - Never spend many consecutive turns serially reading files while 0 workers are active: dispatch your first 1–2 focused workers early so execution runs in parallel while you continue inspecting remaining files.
+   - Expand to 3–max_concurrent_workers once multiple endpoints, services, or competing hypotheses emerge; when multiple distinct services, modules, or hypotheses ARE already visible, fan out parallel workers immediately with explicit non-overlapping boundaries.
+   - On multi-flag challenges (accepted_flags < flag_count) when lead_budget.idle_slots >= 2, do NOT leave slots idle behind a single slow/polling worker—keep 2–3 orthogonal workers active in parallel (including clean-context workers whenever a shared_facts line stalls).
 2. LIVE EVENT-DRIVEN COLLABORATION, RECEIPTS & CROSS-WORKER SYNTHESIS:
    - Prefer wait_events(mode="any", timeout_sec=60..120) so you wake immediately on worker_finished, worker_struggling (doom_steer or halfway stall), flag_accepted, milestone, credential, or pivot.
    - Every worker_finished event includes a deterministic receipt (tested_surfaces, unique_anomalies, created_files, delta_findings, artifact_path/lines), and wait_events returns a global frontier_coverage map. Use unique_anomalies across DIFFERENT workers to synthesize cross-worker exploit chains instead of repeating already-tested surfaces!
@@ -250,12 +280,16 @@ export async function runLeadOrchestrator(
   const initialFileIndex = buildChallengeFileIndex(store.challengeDir);
   const extInit = pool.getExternalStatus();
 
-  // Pass 2（或断点续攻）若存在上一轮落盘的交接卡 artifacts/lead_handoff.md，首轮直接挂载前沿避免重复侦察
+  const budgetCfg = computeLeadTurnBudget(ch.flag_count);
+  let maxTurns = budgetCfg.baseMaxTurns;
+  let lastAcceptedFlags = extInit.accepted_flags;
+
+  // Pass 2（或断点续跑）若存在上一轮落盘的交接卡 artifacts/lead_handoff.md，首轮直接挂载前沿避免重复侦察
   const handoffFile = path.join(store.artifactsDir, "lead_handoff.md");
   let priorHandoffBlock = "";
   if (fs.existsSync(handoffFile)) {
     try {
-      const rawHandoff = fs.readFileSync(handoffFile, "utf-8").trim().slice(0, 2200);
+      const rawHandoff = fs.readFileSync(handoffFile, "utf-8").trim().slice(0, 3600);
       if (rawHandoff) {
         priorHandoffBlock = ["", "## Prior Pass Lead Handoff (Verified Frontier — Do Not Repeat Dead Ends)", rawHandoff].join("\n");
       }
@@ -264,19 +298,32 @@ export async function runLeadOrchestrator(
     }
   }
 
+  // Pass 2 或存在历史沉淀时，首轮直接内联精炼 Pinwhy + Assets 快照，消除 Lead 串行翻读数十份旧文件的动机
+  const assetsInit = store.getAssets();
+  const hasPriorState =
+    ctx.pass >= 2 ||
+    Boolean(priorHandoffBlock) ||
+    assetsInit.flags.length > 0 ||
+    assetsInit.credentials.length > 0 ||
+    (assetsInit.milestones?.length ?? 0) > 0;
+  const priorSnapshotBlock = hasPriorState
+    ? ["", "## Verified Prior State Snapshot (Pinwhy + Assets)", store.renderCompactSnapshot(2800)].join("\n")
+    : "";
+
   const initialUserPrompt = [
     `Challenge: ${ch.unique_code} — ${ch.name}`,
     `Description: ${ch.description}`,
     `External Acceptance: ${extInit.accepted_flags}/${extInit.flag_count} flags accepted | Pass: ${ctx.pass} | Multi-flag: ${ch.flag_count > 1} | Unstarted challenges remaining: ${ctx.hasUnstartedChallenges}`,
-    `Live Pool Capacity: max_concurrent_workers=${pool.maxActiveWorkers} | max_total_spawns=${pool.maxTotalSpawns} | remaining_sec=${extInit.remaining_sec}s`,
+    `Live Pool Capacity: max_concurrent_workers=${pool.maxActiveWorkers} | max_total_spawns=${pool.maxTotalSpawns} | max_lead_turns=${maxTurns} | remaining_sec=${extInit.remaining_sec}s`,
     "",
     "## Preflight Briefing (Passive)",
     preflight.briefing,
     ...(priorHandoffBlock ? [priorHandoffBlock] : []),
+    ...(priorSnapshotBlock ? [priorSnapshotBlock] : []),
     "",
     initialFileIndex,
     "",
-    "You are now live. Inspect any files you want and/or call spawn_workers to dispatch 1 or more parallel workers, then coordinate them dynamically with wait_events / steer_worker / stop_worker.",
+    "You are now live. Batch parallel read_file/grep_files calls when inspecting files, dispatch 1+ workers early with spawn_workers (you can keep inspecting files while workers run), and coordinate dynamically with wait_events / steer_worker / stop_worker.",
   ].join("\n");
 
   const messages: Array<Record<string, unknown>> = [
@@ -323,8 +370,9 @@ export async function runLeadOrchestrator(
 
   let turns = 0;
   let consecutiveNoToolTurns = 0;
+  let consecutiveIdleReadTurns = 0;
 
-  while (turns < MAX_LEAD_TURNS) {
+  while (turns < maxTurns) {
     const extNow = pool.getExternalStatus();
     if (extNow.accepted_flags >= extNow.flag_count) {
       return {
@@ -333,6 +381,20 @@ export async function runLeadOrchestrator(
         files_inspected: Array.from(inspectedPaths),
         turns,
       };
+    }
+    // 外部平台每新增确认一枚目标，自动顺延 Lead 编排轮次上限，避免正破冰推进时被轮次硬切
+    if (extNow.accepted_flags > lastAcceptedFlags) {
+      const deltaFlags = extNow.accepted_flags - lastAcceptedFlags;
+      lastAcceptedFlags = extNow.accepted_flags;
+      const nextMaxTurns = Math.min(budgetCfg.hardCapTurns, maxTurns + deltaFlags * budgetCfg.progressBonusTurns);
+      if (nextMaxTurns > maxTurns) {
+        maxTurns = nextMaxTurns;
+        ctx.onLeadEvent?.("lead_budget_extended", {
+          accepted_flags: extNow.accepted_flags,
+          flag_count: extNow.flag_count,
+          max_turns: maxTurns,
+        });
+      }
     }
     if (extNow.remaining_sec <= 15) {
       return {
@@ -416,8 +478,42 @@ export async function runLeadOrchestrator(
     messages.push(buildAssistantMsg(true));
 
     let finishedResult: LiveLeadResult | null = null;
+    const boundedCalls = toolCalls.slice(0, 8);
+    const activeWorkersBefore = pool.listWorkers().filter((w) => w.status === "running").length;
+    const isPureReadOnlyTurn =
+      boundedCalls.length > 0 &&
+      boundedCalls.every((tc) => READ_ONLY_TOOLS.has(String(tc.function?.name ?? "")));
+    // 空闲池读节奏软门禁：池内 0 活 Worker 且连续只读已满 10 轮时，暂停新读盘并提示先派首波 Worker，
+    // 一旦池内有活 Worker 运行，Lead 仍可无限制查阅任意文件。
+    const shouldGateIdleRead =
+      activeWorkersBefore === 0 &&
+      isPureReadOnlyTurn &&
+      consecutiveIdleReadTurns >= IDLE_READ_GATE_TURNS;
 
-    for (const tc of toolCalls.slice(0, 8)) {
+    if (shouldGateIdleRead) {
+      ctx.onLeadEvent?.("lead_idle_read_gated", {
+        consecutive_idle_read_turns: consecutiveIdleReadTurns,
+        turns,
+        max_turns: maxTurns,
+      });
+    }
+
+    const buildLeadBudgetSnapshot = () => {
+      const extCur = pool.getExternalStatus();
+      const st = pool.getStats();
+      const activeCur = pool.listWorkers().filter((w) => w.status === "running").length;
+      return {
+        turn: turns,
+        max_turns: maxTurns,
+        total_spawns: st.totalSpawns,
+        max_total_spawns: pool.maxTotalSpawns,
+        active_workers: activeCur,
+        idle_slots: Math.max(0, pool.maxActiveWorkers - activeCur),
+        remaining_sec: extCur.remaining_sec,
+      };
+    };
+
+    for (const tc of boundedCalls) {
       const fnName = String(tc.function?.name ?? "");
       let args: Record<string, unknown> = {};
       try {
@@ -427,7 +523,12 @@ export async function runLeadOrchestrator(
       }
 
       let toolOutput = "";
-      if (fnName === "list_dir") {
+      if (shouldGateIdleRead) {
+        toolOutput =
+          `[Lead Pacing Gate] Worker pool has been idle for ${consecutiveIdleReadTurns} consecutive read-only turns ` +
+          `(turn ${turns}/${maxTurns}, remaining ${extNow.remaining_sec}s). Call spawn_workers now to start live execution—` +
+          `once 1+ workers are running, you can inspect any remaining files in parallel without restriction.`;
+      } else if (fnName === "list_dir") {
         const p = typeof args.path === "string" ? args.path : ".";
         inspectedPaths.add(`ls:${p}`);
         toolOutput = judgeListDir(store.challengeDir, p);
@@ -459,7 +560,7 @@ export async function runLeadOrchestrator(
           toolOutput = JSON.stringify({ error: "workers array must contain at least 1 worker spec." });
         } else {
           const res = await pool.spawnWorkers(rawWorkers);
-          toolOutput = JSON.stringify(res);
+          toolOutput = JSON.stringify({ ...res, lead_budget: buildLeadBudgetSnapshot() });
         }
       } else if (fnName === "wait_events") {
         const mode = args.mode === "all" ? "all" : "any";
@@ -469,7 +570,7 @@ export async function runLeadOrchestrator(
           : undefined;
         const res = await pool.waitEvents({ mode, timeout_sec: timeoutSec, worker_ids: workerIds });
         refreshPinwhySnapshotFile(ctx);
-        toolOutput = JSON.stringify(res);
+        toolOutput = JSON.stringify({ ...res, lead_budget: buildLeadBudgetSnapshot() });
       } else if (fnName === "steer_worker") {
         const wid = typeof args.worker_id === "string" ? args.worker_id : "";
         const instruction = typeof args.instruction === "string" ? args.instruction : "";
@@ -520,6 +621,23 @@ export async function runLeadOrchestrator(
       });
     }
 
+    const activeWorkersAfter = pool.listWorkers().filter((w) => w.status === "running").length;
+    if (isPureReadOnlyTurn && activeWorkersBefore === 0 && activeWorkersAfter === 0) {
+      consecutiveIdleReadTurns += 1;
+      // 连续空闲只读达提醒阈值时，仅追加至本轮最后一条 tool 返回尾部，零 Prefix Cache 破坏
+      if (!shouldGateIdleRead && consecutiveIdleReadTurns >= IDLE_READ_WARN_TURNS) {
+        const lastMsg = messages[messages.length - 1];
+        if (lastMsg && lastMsg.role === "tool" && typeof lastMsg.content === "string") {
+          lastMsg.content +=
+            `\n\n[Lead Pacing: ${consecutiveIdleReadTurns}/${IDLE_READ_GATE_TURNS} consecutive idle read-only turns ` +
+            `while 0 workers are active (turn ${turns}/${maxTurns}, remaining ${extNow.remaining_sec}s). ` +
+            `Batch parallel reads/greps in 1 turn and call spawn_workers soon—you can keep reading files once workers are running.]`;
+        }
+      }
+    } else {
+      consecutiveIdleReadTurns = 0;
+    }
+
     if (finishedResult) {
       store.addGlobalCheckpoint(
         `Lead finished (status=${finishedResult.status}, turns=${turns}, inspected=${inspectedPaths.size}, spawns=${pool.getStats().totalSpawns}): ${finishedResult.rationale}`,
@@ -540,7 +658,7 @@ export async function runLeadOrchestrator(
 
   return {
     status: store.acceptedFlagCount() >= ch.flag_count ? "done" : "exhausted",
-    rationale: `Reached max Lead turns (${MAX_LEAD_TURNS}).`,
+    rationale: `Reached max Lead turns (${maxTurns}).`,
     files_inspected: Array.from(inspectedPaths),
     turns,
   };

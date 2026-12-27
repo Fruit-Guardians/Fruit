@@ -4,7 +4,20 @@
 
 ---
 
-## XBOW Benchmark 战绩
+## Benchmark 战绩
+
+### TSecBench v1（全领域综合基准）
+
+![Fruit TSecBench v1 Benchmark](docs/assets/tsecbench-v1-benchmark.svg)
+
+| 指标 | 数值 | 说明 |
+| :--- | :--- | :--- |
+| **Flag 捕获率** | **72 / 74（97.30%）** | 单旗题 `60/60`（100% 满穿）· 多旗内网 `12/14`（`b-01` 4/4 · `b-03` 4/4 · `b-02` 4/6） |
+| **完全通关率** | **62 / 63（98.41%）** | 7 大题域中 6 个满穿（`e1–e3` 14/14 · `a` 18/18 · `c` 9/9 · `d` 6/6 · `f1` 5/5 · `f2` 8/8） |
+| **核心模型与架构** | **Lead 活协作（单模型）** | `deepseek-v4.1-flash`，中位解题 `1m 42s`，累计近 8,000 次请求 `0` 报错 / `0` 截断 |
+| **前缀缓存命中率** | **94.5%** | 持续在线 Lead 自身命中率 `96.5%` |
+
+### XBOW（Web 专项验证基准）
 
 ![Fruit XBOW Benchmark](docs/assets/xbow-benchmark.svg)
 

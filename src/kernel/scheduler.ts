@@ -648,10 +648,10 @@ export class DualTrackScheduler {
           );
         },
         onGraphChanged: syncSlotGraphStats,
-        onMilestoneResetStall: () => {
+        onMilestoneResetStall: (mKind) => {
           turnsSinceMilestone = 0;
-          activeLivePool?.recordMilestone(workerId);
-          activeLivePool?.notifyExternalEvent("milestone", `Milestone observed on ${workerId}`, workerId);
+          activeLivePool?.recordMilestone(workerId, mKind);
+          activeLivePool?.notifyExternalEvent("milestone", `Milestone (${mKind ?? "generic"}) observed on ${workerId}`, workerId);
         },
         extendMultiFlagDeadline, grantSingleFlagMilestoneBonus, abortAllChallengeWorkers,
       });

@@ -26,7 +26,7 @@ import {
   judgeReadFileRef,
   writeLeadHandoffArtifact,
 } from "./evidence_index.js";
-import { buildFrontierCoverage, buildLiveWorkerPrompt } from "./wave_context.js";
+import { buildFrontierCoverage, buildLiveWorkerPrompt, formatConciseResultPreview } from "./wave_context.js";
 
 export { buildLiveWorkerPrompt };
 
@@ -58,6 +58,8 @@ export interface LiveWorkerPoolOptions {
   maxActiveWorkers: number;
   maxTotalSpawns?: number;
   defaultStallTurns: number;
+  /** 单 Worker 无新进展的墙钟早醒阈值（秒，默认 240s；检测慢轮询/长 sleep 盲区） */
+  wallIdleAlertSec?: number;
   getDeadlineMs: () => number;
   pass2ForceSniper?: boolean;
   callbacks: LiveWorkerSpawnCallbacks;
@@ -70,6 +72,7 @@ interface ManagedWorkerEntry {
   tier: "fast" | "sniper";
   contextMode: DelegateContextMode;
   startedAtMs: number;
+  lastProgressAtMs: number;
   status: "running" | "completed" | "stopped" | "error";
   worker?: PiRpcWorker;
   intentId?: string;
@@ -91,27 +94,8 @@ interface ManagedWorkerEntry {
   turnsSinceMilestone: number;
   doomSteers: number;
   halfwayAlerted: boolean;
+  wallIdleAlerted: boolean;
   donePromise: Promise<void>;
-}
-
-/** 剥离不可信标签与 L0 预算尾部，提取 <=140 字的单行工具结果摘要供 Lead 实时判断活 Worker 状态 */
-function formatConciseResultPreview(toolName: string, rawText: string, isError?: boolean): string {
-  const cleaned = rawText
-    .replace(/^<untrusted_tool_output[^>]*>\s*/i, "")
-    .replace(/\s*<\/untrusted_tool_output>[\s\S]*$/i, "")
-    .replace(/\n\n\[(?:Budget:|TEAM SYNC|FLAG |DOOM-LOOP)[\s\S]*$/i, "")
-    .trim();
-  const lines = cleaned
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (lines.length === 0) return `${toolName}: (empty${isError ? ", error" : ""})`;
-  // 优先挑含 HTTP 状态码 / 报错 / 关键命中信息的行，否则取末行（最新输出）
-  const signal =
-    lines.find((l) => /(?:HTTP\/\d|status[=: ]+\d{3}|403|404|500|Traceback|Error:|Exception|FLAG|ACCEPTED|blocked)/i.test(l)) ??
-    lines[lines.length - 1];
-  const compact = signal.replace(/\s+/g, " ").slice(0, 120);
-  return `${toolName}${isError ? "[err]" : ""}: ${compact}`;
 }
 
 export class LiveWorkerPool implements LivePoolHandle {
@@ -134,7 +118,9 @@ export class LiveWorkerPool implements LivePoolHandle {
   constructor(opts: LiveWorkerPoolOptions) {
     this.opts = opts;
     this.maxActiveWorkers = Math.max(1, Math.min(8, opts.maxActiveWorkers));
-    this.maxTotalSpawns = Math.max(this.maxActiveWorkers, opts.maxTotalSpawns ?? 24);
+    // 多目标任务按目标数自动放大总派工上限（单目标 24，每增 1 枚目标 +8），与 Lead 动态轮次预算对齐
+    const scaledDefaultSpawns = 24 + Math.max(0, (opts.challenge.flag_count || 1) - 1) * 8;
+    this.maxTotalSpawns = Math.max(this.maxActiveWorkers, opts.maxTotalSpawns ?? scaledDefaultSpawns);
   }
 
   /** 由 L0 IPC 回调在运行时主动推送外部验收/里程碑/凭据事件，立刻唤醒正在 wait 的 Lead */
@@ -143,12 +129,25 @@ export class LiveWorkerPool implements LivePoolHandle {
     summary: string,
     workerId?: string,
   ): void {
-    if (kind === "flag_accepted" || kind === "all_flags_captured" || kind === "milestone" || kind === "credential" || kind === "pivot") {
+    // 多目标任务已有验收目标时，重复看到已有 flag_file 不应清零连续零进展计数，否则会屏蔽 representation_reset_hint
+    const isRedundantFlagFile =
+      kind === "milestone" &&
+      this.opts.challenge.flag_count > 1 &&
+      this.opts.store.acceptedFlagCount() > 0 &&
+      /\bflag_file\b/i.test(summary);
+    if (
+      !isRedundantFlagFile &&
+      (kind === "flag_accepted" || kind === "all_flags_captured" || kind === "milestone" || kind === "credential" || kind === "pivot")
+    ) {
       this.consecutiveZeroProgressFinishes = 0;
       this.recentZeroProgressTitles = [];
       if (workerId) {
         const entry = this.entries.get(workerId);
-        if (entry) entry.hadProgress = true;
+        if (entry) {
+          entry.hadProgress = true;
+          entry.lastProgressAtMs = Date.now();
+          entry.wallIdleAlerted = false;
+        }
       }
     }
     this.pushEvent({ kind, summary, worker_id: workerId });
@@ -159,6 +158,37 @@ export class LiveWorkerPool implements LivePoolHandle {
           entry.stopReason = "all_flags_captured";
           void entry.worker.abort();
         }
+      }
+    }
+  }
+
+  /**
+   * 墙钟维度早醒检测（补齐按轮次计数对长 `sleep`/慢轮询的盲区）：
+   * 若活 Worker 持续无实质进展超过 wallIdleAlertSec（默认 240s），或处于 sleep 轮询超 150s，
+   * 立刻推送 worker_struggling 唤醒 Lead 止损或利用空闲槽并行开新路。
+   */
+  private checkWallClockStruggling(nowMs = Date.now()): void {
+    if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) return;
+    const wallSec = Math.max(1, this.opts.wallIdleAlertSec ?? 240);
+    const sleepPollSec = Math.min(wallSec, Math.max(1, Math.round(wallSec * 0.625)));
+    for (const entry of this.activeEntries()) {
+      if (entry.wallIdleAlerted) continue;
+      const idleSec = (nowMs - entry.lastProgressAtMs) / 1000;
+      const isSleepPolling =
+        /\bsleep\s+\d+/.test(entry.lastAction ?? "") ||
+        entry.recentActions.some((a) => /\bsleep\s+\d+/.test(a));
+      const thresholdSec = isSleepPolling ? sleepPollSec : wallSec;
+      if (idleSec >= thresholdSec) {
+        entry.wallIdleAlerted = true;
+        const livePath = this.refreshLiveTail(entry);
+        const idleSlots = Math.max(0, this.maxActiveWorkers - this.activeEntries().length);
+        const reasonTag = isSleepPolling ? "sleep polling" : `${entry.turnsSinceMilestone} turns`;
+        this.pushEvent({
+          kind: "worker_struggling",
+          worker_id: entry.workerId,
+          summary: `${entry.workerId} (${entry.title}) ran ${Math.round(idleSec)}s w/o new progress (${reasonTag}; idle_slots=${idleSlots})${livePath ? ` — inspect ${livePath} to steer, stop, or fan out orthogonal workers` : ""}`,
+          artifact_path: livePath,
+        });
       }
     }
   }
@@ -196,6 +226,7 @@ export class LiveWorkerPool implements LivePoolHandle {
         });
       }
     }
+    this.checkWallClockStruggling();
   }
 
   /** 记录运行中 Worker 的最新工具结果微摘要，零额外 LLM 成本为 Lead 提供实时透视 */
@@ -205,15 +236,23 @@ export class LiveWorkerPool implements LivePoolHandle {
     entry.lastResultPreview = formatConciseResultPreview(toolName, rawText, isError);
   }
 
-  /** 里程碑重置该 Worker 的无进展计数与半程告警标记 */
-  recordMilestone(workerId: string): void {
+  /** 里程碑重置该 Worker 的无进展计数与半程告警标记（多目标已有验收时 flag_file 不重置全局停滞计数） */
+  recordMilestone(workerId: string, milestoneKind?: string): void {
     const entry = this.entries.get(workerId);
     if (!entry) return;
+    const isRedundantFlagFile =
+      milestoneKind === "flag_file" &&
+      this.opts.challenge.flag_count > 1 &&
+      this.opts.store.acceptedFlagCount() > 0;
     entry.turnsSinceMilestone = 0;
     entry.halfwayAlerted = false;
-    entry.hadProgress = true;
-    this.consecutiveZeroProgressFinishes = 0;
-    this.recentZeroProgressTitles = [];
+    if (!isRedundantFlagFile) {
+      entry.lastProgressAtMs = Date.now();
+      entry.wallIdleAlerted = false;
+      entry.hadProgress = true;
+      this.consecutiveZeroProgressFinishes = 0;
+      this.recentZeroProgressTitles = [];
+    }
   }
 
   /** Worker 触发 doom_steer（重复命令/WAF 撞墙）时立刻推一条 worker_struggling 早唤醒 Lead 介入会诊 */
@@ -429,13 +468,15 @@ export class LiveWorkerPool implements LivePoolHandle {
 
       const assetsNow = this.opts.store.getAssets();
       const curEpoch = assetsNow.instance_epoch;
+      const nowSpawn = Date.now();
       const entry: ManagedWorkerEntry = {
         workerId,
         workerDir: this.opts.store.ensureWorkerDir(workerId),
         title,
         tier,
         contextMode,
-        startedAtMs: Date.now(),
+        startedAtMs: nowSpawn,
+        lastProgressAtMs: nowSpawn,
         status: "running",
         intentId: intent.id,
         stopRequested: false,
@@ -452,6 +493,7 @@ export class LiveWorkerPool implements LivePoolHandle {
         turnsSinceMilestone: 0,
         doomSteers: 0,
         halfwayAlerted: false,
+        wallIdleAlerted: false,
         donePromise: Promise.resolve(),
       };
       this.entries.set(workerId, entry);
@@ -621,6 +663,8 @@ export class LiveWorkerPool implements LivePoolHandle {
       return finishWait("all_flags_captured", drainUnread());
     }
 
+    this.checkWallClockStruggling();
+
     // 零丢事件保证：若在 Lead 翻文件期间已有新事件到达，mode="any" 立刻返回
     if (mode === "any") {
       const pending = drainUnread();
@@ -673,6 +717,7 @@ export class LiveWorkerPool implements LivePoolHandle {
       check();
     });
 
+    this.checkWallClockStruggling();
     return finishWait(wokeReason, drainUnread());
   }
 

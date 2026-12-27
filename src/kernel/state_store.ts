@@ -269,8 +269,15 @@ export class ChallengeStateStore {
   ): boolean {
     const epoch = this.assets.instance_epoch;
     this.assets.milestones ??= [];
+    const extractFlagNames = (s: string): string =>
+      Array.from(new Set((s.toLowerCase().match(/flag\d*(?:\.[a-z0-9]+)?/g) ?? []).sort())).join(",");
+    const incomingFlagKey = milestone.kind === "flag_file" ? extractFlagNames(milestone.summary) : "";
     const exists = this.assets.milestones.some(
-      (m) => m.epoch === epoch && m.kind === milestone.kind && m.summary === milestone.summary,
+      (m) =>
+        m.epoch === epoch &&
+        m.kind === milestone.kind &&
+        (m.summary === milestone.summary ||
+          (incomingFlagKey !== "" && extractFlagNames(m.summary) === incomingFlagKey)),
     );
     if (exists) return false;
     this.assets.milestones.push({ ...milestone, epoch, ts: Date.now() });

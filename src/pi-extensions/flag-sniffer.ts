@@ -21,11 +21,22 @@ const SET_COOKIE_RE = /^set-cookie:\s*([a-zA-Z0-9_.-]+)=[^\s;]{4,}/gim;
 const URL_IN_CMD_RE = /https?:\/\/[^\s"'<>`\\]+/gi;
 
 export interface PassiveHttpObservation {
+  host?: string;
   method: string;
   path: string;
   status?: number;
   bodyLen: number;
   vulnClass?: string;
+}
+
+/** 判定 URL 主机名是否属于非目标外部公网域名（保留 IP、单标签内网服务名、私网后缀与显式授权目标） */
+export function isOffScopePublicEndpointHost(hostname: string, allowedTargetHosts?: string[]): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || !h.includes(".")) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(":")) return false;
+  if (/\.(?:local|internal|lan|corp|test|home|arpa|svc|cluster)$/i.test(h)) return false;
+  if (allowedTargetHosts?.some((t) => t.toLowerCase() === h)) return false;
+  return true;
 }
 
 function inferVulnClass(command: string, method: string): string | undefined {
@@ -48,7 +59,11 @@ function inferVulnClass(command: string, method: string): string | undefined {
  * 从 bash 命令与响应文本中被动提取 HTTP 端点与尝试台账（零 Worker 记账成本），
  * 供 L0 汇总成攻击面与已测向量清单，避免后续波次重复无效试探。
  */
-export function extractHttpObservations(command: string, output: string): PassiveHttpObservation[] {
+export function extractHttpObservations(
+  command: string,
+  output: string,
+  allowedTargetHosts?: string[],
+): PassiveHttpObservation[] {
   if (!command) return [];
   const urls = Array.from(command.matchAll(URL_IN_CMD_RE)).map((m) => m[0]);
   if (urls.length === 0) return [];
@@ -67,11 +82,12 @@ export function extractHttpObservations(command: string, output: string): Passiv
     try {
       const u = new URL(rawUrl.replace(/[),;]+$/, ""));
       if (u.hostname === "127.0.0.1" || u.hostname === "localhost") continue;
+      if (isOffScopePublicEndpointHost(u.hostname, allowedTargetHosts)) continue;
       const p = (u.pathname || "/") + (u.search ? `?${Array.from(u.searchParams.keys()).slice(0, 6).join("&")}` : "");
       const key = `${method}:${p}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push({ method, path: p.slice(0, 140), status, bodyLen, vulnClass });
+      out.push({ host: u.hostname, method, path: p.slice(0, 140), status, bodyLen, vulnClass });
     } catch {
       // Ignore malformed URLs
     }
@@ -312,12 +328,16 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       }
 
       if (toolName === "bash" && matchedCmd && reportedHttpObs.size < 40) {
-        for (const obs of extractHttpObservations(matchedCmd, text)) {
+        const allowedTargetHosts = (cfg.allowedTargets ?? [])
+          .map((t) => t.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0])
+          .filter(Boolean);
+        for (const obs of extractHttpObservations(matchedCmd, text, allowedTargetHosts)) {
           const obsKey = `${obs.method}:${obs.path}:${obs.vulnClass ?? ""}:${obs.status ?? ""}`;
           if (reportedHttpObs.has(obsKey)) continue;
           reportedHttpObs.add(obsKey);
           void callInternal(cfg, "/internal/asset", "POST", {
             kind: "http_obs",
+            host: obs.host,
             method: obs.method,
             path: obs.path,
             status: obs.status,

@@ -131,6 +131,19 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     for (const t of activeTargets) lines.push(`- ${t.alias}: ${t.addr}`);
   }
 
+  // 多目标任务置顶已验收目标台账，避免后续 Worker/Lead 失忆后重复攻坚已经验收过的旧目标
+  const acceptedRecords = (assets.flags ?? []).filter((f) => f.status === "accepted");
+  if (assets.flag_count > 1 && acceptedRecords.length > 0) {
+    lines.push(
+      `\n## Accepted Objectives (${acceptedRecords.length}/${assets.flag_count} Claimed — Do NOT Re-Harvest)`,
+    );
+    acceptedRecords.forEach((f, idx) => {
+      const val = String(f.flag_value ?? "");
+      const preview = val.length > 14 ? `${val.slice(0, 8)}...${val.slice(-5)}` : val;
+      lines.push(`- #${idx + 1} \`${preview}\` (via ${f.source})`);
+    });
+  }
+
   const activePrimitives = (assets.primitives ?? []).filter((p) => p.epoch === assets.instance_epoch);
   if (activePrimitives.length) {
     lines.push(`\n## Verified Primitives (epoch ${assets.instance_epoch} — Reuse Immediately)`);

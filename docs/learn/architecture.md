@@ -100,8 +100,8 @@ flowchart LR
 | 压缩级别 | 触发条件与实现 | 具体策略 | 为什么不伤效果 / 缓存 |
 | :--- | :--- | :--- | :--- |
 | **L1 · 单条输出级** | `> 4096B` 或 `> 120` 行（`output-and-pacing.ts`） | 完整原文落盘 `artifacts/<wid>/step_XXXX_<tool>.log`（超 50KB 优先复制 Pi `fullOutputPath`）；正文缩为「头 40 + 尾 60 行 + 归档指针」（冗长 HTML 保留 HTTP 头并提炼 Title/注释/表单/脚本语义骨架）。 | 单次大输出不撑爆窗口；原文零丢失随时可 `read`/`grep`。 |
-| **L2 · 会话内历史级** | `prompt_tokens` 每跨 `+60k` 台阶（`llm_proxy.ts` **粘性水位线观测掩码**） | 单调推进 `(lastWatermark, cutIndex)` 至倒数第 8 条（Execution Worker）或倒数第 6 条（Lead 长会话）`tool` 消息前；仅将 `cutIndex` 前 `>= 600` 字符的普通 `tool` 消息折为 `[masked-observation: N chars omitted; ...]`（跳过 Flag/UID/私钥/`[TEAM SYNC]`，并保留 `[Ref: path:start-end]` 切片句柄）。 | 两台阶间所有轮次**复用同一 `cutIndex`**，前缀哈希稳定不破 KV-Cache；完整保留全部 `assistant` 推理链与最近工具原文。 |
-| **L3 · 会话终结/超限级** | 达 `contextResetTokens`（默认 200k）、停滞或结束（`conclude.ts` + `pi_runner.ts`） | 先 `abort` + `waitForIdleAfterAbort(2500)` 等 RPC 空闲收敛；在**原会话、同 `cutIndex`、同 `tools` Schema** 上跑 1 轮温热 `warmConclude`（60s 超时，吃满缓存）提纯 JSON（失败则 `fallbackConclude` 尾扫 `trace.jsonl`）→ 经门禁入库 → 销毁进程并干净重启。 | 用「结构化验证记忆 + Clean Reset」替代无限拉长单会话；仅 `executor`/`sniper` 计入上下文阈值，防 `reasoner`/`advisor` 污染计数（[PM-002](../postmortems/002-proxy-context-pollution-and-keepalive-stalls.md)）。 |
+| **L2 · 会话内历史级** | `prompt_tokens` 每跨 `+120k` 台阶（`llm_proxy.ts` **粘性水位线观测掩码**） | 单调推进 `(lastWatermark, cutIndex)` 至倒数第 8 条（Execution Worker）或倒数第 6 条（Lead 长会话）`tool` 消息前；将 `cutIndex` 前 `>= 600` 字符的旧 `tool` 消息折为 `[masked-observation: N chars omitted; ...]`（Worker 保留 Flag/UID/私钥/`[TEAM SYNC]`；Lead 仅强制豁免 `[FLAG ACCEPTED]`/`[SYSTEM]` 并保留无损 `[Ref: path:start-end]` 切片句柄，防止长会话被旧读切片撑爆）。 | 两台阶间所有轮次**复用同一 `cutIndex`**，前缀哈希稳定不破 KV-Cache；完整保留全部 `assistant` 推理链与最近工具原文。 |
+| **L3 · 会话终结/超限级** | 达 `contextResetTokens`（默认 500k，DeepSeek 1M 窗口）、停滞或结束（`conclude.ts` + `pi_runner.ts`） | 先 `abort` + `waitForIdleAfterAbort(2500)` 等 RPC 空闲收敛；在**原会话、同 `cutIndex`、同 `tools` Schema** 上跑 1 轮温热 `warmConclude`（60s 超时，吃满缓存）提纯 JSON（失败则 `fallbackConclude` 尾扫 `trace.jsonl`）→ 经门禁入库 → 销毁进程并干净重启。 | 用「结构化验证记忆 + Clean Reset」替代无限拉长单会话；仅 `executor`/`sniper` 计入上下文阈值，防 `reasoner`/`advisor` 污染计数（[PM-002](../postmortems/002-proxy-context-pollution-and-keepalive-stalls.md)）。 |
 | **L4 · 跨 Agent 交接级** | 轨迹导出与 Lead 查阅/派工（`evidence_index.ts`） | 运行中仅 O(1) 尾读最近 6 步至 `artifacts/live_<wid>.md`；结束导出 `exec_live_<wid>.md`；Lead 单次 `read_file` 上限 200 行，`focus_files`/`attach_files` 仅挂载精确行切片或尾 100 行。 | 避免整份历史轨迹二次灌入新 Worker 上下文。 |
 
 ---
@@ -132,8 +132,8 @@ sequenceDiagram
 ```
 
 - **四条受控协作通道**：
-  1. **纵向切片派工（`Lead → Worker`）**：`spawn_workers` 指定 `context_mode`、`boundaries`、`focus_files` 与 `tier`（`fast`/`sniper`），单题总派生上限默认 24；
-  2. **运行中双向闭环 + 确定性回执（`Worker ↔ L0 ↔ Lead`）**：Worker 零主动汇报，L0 运行中被动抽取活体征并在 `doom_steer` 或无里程碑达半程（`max(10, floor(waveStallTurns / 2))`，默认 `12` 轮）时早醒 Lead；Worker 结束或 `stop_worker` 时，L0 零 LLM 成本提取结构化 **`worker_receipt`**（实测路由、独有异常 `unique_anomalies`、新建脚本、门禁入库增量），同时在 `wait_events` 中压缩历史已结束 Worker 为单行索引、附带全局 **`frontier_coverage`** 覆盖账本，并在连续 `>= 3` 个 Worker 零进展结束时注入 **`representation_reset_hint`** 打破锚定偏误；
+  1. **纵向切片派工（`Lead → Worker`）**：`spawn_workers` 指定 `context_mode`、`boundaries`、`focus_files` 与 `tier`（`fast`/`sniper`）；单题总派生上限按目标数动态缩放（`24 + (flag_count - 1) × 8`），Lead 轮次上限同步缩放（`min(260, 80 + (flag_count - 1) × 40)`，每新增验收 1 枚目标再顺延 `+30` 至硬上限 `320`）；Pass 2 首轮内联 `lead_handoff.md`（<=3.6KB）与 `Pinwhy + Assets` 精炼快照，并在池内 0 活 Worker 连续纯读达 4/10 轮时触发 `[Lead Pacing]` 提醒与软门禁（有活 Worker 时不受限制）；
+  2. **运行中双向闭环 + 确定性回执（`Worker ↔ L0 ↔ Lead`）**：Worker 零主动汇报，L0 运行中被动抽取活体征，在 `doom_steer`、轮次无里程碑达半程（默认 `12` 轮）或**墙钟无进展超限（默认 `240s`，`sleep` 轮询缩短至 `150s`）**时早醒 Lead；Worker 结束或 `stop_worker` 时，L0 零 LLM 成本提取结构化 **`worker_receipt`**（实测路由、独有异常 `unique_anomalies`、新建脚本、门禁入库增量），同时在 `wait_events` 中压缩历史已结束 Worker 为单行索引、附带全局 **`frontier_coverage`** 覆盖账本与 `lead_budget.idle_slots`，并在连续 `>= 3` 个 Worker 零实质进展结束时（多目标已有验收时忽略重复 `flag_file` 噪声）注入 **`representation_reset_hint`** 打破锚定偏误；快照顶部为多目标任务置顶 `Accepted Objectives` 台账，同时被动 HTTP 嗅探过滤非目标外部公网域名防污染 `Discovered Endpoints`；
   3. **横向去耦合同步（`Worker ↔ Worker`）**：**刻意禁止 Worker 间直接私聊**（防信息级联与群体思维），跨 Worker 仅通过经门禁校验的 `[TEAM SYNC]` 游标广播、第 2 节共享底座与 `pty(scope="shared")` 保活隧道协作；
   4. **局部同步委派（`Worker → Depth=1 Subagent`）**：`delegate` 支持 `single` / `chain({previous})`（Waves 模式下另支持 `parallel(2..3)`；**Lead 模式下禁止 Worker 内部 `parallel` 扇出**，将横向并发统一收归 Lead 防双层并发打爆靶机），并发上限 3、单 Worker 累计上限 10，返回摘要与原始观测 Artifact 指针。
 - **兼容与专用形态**：`--orchestration waves` 保留为经典批处理模式（`Stage 1 → 温热 Conclude → 文件探索型 Judge Reasoner（自主读文件输出 progress_verdict）→ Parallel Waves`）；`mission` 脱离评测平台独立运行并诚实报告 `completed_no_findings`；`ask` 提供零工具纯只读侧问通道（上下文裹 `<untrusted_workspace_context>`）。
@@ -161,6 +161,6 @@ sequenceDiagram
 
 - **源头确定性遥测（`report.ts` + `diagnostics.ts`）**：`llm_proxy.jsonl` 原样记录 `finish_reason`/`pass`/`cached_tokens`/`guards`，`events.jsonl` 持久化结构化控制面事件；在线与离线同源统计 **Active / Wall / Queue** 三时间并生成 `Harness Diagnostics` 参数体检表与 `effective_profile` 快照（完整契约见 [Reference](../reference/configuration-and-cli.md)）。
 - **当前架构已知演进边界**：
-  1. Lead 已启用 L2 粘性掩码（保留最近 6 条工具原文与 `[Ref: ...]`）并支持 `lead_handoff.md` 跨 Pass 接续，但单 Pass 仍以 `MAX_LEAD_TURNS=80` 为上限；
+  1. Lead 已具备按目标规模与进展动态缩放的轮次/派工预算、空闲池读节奏软门禁、L2 无损指针掩码与 `lead_handoff.md` + 快照首轮内联，但跨 Pass 容器重置后仍需重建靶机内网隧道；
   2. Worker 间零直连是有意取舍，未来若尝试强协同须用消融实验证明收益高于群体思维成本；
   3. 如何进一步自动验证多 Worker 碎片线索的跨假设合流质量，仍是持续迭代重点。

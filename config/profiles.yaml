@@ -12,7 +12,7 @@ profiles:
     pass2Workers: 1
     orchestration: lead
     maxLiveWorkers: 3
-    contextResetTokens: 200000
+    contextResetTokens: 500000
     maxTurnsWeb: 8
     maxTurnsBinary: 12
     stage1StallTurns: 22
@@ -37,7 +37,7 @@ profiles:
     pass2Workers: 3
     orchestration: lead
     maxLiveWorkers: 5
-    contextResetTokens: 200000
+    contextResetTokens: 500000
     maxTurnsWeb: 8
     maxTurnsBinary: 12
     stage1StallTurns: 22
@@ -62,7 +62,7 @@ profiles:
     pass2Workers: 4
     orchestration: lead
     maxLiveWorkers: 6
-    contextResetTokens: 200000
+    contextResetTokens: 500000
     maxTurnsWeb: 8
     maxTurnsBinary: 12
     stage1StallTurns: 22
@@ -87,7 +87,7 @@ profiles:
     pass2Workers: 3
     orchestration: lead
     maxLiveWorkers: 4
-    contextResetTokens: 200000
+    contextResetTokens: 500000
     maxTurnsWeb: 8
     maxTurnsBinary: 12
     stage1StallTurns: 22

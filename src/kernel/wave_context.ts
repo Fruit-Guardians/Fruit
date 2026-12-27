@@ -240,3 +240,23 @@ export function buildFrontierCoverage(
     shared_ptys: sharedPtys,
   };
 }
+
+/** 剥离不可信标签与 L0 预算尾部，提取 <=140 字的单行工具结果摘要供 Lead 实时判断活 Worker 状态 */
+export function formatConciseResultPreview(toolName: string, rawText: string, isError?: boolean): string {
+  const cleaned = rawText
+    .replace(/^<untrusted_tool_output[^>]*>\s*/i, "")
+    .replace(/\s*<\/untrusted_tool_output>[\s\S]*$/i, "")
+    .replace(/\n\n\[(?:Budget:|TEAM SYNC|FLAG |DOOM-LOOP)[\s\S]*$/i, "")
+    .trim();
+  const lines = cleaned
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return `${toolName}: (empty${isError ? ", error" : ""})`;
+  // 优先挑含 HTTP 状态码 / 报错 / 关键命中信息的行，否则取末行（最新输出）
+  const signal =
+    lines.find((l) => /(?:HTTP\/\d|status[=: ]+\d{3}|403|404|500|Traceback|Error:|Exception|FLAG|ACCEPTED|blocked)/i.test(l)) ??
+    lines[lines.length - 1];
+  const compact = signal.replace(/\s+/g, " ").slice(0, 120);
+  return `${toolName}${isError ? "[err]" : ""}: ${compact}`;
+}

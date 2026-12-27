@@ -618,7 +618,7 @@ export function formatReceiptHighlight(receipt: WorkerExecutionReceipt): string 
 }
 
 /**
- * 确定性落盘 Pass 间交接卡 `artifacts/lead_handoff.md`（<=1.8KB）：
+ * 确定性落盘 Pass 间交接卡 `artifacts/lead_handoff.md`（<=3.6KB）：
  * Pass 1 结束未通关时固化已派 Worker 回执精华、覆盖账本与 Lead 结语，
  * 让 Pass 2 新 Lead（尤其是跨家族 Sniper）首轮即从前沿接续，避免重踩 Pass 1 排雷路径。
  */
@@ -668,7 +668,7 @@ export function writeLeadHandoffArtifact(opts: {
         lines.push(`- **Infrastructure**: creds=${opts.frontier.verified_credentials}, shared_ptys=[${opts.frontier.shared_ptys.join(", ") || "none"}]`);
       }
     }
-    const content = lines.join("\n").slice(0, 2200) + "\n";
+    const content = lines.join("\n").slice(0, 3600) + "\n";
     fs.writeFileSync(fullPath, content, "utf-8");
     const realFull = fs.realpathSync(fullPath);
     return path.relative(resolveChallengeRoot(opts.challengeDir), realFull);

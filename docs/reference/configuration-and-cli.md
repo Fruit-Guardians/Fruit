@@ -33,7 +33,7 @@
 | `multiFlagInitial` / `Bonus` / `MaxTimeoutSec` | `1800` / `600` / `3600` | `2400` / `720` / `4200` | `2400` / `720` / `4200` | `300` / `120` / `600` |
 | `maxTurnsWeb` / `maxTurnsBinary` | `8` / `12` | `8` / `12` | `8` / `12` | `8` / `12` |
 | `stage1StallTurns` / `waveStallTurns` | `22` / `24` | `22` / `24` | `22` / `24` | `22` / `24` |
-| `contextResetTokens` / `enableCodemode` | `200000` / `true` | `200000` / `true` | `200000` / `true` | `200000` / `true` |
+| `contextResetTokens` / `enableCodemode` | `500000` / `true` | `500000` / `true` | `500000` / `true` | `500000` / `true` |
 | `totalBudgetSec` / `endgameNoNewSec` / `endgameGraceSec` | `28200` / `600` / `300` | `28200` / `600` / `300` | `28200` / `600` / `300` | `3600` / `120` / `60` |
 | `allowHint` | `"false"` | `"false"` | `"false"` | `"false"` |
 
@@ -57,7 +57,8 @@
 | `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式、活 Worker 上限与并发槽数 |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
 | `FRUIT_MAX_TOKENS` | 单轮输出 token 上限（默认 DeepSeek `16384`，其他 `8192`） |
-| `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（默认 `200000`，下限 `16000`）与粘性观测掩码水位线（默认 `60000`） |
+| `FRUIT_CONTEXT_WINDOW` | Pi `models.json` 声明的模型上下文窗口（默认 DeepSeek `1000000`，其他 `262144`；自动不低于 `1.2 × FRUIT_CONTEXT_RESET_TOKENS`） |
+| `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（默认 `500000`，下限 `16000`）与粘性观测掩码水位线（默认 `120000`） |
 | `FRUIT_LLM_HEADERS_TIMEOUT_MS` / `FRUIT_LLM_STREAM_IDLE_TIMEOUT_MS` | 首响头超时（默认 `120000ms`）与 Keepalive 感知流静默超时（默认 `90000ms`） |
 | `FRUIT_TOTAL_BUDGET_SEC` / `ALLOW_HINT` | 总限时覆盖（下限 `600s`，按比例缩放收尾安全垫）与终局 Hint 开关（`false` \| `endgame_ev`） |
 | `NO_COLOR` / `CI` / `FRUIT_DEBUG` | 禁用 ANSI、自动退化纯文本日志、开启调试日志 |

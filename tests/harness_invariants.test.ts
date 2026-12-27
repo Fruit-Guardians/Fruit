@@ -17,8 +17,9 @@ import {
   judgeReadFileRef,
   writeLeadHandoffArtifact,
 } from "../src/kernel/evidence_index.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { PiRpcWorker } from "../src/kernel/pi_runner.js";
+import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { PiRpcWorker, writeIsolatedModelsJson } from "../src/kernel/pi_runner.js";
+import { loadProfile } from "../src/runners/cli.js";
 import { hasPeerIsolatedCommandReference } from "../src/kernel/scope_policy.js";
 import {
   appendRunEvent,
@@ -33,7 +34,9 @@ import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge, ChallengeRunSummary } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
 import { buildLiveWorkerPrompt, LiveWorkerPool } from "../src/kernel/worker_pool.js";
+import { extractHttpObservations, isOffScopePublicEndpointHost } from "../src/pi-extensions/flag-sniffer.js";
 import { createDefaultStrategyHooks, runLeadOrchestrator } from "../src/strategy/index.js";
+import { computeLeadTurnBudget, IDLE_READ_GATE_TURNS, IDLE_READ_WARN_TURNS } from "../src/strategy/lead.js";
 import { parseReasonDecision, runReasoner } from "../src/strategy/reasoner.js";
 import { makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
@@ -2011,5 +2014,489 @@ test("P1-22: LocalLlmProxy applies sticky L2 observation masking to Lead session
   } finally {
     await proxy.stop();
     await new Promise<void>((r) => upstream.close(() => r()));
+  }
+});
+
+test("P1-23: Lead turn/spawn budgets scale with flag_count, extend on progress, and Pass 2 inlines prior Pinwhy snapshot + lead_budget", async () => {
+  assert.deepEqual(computeLeadTurnBudget(1), { baseMaxTurns: 80, progressBonusTurns: 30, hardCapTurns: 320 });
+  assert.deepEqual(computeLeadTurnBudget(4), { baseMaxTurns: 200, progressBonusTurns: 30, hardCapTurns: 320 });
+  assert.deepEqual(computeLeadTurnBudget(6), { baseMaxTurns: 260, progressBonusTurns: 30, hardCapTurns: 320 });
+  assert.equal(computeLeadTurnBudget(10).baseMaxTurns, 260);
+
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-23-"));
+  const ch: Challenge = {
+    unique_code: "multi-01",
+    name: "Multi Objective Workspace",
+    description: "Four-stage environment",
+    flag_count: 4,
+    target_info: { target_0: "127.0.0.1:8080" },
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+  store.upsertCredential({ kind: "password", principal: "ops", secret: "s3cr3t", scope: "app", source: "w1", epoch: 1 });
+
+  // LiveWorkerPool auto-scales maxTotalSpawns by flag_count (4 -> 48)
+  const scaledPool = new LiveWorkerPool({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 2,
+    maxActiveWorkers: 4,
+    defaultStallTurns: 24,
+    getDeadlineMs: () => Date.now() + 600_000,
+    callbacks: {
+      spawnWorker: async () => {
+        throw new Error("not spawned");
+      },
+      runWorker: async () => undefined,
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+    },
+  });
+  assert.equal(scaledPool.maxTotalSpawns, 48);
+
+  let reqIdx = 0;
+  let acceptedNow = 1;
+  let capturedUserPrompt = "";
+  let capturedToolMessages: Array<{ role: string; content: string }> = [];
+  const leadEvents: Array<{ action: string; data?: Record<string, unknown> }> = [];
+
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      reqIdx += 1;
+      if (reqIdx === 1) {
+        capturedUserPrompt = body.messages.find((m) => m.role === "user")?.content ?? "";
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "r1",
+            object: "chat.completion",
+            choices: [
+              {
+                index: 0,
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "tc-spawn",
+                      type: "function",
+                      function: {
+                        name: "spawn_workers",
+                        arguments: JSON.stringify({ workers: [{ title: "probe", task: "check service" }] }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 500, completion_tokens: 20 },
+          }),
+        );
+        // Simulate external acceptance increasing 1 -> 2 before Turn 2!
+        acceptedNow = 2;
+        return;
+      }
+      capturedToolMessages = body.messages.filter((m) => m.role === "tool");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "r2",
+          object: "chat.completion",
+          choices: [
+            {
+              index: 0,
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "tc-fin",
+                    type: "function",
+                    function: { name: "finish_session", arguments: JSON.stringify({ status: "park", rationale: "done check" }) },
+                  },
+                ],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 600, completion_tokens: 20 },
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = (upstream.address() as AddressInfo).port;
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"] });
+  const proxyPort = await proxy.start();
+
+  try {
+    const dummyPool = {
+      maxActiveWorkers: 4,
+      maxTotalSpawns: 48,
+      spawnWorkers: async () => ({
+        spawned: [{ worker_id: "s1-p2-w1", title: "probe", tier: "sniper" as const, context_mode: "clean" as const, status: "running" as const }],
+        active_count: 1,
+        total_spawns: 1,
+      }),
+      waitEvents: async () => ({
+        woke_by: "no_active_workers" as const,
+        events: [],
+        workers: [],
+        external_acceptance: { accepted_flags: acceptedNow, flag_count: 4, remaining_sec: 1200 },
+      }),
+      steerWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
+      stopWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
+      listWorkers: () => [],
+      getExternalStatus: () => ({ accepted_flags: acceptedNow, flag_count: 4, remaining_sec: 1200 }),
+      getStats: () => ({ totalSpawns: 1, maxConcurrent: 1, steersDelivered: 0, earlyStops: 0 }),
+    };
+
+    await runLeadOrchestrator(
+      {
+        challenge: ch,
+        store,
+        preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+        pool: dummyPool,
+        slotId: 1,
+        pass: 2,
+        hasUnstartedChallenges: false,
+        onLeadEvent: (action, data) => leadEvents.push({ action, data }),
+      },
+      { proxyPort, modelId: "deepseek-flash" },
+    );
+
+    assert.match(capturedUserPrompt, /max_lead_turns=200/);
+    assert.match(capturedUserPrompt, /Verified Prior State Snapshot \(Pinwhy \+ Assets\)/);
+    assert.match(capturedUserPrompt, /ops/);
+    const spawnRes = JSON.parse(capturedToolMessages[0].content) as {
+      lead_budget?: { turn: number; max_turns: number; max_total_spawns: number; idle_slots: number };
+    };
+    assert.equal(spawnRes.lead_budget?.turn, 1);
+    assert.equal(spawnRes.lead_budget?.max_turns, 200);
+    assert.equal(spawnRes.lead_budget?.max_total_spawns, 48);
+    assert.equal(spawnRes.lead_budget?.idle_slots, 4);
+    assert.ok(
+      leadEvents.some((e) => e.action === "lead_budget_extended" && e.data?.max_turns === 230),
+      "external flag progress must extend Lead turn budget by +30",
+    );
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((r) => upstream.close(() => r()));
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-24: Lead idle read-only pacing warns at threshold, soft-gates at gate threshold, and resets once a worker is running", async () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-24-"));
+  const ch: Challenge = {
+    unique_code: "pacing-01",
+    name: "Idle Read Pacing Test",
+    description: "Test idle-pool read pacing guardrail",
+    flag_count: 1,
+    target_info: { target_0: "127.0.0.1:8080" },
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+  fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
+  fs.writeFileSync(path.join(chDir, "ro", "notes.txt"), "line1\nline2\nline3\n", "utf-8");
+
+  let step = 0;
+  let activeRunning = false;
+  const toolOutputsByTurn: string[] = [];
+  const leadEvents: string[] = [];
+
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+        messages: Array<{ role: string; content: string }>;
+      };
+      const toolMsgs = body.messages.filter((m) => m.role === "tool");
+      if (toolMsgs.length > 0) {
+        toolOutputsByTurn.push(toolMsgs[toolMsgs.length - 1].content);
+      }
+      step += 1;
+
+      let tc: { id: string; type: "function"; function: { name: string; arguments: string } };
+      if (step <= IDLE_READ_GATE_TURNS + 1) {
+        // Turns 1..11: serial read_file while 0 workers active
+        tc = {
+          id: `tc-${step}`,
+          type: "function",
+          function: { name: "read_file", arguments: JSON.stringify({ path: "ro/notes.txt", start_line: 1, end_line: 3 }) },
+        };
+      } else if (step === IDLE_READ_GATE_TURNS + 2) {
+        // Turn 12: spawn a worker so pool becomes active
+        tc = {
+          id: `tc-${step}`,
+          type: "function",
+          function: { name: "spawn_workers", arguments: JSON.stringify({ workers: [{ title: "probe", task: "run check" }] }) },
+        };
+      } else if (step === IDLE_READ_GATE_TURNS + 3) {
+        // Turn 13: read_file again while 1 worker IS active -> MUST succeed without gate or pacing warning!
+        tc = {
+          id: `tc-${step}`,
+          type: "function",
+          function: { name: "read_file", arguments: JSON.stringify({ path: "ro/notes.txt", start_line: 1, end_line: 3 }) },
+        };
+      } else {
+        tc = {
+          id: `tc-${step}`,
+          type: "function",
+          function: { name: "finish_session", arguments: JSON.stringify({ status: "park", rationale: "tested pacing" }) },
+        };
+      }
+
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: `pace-${step}`,
+          object: "chat.completion",
+          choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [tc] } }],
+          usage: { prompt_tokens: 500, completion_tokens: 20 },
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = (upstream.address() as AddressInfo).port;
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"] });
+  const proxyPort = await proxy.start();
+
+  try {
+    const dummyPool = {
+      maxActiveWorkers: 3,
+      maxTotalSpawns: 24,
+      spawnWorkers: async () => {
+        activeRunning = true;
+        return {
+          spawned: [{ worker_id: "s1-p1-w1", title: "probe", tier: "fast" as const, context_mode: "clean" as const, status: "running" as const }],
+          active_count: 1,
+          total_spawns: 1,
+        };
+      },
+      waitEvents: async () => ({
+        woke_by: "no_active_workers" as const,
+        events: [],
+        workers: [],
+        external_acceptance: { accepted_flags: 0, flag_count: 1, remaining_sec: 600 },
+      }),
+      steerWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
+      stopWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
+      listWorkers: () =>
+        activeRunning
+          ? [{ worker_id: "s1-p1-w1", title: "probe", tier: "fast" as const, context_mode: "clean" as const, status: "running" as const, elapsed_sec: 1, turns: 1, turns_since_milestone: 1, doom_steers: 0 }]
+          : [],
+      getExternalStatus: () => ({ accepted_flags: 0, flag_count: 1, remaining_sec: 600 }),
+      getStats: () => ({ totalSpawns: activeRunning ? 1 : 0, maxConcurrent: activeRunning ? 1 : 0, steersDelivered: 0, earlyStops: 0 }),
+    };
+
+    await runLeadOrchestrator(
+      {
+        challenge: ch,
+        store,
+        preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+        pool: dummyPool,
+        slotId: 1,
+        pass: 1,
+        hasUnstartedChallenges: false,
+        onLeadEvent: (action) => leadEvents.push(action),
+      },
+      { proxyPort, modelId: "deepseek-flash" },
+    );
+
+    // Turns 1..3 (index 0..2): no pacing warning yet
+    assert.doesNotMatch(toolOutputsByTurn[IDLE_READ_WARN_TURNS - 2], /\[Lead Pacing/);
+    // Turn 4 (index 3): soft pacing warning appended
+    assert.match(toolOutputsByTurn[IDLE_READ_WARN_TURNS - 1], /\[Lead Pacing: 4\/10/);
+    // Turn 11 (index 10): soft-gate blocks disk read while pool is still idle
+    assert.match(toolOutputsByTurn[IDLE_READ_GATE_TURNS], /\[Lead Pacing Gate\]/);
+    assert.ok(leadEvents.includes("lead_idle_read_gated"));
+    // Turn 13 (index 12): after spawn_workers, read_file succeeds normally with zero gate or pacing warning
+    const postSpawnRead = toolOutputsByTurn[IDLE_READ_GATE_TURNS + 2];
+    assert.match(postSpawnRead, /line1/);
+    assert.doesNotMatch(postSpawnRead, /\[Lead Pacing/);
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((r) => upstream.close(() => r()));
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-25: Lead observation masking folds historical uid/root slices with [Ref: ...] while Workers preserve them; DeepSeek 1M window & 500k reset threshold", () => {
+  const msgs: Array<Record<string, unknown>> = [
+    { role: "system", content: "sys" },
+    {
+      role: "tool",
+      content: `File: artifacts/exec_live_w1.md (lines 1-40) [Ref: artifacts/exec_live_w1.md:1-40]\nuid=0(root) root:x:0:0:root:/root:/bin/bash\n${"A".repeat(800)}`,
+    },
+    {
+      role: "tool",
+      content: `[FLAG ACCEPTED] objective verified\n${"B".repeat(800)}`,
+    },
+  ];
+
+  // Normal worker preserves uid=/root: high-signal output verbatim
+  const workerMasked = applyObservationMasking(msgs, 3, 600);
+  assert.equal(workerMasked.maskedCount, 0);
+
+  // Lead long session folds old uid=/root: read_file slice down to lossless [Ref: ...] pointer, while STILL preserving [FLAG ACCEPTED]
+  const leadMasked = applyObservationMasking(msgs, 3, 600, { leadSession: true });
+  assert.equal(leadMasked.maskedCount, 1);
+  assert.match(String(leadMasked.messages[1].content), /^\[masked-observation:.*\[Ref: artifacts\/exec_live_w1\.md:1-40\]\]$/);
+  assert.match(String(leadMasked.messages[2].content), /\[FLAG ACCEPTED\]/);
+
+  // Verify 500k default contextResetTokens in profiles.yaml & 1M DeepSeek contextWindow in models.json
+  const prevReset = process.env.FRUIT_CONTEXT_RESET_TOKENS;
+  const prevWin = process.env.FRUIT_CONTEXT_WINDOW;
+  delete process.env.FRUIT_CONTEXT_RESET_TOKENS;
+  delete process.env.FRUIT_CONTEXT_WINDOW;
+  const tmpAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-25-"));
+  try {
+    assert.equal(loadProfile("balanced").contextResetTokens, 500_000);
+    assert.equal(loadProfile("eco").contextResetTokens, 500_000);
+
+    writeIsolatedModelsJson(tmpAgentDir, 9999, "opencode/deepseek-v4.1-flash", "w1", "executor");
+    const dsCfg = JSON.parse(fs.readFileSync(path.join(tmpAgentDir, "models.json"), "utf-8")) as {
+      providers: { deepseek: { models: Array<{ contextWindow: number }> } };
+    };
+    assert.equal(dsCfg.providers.deepseek.models[0].contextWindow, 1_000_000);
+
+    writeIsolatedModelsJson(tmpAgentDir, 9999, "qwen4-35b", "w2", "executor");
+    const qwenCfg = JSON.parse(fs.readFileSync(path.join(tmpAgentDir, "models.json"), "utf-8")) as {
+      providers: { deepseek: { models: Array<{ contextWindow: number }> } };
+    };
+    assert.equal(qwenCfg.providers.deepseek.models[0].contextWindow, 262_144);
+  } finally {
+    if (prevReset !== undefined) process.env.FRUIT_CONTEXT_RESET_TOKENS = prevReset;
+    if (prevWin !== undefined) process.env.FRUIT_CONTEXT_WINDOW = prevWin;
+    fs.rmSync(tmpAgentDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-26: LiveWorkerPool wall-clock sleep-polling wakeup fires worker_struggling, and redundant flag_file milestones do not mask representation_reset_hint", async () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-26-"));
+  const ch: Challenge = {
+    unique_code: "multi-26",
+    name: "Multi Stage Wall-Idle & Dedup",
+    description: "Verify wall-clock struggling alert and milestone dedup",
+    flag_count: 4,
+    target_info: { target_0: "127.0.0.1:8080" },
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+  store.recordFlag("flag{aaaa1111-2222-3333-4444-555566667777}", "accepted", "sniffer:bash");
+
+  // 1. StateStore deduplicates repeated flag_file listings for the same flag filename in the same epoch
+  assert.equal(store.recordMilestone({ kind: "flag_file", summary: "-rw-r--r-- 1 root root 42 flag1.txt", source: "w1" }, "w1"), true);
+  assert.equal(store.recordMilestone({ kind: "flag_file", summary: "ls output changed size 42 flag1.txt", source: "w2" }, "w2"), false);
+  assert.equal(store.recordMilestone({ kind: "flag_file", summary: "-rw-r--r-- 1 root root 42 flag2.txt", source: "w2" }, "w2"), true);
+
+  let releaseWorker: (() => void) | null = null;
+  let spawnCount = 0;
+  const pool = new LiveWorkerPool({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 4,
+    defaultStallTurns: 24,
+    wallIdleAlertSec: 1,
+    getDeadlineMs: () => Date.now() + 600_000,
+    callbacks: {
+      spawnWorker: async () => {
+        spawnCount += 1;
+        return {
+          workerId: `s1-p1-w${spawnCount}`,
+          isRunning: () => Boolean(releaseWorker),
+          getTurnCount: () => 2,
+          abort: async () => { releaseWorker?.(); },
+          shutdown: async () => undefined,
+        } as unknown as PiRpcWorker;
+      },
+      runWorker: async () => {
+        if (spawnCount === 1) {
+          await new Promise<void>((resolve) => { releaseWorker = resolve; });
+        }
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+    },
+  });
+
+  try {
+    // Spawn w1 simulating a sleep-polling worker; wait 1.1s so wallIdleAlertSec=1 trips with only 2 turns!
+    await pool.spawnWorkers([{ title: "slow poller", task: "wait on job", context_mode: "clean" }]);
+    pool.updateWorkerActivity("s1-p1-w1", "bash: sleep 70 && echo poll", 2);
+    await new Promise((r) => setTimeout(r, 1100));
+    const wait1 = await pool.waitEvents({ mode: "any", timeout_sec: 5 });
+    const wallEv = wait1.events.find((e) => e.kind === "worker_struggling");
+    assert.ok(wallEv, "wall-clock sleep polling must trigger worker_struggling even below 12 turns");
+    assert.match(wallEv!.summary, /sleep polling/);
+    assert.match(wallEv!.summary, /idle_slots=3/);
+
+    // Release w1 (zero progress), then spawn w2 & w3 with redundant flag_file milestone -> representation_reset_hint MUST fire!
+    releaseWorker?.();
+    releaseWorker = null;
+    await pool.waitEvents({ mode: "all", timeout_sec: 5 });
+
+    await pool.spawnWorkers([
+      { title: "zero prog 2", task: "repeat path 2", context_mode: "shared_facts" },
+      { title: "zero prog 3", task: "repeat path 3", context_mode: "shared_facts" },
+    ]);
+    // Redundant flag_file milestone on multi-flag challenge with accepted > 0 must NOT clear consecutiveZeroProgressFinishes
+    pool.notifyExternalEvent("milestone", "Milestone (flag_file) observed on s1-p1-w2", "s1-p1-w2");
+    const wait2 = await pool.waitEvents({ mode: "all", timeout_sec: 5 });
+    assert.ok(wait2.representation_reset_hint, "3 zero-progress workers must emit representation_reset_hint despite redundant flag_file");
+  } finally {
+    await pool.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-27: snapshot pins Accepted Objectives ledger for multi-flag runs, and passive HTTP sniffer drops off-scope public FQDNs", () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-27-"));
+  try {
+    const ch: Challenge = {
+      unique_code: "multi-27",
+      name: "Snapshot Ledger & Endpoint Filter",
+      description: "Multi-flag snapshot ledger test",
+      flag_count: 4,
+      target_info: { target_0: "10.0.187.40:80" },
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    store.recordFlag("flag{1111aaaa-2222-3333-4444-55556666bbbb}", "accepted", "sniffer:bash");
+    store.recordFlag("flag{9999cccc-8888-7777-6666-55554444dddd}", "accepted", "agent:submit_flag");
+    const snap = store.renderCompactSnapshot(4000);
+    assert.match(snap, /## Accepted Objectives \(2\/4 Claimed — Do NOT Re-Harvest\)/);
+    assert.match(snap, /flag\{111\.\.\.bbbb\}/);
+    assert.match(snap, /agent:submit_flag/);
+
+    // Off-scope public FQDNs filtered out; IPs, single-label internal hosts, .internal, and explicit allowed targets preserved
+    assert.equal(isOffScopePublicEndpointHost("mariadb.com", ["10.0.187.40"]), true);
+    assert.equal(isOffScopePublicEndpointHost("api.github.com", ["10.0.187.40"]), true);
+    assert.equal(isOffScopePublicEndpointHost("172.18.0.3", ["10.0.187.40"]), false);
+    assert.equal(isOffScopePublicEndpointHost("intranet", ["10.0.187.40"]), false);
+    assert.equal(isOffScopePublicEndpointHost("oa.corp.internal", ["10.0.187.40"]), false);
+    assert.equal(isOffScopePublicEndpointHost("app.target.example.com", ["app.target.example.com"]), false);
+
+    const mixedCmd =
+      "curl -s https://mariadb.com/docs/connect https://api.github.com/search/repositories?q=test http://172.18.0.3/login.php http://intranet/api/v1";
+    const obs = extractHttpObservations(mixedCmd, "HTTP/1.1 200 OK\n", ["10.0.187.40"]);
+    const paths = obs.map((o) => o.path);
+    assert.deepEqual(paths, ["/login.php", "/api/v1"]);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
   }
 });

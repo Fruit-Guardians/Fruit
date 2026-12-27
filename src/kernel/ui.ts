@@ -441,7 +441,7 @@ export function renderDashboardLines(snap: DashboardRenderSnapshot): string[] {
 
       const lanes = Object.values(s.lanes ?? {});
       const maxLaneCtx = lanes.reduce((acc, l) => Math.max(acc, l.contextTokens ?? 0), s.contextTokens ?? 0);
-      const resetTokens = s.contextResetTokens ?? 200_000;
+      const resetTokens = s.contextResetTokens ?? 500_000;
       const ctxK = Math.round(maxLaneCtx / 1000);
       const resetK = Math.round(resetTokens / 1000);
       const isMultiFlag = (s.flagCount ?? 1) > 1;

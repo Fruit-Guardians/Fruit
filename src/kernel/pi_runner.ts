@@ -113,6 +113,16 @@ export function writeIsolatedModelsJson(
   const envMaxTokens = Number(process.env.FRUIT_MAX_TOKENS ?? "");
   const maxTokens = Number.isFinite(envMaxTokens) && envMaxTokens >= 1024 ? envMaxTokens : defaultMaxTokens;
 
+  // DeepSeek 默认支持 1M 上下文，其他模型默认 262k；并确保不低于用户配置的 FRUIT_CONTEXT_RESET_TOKENS
+  const envContextWindow = Number(process.env.FRUIT_CONTEXT_WINDOW ?? "");
+  const envResetTokens = Number(process.env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
+  const minWindow = Number.isFinite(envResetTokens) && envResetTokens > 0 ? Math.ceil(envResetTokens * 1.2) : 0;
+  const defaultContextWindow = Math.max(isDeepSeek ? 1_000_000 : 262_144, minWindow);
+  const contextWindow =
+    Number.isFinite(envContextWindow) && envContextWindow >= 32_768
+      ? Math.floor(envContextWindow)
+      : defaultContextWindow;
+
   const modelsConfig = {
     providers: {
       deepseek: {
@@ -128,7 +138,7 @@ export function writeIsolatedModelsJson(
           {
             id: modelId,
             name: `Model (${modelId})`,
-            contextWindow: 262144,
+            contextWindow,
             maxTokens,
             input: ["text"],
             cost: {
