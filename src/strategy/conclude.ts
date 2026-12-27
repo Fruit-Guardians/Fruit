@@ -162,14 +162,16 @@ export async function runWarmConclude(
   store: ChallengeStateStore,
   scopeCtx: ScopeCheckContext,
   reason: string,
-  timeoutMs = 60_000,
+  timeoutMs?: number,
 ): Promise<ConcludeReport | null> {
   if (!worker.isRunning()) return null;
   if (worker.wasAbortRequested()) {
     await worker.waitForIdleAfterAbort(2_500);
     if (!worker.isRunning()) return null;
   }
-  const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, timeoutMs);
+  // Lead 主动止损的分支采用紧预算（12s），避免死分支的温热总结长时间阻塞并发槽释放
+  const effectiveTimeoutMs = timeoutMs ?? (reason.startsWith("lead_stop:") ? 12_000 : 60_000);
+  const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, effectiveTimeoutMs);
   const report = parseConcludeJson(reply);
   if (!report) return null;
   ingestConcludeReport(report, store, scopeCtx, worker.workerId, reason);

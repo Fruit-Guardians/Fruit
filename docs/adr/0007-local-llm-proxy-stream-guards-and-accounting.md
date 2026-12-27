@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-27
 - **代码锚点**：`src/kernel/llm_proxy.ts`、`src/kernel/sse_bridge.ts`、`src/kernel/stream_guards.ts`、`src/kernel/mission_accounting.ts`、`src/kernel/diagnostics.ts`
-- **验证测试**：`tests/proxy_and_client.test.ts`、`tests/stream_guards.test.ts`、`tests/diagnostics_telemetry.test.ts`、`tests/harness_invariants.test.ts`（`P1-1`）
+- **验证测试**：`tests/proxy_and_client.test.ts`、`tests/stream_guards.test.ts`、`tests/diagnostics_telemetry.test.ts`、`tests/harness_invariants.test.ts`（`P1-1`、`P1-17`）
 
 ## 背景（Context）
 直接让每个 Worker 进程直连外部模型厂商存在四类长程稳定性与观测缺陷（参见 [PM-002](../postmortems/002-proxy-context-pollution-and-keepalive-stalls.md)、[PM-004](../postmortems/004-premature-conclude-and-false-doom-loops.md)、[PM-005](../postmortems/005-control-plane-semantics-and-accounting-drift.md)）：

@@ -270,6 +270,8 @@ export async function runLeadOrchestrator(
     { role: "user", content: initialUserPrompt },
   ];
 
+  const leadWorkerId = ctx.slotId ? `s${ctx.slotId}-p${ctx.pass}-lead` : `lead-p${ctx.pass}`;
+
   const callLeadLlm = async (): Promise<{ ok: boolean; body?: Record<string, unknown>; err?: string }> => {
     let lastErr = "";
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -279,7 +281,7 @@ export async function runLeadOrchestrator(
           headers: {
             "content-type": "application/json",
             authorization: "Bearer local-proxy",
-            "x-fruit-worker-id": "lead",
+            "x-fruit-worker-id": leadWorkerId,
             "x-fruit-role": "reasoner",
             "x-fruit-challenge-code": ch.unique_code,
           },
@@ -343,15 +345,35 @@ export async function runLeadOrchestrator(
     }
 
     const choices = Array.isArray(resp.body.choices)
-      ? (resp.body.choices as Array<{ message?: { content?: string; tool_calls?: LeadToolCall[] } }>)
+      ? (resp.body.choices as Array<{
+          message?: {
+            content?: string;
+            reasoning_content?: string;
+            reasoning?: string;
+            tool_calls?: LeadToolCall[];
+          };
+        }>)
       : [];
     const msg = choices[0]?.message;
     const toolCalls = Array.isArray(msg?.tool_calls) ? msg!.tool_calls : [];
 
+    // 思考模型多轮工具调用必须原样回传 reasoning_content，防止 DeepSeek/GLM 思考端点报 400 或破坏前缀缓存
+    const buildAssistantMsg = (withTools: boolean): Record<string, unknown> => {
+      const out: Record<string, unknown> = withTools
+        ? { role: "assistant", content: msg?.content ?? null, tool_calls: toolCalls }
+        : { role: "assistant", content: String(msg?.content ?? "") };
+      if (typeof msg?.reasoning_content === "string") {
+        out.reasoning_content = msg.reasoning_content;
+      } else if (typeof msg?.reasoning === "string") {
+        out.reasoning = msg.reasoning;
+      }
+      return out;
+    };
+
     if (toolCalls.length === 0) {
       consecutiveNoToolTurns += 1;
       const textContent = String(msg?.content ?? "");
-      messages.push({ role: "assistant", content: textContent });
+      messages.push(buildAssistantMsg(false));
 
       const activeNow = pool.listWorkers().filter((w) => w.status === "running").length;
       if (activeNow > 0 && consecutiveNoToolTurns <= 2) {
@@ -377,11 +399,7 @@ export async function runLeadOrchestrator(
     }
 
     consecutiveNoToolTurns = 0;
-    messages.push({
-      role: "assistant",
-      content: msg?.content ?? null,
-      tool_calls: toolCalls,
-    });
+    messages.push(buildAssistantMsg(true));
 
     let finishedResult: LiveLeadResult | null = null;
 

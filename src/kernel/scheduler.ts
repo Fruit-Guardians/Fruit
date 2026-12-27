@@ -443,6 +443,7 @@ export class DualTrackScheduler {
       this.opts.watchdog.trackContainer(ch.unique_code);
       lease.markContainerTracked();
       store.registerContainerEpoch(started.container_addr, Boolean(started.reused));
+      this.opts.proxy.registerChallengeLog(ch.unique_code, store.proxyLogPath, task.pass);
       const currentIps = new Set(
         started.container_addr
           .map((a) => a.replace(/^https?:\/\//i, "").split(":")[0])
@@ -612,6 +613,7 @@ export class DualTrackScheduler {
         ? createDelegateHandler({
             workerId, challenge: ch, store, profile: this.opts.profile, systemPrompt,
             proxyPort: this.opts.proxy.getPort(), getDeadlineMs: () => budget.getDeadlineMs(),
+            disableParallelFanout: this.opts.profile.orchestration === "lead",
             log: (level, scope, msg) => this.log(level, scope, msg),
             recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
             onAction: (action) => this.opts.ui?.upsertSlotLane(slotId, {
@@ -931,6 +933,7 @@ export class DualTrackScheduler {
       }
     }
     } finally {
+      this.opts.proxy.unregisterChallengeLog(ch.unique_code);
       // 硬不变量：通过 AttemptLease 单点幂等释放（与 Watchdog 共享同一 releasePromise）；
       // 仅当全部释放确认成功后才从 Watchdog 摘除 Lease，释放失败时诚实上报 unconfirmedResources。
       const releaseRes = await lease.release();

@@ -155,7 +155,7 @@ export function buildLiveWorkerPrompt(opts: {
     lines.push(
       "",
       "## Independent Clean Context",
-      "You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Verify any candidate flag with `submit_flag`.",
+      "You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Lead coordinates multi-worker parallelism—do not call parallel delegate({tasks:[...]}); reserve delegate for single advisor/reverser help when stuck. Verify any candidate flag with `submit_flag`.",
     );
   } else {
     lines.push(
@@ -163,7 +163,7 @@ export function buildLiveWorkerPrompt(opts: {
       "## Shared Confirmed Facts & Assets Snapshot",
       store.renderCompactSnapshot(2800),
       "",
-      "Build directly on verified facts/credentials/pivots above, avoid already-refuted dead ends, and submit any verified flag with `submit_flag`.",
+      "Build directly on verified facts/credentials/pivots above, avoid already-refuted dead ends, do not call parallel delegate({tasks:[...]}) (Lead manages parallelism), and submit any verified flag with `submit_flag`.",
     );
   }
 
@@ -296,7 +296,8 @@ export class LiveWorkerPool implements LivePoolHandle {
   }
 
   private activeEntries(): ManagedWorkerEntry[] {
-    return Array.from(this.entries.values()).filter((e) => e.status === "running");
+    // 已被 Lead 显式请求 stop 的 Worker 立即让出逻辑并发配额，避免收尾阶段卡住新 Worker 派生
+    return Array.from(this.entries.values()).filter((e) => e.status === "running" && !e.stopRequested);
   }
 
   getExternalStatus(): { accepted_flags: number; flag_count: number; remaining_sec: number } {
@@ -451,12 +452,7 @@ export class LiveWorkerPool implements LivePoolHandle {
             if (w.isRunning()) await w.abort().catch(() => undefined);
           } finally {
             entry.turns = Math.max(entry.turns, w.getTurnCount());
-            const allSolved = this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
-            if (!allSolved && !this.shuttingDown && (!entry.stopRequested || entry.turns >= 2)) {
-              await this.opts.callbacks
-                .concludeWorker(w, workerId, entry.stopRequested ? `lead_stop:${entry.stopReason ?? "stopped"}` : "live_worker_done")
-                .catch(() => undefined);
-            }
+            // 先瞬时归档一手轨迹（<5ms），再跑温热总结，确保 stop_worker 绝不会因总结耗时丢失 artifact_path
             const artPath = exportWorkerTraceArtifact({
               challengeDir: this.opts.challengeDir,
               artifactsDir: this.opts.store.artifactsDir,
@@ -467,6 +463,12 @@ export class LiveWorkerPool implements LivePoolHandle {
             if (artPath) {
               entry.artifactPath = artPath;
               entry.artifactLines = countSafeFileLines(this.opts.challengeDir, artPath);
+            }
+            const allSolved = this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
+            if (!allSolved && !this.shuttingDown && (!entry.stopRequested || entry.turns >= 2)) {
+              await this.opts.callbacks
+                .concludeWorker(w, workerId, entry.stopRequested ? `lead_stop:${entry.stopReason ?? "stopped"}` : "live_worker_done")
+                .catch(() => undefined);
             }
             await this.opts.callbacks.cleanupWorker(w).catch(() => undefined);
 
@@ -697,21 +699,40 @@ export class LiveWorkerPool implements LivePoolHandle {
     await Promise.race([
       entry.donePromise,
       new Promise<void>((r) => {
-        const t = setTimeout(r, 15_000);
+        const t = setTimeout(r, 18_000);
         t.unref?.();
       }),
     ]);
+    // 兜底：若底层进程收尾超时，仍同步补导出轨迹并落定 stopped 状态，保证 Lead 拿到 artifact 且不卡槽
+    if (!entry.artifactPath) {
+      const artPath = exportWorkerTraceArtifact({
+        challengeDir: this.opts.challengeDir,
+        artifactsDir: this.opts.store.artifactsDir,
+        tracePath: this.opts.store.tracePath,
+        workerId: opts.worker_id,
+        label: "live",
+      });
+      if (artPath) {
+        entry.artifactPath = artPath;
+        entry.artifactLines = countSafeFileLines(this.opts.challengeDir, artPath);
+      }
+    }
+    if (entry.status === "running") {
+      entry.status = "stopped";
+      entry.finishReason = entry.stopReason;
+    }
     this.opts.callbacks.onPoolEventLog?.("lead_stop", {
       worker_id: opts.worker_id,
       reason: entry.stopReason,
       artifact_path: entry.artifactPath ?? null,
     });
+    const lineNote = typeof entry.artifactLines === "number" ? ` (${entry.artifactLines} lines)` : "";
     return {
       ok: true,
       worker_id: opts.worker_id,
       status: entry.status,
       artifact_path: entry.artifactPath,
-      message: `Stopped ${opts.worker_id}.${entry.artifactPath ? ` Trace archived at ${entry.artifactPath}.` : ""}`,
+      message: `Stopped ${opts.worker_id}.${entry.artifactPath ? ` Trace archived at ${entry.artifactPath}${lineNote}.` : ""}`,
     };
   }
 
@@ -787,6 +808,7 @@ export async function executeLeadSessionOnPool(opts: {
       store,
       preflight: poolOptions.preflight,
       pool,
+      slotId: poolOptions.slotId,
       pass,
       hasUnstartedChallenges,
       onLeadEvent: (action, data) => {

@@ -476,6 +476,7 @@ export interface LiveLeadContext {
   store: ChallengeStateStore;
   preflight: PreflightResult;
   pool: LivePoolHandle;
+  slotId?: number;
   pass: 1 | 2;
   hasUnstartedChallenges: boolean;
   onLeadEvent?: (action: string, data?: Record<string, unknown>) => void;

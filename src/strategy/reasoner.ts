@@ -376,17 +376,30 @@ export async function runReasoner(
       break;
     }
     const choices = Array.isArray(resp.body.choices)
-      ? (resp.body.choices as Array<{ message?: { content?: string; tool_calls?: JudgeToolCall[] } }>)
+      ? (resp.body.choices as Array<{
+          message?: {
+            content?: string;
+            reasoning_content?: string;
+            reasoning?: string;
+            tool_calls?: JudgeToolCall[];
+          };
+        }>)
       : [];
     const msg = choices[0]?.message;
     const toolCalls = allowTools && Array.isArray(msg?.tool_calls) ? msg!.tool_calls : [];
 
     if (toolCalls.length > 0) {
-      messages.push({
+      const assistantMsg: Record<string, unknown> = {
         role: "assistant",
         content: msg?.content ?? null,
         tool_calls: toolCalls,
-      });
+      };
+      if (typeof msg?.reasoning_content === "string") {
+        assistantMsg.reasoning_content = msg.reasoning_content;
+      } else if (typeof msg?.reasoning === "string") {
+        assistantMsg.reasoning = msg.reasoning;
+      }
+      messages.push(assistantMsg);
       for (const tc of toolCalls.slice(0, 6)) {
         const fnName = String(tc.function?.name ?? "");
         const fnArgs = String(tc.function?.arguments ?? "{}");

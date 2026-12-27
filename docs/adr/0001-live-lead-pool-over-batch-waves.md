@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-27
 - **代码锚点**：`src/strategy/lead.ts`、`src/kernel/worker_pool.ts`、`src/kernel/evidence_index.ts`
-- **验证测试**：`tests/harness_invariants.test.ts`（`P1-10`、`P1-11`、`P1-14`、`P1-15`）
+- **验证测试**：`tests/harness_invariants.test.ts`（`P1-10`、`P1-11`、`P1-14`、`P1-15`、`P1-16`、`P1-18`）
 
 ## 背景（Context）
 早期的 Waves 批处理模式（`Phase A → Promise.all(Wave) → Conclude → Reasoner → Next Wave`）存在两类结构性损耗：
@@ -14,8 +14,8 @@
 将默认编排升级为 **持续在线 Lead 活协作（`--orchestration lead`）**：
 1. Lead 在单题生命周期内维持 1 条无 `bash`/`write` 权、静态前缀的长会话（上限 `80` 轮），持有 3 个只读文件工具与 5 个池控制原语（`spawn_workers` / `wait_events` / `steer_worker` / `stop_worker` / `finish_session`）；
 2. `LiveWorkerPool` 托管并发 `PiRpcWorker`，暴露实时体征（`turns_since_milestone`、`doom_steers`、`last_result_preview`、`artifacts/live_<wid>.md`），在 `doom_steer` 或半程无进展（12 轮）时发出 `worker_struggling` 早醒事件；
-3. `read_file` 返回可复制句柄 `[Ref: path:start-end]`，`focus_files`/`attach_files` 经 `judgeReadFileRef()` 精确挂载行切片（未标行号的 trace 默认尾读 100 行）；
-4. 保留 `--orchestration waves` 作为对照与回退模式。
+3. `read_file` 返回可复制句柄 `[Ref: path:start-end]`，`focus_files`/`attach_files` 经 `judgeReadFileRef()` 精确挂载行切片（未标行号的 trace 默认尾读 100 行）；`stop_worker` 先瞬时导出轨迹并立即让出并发槽配额（12s 紧预算收尾 `warmConclude`），消除卡槽竞态；
+4. Lead 模式下禁用 Worker 内部 `delegate(parallel)` 二次扇出（保留单路 `advisor`/`reverser`/`scout`），避免双层并发打爆靶机；保留 `--orchestration waves` 作为对照与回退模式。
 
 ## 放弃的备选（Alternatives Considered）
 - **继续调优 Waves 超时与权重参数**：无法从根本上消除慢尾等待与运行中不可纠偏的问题。

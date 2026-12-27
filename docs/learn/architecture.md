@@ -74,7 +74,7 @@ Execution Worker 保留 Pi 原生 7 工具（`read`/`write`/`edit`/`bash`/`grep`
 - 顶层专属 `delegate`（Depth=1 同步委派）与可选 Pi 内置 QuickJS `codemode`。
 
 ### 消息组装与单条 `tool_result` 的 5 环加工链
-- **Lead 会话**：非流式 OpenAI Chat Completions（`system → user → assistant(tool_calls) → tool(JSON)`），单轮最多执行 8 个并行工具调用；若未调工具吐纯文本且仍有活 Worker（或尚未派生任何 Worker），L0 注入纠正 `user` 消息防早停。
+- **Lead 会话**：非流式 OpenAI Chat Completions（`system → user → assistant(tool_calls) → tool(JSON)`），多轮原样回传 `reasoning_content` 兼容思考模型；单轮最多执行 8 个并行工具调用；若未调工具吐纯文本且仍有活 Worker（或尚未派生任何 Worker），L0 注入纠正 `user` 消息防早停。
 - **Worker 会话**：L0 与 Pi 1.11.0 经 stdin/stdout 字节级 LF（`0x0a`）JSONL RPC 通信（`prompt` / `steer` / `abort` / `agent_settled`）；关闭期校验 stdin 可写并挂载 `stdin.on("error")` 杜绝并发中止触发 `ERR_STREAM_WRITE_AFTER_END`。运行中热纠偏 `steer_worker` 将 `[LEAD LIVE STEER]` + 指令 + `attach_files` 切片直接注入在途会话。
 - **5 环扩展管道（加载顺序锁死在 `src/kernel/pi_runner.ts`，绝不可调换，参见 [PM-001](../postmortems/001-extension-pipeline-order-and-token-isolation.md)）**：
 
@@ -132,9 +132,9 @@ sequenceDiagram
 
 - **四条受控协作通道**：
   1. **纵向切片派工（`Lead → Worker`）**：`spawn_workers` 指定 `context_mode`、`boundaries`、`focus_files` 与 `tier`（`fast`/`sniper`），单题总派生上限默认 24；
-  2. **运行中双向闭环（`Worker ↔ L0 ↔ Lead`）**：Worker 零主动汇报，L0 被动抽取活体征，在 `doom_steer` 或无里程碑达半程（`max(10, floor(waveStallTurns / 2))`，默认 `12` 轮）时早醒 Lead；Lead 可 `steer_worker` 热纠偏或 `stop_worker` 同步止损释放槽位（且不向 `wait_events` 推重复结束事件）；
+  2. **运行中双向闭环（`Worker ↔ L0 ↔ Lead`）**：Worker 零主动汇报，L0 被动抽取活体征，在 `doom_steer` 或无里程碑达半程（`max(10, floor(waveStallTurns / 2))`，默认 `12` 轮）时早醒 Lead；Lead 可 `steer_worker` 热纠偏或 `stop_worker` 同步止损（先瞬时归档 `exec_live_<wid>.md`、立即让出并发槽配额并用 12s 紧预算收尾 `warmConclude`，且不推重复结束事件）；
   3. **横向去耦合同步（`Worker ↔ Worker`）**：**刻意禁止 Worker 间直接私聊**（防信息级联与群体思维），跨 Worker 仅通过经门禁校验的 `[TEAM SYNC]` 游标广播、第 2 节共享底座与 `pty(scope="shared")` 保活隧道协作；
-  4. **局部同步委派（`Worker → Depth=1 Subagent`）**：`delegate` 支持 `single` / `parallel(2..3)` / `chain({previous})`，并发上限 3、单 Worker 累计上限 10，返回摘要与原始观测 Artifact 指针。
+  4. **局部同步委派（`Worker → Depth=1 Subagent`）**：`delegate` 支持 `single` / `chain({previous})`（Waves 模式下另支持 `parallel(2..3)`；**Lead 模式下禁止 Worker 内部 `parallel` 扇出**，将横向并发统一收归 Lead 防双层并发打爆靶机），并发上限 3、单 Worker 累计上限 10，返回摘要与原始观测 Artifact 指针。
 - **兼容与专用形态**：`--orchestration waves` 保留为经典批处理模式（`Stage 1 → 温热 Conclude → 文件探索型 Judge Reasoner（自主读文件输出 progress_verdict）→ Parallel Waves`）；`mission` 脱离评测平台独立运行并诚实报告 `completed_no_findings`；`ask` 提供零工具纯只读侧问通道（上下文裹 `<untrusted_workspace_context>`）。
 
 ### 跨题双轨调度与幂等生命周期（`scheduler.ts` + `lifecycle.ts`）
@@ -147,7 +147,7 @@ sequenceDiagram
 
 所有 Agent 的模型请求统一经本地 `http://127.0.0.1:<proxyPort>/v1` 转发（`llm_proxy.ts` + `sse_bridge.ts` + `stream_guards.ts`，取舍见 [ADR-0005](../adr/0005-three-layer-scope-policy-and-clean-room.md) 与 [ADR-0007](../adr/0007-local-llm-proxy-stream-guards-and-accounting.md)）：
 
-- **多角色路由与首字节前无损 Failover**：按 `x-fruit-role`（Lead 与 Reasoner 共走 `reasoner` 路由，`workerId="lead"`）与 `x-fruit-lane-index` 透明路由主模型（双 Key 轮询）、Planner/Advisor、跨家族 Sniper 与 Hosted `.tsecbench.gw` 降级；`sse_bridge.ts` 延迟写出 HTTP 响应头至首个真实内容分片到达，遇 `401/402/429/5xx` 或 Header 超时自动无损切 Fallback。
+- **多角色路由与首字节前无损 Failover**：按 `x-fruit-role`（Lead 与 Reasoner 共走 `reasoner` 路由，Lead 携带每槽唯一 `s<slot>-p<pass>-lead` 并由 `registerChallengeLog` 绑定题级日志防多槽串题）与 `x-fruit-lane-index` 透明路由主模型（双 Key 轮询）、Planner/Advisor、跨家族 Sniper 与 Hosted `.tsecbench.gw` 降级；`sse_bridge.ts` 延迟写出 HTTP 响应头至首个真实内容分片到达，遇 `401/402/429/5xx` 或 Header 超时自动无损切 Fallback。
 - **四道确定性流式护栏**：① Keepalive 感知静默超时（`: keepalive` 不重置计时器）；② `ReasoningLoopGuard`（思考复读熔断）与 `RunawayToolInputGuard`（参数脱缰熔断）；③ 按请求内声明 `tools` Schema 确定性自愈工具名/参数别名与标量类型（防御原型链污染），并在纯文本收尾时还原泄漏的 DeepSeek DSML / Qwen `<tool_call>`；④ 调度层叠加 `isAnnouncedNextStep()` 自动续推口头预告早停（[PM-004](../postmortems/004-premature-conclude-and-false-doom-loops.md)）。
 - **物理密钥洁净室与三层安全边界（`scope_policy.ts`）**：真实密钥仅留 L0 内存，子进程经 `stripSensitiveEnv` + `BashSpawnHook` 双重剥离；Worker 凭据外置在 `challengeDir/.control/<wid>.json`（`0700`），所有 `/internal/*` IPC 强验随机 `x-fruit-worker-token`。作用域分三层 Fail-Closed：
   - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、控制面密钥变量名、`.control/`（含 symlink 穿透）、云元数据端点与本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；

@@ -179,6 +179,8 @@ export class LocalLlmProxy {
   private port = 0;
 
   private workersByToken = new Map<string, RegisteredWorkerContext>();
+  /** 按 challengeCode 登记题级代理日志路径，保证 Lead 开局（尚未派生 Worker）与波间 Reasoner 遥测准确落盘不串题 */
+  private challengeLogOwners = new Map<string, { challengeCode: string; proxyLogPath: string; pass?: number }>();
   private workerContextTokens = new Map<string, number>();
   private workerLastMaskWatermark = new Map<string, number>();
   private workerMaskedCutIndex = new Map<string, number>();
@@ -274,6 +276,14 @@ export class LocalLlmProxy {
   registerWorker(ctx: RegisteredWorkerContext): void {
     this.workersByToken.set(ctx.workerToken, ctx);
     this.workerContextTokens.set(ctx.workerId, 0);
+  }
+
+  registerChallengeLog(challengeCode: string, proxyLogPath: string, pass?: number): void {
+    this.challengeLogOwners.set(challengeCode, { challengeCode, proxyLogPath, pass });
+  }
+
+  unregisterChallengeLog(challengeCode: string): void {
+    this.challengeLogOwners.delete(challengeCode);
   }
 
   unregisterWorker(workerToken: string): void {
@@ -520,15 +530,23 @@ export class LocalLlmProxy {
     let reqRetries = 0;
     const reqGuards = new Set<string>();
 
-    const resolveLogOwner = (): { exactWorker?: RegisteredWorkerContext; logOwner?: RegisteredWorkerContext } => {
+    const resolveLogOwner = (): {
+      exactWorker?: RegisteredWorkerContext;
+      logOwner?: { challengeCode: string; proxyLogPath: string; pass?: number; workerId?: string };
+    } => {
       const exactWorker = Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
-      const logOwner =
-        exactWorker ??
-        (headerChallengeCode
-          ? Array.from(this.workersByToken.values()).find((w) => w.challengeCode === headerChallengeCode)
-          : undefined) ??
-        (this.workersByToken.size === 1 ? Array.from(this.workersByToken.values())[0] : undefined);
-      return { exactWorker, logOwner };
+      const challengeWorker = headerChallengeCode
+        ? Array.from(this.workersByToken.values()).find((w) => w.challengeCode === headerChallengeCode)
+        : undefined;
+      const registeredChallenge = headerChallengeCode
+        ? this.challengeLogOwners.get(headerChallengeCode)
+        : undefined;
+      // 带显式 headerChallengeCode 时严禁退化归属到其他题的唯一 Worker，彻底避免多槽并发串题
+      const fallbackSingle =
+        !headerChallengeCode && this.workersByToken.size === 1
+          ? Array.from(this.workersByToken.values())[0]
+          : undefined;
+      return { exactWorker, logOwner: exactWorker ?? challengeWorker ?? registeredChallenge ?? fallbackSingle };
     };
 
     const appendProxyFailureLog = (status: number, errText: string, effModel: string, isFb: boolean): void => {
@@ -538,7 +556,7 @@ export class LocalLlmProxy {
       const errSnippet = errText.replace(/\s+/g, " ").trim().slice(0, errMax) || `http_${status}`;
       const failRecord: LlmUsageRecord = {
         ts: Date.now(),
-        workerId: workerId !== "unknown" ? workerId : logOwner.workerId,
+        workerId: workerId !== "unknown" ? workerId : (logOwner.workerId ?? "control"),
         role,
         model: effModel,
         keyIndex: -1,
@@ -796,7 +814,7 @@ export class LocalLlmProxy {
           if (logOwner) {
             const logRecord: LlmUsageRecord & { raw_usage?: Record<string, unknown> } = {
               ts: Date.now(),
-              workerId: workerId !== "unknown" ? workerId : logOwner.workerId,
+              workerId: workerId !== "unknown" ? workerId : (logOwner.workerId ?? "control"),
               role,
               model: effectiveModel,
               keyIndex: keyIdx,
