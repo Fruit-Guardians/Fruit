@@ -86,7 +86,7 @@ runs/<run-id>/
     ├── .control/<wid>.json    # 0700 隔离凭据（Layer 1 全面封锁）
     ├── ro/                    # 只读附件（Preflight 下载或 mission --repo 拷贝）
     ├── workers/<wid>/         # Worker 独占可写目录（含隔离 .pi-agent/models.json）
-    ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · pinwhy_snapshot.md · <wid>/step_*.log
+    ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · lead_handoff.md · pinwhy_snapshot.md · <wid>/step_*.log
     ├── trace.jsonl            # 全量 Pi RPC 事件流
     └── llm_proxy.jsonl        # 全量 L0 LLM 遥测（role, pass, model, prompt/cached/comp tokens, finish_reason, guards）
 ```

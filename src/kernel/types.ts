@@ -394,6 +394,29 @@ export interface LiveWorkerSpawnSpec {
   max_turns?: number;
 }
 
+export interface WorkerExecutionReceipt {
+  tool_calls: number;
+  /** 本 Worker 实际触达的路由/命令与状态分布（确定性从 trace 提取，零 LLM 成本） */
+  tested_surfaces: string[];
+  /** 仅由本 Worker 撞见的非平凡异常信号（500/堆栈/Cookie/跳转/报错/权限信号），对抗 Hidden Profile 盲区 */
+  unique_anomalies: string[];
+  /** 本 Worker 在独占目录下新产出的脚本或文件（相对 challengeDir） */
+  created_files: string[];
+  /** 本 Worker 执行期间新增的经门禁核验事实/凭据/里程碑/死路标题 */
+  delta_findings: string[];
+  artifact_path?: string;
+  artifact_lines?: number;
+}
+
+export interface FrontierCoverageSummary {
+  /** 全题跨 Worker 已测端点与状态分布（Stigmergy 覆盖账本，防重复试探） */
+  tested_endpoints: string[];
+  /** 已出现异常响应（500/302/401/403/差异）的重点面 */
+  anomalous_surfaces: string[];
+  verified_credentials: number;
+  shared_ptys: string[];
+}
+
 export interface LiveWorkerStatusSnapshot {
   worker_id: string;
   title: string;
@@ -413,6 +436,8 @@ export interface LiveWorkerStatusSnapshot {
   last_result_preview?: string;
   /** 运行中 Worker 的实时最近 6 步轨迹文件（可用 read_file 直接透视） */
   live_trace_path?: string;
+  /** 已结束 Worker 的单行回执精华（替代冗长历史动作，抑制 Shared Echo 与 O(N^2) 膨胀） */
+  receipt_highlight?: string;
   artifact_path?: string;
   artifact_lines?: number;
   finish_reason?: string;
@@ -432,6 +457,8 @@ export interface LivePoolEvent {
   worker_id?: string;
   summary: string;
   artifact_path?: string;
+  /** worker_finished 时附带的零 LLM 成本结构化执行回执，让 Lead 先看清干了什么再决定是否 read_file */
+  receipt?: WorkerExecutionReceipt;
 }
 
 export interface LivePoolHandle {
@@ -451,6 +478,8 @@ export interface LivePoolHandle {
     events: LivePoolEvent[];
     workers: LiveWorkerStatusSnapshot[];
     external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
+    frontier_coverage?: FrontierCoverageSummary;
+    representation_reset_hint?: string;
   }>;
   steerWorker: (opts: {
     worker_id: string;
@@ -460,7 +489,14 @@ export interface LivePoolHandle {
   stopWorker: (opts: {
     worker_id: string;
     reason?: string;
-  }) => Promise<{ ok: boolean; worker_id: string; status: string; artifact_path?: string; message: string }>;
+  }) => Promise<{
+    ok: boolean;
+    worker_id: string;
+    status: string;
+    artifact_path?: string;
+    receipt?: WorkerExecutionReceipt;
+    message: string;
+  }>;
   listWorkers: () => LiveWorkerStatusSnapshot[];
   getExternalStatus: () => { accepted_flags: number; flag_count: number; remaining_sec: number };
   getStats: () => {

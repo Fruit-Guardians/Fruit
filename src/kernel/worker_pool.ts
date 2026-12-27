@@ -8,19 +8,27 @@ import type { ChallengeStateStore } from "./state_store.js";
 import type {
   Challenge,
   DelegateContextMode,
+  FrontierCoverageSummary,
   LivePoolEvent,
   LivePoolHandle,
   LiveWorkerSpawnSpec,
   LiveWorkerStatusSnapshot,
   PreflightResult,
+  WorkerExecutionReceipt,
 } from "./types.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import {
   countSafeFileLines,
   exportLiveWorkerTailArtifact,
   exportWorkerTraceArtifact,
+  extractWorkerExecutionReceipt,
+  formatReceiptHighlight,
   judgeReadFileRef,
+  writeLeadHandoffArtifact,
 } from "./evidence_index.js";
+import { buildFrontierCoverage, buildLiveWorkerPrompt } from "./wave_context.js";
+
+export { buildLiveWorkerPrompt };
 
 export interface LiveWorkerSpawnCallbacks {
   spawnWorker: (
@@ -57,6 +65,7 @@ export interface LiveWorkerPoolOptions {
 
 interface ManagedWorkerEntry {
   workerId: string;
+  workerDir: string;
   title: string;
   tier: "fast" | "sniper";
   contextMode: DelegateContextMode;
@@ -71,6 +80,9 @@ interface ManagedWorkerEntry {
   artifactPath?: string;
   artifactLines?: number;
   liveTracePath?: string;
+  receipt?: WorkerExecutionReceipt;
+  startCounts: { facts: number; creds: number; milestones: number; pivots: number; flags: number };
+  hadProgress: boolean;
   finishReason?: string;
   lastAction?: string;
   recentActions: string[];
@@ -102,74 +114,6 @@ function formatConciseResultPreview(toolName: string, rawText: string, isError?:
   return `${toolName}${isError ? "[err]" : ""}: ${compact}`;
 }
 
-/**
- * 为 Lead 动态派发的 Worker 组装初始提示词：
- * - `clean` 模式：刻意不挂载 Pinwhy 主观图谱并开启物理目录隔离，防止群体确认偏误；
- * - `shared_facts` 模式：挂载压缩后的已确认事实快照与 Lead 精选的一手文件摘录，用于接力攻坚。
- */
-export function buildLiveWorkerPrompt(opts: {
-  challenge: Challenge;
-  challengeDir: string;
-  store: ChallengeStateStore;
-  preflight: PreflightResult;
-  workerId: string;
-  spec: LiveWorkerSpawnSpec;
-  tier: "fast" | "sniper";
-}): { prompt: string; isCleanMode: boolean } {
-  const { challenge, challengeDir, store, preflight, workerId, spec, tier } = opts;
-  const contextMode: DelegateContextMode = spec.context_mode === "shared_facts" ? "shared_facts" : "clean";
-  const isCleanMode = contextMode === "clean";
-  const workerDir = store.ensureWorkerDir(workerId);
-
-  const lines: string[] = [
-    `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
-    `Worker ID: ${workerId} | Role Tier: ${tier} | Context Mode: ${contextMode}`,
-    `Read-only shared files (attachments/SourceMaps): ${store.roDir}`,
-    `Your isolated writable workspace: ${workerDir}`,
-    "",
-    "## Preflight Briefing",
-    preflight.briefing,
-    "",
-    `## Assigned Mission: ${spec.title}`,
-    spec.task,
-  ];
-
-  if (spec.boundaries?.trim()) {
-    lines.push("", `## Explicit Scope Boundaries (DO NOT duplicate or touch)\n${spec.boundaries.trim()}`);
-  }
-
-  if (spec.focus_files?.length) {
-    const excerpts: string[] = [];
-    for (const rel of spec.focus_files.slice(0, 6)) {
-      const content = judgeReadFileRef(challengeDir, rel, 100);
-      if (!content.startsWith("Error:")) {
-        excerpts.push(content);
-      }
-    }
-    if (excerpts.length > 0) {
-      lines.push("", "## Lead-Curated Focus Files (First-Hand Excerpts)", ...excerpts);
-    }
-  }
-
-  if (isCleanMode) {
-    lines.push(
-      "",
-      "## Independent Clean Context",
-      "You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Lead coordinates multi-worker parallelism—do not call parallel delegate({tasks:[...]}); reserve delegate for single advisor/reverser help when stuck. Verify any candidate flag with `submit_flag`.",
-    );
-  } else {
-    lines.push(
-      "",
-      "## Shared Confirmed Facts & Assets Snapshot",
-      store.renderCompactSnapshot(2800),
-      "",
-      "Build directly on verified facts/credentials/pivots above, avoid already-refuted dead ends, do not call parallel delegate({tasks:[...]}) (Lead manages parallelism), and submit any verified flag with `submit_flag`.",
-    );
-  }
-
-  return { prompt: lines.join("\n"), isCleanMode };
-}
-
 export class LiveWorkerPool implements LivePoolHandle {
   readonly maxActiveWorkers: number;
   readonly maxTotalSpawns: number;
@@ -183,6 +127,8 @@ export class LiveWorkerPool implements LivePoolHandle {
   private maxConcurrentObserved = 0;
   private steersDelivered = 0;
   private earlyStops = 0;
+  private consecutiveZeroProgressFinishes = 0;
+  private recentZeroProgressTitles: string[] = [];
   private shuttingDown = false;
 
   constructor(opts: LiveWorkerPoolOptions) {
@@ -197,6 +143,14 @@ export class LiveWorkerPool implements LivePoolHandle {
     summary: string,
     workerId?: string,
   ): void {
+    if (kind === "flag_accepted" || kind === "all_flags_captured" || kind === "milestone" || kind === "credential" || kind === "pivot") {
+      this.consecutiveZeroProgressFinishes = 0;
+      this.recentZeroProgressTitles = [];
+      if (workerId) {
+        const entry = this.entries.get(workerId);
+        if (entry) entry.hadProgress = true;
+      }
+    }
     this.pushEvent({ kind, summary, worker_id: workerId });
     if (kind === "all_flags_captured" || this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
       for (const entry of this.entries.values()) {
@@ -257,6 +211,9 @@ export class LiveWorkerPool implements LivePoolHandle {
     if (!entry) return;
     entry.turnsSinceMilestone = 0;
     entry.halfwayAlerted = false;
+    entry.hadProgress = true;
+    this.consecutiveZeroProgressFinishes = 0;
+    this.recentZeroProgressTitles = [];
   }
 
   /** Worker 触发 doom_steer（重复命令/WAF 撞墙）时立刻推一条 worker_struggling 早唤醒 Lead 介入会诊 */
@@ -318,25 +275,96 @@ export class LiveWorkerPool implements LivePoolHandle {
   }
 
   listWorkers(): LiveWorkerStatusSnapshot[] {
+    return this.buildWorkerSnapshots(false);
+  }
+
+  /** 为 wait_events 生成精简快照：活 Worker 保留全部体征，已结束 Worker 压缩为单行回执防 Shared Echo 与 O(N^2) 膨胀 */
+  private buildWorkerSnapshots(compactFinished: boolean): LiveWorkerStatusSnapshot[] {
     const now = Date.now();
+    return Array.from(this.entries.values()).map((e) => {
+      const base: LiveWorkerStatusSnapshot = {
+        worker_id: e.workerId,
+        title: e.title,
+        status: e.status,
+        tier: e.tier,
+        context_mode: e.contextMode,
+        turns: e.worker ? Math.max(e.turns, e.worker.getTurnCount()) : e.turns,
+        elapsed_sec: Math.max(0, Math.round((now - e.startedAtMs) / 1000)),
+        ...(e.artifactPath ? { artifact_path: e.artifactPath } : {}),
+        ...(typeof e.artifactLines === "number" ? { artifact_lines: e.artifactLines } : {}),
+        ...(e.finishReason ? { finish_reason: e.finishReason } : {}),
+      };
+      if (e.status === "running" || !compactFinished) {
+        return {
+          ...base,
+          turns_since_milestone: e.turnsSinceMilestone,
+          ...(e.doomSteers > 0 ? { doom_steers: e.doomSteers } : {}),
+          ...(e.lastAction ? { last_action: e.lastAction } : {}),
+          ...(e.recentActions.length > 0 ? { recent_actions: [...e.recentActions] } : {}),
+          ...(e.lastResultPreview ? { last_result_preview: e.lastResultPreview } : {}),
+          ...(e.status === "running" && e.liveTracePath ? { live_trace_path: e.liveTracePath } : {}),
+          ...(e.receipt ? { receipt_highlight: formatReceiptHighlight(e.receipt) } : {}),
+        };
+      }
+      return {
+        ...base,
+        ...(e.receipt ? { receipt_highlight: formatReceiptHighlight(e.receipt) } : {}),
+      };
+    });
+  }
+
+  /** 汇总跨 Worker 全局覆盖账本（Stigmergy 地图），防重复试探并高亮独有异常 */
+  buildFrontierSummary(): FrontierCoverageSummary | undefined {
+    return buildFrontierCoverage(
+      this.opts.store,
+      this.opts.challenge.unique_code,
+      Array.from(this.entries.values()).map((e) => ({
+        workerId: e.workerId,
+        anomalies: e.receipt?.unique_anomalies ?? [],
+      })),
+    );
+  }
+
+  /** 导出 Handoff 所需全量条目摘要 */
+  getHandoffWorkerRecords() {
     return Array.from(this.entries.values()).map((e) => ({
       worker_id: e.workerId,
       title: e.title,
-      status: e.status,
       tier: e.tier,
-      context_mode: e.contextMode,
-      turns: e.worker ? Math.max(e.turns, e.worker.getTurnCount()) : e.turns,
-      turns_since_milestone: e.turnsSinceMilestone,
-      ...(e.doomSteers > 0 ? { doom_steers: e.doomSteers } : {}),
-      elapsed_sec: Math.max(0, Math.round((now - e.startedAtMs) / 1000)),
-      ...(e.lastAction ? { last_action: e.lastAction } : {}),
-      ...(e.recentActions.length > 0 ? { recent_actions: [...e.recentActions] } : {}),
-      ...(e.lastResultPreview ? { last_result_preview: e.lastResultPreview } : {}),
-      ...(e.status === "running" && e.liveTracePath ? { live_trace_path: e.liveTracePath } : {}),
-      ...(e.artifactPath ? { artifact_path: e.artifactPath } : {}),
-      ...(typeof e.artifactLines === "number" ? { artifact_lines: e.artifactLines } : {}),
-      ...(e.finishReason ? { finish_reason: e.finishReason } : {}),
+      status: e.status,
+      turns: e.turns,
+      artifact_path: e.artifactPath,
+      artifact_lines: e.artifactLines,
+      receipt: e.receipt,
     }));
+  }
+
+  private collectDeltaFindingsAndReceipt(entry: ManagedWorkerEntry): WorkerExecutionReceipt {
+    const assets = this.opts.store.getAssets();
+    const curEpoch = assets.instance_epoch;
+    const deltaFindings: string[] = [];
+    const newCreds = assets.credentials.filter((c) => c.epoch === curEpoch).slice(entry.startCounts.creds);
+    for (const c of newCreds) deltaFindings.push(`cred(${c.kind}:${c.principal})`);
+    const newMs = (assets.milestones ?? []).filter((m) => m.epoch === curEpoch).slice(entry.startCounts.milestones);
+    for (const m of newMs) deltaFindings.push(`milestone(${m.kind}: ${m.summary.slice(0, 60)})`);
+    const newPivots = (assets.pivots ?? []).filter((p) => p.epoch === curEpoch).slice(entry.startCounts.pivots);
+    for (const p of newPivots) deltaFindings.push(`pivot(${p.host}:${p.access})`);
+    const factDelta = Math.max(0, this.opts.store.confirmedFactCount() - entry.startCounts.facts);
+    if (factDelta > 0) deltaFindings.push(`+${factDelta} confirmed fact(s)`);
+    if (newCreds.length > 0 || newMs.length > 0 || newPivots.length > 0 || this.opts.store.acceptedFlagCount() > entry.startCounts.flags) {
+      entry.hadProgress = true;
+    }
+    const receipt = extractWorkerExecutionReceipt({
+      challengeDir: this.opts.challengeDir,
+      tracePath: this.opts.store.tracePath,
+      workerDir: entry.workerDir,
+      workerId: entry.workerId,
+      artifactPath: entry.artifactPath,
+      artifactLines: entry.artifactLines,
+      deltaFindings,
+    });
+    entry.receipt = receipt;
+    return receipt;
   }
 
   async spawnWorkers(specs: LiveWorkerSpawnSpec[]): Promise<{
@@ -399,8 +427,11 @@ export class LiveWorkerPool implements LivePoolHandle {
         tier,
       });
 
+      const assetsNow = this.opts.store.getAssets();
+      const curEpoch = assetsNow.instance_epoch;
       const entry: ManagedWorkerEntry = {
         workerId,
+        workerDir: this.opts.store.ensureWorkerDir(workerId),
         title,
         tier,
         contextMode,
@@ -408,6 +439,14 @@ export class LiveWorkerPool implements LivePoolHandle {
         status: "running",
         intentId: intent.id,
         stopRequested: false,
+        startCounts: {
+          facts: this.opts.store.confirmedFactCount(),
+          creds: assetsNow.credentials.filter((c) => c.epoch === curEpoch).length,
+          milestones: (assetsNow.milestones ?? []).filter((m) => m.epoch === curEpoch).length,
+          pivots: (assetsNow.pivots ?? []).filter((p) => p.epoch === curEpoch).length,
+          flags: this.opts.store.acceptedFlagCount(),
+        },
+        hadProgress: false,
         recentActions: [],
         turns: 0,
         turnsSinceMilestone: 0,
@@ -472,8 +511,17 @@ export class LiveWorkerPool implements LivePoolHandle {
             }
             await this.opts.callbacks.cleanupWorker(w).catch(() => undefined);
 
+            const receipt = this.collectDeltaFindingsAndReceipt(entry);
             entry.status = entry.stopRequested ? "stopped" : hadError ? "error" : "completed";
             entry.finishReason = entry.stopRequested ? entry.stopReason ?? "lead_stopped" : finishReason;
+            if (entry.hadProgress) {
+              this.consecutiveZeroProgressFinishes = 0;
+              this.recentZeroProgressTitles = [];
+            } else if (!allSolved && !this.shuttingDown) {
+              this.consecutiveZeroProgressFinishes += 1;
+              this.recentZeroProgressTitles.push(title);
+              if (this.recentZeroProgressTitles.length > 4) this.recentZeroProgressTitles.shift();
+            }
             if (entry.intentId) {
               try {
                 this.opts.store.finishIntent(
@@ -492,6 +540,7 @@ export class LiveWorkerPool implements LivePoolHandle {
                 worker_id: workerId,
                 summary: `${workerId} (${title}) ${entry.status} after ${entry.turns} turn(s)${entry.artifactPath ? ` — inspect ${entry.artifactPath}${lineNote}` : ""}`,
                 artifact_path: entry.artifactPath,
+                receipt,
               });
             }
           }
@@ -521,6 +570,8 @@ export class LiveWorkerPool implements LivePoolHandle {
     events: LivePoolEvent[];
     workers: LiveWorkerStatusSnapshot[];
     external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
+    frontier_coverage?: FrontierCoverageSummary;
+    representation_reset_hint?: string;
   }> {
     const mode = opts?.mode === "all" ? "all" : "any";
     const targetIds = opts?.worker_ids?.length ? new Set(opts.worker_ids) : null;
@@ -550,11 +601,19 @@ export class LiveWorkerPool implements LivePoolHandle {
         events_count: events.length,
         active_count: this.activeEntries().length,
       });
+      const frontier = this.buildFrontierSummary();
+      const ext = this.getExternalStatus();
+      const repResetHint =
+        ext.accepted_flags < ext.flag_count && this.consecutiveZeroProgressFinishes >= 3
+          ? `${this.consecutiveZeroProgressFinishes} consecutive workers finished with zero new milestones/credentials/flags (${this.recentZeroProgressTitles.slice(-3).join(" | ")}). Challenge your current problem framing: inspect unique_anomalies/untested surfaces in frontier_coverage, pivot to an orthogonal attack class, or dispatch a clean sniper worker.`
+          : undefined;
       return {
         woke_by: wokeBy,
         events,
-        workers: this.listWorkers(),
-        external_acceptance: this.getExternalStatus(),
+        workers: this.buildWorkerSnapshots(true),
+        external_acceptance: ext,
+        ...(frontier ? { frontier_coverage: frontier } : {}),
+        ...(repResetHint ? { representation_reset_hint: repResetHint } : {}),
       };
     };
 
@@ -676,7 +735,14 @@ export class LiveWorkerPool implements LivePoolHandle {
   async stopWorker(opts: {
     worker_id: string;
     reason?: string;
-  }): Promise<{ ok: boolean; worker_id: string; status: string; artifact_path?: string; message: string }> {
+  }): Promise<{
+    ok: boolean;
+    worker_id: string;
+    status: string;
+    artifact_path?: string;
+    receipt?: WorkerExecutionReceipt;
+    message: string;
+  }> {
     const entry = this.entries.get(opts.worker_id);
     if (!entry) {
       return { ok: false, worker_id: opts.worker_id, status: "unknown", message: `Unknown worker_id '${opts.worker_id}'.` };
@@ -721,6 +787,7 @@ export class LiveWorkerPool implements LivePoolHandle {
       entry.status = "stopped";
       entry.finishReason = entry.stopReason;
     }
+    const receipt = entry.receipt ?? this.collectDeltaFindingsAndReceipt(entry);
     this.opts.callbacks.onPoolEventLog?.("lead_stop", {
       worker_id: opts.worker_id,
       reason: entry.stopReason,
@@ -732,6 +799,7 @@ export class LiveWorkerPool implements LivePoolHandle {
       worker_id: opts.worker_id,
       status: entry.status,
       artifact_path: entry.artifactPath,
+      receipt,
       message: `Stopped ${opts.worker_id}.${entry.artifactPath ? ` Trace archived at ${entry.artifactPath}${lineNote}.` : ""}`,
     };
   }
@@ -852,6 +920,21 @@ export async function executeLeadSessionOnPool(opts: {
     } else {
       exitReason = "lead_exhausted";
       if (pass === 1) shouldParkForPass2 = true;
+    }
+
+    // Pass 未通关且已派出过 Worker 时，确定性落盘交接卡 artifacts/lead_handoff.md，让 Pass 2 Lead 首轮即从前沿接续
+    if (accepted < ch.flag_count && stats.totalSpawns > 0) {
+      writeLeadHandoffArtifact({
+        challengeDir: poolOptions.challengeDir,
+        artifactsDir: store.artifactsDir,
+        pass,
+        acceptedFlags: accepted,
+        flagCount: ch.flag_count,
+        leadStatus: res.status,
+        rationale: res.rationale,
+        workers: pool.getHandoffWorkerRecords(),
+        frontier: pool.buildFrontierSummary(),
+      });
     }
   } finally {
     await pool.shutdownAll();

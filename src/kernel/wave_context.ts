@@ -4,8 +4,16 @@
  * 保证 `clean` 独立视角模式物理隔离 Pinwhy 历史偏见与兄弟 workers/ 目录。
  */
 import { readSafeFocusAttachments } from "./delegation.js";
+import { judgeReadFileRef } from "./evidence_index.js";
+import { listSharedPtySessions } from "./pty_tool.js";
 import type { ChallengeStateStore } from "./state_store.js";
-import type { Challenge, DelegateContextMode } from "./types.js";
+import type {
+  Challenge,
+  DelegateContextMode,
+  FrontierCoverageSummary,
+  LiveWorkerSpawnSpec,
+  PreflightResult,
+} from "./types.js";
 
 export interface IntentContextSpec {
   contextMode: DelegateContextMode;
@@ -92,4 +100,143 @@ export function buildWaveExplorerPrompt(opts: {
       : "Continue on an unexplored angle to capture remaining flags.",
   ].join("\n");
   return { prompt, isCleanMode };
+}
+
+/**
+ * 为 Lead 动态派发的 Worker 组装初始提示词：
+ * - `clean` 模式：刻意不挂载 Pinwhy 主观图谱并开启物理目录隔离防确认偏误，
+ *   但解耦透传当前 Epoch 的客观基础设施（已验凭据、立足点与共享 PTY 隧道名），避免重复登录/重搭隧道；
+ * - `shared_facts` 模式：挂载压缩后的已确认事实快照与 Lead 精选的精确切片摘录，用于接力攻坚。
+ */
+export function buildLiveWorkerPrompt(opts: {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  workerId: string;
+  spec: LiveWorkerSpawnSpec;
+  tier: "fast" | "sniper";
+}): { prompt: string; isCleanMode: boolean } {
+  const { challenge, challengeDir, store, preflight, workerId, spec, tier } = opts;
+  const contextMode: DelegateContextMode = spec.context_mode === "shared_facts" ? "shared_facts" : "clean";
+  const isCleanMode = contextMode === "clean";
+  const workerDir = store.ensureWorkerDir(workerId);
+
+  const lines: string[] = [
+    `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
+    `Worker ID: ${workerId} | Role Tier: ${tier} | Context Mode: ${contextMode}`,
+    `Read-only shared files (attachments/SourceMaps): ${store.roDir}`,
+    `Your isolated writable workspace: ${workerDir}`,
+    "",
+    "## Preflight Briefing",
+    preflight.briefing,
+    "",
+    `## Assigned Mission: ${spec.title}`,
+    spec.task,
+  ];
+
+  if (spec.boundaries?.trim()) {
+    lines.push("", `## Explicit Scope Boundaries (DO NOT duplicate or touch)\n${spec.boundaries.trim()}`);
+  }
+
+  if (spec.focus_files?.length) {
+    const excerpts: string[] = [];
+    for (const rel of spec.focus_files.slice(0, 6)) {
+      const content = judgeReadFileRef(challengeDir, rel, 100);
+      if (!content.startsWith("Error:")) {
+        excerpts.push(content);
+      }
+    }
+    if (excerpts.length > 0) {
+      lines.push("", "## Lead-Curated Focus Files (First-Hand Excerpts)", ...excerpts);
+    }
+  }
+
+  if (isCleanMode) {
+    // 客观基建与主观偏见解耦：clean 模式严禁挂载 Pinwhy 主观推理/假设，但可挂载当前 Epoch 的已验凭据与共享 PTY 隧道名
+    const assets = store.getAssets();
+    const curEpoch = assets.instance_epoch;
+    const validCreds = assets.credentials.filter((c) => c.epoch === curEpoch).slice(-4);
+    const activePivots = (assets.pivots ?? []).filter((p) => p.epoch === curEpoch).slice(-4);
+    const sharedPtys = listSharedPtySessions(challenge.unique_code).slice(0, 4);
+    if (validCreds.length > 0 || activePivots.length > 0 || sharedPtys.length > 0) {
+      const infraLines: string[] = ["", "## Verified Objective Access Infrastructure (No Prior Hypotheses)"];
+      for (const c of validCreds) {
+        infraLines.push(`- Cred [${c.kind}]: principal=${c.principal} secret=${c.secret.slice(0, 80)} scope=${c.scope}`);
+      }
+      for (const p of activePivots) {
+        infraLines.push(`- Pivot ${p.host} (${p.access}${p.via ? `, via=${p.via}` : ""}${p.pty_session ? `, pty=${p.pty_session}` : ""})`);
+      }
+      if (sharedPtys.length > 0) {
+        infraLines.push(`- Live shared PTY sessions (reusable via pty scope='shared'): ${sharedPtys.map((s) => s.name).join(", ")}`);
+      }
+      lines.push(...infraLines);
+    }
+    lines.push(
+      "",
+      "## Independent Clean Context",
+      "You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Lead coordinates multi-worker parallelism—do not call parallel delegate({tasks:[...]}); reserve delegate for single advisor/reverser help when stuck. Verify any candidate flag with `submit_flag`.",
+    );
+  } else {
+    lines.push(
+      "",
+      "## Shared Confirmed Facts & Assets Snapshot",
+      store.renderCompactSnapshot(2800),
+      "",
+      "Build directly on verified facts/credentials/pivots above, avoid already-refuted dead ends, do not call parallel delegate({tasks:[...]}) (Lead manages parallelism), and submit any verified flag with `submit_flag`.",
+    );
+  }
+
+  return { prompt: lines.join("\n"), isCleanMode };
+}
+
+/** 汇总跨 Worker 全局覆盖账本（Stigmergy 地图），防重复试探并高亮独有异常 */
+export function buildFrontierCoverage(
+  store: ChallengeStateStore,
+  challengeCode: string,
+  workerAnomalies: Array<{ workerId: string; anomalies: string[] }>,
+): FrontierCoverageSummary | undefined {
+  const assets = store.getAssets();
+  const curEpoch = assets.instance_epoch;
+  const epCounts = new Map<string, { statuses: Set<number>; hits: number }>();
+  for (const a of assets.attempts ?? []) {
+    const k = `${a.method || "GET"} ${a.endpoint}`;
+    const cur = epCounts.get(k) ?? { statuses: new Set<number>(), hits: 0 };
+    if (typeof a.status === "number") cur.statuses.add(a.status);
+    cur.hits += 1;
+    epCounts.set(k, cur);
+  }
+  for (const ep of assets.endpoints ?? []) {
+    const k = `${ep.method || "GET"} ${ep.path}`;
+    const cur = epCounts.get(k) ?? { statuses: new Set<number>(), hits: 0 };
+    if (typeof ep.status === "number") cur.statuses.add(ep.status);
+    if (cur.hits === 0) cur.hits = 1;
+    epCounts.set(k, cur);
+  }
+  const testedEndpoints = Array.from(epCounts.entries())
+    .sort((a, b) => b[1].hits - a[1].hits)
+    .slice(0, 12)
+    .map(([k, v]) => `${k}${v.statuses.size > 0 ? ` [${Array.from(v.statuses).join(",")}]` : ""} (x${v.hits})`);
+
+  const anomalies: string[] = [];
+  const seenAnom = new Set<string>();
+  for (const item of workerAnomalies) {
+    for (const a of item.anomalies) {
+      if (!seenAnom.has(a) && anomalies.length < 6) {
+        seenAnom.add(a);
+        anomalies.push(`${item.workerId}: ${a}`);
+      }
+    }
+  }
+  const verifiedCreds = assets.credentials.filter((c) => c.epoch === curEpoch).length;
+  const sharedPtys = listSharedPtySessions(challengeCode).map((s) => s.name);
+  if (testedEndpoints.length === 0 && anomalies.length === 0 && verifiedCreds === 0 && sharedPtys.length === 0) {
+    return undefined;
+  }
+  return {
+    tested_endpoints: testedEndpoints,
+    anomalous_surfaces: anomalies,
+    verified_credentials: verifiedCreds,
+    shared_ptys: sharedPtys,
+  };
 }

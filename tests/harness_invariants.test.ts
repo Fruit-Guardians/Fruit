@@ -15,6 +15,7 @@ import {
   exportLiveWorkerTailArtifact,
   judgeReadFile,
   judgeReadFileRef,
+  writeLeadHandoffArtifact,
 } from "../src/kernel/evidence_index.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker } from "../src/kernel/pi_runner.js";
@@ -31,7 +32,7 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge, ChallengeRunSummary } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
-import { LiveWorkerPool } from "../src/kernel/worker_pool.js";
+import { buildLiveWorkerPrompt, LiveWorkerPool } from "../src/kernel/worker_pool.js";
 import { createDefaultStrategyHooks, runLeadOrchestrator } from "../src/strategy/index.js";
 import { parseReasonDecision, runReasoner } from "../src/strategy/reasoner.js";
 import { makeTestProfile } from "./helpers.js";
@@ -1652,5 +1653,363 @@ test("P1-18: Lead orchestration disables nested parallel delegate fan-out while 
     assert.equal(spawnCalls, 1);
   } finally {
     fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-19: worker_finished emits deterministic WorkerExecutionReceipt (surfaces, unique anomalies, created files, delta) and compacts finished workers in wait_events", async () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-19-"));
+  const ch: Challenge = {
+    unique_code: "receipt-01",
+    name: "Receipt & Compact Wait",
+    description: "Verify deterministic receipt and anti-echo compact wait_events",
+    difficulty: "medium",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  const pool = new LiveWorkerPool({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 3,
+    defaultStallTurns: 20,
+    getDeadlineMs: () => Date.now() + 120_000,
+    callbacks: {
+      spawnWorker: async (wid) =>
+        ({
+          workerId: wid,
+          isRunning: () => false,
+          getTurnCount: () => 4,
+          abort: async () => undefined,
+          steer: async () => undefined,
+        }) as unknown as PiRpcWorker,
+      runWorker: async (w) => {
+        const wDir = store.ensureWorkerDir(w.workerId);
+        fs.writeFileSync(path.join(wDir, "probe_sqli.py"), "print('test')\n", "utf-8");
+        store.recordAttempt({ endpoint: "/api/search", method: "POST", status: 500, outcome: "HTTP 500", source: w.workerId });
+        store.recordValidatedNode({
+          type: "fact",
+          title: "Search endpoint leaks SQLite syntax error",
+          status: "confirmed",
+          evidence_artifact: "HTTP 500 sqlite3.OperationalError near quote",
+          author: w.workerId,
+        });
+        const events = [
+          { workerId: w.workerId, type: "tool_execution_start", toolName: "bash", args: { command: "curl -sS -i -X POST -d \"q='\" http://127.0.0.1:8080/api/search" } },
+          {
+            workerId: w.workerId,
+            type: "message_end",
+            message: {
+              role: "toolResult",
+              toolName: "bash",
+              content: [{ type: "text", text: "HTTP/1.1 500 Internal Server Error\nsqlite3.OperationalError: unrecognized token" }],
+            },
+          },
+        ];
+        fs.appendFileSync(store.tracePath, `${events.map((e) => JSON.stringify(e)).join("\n")}\n`);
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+    },
+  });
+
+  try {
+    const sp = await pool.spawnWorkers([{ title: "Probe search SQLi", task: "Test /api/search" }]);
+    const wid = sp.spawned[0].worker_id!;
+    pool.updateWorkerActivity(wid, "bash: curl /api/search", 2);
+    pool.recordToolResult(wid, "bash", "HTTP/1.1 500 Internal Server Error", false);
+
+    const waited = await pool.waitEvents({ mode: "all", timeout_sec: 10 });
+    const fin = waited.events.find((e) => e.kind === "worker_finished" && e.worker_id === wid);
+    assert.ok(fin?.receipt, "Expected worker_finished event to carry deterministic receipt");
+    assert.equal(fin.receipt.tool_calls, 1);
+    assert.ok(fin.receipt.tested_surfaces.some((s) => s.includes("POST /api/search")));
+    assert.ok(fin.receipt.unique_anomalies.some((a) => /500|sqlite3/i.test(a)));
+    assert.ok(fin.receipt.created_files.some((f) => f.endsWith("probe_sqli.py")));
+    assert.ok(fin.receipt.delta_findings.some((d) => d.includes("confirmed fact")));
+
+    // wait_events must compact finished workers (no verbose recent_actions / last_result_preview, has receipt_highlight)
+    const snap = waited.workers.find((w) => w.worker_id === wid)!;
+    assert.equal(snap.status, "completed");
+    assert.equal(snap.recent_actions, undefined);
+    assert.equal(snap.last_result_preview, undefined);
+    assert.ok(snap.receipt_highlight && snap.receipt_highlight.length > 0);
+    // Global Stigmergy frontier_coverage must surface tested_endpoints & anomalous_surfaces
+    assert.ok(waited.frontier_coverage?.tested_endpoints.some((e) => e.includes("POST /api/search")));
+    assert.ok(waited.frontier_coverage?.anomalous_surfaces.some((a) => a.includes(wid)));
+  } finally {
+    await pool.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-20: LiveWorkerPool emits representation_reset_hint after 3 consecutive zero-progress workers and clears on milestone", async () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-20-"));
+  const ch: Challenge = {
+    unique_code: "stagnant-01",
+    name: "Stagnation Reset",
+    description: "Verify representation_reset_hint after 3 consecutive unproductive workers",
+    difficulty: "hard",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  const pool = new LiveWorkerPool({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 4,
+    defaultStallTurns: 20,
+    getDeadlineMs: () => Date.now() + 120_000,
+    callbacks: {
+      spawnWorker: async (wid) =>
+        ({
+          workerId: wid,
+          isRunning: () => false,
+          getTurnCount: () => 5,
+          abort: async () => undefined,
+          steer: async () => undefined,
+        }) as unknown as PiRpcWorker,
+      runWorker: async () => undefined,
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+    },
+  });
+
+  try {
+    await pool.spawnWorkers([
+      { title: "Angle A (login)", task: "Test A" },
+      { title: "Angle B (login)", task: "Test B" },
+      { title: "Angle C (login)", task: "Test C" },
+    ]);
+    const waited = await pool.waitEvents({ mode: "all", timeout_sec: 10 });
+    assert.ok(waited.representation_reset_hint, "Expected representation_reset_hint after 3 zero-progress finishes");
+    assert.match(waited.representation_reset_hint, /3 consecutive workers/i);
+
+    // A milestone resets consecutive stagnation counter
+    pool.notifyExternalEvent("milestone", "Auth bypass verified", "s1-p1-w3");
+    const waited2 = await pool.waitEvents({ mode: "any", timeout_sec: 5 });
+    assert.equal(waited2.representation_reset_hint, undefined);
+  } finally {
+    await pool.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-21: clean mode mounts verified objective credentials without Pinwhy bias, and Pass 2 Lead mounts artifacts/lead_handoff.md", async () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-21-"));
+  const ch: Challenge = {
+    unique_code: "handoff-01",
+    name: "Clean Infra & Handoff",
+    description: "Decouple objective infra from Pinwhy bias and preserve Pass 1->2 handoff",
+    difficulty: "medium",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  // Add both a subjective Pinwhy hypothesis AND a verified objective credential
+  store.recordValidatedNode({
+    type: "hypothesis",
+    title: "SUBJECTIVE_BIAS_HYPOTHESIS_ONLY_SQLI",
+    status: "open",
+    confidence: "suspected",
+    author: "s1-p1-w1",
+  });
+  store.upsertCredential(
+    { kind: "password", principal: "alice", secret: "AlicePass123!", scope: "target_0/login", source: "conclude:s1-p1-w1" },
+    "s1-p1-w1",
+  );
+
+  // 1. clean mode MUST include verified objective cred while strictly omitting Pinwhy subjective hypothesis!
+  const { prompt, isCleanMode } = buildLiveWorkerPrompt({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+    workerId: "s1-p1-w2",
+    spec: { title: "Fresh angle", task: "Audit /export", context_mode: "clean" },
+    tier: "fast",
+  });
+  assert.equal(isCleanMode, true);
+  assert.match(prompt, /Verified Objective Access Infrastructure/);
+  assert.match(prompt, /AlicePass123!/);
+  assert.doesNotMatch(prompt, /SUBJECTIVE_BIAS_HYPOTHESIS_ONLY_SQLI/);
+
+  // 2. Write Pass 1 lead_handoff.md and verify Pass 2 Lead receives it on Turn 1!
+  const handoffRel = writeLeadHandoffArtifact({
+    challengeDir: chDir,
+    artifactsDir: store.artifactsDir,
+    pass: 1,
+    acceptedFlags: 0,
+    flagCount: 1,
+    leadStatus: "park",
+    rationale: "Ruled out /login; /api/export returned 500 on template payload.",
+    workers: [
+      {
+        worker_id: "s1-p1-w1",
+        title: "Probe export",
+        tier: "fast",
+        status: "completed",
+        turns: 12,
+        artifact_path: "artifacts/exec_live_s1-p1-w1.md",
+        artifact_lines: 180,
+      },
+    ],
+  });
+  assert.equal(handoffRel, "artifacts/lead_handoff.md");
+
+  let capturedPass2Prompt = "";
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { messages: Array<{ role: string; content: string }> };
+      capturedPass2Prompt = body.messages.find((m) => m.role === "user")?.content ?? "";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "p2-1",
+          object: "chat.completion",
+          choices: [
+            {
+              index: 0,
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [{ id: "tc-p2", type: "function", function: { name: "finish_session", arguments: JSON.stringify({ status: "exhausted", rationale: "checked handoff" }) } }],
+              },
+            },
+          ],
+          usage: { prompt_tokens: 400, completion_tokens: 20 },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = (upstream.address() as AddressInfo).port;
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"] });
+  const proxyPort = await proxy.start();
+
+  try {
+    const dummyPool = {
+      maxActiveWorkers: 3,
+      maxTotalSpawns: 12,
+      spawnWorkers: async () => ({ spawned: [], active_count: 0, total_spawns: 0 }),
+      waitEvents: async () => ({
+        woke_by: "no_active_workers" as const,
+        events: [],
+        workers: [],
+        external_acceptance: { accepted_flags: 0, flag_count: 1, remaining_sec: 300 },
+      }),
+      steerWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
+      stopWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
+      listWorkers: () => [],
+      getExternalStatus: () => ({ accepted_flags: 0, flag_count: 1, remaining_sec: 300 }),
+      getStats: () => ({ totalSpawns: 0, maxConcurrent: 0, steersDelivered: 0, earlyStops: 0 }),
+    };
+    await runLeadOrchestrator(
+      {
+        challenge: ch,
+        store,
+        preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+        pool: dummyPool,
+        slotId: 1,
+        pass: 2,
+        hasUnstartedChallenges: false,
+      },
+      { proxyPort, modelId: "glm-5" },
+    );
+    assert.match(capturedPass2Prompt, /Prior Pass Lead Handoff/);
+    assert.match(capturedPass2Prompt, /\/api\/export returned 500/);
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((r) => upstream.close(() => r()));
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-22: LocalLlmProxy applies sticky L2 observation masking to Lead sessions while preserving [Ref: path:start-end] handles", async () => {
+  const seenRequests: Array<Array<{ role: string; content: string }>> = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { messages: Array<{ role: string; content: string }> };
+      seenRequests.push(body.messages);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: `lead-${seenRequests.length}`,
+          object: "chat.completion",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 70_000, completion_tokens: 20 },
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
+  const upPort = (upstream.address() as AddressInfo).port;
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKeys: ["k"],
+    observationMaskWatermarkTokens: 60_000,
+  });
+  const proxyPort = await proxy.start();
+
+  try {
+    const msgs: Array<{ role: string; content: string; tool_call_id?: string }> = [
+      { role: "system", content: "Lead system prompt" },
+      { role: "user", content: "Start" },
+    ];
+    for (let i = 1; i <= 8; i++) {
+      msgs.push({ role: "assistant", content: `step ${i}` });
+      msgs.push({
+        role: "tool",
+        tool_call_id: `tc-${i}`,
+        content: `File: artifacts/exec_live_s1-p1-w${i}.md (lines 1-50 of 200) [Ref: artifacts/exec_live_s1-p1-w${i}.md:1-50]\n${"X".repeat(900)}`,
+      });
+    }
+
+    // Request 1 seeds Lead's prompt_tokens = 70k (>= 60k watermark)
+    const r1 = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "s1-p1-lead", "x-fruit-role": "reasoner", "x-fruit-challenge-code": "c1" },
+      body: JSON.stringify({ model: "deepseek-flash", stream: false, messages: msgs }),
+    });
+    assert.equal(r1.status, 200);
+
+    // Request 2 crosses watermark -> first 2 tool outputs masked (keeping latest 6 verbatim), preserving [Ref: ...] handles!
+    const r2 = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "s1-p1-lead", "x-fruit-role": "reasoner", "x-fruit-challenge-code": "c1" },
+      body: JSON.stringify({ model: "deepseek-flash", stream: false, messages: msgs }),
+    });
+    assert.equal(r2.status, 200);
+
+    const toolMsgsReq2 = seenRequests[1].filter((m) => m.role === "tool");
+    assert.equal(toolMsgsReq2.length, 8);
+    assert.match(toolMsgsReq2[0].content, /^\[masked-observation:/);
+    assert.match(toolMsgsReq2[0].content, /\[Ref: artifacts\/exec_live_s1-p1-w1\.md:1-50\]/);
+    assert.match(toolMsgsReq2[1].content, /^\[masked-observation:/);
+    // Latest 6 tool messages MUST remain completely unmasked
+    assert.doesNotMatch(toolMsgsReq2[2].content, /^\[masked-observation:/);
+    assert.doesNotMatch(toolMsgsReq2[7].content, /^\[masked-observation:/);
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((r) => upstream.close(() => r()));
   }
 });

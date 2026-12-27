@@ -62,6 +62,7 @@ export interface LlmProxyOptions {
 
 const HIGH_SIGNAL_TOOL_RE = /\[FLAG ACCEPTED\]|\[SYSTEM\]|\buid=\d+\(|root:[^:\n]*:0:0:|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/;
 const ARCHIVED_PATH_RE = /archived at ([^\s\]—]+)/;
+const SLICE_REF_RE = /\[Ref:\s*([^\]]+)\]/;
 
 /**
  * 确定性观测掩码（Observation Masking）：
@@ -96,7 +97,12 @@ export function applyObservationMasking(
     }
 
     const archiveMatch = ARCHIVED_PATH_RE.exec(content);
-    const archivePart = archiveMatch?.[1] ? `; full output at ${archiveMatch[1]}` : "";
+    const refMatch = SLICE_REF_RE.exec(content);
+    const archivePart = archiveMatch?.[1]
+      ? `; full output at ${archiveMatch[1]}`
+      : refMatch?.[1]
+        ? `; [Ref: ${refMatch[1]}]`
+        : "";
     const teamSyncLines = content
       .split("\n")
       .filter((line) => line.startsWith("[TEAM SYNC]"))
@@ -282,8 +288,20 @@ export class LocalLlmProxy {
     this.challengeLogOwners.set(challengeCode, { challengeCode, proxyLogPath, pass });
   }
 
+  /** 记录每道题关联的非 Worker 长会话 ID（如 s1-p1-lead），离槽时同步回收其粘性掩码状态防内存泄漏 */
+  private challengeLeadIds = new Map<string, Set<string>>();
+
   unregisterChallengeLog(challengeCode: string): void {
     this.challengeLogOwners.delete(challengeCode);
+    const ids = this.challengeLeadIds.get(challengeCode);
+    if (ids) {
+      for (const id of ids) {
+        this.workerContextTokens.delete(id);
+        this.workerLastMaskWatermark.delete(id);
+        this.workerMaskedCutIndex.delete(id);
+      }
+      this.challengeLeadIds.delete(challengeCode);
+    }
   }
 
   unregisterWorker(workerToken: string): void {
@@ -474,19 +492,21 @@ export class LocalLlmProxy {
         }
 
         // 粘性水位观测掩码（KV-Cache 友好）：
-        // 仅当上下文每跨越一个 watermark 台阶（如每 +60k）时单调推进一次 cutIndex，
-        // 中间轮次复用同一 cutIndex，确保前缀哈希稳定、不抖动缓存；保留最近 8 条 tool 消息原貌。
+        // - 对 executor / sniper / conclude：保留最近 8 条 tool 消息原貌；
+        // - 对持续在线 Lead 长会话（workerId 为 lead 或 *-lead）：保留最近 6 条 tool 消息原貌，折叠更早大段 read_file/wait_events 且保留 [Ref: ...]。
+        const isLeadSession = workerId === "lead" || workerId.endsWith("-lead");
         if (
           Array.isArray(parsed.messages) &&
-          (role === "executor" || role === "sniper" || role === "conclude")
+          (role === "executor" || role === "sniper" || role === "conclude" || isLeadSession)
         ) {
           const msgs = parsed.messages as Array<Record<string, unknown>>;
           const currentCtx = this.workerContextTokens.get(workerId) ?? 0;
           let cutIndex = this.workerMaskedCutIndex.get(workerId) ?? 0;
           const lastWatermark = this.workerLastMaskWatermark.get(workerId) ?? 0;
+          const keepRecentTools = isLeadSession ? 6 : 8;
 
           if (
-            (role === "executor" || role === "sniper") &&
+            (role === "executor" || role === "sniper" || isLeadSession) &&
             this.observationMaskWatermarkTokens > 0 &&
             currentCtx >= lastWatermark + this.observationMaskWatermarkTokens
           ) {
@@ -494,8 +514,8 @@ export class LocalLlmProxy {
             for (let i = 0; i < msgs.length; i++) {
               if (msgs[i]?.role === "tool") toolIndices.push(i);
             }
-            if (toolIndices.length > 8) {
-              const nextCut = Math.max(cutIndex, toolIndices[toolIndices.length - 8]);
+            if (toolIndices.length > keepRecentTools) {
+              const nextCut = Math.max(cutIndex, toolIndices[toolIndices.length - keepRecentTools]);
               cutIndex = nextCut;
               this.workerMaskedCutIndex.set(workerId, cutIndex);
               this.workerLastMaskWatermark.set(workerId, currentCtx);
@@ -833,6 +853,17 @@ export class LocalLlmProxy {
               ...(isFirstRawUsage && capturedRawUsage ? { raw_usage: capturedRawUsage } : {}),
             };
             fs.appendFileSync(logOwner.proxyLogPath, `${JSON.stringify(logRecord)}\n`);
+          }
+
+          if (capturedUsage && (workerId === "lead" || workerId.endsWith("-lead"))) {
+            // 仅追踪 Lead 自身的 prompt_tokens 供 L2 粘性掩码使用，绝不触发执行 Worker 的 onContextThreshold
+            const prevLeadCtx = this.workerContextTokens.get(workerId) ?? 0;
+            this.workerContextTokens.set(workerId, Math.max(usageVals.prompt, prevLeadCtx));
+            if (effectiveChallengeCode) {
+              const set = this.challengeLeadIds.get(effectiveChallengeCode) ?? new Set<string>();
+              set.add(workerId);
+              this.challengeLeadIds.set(effectiveChallengeCode, set);
+            }
           }
 
           if (capturedUsage && exactWorker && role !== "reasoner" && role !== "advisor") {

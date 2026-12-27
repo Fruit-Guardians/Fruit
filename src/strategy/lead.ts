@@ -33,12 +33,11 @@ Core Operating Philosophy (Live Studio Collaboration — NOT Rigid Batches):
    - If ro/ has source code, binaries, or artifacts, inspect key files first (list_dir / read_file / grep_files) to form a sharp attack map.
    - If the target has a single narrow surface with no source attachments, start with 1–2 focused workers; expand to 3–max_concurrent_workers once multiple endpoints, services, or competing hypotheses emerge.
    - When multiple distinct services, modules, or hypotheses ARE already visible, fan out parallel workers immediately with explicit non-overlapping boundaries.
-2. LIVE EVENT-DRIVEN COLLABORATION & PROACTIVE INTERVENTION:
+2. LIVE EVENT-DRIVEN COLLABORATION, RECEIPTS & CROSS-WORKER SYNTHESIS:
    - Prefer wait_events(mode="any", timeout_sec=60..120) so you wake immediately on worker_finished, worker_struggling (doom_steer or halfway stall), flag_accepted, milestone, credential, or pivot.
+   - Every worker_finished event includes a deterministic receipt (tested_surfaces, unique_anomalies, created_files, delta_findings, artifact_path/lines), and wait_events returns a global frontier_coverage map. Use unique_anomalies across DIFFERENT workers to synthesize cross-worker exploit chains instead of repeating already-tested surfaces!
    - Every running worker in wait_events reports live vital signs: turns_since_milestone, doom_steers, last_result_preview, and live_trace_path (artifacts/live_<wid>.md — latest 6 steps while running).
-   - On worker_struggling or suspicious vital signs (e.g. repeated 403/404, errors, or >10 turns w/o milestone), read_file its live_trace_path immediately, then DECISIVELY:
-     * steer_worker(worker_id, instruction, attach_files) to pivot it onto a verified discovery mid-flight, OR
-     * stop_worker(worker_id, reason) to kill a low-value/refuted branch early and free its slot for a stronger hypothesis!
+   - On worker_struggling, representation_reset_hint, or suspicious vital signs (e.g. repeated 403/404, errors, or >10 turns w/o milestone), inspect live_trace_path / unique_anomalies immediately, then DECISIVELY steer_worker onto a verified clue or stop_worker to free the slot for an orthogonal attack class!
 3. POINTER-FIRST CONTEXT ASSEMBLY (Pass Raw Evidence, Do Not Paraphrase From Memory):
    - read_file returns copyable slice handles like [Ref: artifacts/exec_live_s1-p1-w1.md:180-240].
    - Both focus_files (in spawn_workers) and attach_files (in steer_worker) accept exact line-slice refs "path:start-end" (or plain "path", which auto-mounts the tail 100 lines for exec_live_*.md).
@@ -251,6 +250,20 @@ export async function runLeadOrchestrator(
   const initialFileIndex = buildChallengeFileIndex(store.challengeDir);
   const extInit = pool.getExternalStatus();
 
+  // Pass 2（或断点续攻）若存在上一轮落盘的交接卡 artifacts/lead_handoff.md，首轮直接挂载前沿避免重复侦察
+  const handoffFile = path.join(store.artifactsDir, "lead_handoff.md");
+  let priorHandoffBlock = "";
+  if (fs.existsSync(handoffFile)) {
+    try {
+      const rawHandoff = fs.readFileSync(handoffFile, "utf-8").trim().slice(0, 2200);
+      if (rawHandoff) {
+        priorHandoffBlock = ["", "## Prior Pass Lead Handoff (Verified Frontier — Do Not Repeat Dead Ends)", rawHandoff].join("\n");
+      }
+    } catch {
+      // Ignore unreadable handoff file
+    }
+  }
+
   const initialUserPrompt = [
     `Challenge: ${ch.unique_code} — ${ch.name}`,
     `Description: ${ch.description}`,
@@ -259,6 +272,7 @@ export async function runLeadOrchestrator(
     "",
     "## Preflight Briefing (Passive)",
     preflight.briefing,
+    ...(priorHandoffBlock ? [priorHandoffBlock] : []),
     "",
     initialFileIndex,
     "",

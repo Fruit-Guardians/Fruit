@@ -7,6 +7,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import type { FrontierCoverageSummary, WorkerExecutionReceipt } from "./types.js";
 import { sanitizeInlineText } from "./ui.js";
 
 const MAX_READ_BYTES = 8192;
@@ -466,4 +467,212 @@ export function judgeGrepFiles(challengeDir: string, pattern: string, relTarget 
     }
   }
   return hits.length > 0 ? hits.join("\n") : `No matches for /${pattern}/i under ${safe.relPath}`;
+}
+
+const ANOMALY_LINE_RE =
+  /(?:HTTP\/\d(?:\.\d)?\s+(?:5\d{2}|30[12378]|401|405)|set-cookie:|location:\s*\S+|traceback|syntaxerror|sql\s*syntax|sqlite3\.|psycopg|mysql|jinja2|template(?:syntax)?error|stack\s*trace|uid=\d+\(|root:[^:\n]*:0:0:|flag\{|eyJ[A-Za-z0-9_-]{12,}\.)/i;
+const URL_PATH_RE = /https?:\/\/[^\s"'`<>|;&)/]+(\/[^\s"'`<>|;&)?#]*)?/gi;
+
+/**
+ * 确定性提取单个 Worker 的结构化执行回执（零 LLM 成本、<5ms）：
+ * 汇总本 Worker 实际触达的路由/动作、撞见的独有异常（对抗 Hidden Profile 盲区）、
+ * 新产出的脚本与门禁入库增量，随 `worker_finished` / `stop_worker` 直接交付 Lead。
+ */
+export function extractWorkerExecutionReceipt(opts: {
+  challengeDir: string;
+  tracePath: string;
+  workerDir: string;
+  workerId: string;
+  artifactPath?: string;
+  artifactLines?: number;
+  deltaFindings?: string[];
+}): WorkerExecutionReceipt {
+  let toolCalls = 0;
+  const surfaceCounts = new Map<string, number>();
+  const anomalies: string[] = [];
+  const anomalyKeys = new Set<string>();
+  let lastSurface = "";
+
+  const bumpSurface = (label: string) => {
+    const clean = sanitizeInlineText(label, 80);
+    if (!clean) return;
+    surfaceCounts.set(clean, (surfaceCounts.get(clean) ?? 0) + 1);
+  };
+
+  const pushAnomaly = (step: number, snippet: string) => {
+    if (anomalies.length >= 5) return;
+    const clean = sanitizeInlineText(snippet, 120);
+    const key = clean.toLowerCase().slice(0, 60);
+    if (!clean || anomalyKeys.has(key)) return;
+    anomalyKeys.add(key);
+    anomalies.push(`step ${step}: ${clean}`);
+  };
+
+  try {
+    if (fs.existsSync(opts.tracePath)) {
+      const lines = fs.readFileSync(opts.tracePath, "utf-8").split("\n");
+      for (const line of lines) {
+        if (!line.includes(opts.workerId)) continue;
+        let rec: Record<string, unknown>;
+        try {
+          rec = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (rec.workerId !== opts.workerId) continue;
+        const t = String(rec.type ?? "");
+        if (t === "tool_execution_start") {
+          toolCalls += 1;
+          const toolName = String(rec.toolName ?? rec.name ?? "tool");
+          const args = (rec.args ?? {}) as Record<string, unknown>;
+          if (toolName === "bash" || toolName === "pty") {
+            const cmd = String(args.command ?? args.input ?? "").trim();
+            const urls = Array.from(cmd.matchAll(URL_PATH_RE));
+            if (urls.length > 0) {
+              const methodMatch = /\b-X\s+(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\b/i.exec(cmd);
+              const method = (methodMatch?.[1] ?? (/\s(?:-d|--data|--json|-F)\s/.test(cmd) ? "POST" : "GET")).toUpperCase();
+              const rawPath = urls[0][1] || "/";
+              lastSurface = `${method} ${rawPath.slice(0, 56)}`;
+              bumpSurface(lastSurface);
+            } else if (cmd) {
+              const firstTok = cmd.replace(/^(?:cd\s+[^\s;&|]+(?:\s*&&\s*)?)+/, "").slice(0, 56);
+              lastSurface = `${toolName}: ${firstTok}`;
+              bumpSurface(lastSurface);
+            }
+          } else if (toolName === "read" || toolName === "edit" || toolName === "write") {
+            const p = String(args.path ?? args.file_path ?? "");
+            if (p) {
+              lastSurface = `${toolName} ${p.slice(0, 56)}`;
+              bumpSurface(lastSurface);
+            }
+          } else {
+            lastSurface = toolName;
+            bumpSurface(toolName);
+          }
+        } else if (t === "message_end") {
+          const msg = rec.message as Record<string, unknown> | undefined;
+          if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
+            const rawTxt = msg.content
+              .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+              .map((b) => b.text)
+              .join("\n")
+              .replace(/^<untrusted_tool_output[^>]*>\s*/i, "")
+              .replace(/\s*<\/untrusted_tool_output>[\s\S]*$/i, "")
+              .replace(/\n\n\[(?:Budget:|TEAM SYNC|DOOM-LOOP)[\s\S]*$/i, "");
+            for (const row of rawTxt.split("\n")) {
+              const trimmed = row.trim();
+              if (!trimmed || trimmed.length > 400) continue;
+              if (ANOMALY_LINE_RE.test(trimmed)) {
+                pushAnomaly(toolCalls, lastSurface ? `${lastSurface} => ${trimmed}` : trimmed);
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Fail-open on malformed trace
+  }
+
+  // 扫描本 Worker 独占目录下产出的脚本/证据文件（跳过 .pi-agent 与隐藏文件）
+  const createdFiles: string[] = [];
+  try {
+    if (fs.existsSync(opts.workerDir)) {
+      const root = resolveChallengeRoot(opts.challengeDir);
+      const realWDir = fs.realpathSync(opts.workerDir);
+      for (const entry of fs.readdirSync(realWDir, { withFileTypes: true })) {
+        if (entry.name.startsWith(".") || !entry.isFile()) continue;
+        createdFiles.push(path.relative(root, path.join(realWDir, entry.name)));
+        if (createdFiles.length >= 6) break;
+      }
+    }
+  } catch {
+    // Ignore unreadable workerDir
+  }
+
+  const testedSurfaces = Array.from(surfaceCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([label, cnt]) => (cnt > 1 ? `${label} (x${cnt})` : label));
+
+  return {
+    tool_calls: toolCalls,
+    tested_surfaces: testedSurfaces,
+    unique_anomalies: anomalies,
+    created_files: createdFiles,
+    delta_findings: (opts.deltaFindings ?? []).slice(0, 6),
+    ...(opts.artifactPath ? { artifact_path: opts.artifactPath } : {}),
+    ...(typeof opts.artifactLines === "number" ? { artifact_lines: opts.artifactLines } : {}),
+  };
+}
+
+/** 将结构化回执压缩为 <=140 字符的单行精华，用于精简 wait_events 中历史已结束 Worker 列表 */
+export function formatReceiptHighlight(receipt: WorkerExecutionReceipt): string {
+  const parts: string[] = [];
+  if (receipt.delta_findings.length > 0) parts.push(`delta: ${receipt.delta_findings[0]}`);
+  if (receipt.unique_anomalies.length > 0) parts.push(`anomaly: ${receipt.unique_anomalies[0]}`);
+  else if (receipt.tested_surfaces.length > 0) parts.push(`tested: ${receipt.tested_surfaces.slice(0, 2).join(", ")}`);
+  if (receipt.created_files.length > 0) parts.push(`files: ${receipt.created_files.slice(0, 2).join(", ")}`);
+  return sanitizeInlineText(parts.join(" | ") || `${receipt.tool_calls} tool calls`, 140);
+}
+
+/**
+ * 确定性落盘 Pass 间交接卡 `artifacts/lead_handoff.md`（<=1.8KB）：
+ * Pass 1 结束未通关时固化已派 Worker 回执精华、覆盖账本与 Lead 结语，
+ * 让 Pass 2 新 Lead（尤其是跨家族 Sniper）首轮即从前沿接续，避免重踩 Pass 1 排雷路径。
+ */
+export function writeLeadHandoffArtifact(opts: {
+  challengeDir: string;
+  artifactsDir: string;
+  pass: number;
+  acceptedFlags: number;
+  flagCount: number;
+  leadStatus: string;
+  rationale: string;
+  workers: Array<{
+    worker_id: string;
+    title: string;
+    tier: string;
+    status: string;
+    turns: number;
+    artifact_path?: string;
+    artifact_lines?: number;
+    receipt?: WorkerExecutionReceipt;
+  }>;
+  frontier?: FrontierCoverageSummary;
+}): string | undefined {
+  try {
+    fs.mkdirSync(opts.artifactsDir, { recursive: true });
+    const fullPath = path.join(opts.artifactsDir, "lead_handoff.md");
+    const lines: string[] = [
+      `# Lead Pass ${opts.pass} Handoff (${opts.acceptedFlags}/${opts.flagCount} flags accepted)`,
+      `- **Pass ${opts.pass} Outcome**: \`${opts.leadStatus}\` — ${sanitizeInlineText(opts.rationale, 240)}`,
+      "",
+      "## Dispatched Workers & First-Hand Receipts",
+    ];
+    for (const w of opts.workers.slice(-12)) {
+      const ref = w.artifact_path ? `${w.artifact_path}${w.artifact_lines ? ` (${w.artifact_lines}L)` : ""}` : "n/a";
+      const hi = w.receipt ? formatReceiptHighlight(w.receipt) : "no receipt";
+      lines.push(`- \`${w.worker_id}\` [${w.tier}/${w.status}, ${w.turns}t] **${sanitizeInlineText(w.title, 60)}** — ${hi} · ref: \`${ref}\``);
+    }
+    if (opts.frontier && (opts.frontier.tested_endpoints.length > 0 || opts.frontier.anomalous_surfaces.length > 0)) {
+      lines.push("", "## Global Tested Frontier");
+      if (opts.frontier.tested_endpoints.length > 0) {
+        lines.push(`- **Tested**: ${opts.frontier.tested_endpoints.slice(0, 10).join(" · ")}`);
+      }
+      if (opts.frontier.anomalous_surfaces.length > 0) {
+        lines.push(`- **Anomalies**: ${opts.frontier.anomalous_surfaces.slice(0, 6).join(" · ")}`);
+      }
+      if (opts.frontier.verified_credentials > 0 || opts.frontier.shared_ptys.length > 0) {
+        lines.push(`- **Infrastructure**: creds=${opts.frontier.verified_credentials}, shared_ptys=[${opts.frontier.shared_ptys.join(", ") || "none"}]`);
+      }
+    }
+    const content = lines.join("\n").slice(0, 2200) + "\n";
+    fs.writeFileSync(fullPath, content, "utf-8");
+    const realFull = fs.realpathSync(fullPath);
+    return path.relative(resolveChallengeRoot(opts.challengeDir), realFull);
+  } catch {
+    return undefined;
+  }
 }

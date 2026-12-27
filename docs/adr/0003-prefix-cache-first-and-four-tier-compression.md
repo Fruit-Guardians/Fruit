@@ -3,7 +3,7 @@
 - **状态**：Accepted
 - **日期**：2026-12-27
 - **代码锚点**：`src/kernel/llm_proxy.ts`、`src/pi-extensions/output-and-pacing.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/strategy/conclude.ts`
-- **验证测试**：`tests/proxy_and_client.test.ts`（Sticky Watermark 掩码保活）、`tests/phase0_baseline_contract.test.ts`（静态 Prompt/Schema 基线）、`tests/runtime_and_extensions.test.ts`
+- **验证测试**：`tests/proxy_and_client.test.ts`（Sticky Watermark 掩码保活）、`tests/harness_invariants.test.ts`（`P1-22` Lead L2 粘性掩码）、`tests/phase0_baseline_contract.test.ts`（静态 Prompt/Schema 基线）、`tests/runtime_and_extensions.test.ts`
 
 ## 背景（Context）
 长程安全探索单题可产生数十轮工具输出。若依赖 Pi 内置的自动摘要压缩（`session_before_compact`），会带来两个严重问题：
@@ -14,7 +14,7 @@
 在 `env-and-scope-guard.ts` 显式拦截 `session_before_compact` 并返回 `cancel`，改用 **Prefix Cache First + 四级可控压缩**：
 1. **静态前缀铁律**：System Prompt（`BASE_SYSTEM_PROMPT` + `<= 1536B` 领域 SOP）与工具 Schema 全程不变；动态 `[Budget]` 与 `[TEAM SYNC]` 只追加在 `tool_result` 尾部；
 2. **L1 单条输出级**：`> 4096B` 或 `> 120` 行完整落盘 `artifacts/<wid>/step_XXXX.log`，正文缩为头 40 + 尾 60 行或 HTML 语义骨架；
-3. **L2 会话内历史级（粘性水位线观测掩码）**：`prompt_tokens` 每跨越 `+60k` 台阶，单调推进 `cutIndex` 至倒数第 8 条 `tool` 消息之前，仅折叠其前 `>= 600` 字符的普通工具输出（跳过 Flag/UID/私钥/`[TEAM SYNC]`）；两台阶之间复用同一 `cutIndex` 保前缀稳定；
+3. **L2 会话内历史级（粘性水位线观测掩码）**：`prompt_tokens` 每跨越 `+60k` 台阶，单调推进 `cutIndex` 至倒数第 8 条（Worker）或倒数第 6 条（Lead 长会话）`tool` 消息之前，仅折叠其前 `>= 600` 字符的普通工具输出（跳过 Flag/UID/私钥/`[TEAM SYNC]`，并保留 `[Ref: path:start-end]` 切片句柄）；两台阶之间复用同一 `cutIndex` 保前缀稳定；
 4. **L3 会话终结/超限级**：达 `200k` 或停滞时，在原会话同一 `cutIndex` 与同一 `tools` 上执行 1 轮温热 `warmConclude` 提纯后 Clean Reset；
 5. **L4 跨 Agent 交接级**：通过 `live_<wid>.md`（6 步）与 `path:start-end` 精确切片避免整份轨迹二次灌入。
 
