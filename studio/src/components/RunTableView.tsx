@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { useTabState, useScrollMemory } from '../restore';
 import { ArrowDown, ArrowUp, ArrowUpDown, ChevronRight, Clock, Cpu, Radio, ShieldCheck, Zap } from "lucide-react";
 import { StatCards, type Stat } from "@/components/application/dashboard/stat-cards";
 import { Chip } from "@/components/base/badges/chip";
@@ -30,11 +31,13 @@ type SortField = "code" | "flags" | "elapsed" | "tokens";
  * - 可排序 BoardUI `.bui-table` 高密度目标表（多旗题附紧凑进度条）+ 带过滤的 `events.jsonl` Drawer。
  */
 export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProps) {
-  const [domainFilter, setDomainFilter] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [query, setQuery] = useState("");
-  const [sortBy, setSortBy] = useState<SortField>("code");
-  const [sortDir, setSortDir] = useState<"asc" | "desc">("asc");
+  const slot = `batch:${run.runId}:`;
+  const scroll = useScrollMemory(slot);
+  const [domainFilter, setDomainFilter] = useTabState(slot+'domain','all');
+  const [statusFilter, setStatusFilter] = useTabState<StatusFilter>(slot+'status','all');
+  const [query, setQuery] = useTabState(slot+'query','');
+  const [sortBy, setSortBy] = useTabState<SortField>(slot+'sort','code');
+  const [sortDir, setSortDir] = useTabState<'asc'|'desc'>(slot+'order','asc');
   const [eventsOpen, setEventsOpen] = useState(false);
   const [eventQuery, setEventQuery] = useState("");
 
@@ -262,7 +265,7 @@ export function RunTableView({ run, liveEvents, onOpenTarget }: RunTableViewProp
   };
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+    <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
       <div className="mx-auto max-w-[1360px] space-y-4">
         {/* 批次标题行 */}
         <div className="flex flex-wrap items-center justify-between gap-3">

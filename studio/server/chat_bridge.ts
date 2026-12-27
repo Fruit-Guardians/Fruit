@@ -10,8 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   ChatCitation,
-  ChatMessageRecord,
-  ChatSessionSummary,
+  ChatReply,
 } from "../shared/types.js";
 import { buildDashboardData, getRunDetail, getTargetDetail } from "./reader.js";
 import type { WorkspaceDb } from "./workspace_db.js";
@@ -287,11 +286,7 @@ export class StudioChatService {
     question: string,
     actor = "local-user",
     workspace = false,
-  ): Promise<{
-    session: ChatSessionSummary;
-    userMessage: ChatMessageRecord;
-    assistantMessage: ChatMessageRecord;
-  }> {
+  ): Promise<ChatReply> {
     const trimmed = question.trim();
     if (!trimmed) {
       throw new Error("Question cannot be empty");

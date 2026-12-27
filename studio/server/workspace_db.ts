@@ -8,9 +8,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Projects } from './projects.js';
 import type {
   AuditLogEntry,
   ChatCitation,
+  ChatListQuery,
+  ChatSessionPatch,
   ChatMessageRecord,
   ChatSessionDetail,
   ChatSessionSummary,
@@ -22,6 +25,7 @@ const VALID_REVIEW_STATUS = new Set<FindingReviewStatus>(["pending", "confirmed"
 
 export class WorkspaceDb {
   readonly dbPath: string;
+  readonly projects: Projects;
   private readonly db: DatabaseSync;
 
   constructor(dbPath: string) {
@@ -33,6 +37,7 @@ export class WorkspaceDb {
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.migrate();
+    this.projects = new Projects(this.db,this);
   }
 
   private migrate(): void {
@@ -90,6 +95,32 @@ export class WorkspaceDb {
       CREATE INDEX IF NOT EXISTS idx_audit_log_ts
         ON audit_log(ts DESC);
     `);
+    // 旧工作区原地补列，新建和升级走同一条迁移路径，保留历史会话与复核记录。
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const [table, columns] of [
+        ["chat_sessions", ["pinned", "archived"]],
+        ["chat_messages", ["favorite"]],
+      ] as const) {
+        const existing = new Set(
+          this.db
+            .prepare(`PRAGMA table_info(${table})`)
+            .all()
+            .map((r) => r.name),
+        );
+        for (const name of columns)
+          if (!existing.has(name)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`);
+          }
+      }
+      this.db
+        .exec(`CREATE INDEX IF NOT EXISTS idx_chat_recent ON chat_sessions(archived, pinned DESC, updated_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_chat_favorites ON chat_messages(session_id) WHERE favorite=1;
+        COMMIT;`);
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   close(): void {
@@ -138,7 +169,10 @@ export class WorkspaceDb {
       throw new Error(`Invalid review status: ${String(input.status)}`);
     }
     const note = String(input.note ?? "").slice(0, 4000);
-    const reviewer = String(input.reviewer ?? "local-user").trim().slice(0, 64) || "local-user";
+    const reviewer =
+      String(input.reviewer ?? "local-user")
+        .trim()
+        .slice(0, 64) || "local-user";
     const updatedAt = Date.now();
 
     this.db
@@ -167,24 +201,33 @@ export class WorkspaceDb {
 
   // ==================== 持久只读会话与侧问 ====================
 
-  listChatSessions(scope?: { runId?: string; targetCode?: string }): ChatSessionSummary[] {
-    let sql = `
-      SELECT s.id, s.title, s.run_id, s.target_code, s.created_at, s.updated_at,
-             COUNT(m.id) AS message_count
-      FROM chat_sessions s
-      LEFT JOIN chat_messages m ON m.session_id = s.id
-    `;
-    const params: string[] = [];
-    if (scope?.runId && scope?.targetCode) {
-      sql += " WHERE s.run_id = ? AND s.target_code = ?";
-      params.push(scope.runId, scope.targetCode);
-    } else if (scope?.runId) {
-      sql += " WHERE s.run_id = ?";
+  listChatSessions(scope: ChatListQuery & {projectId?:string} = {}): ChatSessionSummary[] {
+    const conditions = [scope.projectId? 'EXISTS (SELECT 1 FROM project_chats c WHERE c.project_id=? AND c.session_id=s.id)' : 's.archived = ?'];
+    const params: (string | number)[] = [scope.projectId || Number(!!scope.archived)];
+    if (scope.runId) {
+      conditions.push("s.run_id = ?");
       params.push(scope.runId);
     }
-    sql += " GROUP BY s.id ORDER BY s.updated_at DESC LIMIT 100";
-
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    if (scope.targetCode) {
+      conditions.push("s.target_code = ?");
+      params.push(scope.targetCode);
+    }
+    // 搜索内容只在 SQLite 内匹配，列表返回会话元数据，% 和 _ 也按字面值匹配。
+    const term = scope.query?.trim();
+    if (term) {
+      conditions.push(`(instr(lower(s.title),lower(?)) > 0 OR EXISTS (
+        SELECT 1 FROM chat_messages m WHERE m.session_id = s.id AND instr(lower(m.content),lower(?)) > 0))`);
+      params.push(term, term);
+    }
+    if (scope.favorites)
+      conditions.push("EXISTS (SELECT 1 FROM chat_messages m WHERE m.session_id=s.id AND m.favorite=1)");
+    const rows = this.db
+      .prepare(
+        `SELECT s.*, (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id=s.id) AS message_count
+      FROM chat_sessions s WHERE ${conditions.join(" AND ")}
+      ORDER BY s.pinned DESC, s.updated_at DESC, s.id DESC LIMIT ? OFFSET ?`,
+      )
+      .all(...params, scope.limit ?? 100, scope.offset ?? 0);
     return rows.map((r) => ({
       id: String(r.id),
       title: String(r.title),
@@ -193,7 +236,35 @@ export class WorkspaceDb {
       createdAt: Number(r.created_at ?? 0),
       updatedAt: Number(r.updated_at ?? 0),
       messageCount: Number(r.message_count ?? 0),
+      pinned: Boolean(r.pinned),
+      archived: Boolean(r.archived),
     }));
+  }
+
+  updateChatSession(id: string, patch: ChatSessionPatch): void {
+    const title = patch.title?.trim();
+    if (patch.title !== undefined && (!title || title.length > 120)) throw new Error("Invalid title");
+    const { changes } = this.db
+      .prepare(
+        `UPDATE chat_sessions SET title=COALESCE(?,title),
+      pinned=COALESCE(?,pinned), archived=COALESCE(?,archived) WHERE id=?`,
+      )
+      .run(
+        title ?? null,
+        patch.pinned === undefined ? null : Number(patch.pinned),
+        patch.archived === undefined ? null : Number(patch.archived),
+        id,
+      );
+    if (!changes) throw new Error("Chat session not found");
+    this.recordAudit({ action: "chat.update", resource: id, detail: { fields: Object.keys(patch) } });
+  }
+
+  setFavorite(sessionId: string, messageId: string, favorite: boolean): void {
+    const { changes } = this.db
+      .prepare("UPDATE chat_messages SET favorite=? WHERE id=? AND session_id=?")
+      .run(Number(favorite), messageId, sessionId);
+    if (!changes) throw new Error("Message not found");
+    this.recordAudit({ action: "chat.favorite", resource: messageId, detail: { favorite } });
   }
 
   createChatSession(input: {
@@ -223,13 +294,23 @@ export class WorkspaceDb {
       detail: { runId: runId ?? null, targetCode: targetCode ?? null },
     });
 
-    return { id, title, runId, targetCode, createdAt: now, updatedAt: now, messageCount: 0 };
+    return {
+      id,
+      title,
+      runId,
+      targetCode,
+      createdAt: now,
+      updatedAt: now,
+      messageCount: 0,
+      pinned: false,
+      archived: false,
+    };
   }
 
   getChatSession(sessionId: string): ChatSessionDetail | null {
     const sRow = this.db
       .prepare(
-        `SELECT id, title, run_id, target_code, created_at, updated_at
+        `SELECT id, title, run_id, target_code, created_at, updated_at, pinned, archived
          FROM chat_sessions WHERE id = ?`,
       )
       .get(sessionId) as Record<string, unknown> | undefined;
@@ -237,8 +318,8 @@ export class WorkspaceDb {
 
     const mRows = this.db
       .prepare(
-        `SELECT id, session_id, role, content, citations_json, model, created_at
-         FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC`,
+        `SELECT id, session_id, role, content, citations_json, model, created_at, favorite
+         FROM chat_messages WHERE session_id = ? ORDER BY created_at, rowid`,
       )
       .all(sessionId) as Array<Record<string, unknown>>;
 
@@ -253,6 +334,7 @@ export class WorkspaceDb {
       return {
         id: String(m.id),
         sessionId: String(m.session_id),
+        favorite: Boolean(m.favorite),
         role: String(m.role) as "user" | "assistant",
         content: String(m.content ?? ""),
         citations,
@@ -270,6 +352,8 @@ export class WorkspaceDb {
         createdAt: Number(sRow.created_at ?? 0),
         updatedAt: Number(sRow.updated_at ?? 0),
         messageCount: messages.length,
+        pinned: Boolean(sRow.pinned),
+        archived: Boolean(sRow.archived),
       },
       messages,
     };
@@ -338,6 +422,7 @@ export class WorkspaceDb {
       id,
       sessionId: input.sessionId,
       role: input.role,
+      favorite: false,
       content: input.content,
       citations,
       model: input.model,

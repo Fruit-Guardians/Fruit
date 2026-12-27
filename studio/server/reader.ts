@@ -473,7 +473,7 @@ export function buildRunOverview(runsDir: string, runId: string): {
   return { overview, targets };
 }
 
-export function listRuns(runsDir: string): RunOverview[] {
+export function listRuns(runsDir: string, targetsByRun?: Map<string,TargetSummary[]>): RunOverview[] {
   if (!fs.existsSync(runsDir)) return [];
   const entries = fs.readdirSync(runsDir, { withFileTypes: true });
   const runs: RunOverview[] = [];
@@ -482,8 +482,9 @@ export function listRuns(runsDir: string): RunOverview[] {
     const full = path.join(runsDir, e.name);
     if (!isRunDirectory(full)) continue;
     try {
-      const { overview } = buildRunOverview(runsDir, e.name);
+      const { overview, targets } = buildRunOverview(runsDir, e.name);
       if (overview.targetsTotal > 0 || fs.existsSync(path.join(full, "live_status.json"))) {
+        targetsByRun?.set(e.name,targets);
         runs.push(overview);
       }
     } catch {
@@ -1600,7 +1601,9 @@ export function generateRunMarkdownReport(runsDir: string, runId: string): strin
  * 聚合跨任务仪表盘数据（全局 KPI、Token 堆叠柱状图、模型统计、活动流与战果/发现列表）。
  */
 export function buildDashboardData(runsDir: string, filterRunId?: string, benchmarkOnly = false): DashboardData {
-  const runs = listRuns(runsDir);
+  // 仅在同一请求内复用目录扫描结果，避免在聚合过程中读取到两个不同版本。
+  const targetsByRun = new Map<string,TargetSummary[]>();
+  const runs = listRuns(runsDir,targetsByRun);
   const allRuns = benchmarkOnly ? runs.filter(r => r.mode !== "mission") : runs;
   const selectedRuns = filterRunId
     ? allRuns.filter((r) => r.runId === filterRunId)
@@ -1675,18 +1678,22 @@ export function buildDashboardData(runsDir: string, filterRunId?: string, benchm
       recentActivity.push({ ...ev, runId: r.runId });
     }
 
-    // 扫描目标资产与战果（仅扫描较新的前 6 个批次防止 IO 过重）
-    const { targets } = buildRunOverview(runsDir, r.runId);
-    for (const t of targets) {
+    for (const t of targetsByRun.get(r.runId)!) {
       totalCredentials += t.credentials_count ?? 0;
       totalAssetNodes += (t.internal_hosts_count ?? 0) + 1;
       // 人工复核按任务完整读取，不能被首页最近活动的条数限制截断。
       if (t.mode === "mission") {
         const result = readJsonSafe<RawMissionResult>(path.join(runDir, t.unique_code, "mission_result.json"));
-        for (const mf of result?.verifiedFindings ?? []) {
-          if (!mf?.title) continue;
+        // 旧报告可能缺少 ID。同前缀的不同发现不能共用一份人工复核，唯一的旧键保持兼容。
+        const rows = (result?.verifiedFindings ?? []).filter(f => f?.title);
+        const keys = rows.map(f => f.id || f.title!.slice(0,24));
+        const counts = new Map<string,number>();
+        for(const key of keys) counts.set(key,(counts.get(key)??0)+1);
+        for (const [index,mf] of rows.entries()) {
+          if (!mf.title) continue;
+          const key = keys[index];
           const item: GlobalFindingItem = {
-            id: `mission-finding-${r.runId}-${t.unique_code}-${mf.id ?? mf.title.slice(0, 24)}`,
+            id: counts.get(key)===1 ? `mission-finding-${r.runId}-${t.unique_code}-${key}` : `mission-entry-${JSON.stringify([r.runId,t.unique_code,mf.title,mf.source,index])}`,
             runId: r.runId, targetCode: t.unique_code, domain: t.domain,
             kind: "milestone", severity: mf.severity ?? "info", title: mf.title,
             summary: mf.summary || mf.target || "", source: mf.source || "mission",

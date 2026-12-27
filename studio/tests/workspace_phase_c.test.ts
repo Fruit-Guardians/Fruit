@@ -13,6 +13,72 @@ import { StudioChatService, buildReadOnlyContext, type EngineAskInput } from "..
 import { buildDashboardData, generateRunMarkdownReport } from "../server/reader.js";
 import { readRoute } from "../src/workspace.js";
 import { WorkspaceDb } from "../server/workspace_db.js";
+import { DatabaseSync } from "node:sqlite";
+
+test("旧对话原地升级，正文搜索、跨页置顶、归档、消息收藏互相隔离", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-history-"));
+  const file = path.join(dir, "workspace.db");
+  try {
+    const old = new DatabaseSync(file);
+    old.exec(`CREATE TABLE chat_sessions(id TEXT PRIMARY KEY,title TEXT NOT NULL,run_id TEXT,target_code TEXT,created_at INTEGER,updated_at INTEGER);
+      CREATE TABLE chat_messages(id TEXT PRIMARY KEY,session_id TEXT REFERENCES chat_sessions(id) ON DELETE CASCADE,role TEXT,content TEXT,citations_json TEXT,model TEXT,created_at INTEGER);
+      INSERT INTO chat_sessions VALUES('legacy','旧标题','audit','app',1,1);
+      INSERT INTO chat_messages VALUES('memo','legacy','user','保留 30%_原文','[]',NULL,1);`);
+    old.close();
+    let db = new WorkspaceDb(file);
+    try {
+      for (let i = 0; i < 104; i++) db.createChatSession({ title: `其他记录 ${i}` });
+      assert.equal(db.listChatSessions({ offset: 100 }).at(-1)?.id, "legacy");
+      assert.deepEqual(
+        db.listChatSessions({ query: "%_" }).map((x) => x.id),
+        ["legacy"],
+      );
+      assert.equal(db.listChatSessions({ runId: "other", query: "原文" }).length, 0);
+      db.updateChatSession("legacy", { pinned: true, title: "  重命名  " });
+      assert.equal(db.listChatSessions({ limit: 1 })[0].title, "重命名");
+      assert.throws(() => db.updateChatSession("legacy", { title: " " }));
+      assert.throws(() => db.setFavorite("other", "memo", true));
+      db.setFavorite("legacy", "memo", true);
+      assert.equal(db.listChatSessions({ favorites: true })[0].id, "legacy");
+      db.updateChatSession("legacy", { archived: true });
+      assert.equal(db.listChatSessions({ query: "原文" }).length, 0);
+      db.close();
+      db = new WorkspaceDb(file);
+      assert.equal(db.listChatSessions({ archived: true })[0].title, "重命名");
+      assert.equal(db.getChatSession("legacy")?.messages[0].favorite, true);
+      db.updateChatSession("legacy", { archived: false });
+      db.setFavorite("legacy", "memo", false);
+      assert.equal(db.listChatSessions({ favorites: true }).length, 0);
+      assert.equal(db.listChatSessions({ targetCode: "app" })[0].pinned, true);
+    } finally {
+      db.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("同前缀的无编号历史发现不会共享复核状态", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-reviews-"));
+  try {
+    const target = path.join(dir, "job", "app");
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, "assets.json"), "{}");
+    const prefix = "a".repeat(24);
+    fs.writeFileSync(
+      path.join(target, "mission_result.json"),
+      JSON.stringify({
+        goal: "review",
+        verifiedFindings: [{ title: prefix + "1" }, { title: prefix + "2" }],
+      }),
+    );
+    const items = buildDashboardData(dir).missionFindings;
+    assert.equal(new Set(items.map((i) => i.id)).size, 2);
+    assert.ok(items.every((i) => i.id !== `mission-finding-job-app-${prefix}`));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("独立对话不继承旧批次，带任务的讨论可恢复到具体会话", () => {
   assert.equal(readRoute("?nav=chat&run=stale").run, undefined);

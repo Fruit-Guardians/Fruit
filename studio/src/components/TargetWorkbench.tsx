@@ -1,10 +1,16 @@
-import { useMemo, useState } from "react";
+import { lazy, useMemo, useState } from "react";
 import type { TargetDetail } from "../../shared/types";
 import { fmtDuration, fmtTokens } from "../api";
-import { PinwhyNativeView } from "./PinwhyNativeView";
-import { PivotTopologyView } from "./PivotTopologyView";
-import { TelemetryView } from "./TelemetryView";
-import { TrajectoryView, type TrajectoryJumpRequest, type TrajectoryMarker } from "./TrajectoryView";
+import type { TrajectoryJumpRequest, TrajectoryMarker } from "./TrajectoryView";
+
+const PinwhyNativeView = lazy(() =>
+  import("./PinwhyNativeView").then((m) => ({ default: m.PinwhyNativeView })),
+);
+const PivotTopologyView = lazy(() =>
+  import("./PivotTopologyView").then((m) => ({ default: m.PivotTopologyView })),
+);
+const TelemetryView = lazy(() => import("./TelemetryView").then((m) => ({ default: m.TelemetryView })));
+const TrajectoryView = lazy(() => import("./TrajectoryView").then((m) => ({ default: m.TrajectoryView })));
 
 export type TargetTab = "trajectory" | "pinwhy" | "assets" | "telemetry";
 
@@ -48,9 +54,7 @@ export function buildTargetMarkdown(detail: TargetDetail): string {
     lines.push(
       "",
       "## 捕获凭据",
-      ...assets.credentials.map(
-        (c) => `- [${c.kind}] \`${c.principal}\` @ \`${c.scope}\``,
-      ),
+      ...assets.credentials.map((c) => `- [${c.kind}] \`${c.principal}\` @ \`${c.scope}\``),
     );
   }
   const confirmedFacts = pinwhy.nodes.filter((n) => n.type === "fact" || n.status === "confirmed");
@@ -60,10 +64,7 @@ export function buildTargetMarkdown(detail: TargetDetail): string {
       "## 已确认事实",
       ...confirmedFacts
         .slice(0, 30)
-        .map(
-          (f) =>
-            `- **[${f.id}] ${f.title}**${f.detail ? `\n  ${f.detail.replace(/\n/g, "\n  ")}` : ""}`,
-        ),
+        .map((f) => `- **[${f.id}] ${f.title}**${f.detail ? `\n  ${f.detail.replace(/\n/g, "\n  ")}` : ""}`),
     );
   }
   if (assets.primitives.length > 0) {
@@ -89,14 +90,9 @@ export function buildTargetMarkdown(detail: TargetDetail): string {
  * 单目标工作台容器：
  * - 轨迹与 Pinwhy 占满 100% 剩余视口高度，杜绝外层双滚动与无效底边留白；
  */
-export function TargetWorkbench({
-  detail,
-  activeTab,
-  onSelectTab,
-}: TargetWorkbenchProps) {
+export function TargetWorkbench({ detail, activeTab, onSelectTab }: TargetWorkbenchProps) {
   const { summary, assets, pinwhy, telemetry, trajectory, artifacts } = detail;
   const [jumpRequest, setJumpRequest] = useState<TrajectoryJumpRequest | null>(null);
-
 
   // 汇集目标验收与 Pinwhy 决策检查点，标注到轨迹的耗时分布条上
   const timelineMarkers = useMemo<TrajectoryMarker[]>(() => {
@@ -122,7 +118,6 @@ export function TargetWorkbench({
     setJumpRequest({ ...req, nonce: Date.now() });
     onSelectTab("trajectory");
   };
-
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
@@ -163,14 +158,10 @@ export function TargetWorkbench({
       {activeTab === "telemetry" && (
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
           <div className="mx-auto max-w-[1360px]">
-            <TelemetryView
-              telemetry={telemetry}
-              onJumpToTrajectory={handleJumpToTrajectory}
-            />
+            <TelemetryView telemetry={telemetry} onJumpToTrajectory={handleJumpToTrajectory} />
           </div>
         </div>
       )}
-
     </div>
   );
 }

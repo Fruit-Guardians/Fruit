@@ -30,6 +30,8 @@ import {
   validateStudioDataRequest,
 } from "./security.js";
 import { WorkspaceDb } from "./workspace_db.js";
+import { ProjectConflict } from './projects.js';
+import type { ProjectInfo,ProjectChange } from '../shared/projects.js';
 import type { FindingReviewStatus, LauncherRunRequest } from "../shared/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -218,7 +220,10 @@ const server = http.createServer(async (req, res) => {
   // 严格边界：runs/ 数据面保持纯只读 GET；仅受控工作区元数据（SQLite）与受管启动器允许变更方法
   const isLauncherMutation = req.method === "POST" && pathname.startsWith("/api/launcher/");
   const isWorkspaceMutation =
+    (req.method==='POST' && pathname==='/api/projects') ||
+    (req.method==='PUT' && /^\/api\/projects\/[\da-f-]+$/.test(pathname)) ||
     (req.method === "PUT" && pathname === "/api/findings/review") ||
+    (req.method === 'PUT' && /^\/api\/chat\/sessions\/[^/]+(?:\/messages\/[^/]+\/favorite)?$/.test(pathname)) ||
     (req.method === "POST" && (pathname === "/api/chat/sessions" || /^\/api\/chat\/sessions\/[^/]+\/messages$/.test(pathname))) ||
     (req.method === "DELETE" && /^\/api\/chat\/sessions\/[^/]+$/.test(pathname));
 
@@ -327,10 +332,37 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if(pathname==='/api/projects' && req.method==='GET'){
+      sendJson(res,200,workspaceDb.projects.list(url.searchParams.get('q')?.slice(0,200)));return;
+    }
+    if(pathname==='/api/projects' && req.method==='POST'){
+      sendJson(res,201,workspaceDb.projects.create(await readJsonBody<ProjectInfo>(req)));return;
+    }
+    const projectMatch=/^\/api\/projects\/([\da-f-]+)$/.exec(pathname);
+    if(projectMatch && req.method==='GET'){
+      sendJson(res,200,workspaceDb.projects.detail(projectMatch[1]));return;
+    }
+    if(projectMatch && req.method==='PUT'){
+      const payload=await readJsonBody<{revision:number;change:ProjectChange}>(req,384*1024);
+      if(!payload?.change)throw new Error('Invalid project change');
+      const {change,revision}=payload;
+      // 项目只引用已识别的日常任务。原文件被移走后仍允许用户解除旧关联。
+      if(change.kind==='link' && change.type==='mission' && !listRuns(RUNS_DIR).some(r=>r.runId===change.id && r.mode==='mission')){
+        sendJson(res,404,{error:'找不到该任务，请刷新列表。'});return;
+      }
+      sendJson(res,200,workspaceDb.projects.change(projectMatch[1],revision,change));return;
+    }
     if (pathname === "/api/chat/sessions" && req.method === "GET") {
       const runId = url.searchParams.get("runId") || undefined;
       const targetCode = url.searchParams.get("targetCode") || undefined;
-      sendJson(res, 200, { sessions: workspaceDb.listChatSessions({ runId, targetCode }) });
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      const offset = Number(url.searchParams.get('offset') ?? 0);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) {
+        sendJson(res,400,{error:'分页参数无效'});return;
+      }
+      const sessions = workspaceDb.listChatSessions({runId,targetCode, query:url.searchParams.get('q')?.slice(0,200),
+        archived:url.searchParams.get('archived')==='1', favorites:url.searchParams.get('favorites')==='1',limit:limit+1,offset});
+      sendJson(res,200,{sessions:sessions.slice(0,limit),hasMore:sessions.length>limit});
       return;
     }
 
@@ -359,6 +391,22 @@ const server = http.createServer(async (req, res) => {
     }
 
     const chatSessionMatch = /^\/api\/chat\/sessions\/([^/]+)$/.exec(pathname);
+    if (chatSessionMatch && req.method==='PUT') {
+      const patch=await readJsonBody<Record<string,unknown>>(req);
+      if (!patch || !Object.keys(patch).length || Object.entries(patch).some(([key,v])=>
+        key==='title'?typeof v!=='string'||!v.trim()||v.trim().length>120: !['archived','pinned'].includes(key)||typeof v!=='boolean')) {
+        sendJson(res,400,{error:'会话设置无效'});return;
+      }
+      workspaceDb.updateChatSession(decodeURIComponent(chatSessionMatch[1]),patch);
+      sendJson(res,200,{ok:true});return;
+    }
+    const favoriteMatch=/^\/api\/chat\/sessions\/([^/]+)\/messages\/([^/]+)\/favorite$/.exec(pathname);
+    if (favoriteMatch && req.method==='PUT') {
+      const body=await readJsonBody<{favorite:boolean}>(req);
+      if (typeof body?.favorite!=='boolean') { sendJson(res,400,{error:'收藏状态无效'});return; }
+      workspaceDb.setFavorite(decodeURIComponent(favoriteMatch[1]),decodeURIComponent(favoriteMatch[2]),body.favorite);
+      sendJson(res,200,{ok:true});return;
+    }
     if (chatSessionMatch && req.method === "GET") {
       const detail = workspaceDb.getChatSession(decodeURIComponent(chatSessionMatch[1]));
       if (!detail) {
@@ -501,7 +549,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 404, { error: "Not found" });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const status = /not found/i.test(msg) ? 404 : /blocked|invalid/i.test(msg) ? 400 : 500;
+    const status = err instanceof ProjectConflict ? 409 : /not found/i.test(msg) ? 404 : /blocked|invalid/i.test(msg) ? 400 : 500;
     sendJson(res, status, { error: msg });
   }
 });

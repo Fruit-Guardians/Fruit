@@ -1,5 +1,10 @@
-import { useState } from "react";
-import { ChevronRight, FileText, FolderOpen, Plus, Search } from "lucide-react";
+import { useTabState, useScrollMemory } from "../restore";
+import { ChevronRight, FileText, FolderOpen, Plus } from "lucide-react";
+import { Button } from "@/components/base/buttons/button";
+import { Chip } from "@/components/base/badges/chip";
+import { Counter } from "@/components/base/badges/counter";
+import { SearchField } from "@/components/base/search-field/search-field";
+import { Switch } from "@/components/base/switch/switch";
 import type { RunOverview } from "../../shared/types";
 import { fmtDateTime, formatMissionOutcome } from "../api";
 
@@ -18,8 +23,10 @@ export function TasksHubView({
   onReport: (run: RunOverview) => void;
   onBench: () => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [running, setRunning] = useState(false);
+  const key = reports ? "reports" : "tasks";
+  const [query, setQuery] = useTabState(key + ":query", "");
+  const [running, setRunning] = useTabState(key + ":running", false);
+  const scroll = useScrollMemory(key);
   const rows = runs.filter(
     (r) =>
       (!reports || r.hasReport) &&
@@ -30,36 +37,31 @@ export function TasksHubView({
   );
   const Icon = reports ? FileText : FolderOpen;
   return (
-    <div className="flex-1 overflow-y-auto p-4 md:p-8">
+    <div ref={scroll} className="flex-1 overflow-y-auto p-4 md:p-8">
       <div className="mx-auto max-w-5xl space-y-5">
         <div className="flex flex-wrap items-center gap-3">
-          <h1 className="mr-auto text-2xl font-semibold">
-            {reports ? "报告中心" : "任务"}{" "}
-            <span className="text-base text-text-tertiary">{rows.length}</span>
+          <h1 className="mr-auto flex items-center gap-2 text-title-2-semibold">
+            {reports ? "报告中心" : "任务"} <Counter>{rows.length}</Counter>
           </h1>
           {!reports && (
-            <button className="studio-action" onClick={onNew}>
-              <Plus size={16} />
+            <Button leadingIcon={Plus} onClick={onNew}>
               新建任务
-            </button>
+            </Button>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-4 text-sm text-text-secondary">
-          <label className="studio-action">
-            <Search size={15} />
-            <input
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              className="min-w-0 max-w-full outline-none"
-              placeholder="搜索名称、编号或结论"
-            />
-          </label>
+        <div className="flex flex-wrap items-center gap-3 text-body-medium text-text-secondary">
+          <SearchField
+            size="small"
+            placeholder="搜索名称、编号或结论"
+            clearLabel="清除搜索"
+            className="w-full sm:w-64"
+            value={query}
+            onChange={setQuery}
+          />
           {!reports && (
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={running} onChange={(e) => setRunning(e.target.checked)} />
+            <Switch size="sm" isSelected={running} onChange={setRunning}>
               仅进行中
-            </label>
+            </Switch>
           )}
           <button className="studio-link ml-auto" onClick={onBench}>
             查看评测批次 <ChevronRight size={14} />
@@ -68,12 +70,28 @@ export function TasksHubView({
         <section className="panel-box divide-y divide-separator-border">
           {!rows.length && (
             <div className="flex flex-col items-center gap-3 p-12 text-center text-sm text-text-secondary">
-              <Icon size={26} />
-              {query || running
-                ? "没有匹配的记录"
-                : reports
-                  ? "还没有任务报告。生成后可在这里阅读和下载。"
-                  : "还没有日常任务。评测记录保留在开发者区域。"}
+              <span className="grid size-12 place-items-center rounded-2xl border border-separator-border bg-background-primary-default text-accent-500 shadow-dropdown">
+                <Icon size={23} />
+              </span>
+              {query || running ? (
+                <>
+                  没有匹配的记录
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    onClick={() => {
+                      setQuery("");
+                      setRunning(false);
+                    }}
+                  >
+                    清除筛选
+                  </Button>
+                </>
+              ) : reports ? (
+                "还没有任务报告。生成后可在这里阅读和下载。"
+              ) : (
+                "还没有日常任务。评测记录保留在开发者区域。"
+              )}
             </div>
           )}
           {rows.map((r) => (
@@ -89,13 +107,22 @@ export function TasksHubView({
                     {fmtDateTime(r.updatedAt)} · {r.runId}
                   </span>
                 </span>
-                <span className="shrink-0 text-xs text-text-secondary">
+                <Chip
+                  variant="caption"
+                  color={
+                    r.status === "running"
+                      ? "blue"
+                      : r.status === "interrupted"
+                        ? "yellow"
+                        : formatMissionOutcome(r.missionOutcome).chip
+                  }
+                >
                   {r.status === "running"
                     ? "进行中"
                     : r.status === "interrupted"
                       ? "已中断"
                       : formatMissionOutcome(r.missionOutcome).label}
-                </span>
+                </Chip>
                 {(r.verifiedFindings ?? 0) > 0 && (
                   <span className="hidden text-xs md:block">{r.verifiedFindings} 项发现</span>
                 )}

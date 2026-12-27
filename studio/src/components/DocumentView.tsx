@@ -3,6 +3,10 @@ import { marked } from "marked";
 import DOMPurify from "dompurify";
 import { Copy, Download } from "lucide-react";
 import { studioApi } from "../api";
+import { toast } from "@/components/base/toast/toast";
+import { SkeletonText } from "@/components/base/skeleton/skeleton";
+import { useScrollMemory } from "../restore";
+import { Button, ButtonLink } from "@/components/base/buttons/button";
 
 // 消息、报告和项目资料均不可信。只保留排版标签，不加载外部资源或运行内嵌内容。
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
@@ -89,9 +93,12 @@ export function ReportView({
 }) {
   const [doc, setDoc] = useState(content);
   const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [attempt, retry] = useState(0);
+  const scroll = useScrollMemory(
+    "report:" + runId + ":" + (new URLSearchParams(location.search).get("target") ?? ""),
+    doc !== undefined,
+  );
   useEffect(() => {
-    setCopied(false);
     setError("");
     if (content !== undefined) {
       setDoc(content);
@@ -108,39 +115,46 @@ export function ReportView({
         setError(e instanceof Error ? e.message : "报告不可用，请确认任务是否已生成报告。");
       });
     return () => controller.abort();
-  }, [runId, content]);
+  }, [runId, content, attempt]);
   return (
-    <div className="min-h-0 flex-1 overflow-auto p-4 md:p-8">
+    <div ref={scroll} className="min-h-0 flex-1 overflow-auto p-4 md:p-8">
       <article className="panel-box mx-auto max-w-4xl p-5 md:p-9">
         <div className="mb-6 flex flex-wrap items-center gap-4 text-sm text-text-secondary">
           <span className="mr-auto truncate">{runId}</span>
           {doc && (
             <>
-              <button
-                className="studio-link"
+              <Button
+                variant="secondary"
+                size="small"
+                leadingIcon={Copy}
                 onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(doc);
-                    setCopied(true);
+                    toast.success("已复制 Markdown");
                   } catch {
-                    setError("无法访问剪贴板，请手动复制。");
+                    toast.error("无法访问剪贴板，请手动复制。");
                   }
                 }}
               >
-                <Copy size={14} />
-                {copied ? "已复制" : "复制 Markdown"}
-              </button>
+                复制 Markdown
+              </Button>
               {content === undefined && (
-                <a className="studio-link" href={studioApi.reportDownloadUrl(runId)}>
-                  <Download size={14} />
+                <ButtonLink size="small" leadingIcon={Download} href={studioApi.reportDownloadUrl(runId)}>
                   下载
-                </a>
+                </ButtonLink>
               )}
             </>
           )}
         </div>
-        {error && <p role="alert">{error}</p>}
-        {doc ? <Markdown text={doc} /> : !error && "正在读取报告…"}
+        {error && (
+          <div role="alert" className="space-y-3">
+            <p>{error}</p>
+            <Button variant="secondary" onClick={() => retry((n) => n + 1)}>
+              重新读取
+            </Button>
+          </div>
+        )}
+        {doc !== undefined ? <Markdown text={doc} /> : !error && <SkeletonText lines={8} />}
       </article>
     </div>
   );

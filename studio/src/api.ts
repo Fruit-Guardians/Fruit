@@ -1,6 +1,10 @@
+import { clearWorkspaceState } from './restore';
+import type { Project,ProjectInfo,ProjectDetails,ProjectChange } from '../shared/projects';
 import type {
   AuditLogEntry,
-  ChatMessageRecord,
+  ChatReply,
+  ChatListQuery,
+  ChatSessionPatch,
   ChatSessionDetail,
   ChatSessionSummary,
   DashboardData,
@@ -63,6 +67,7 @@ export function setStudioAuthToken(token: string): void {
 
 export function clearStudioAuthToken(): void {
   try {
+    clearWorkspaceState();
     window.sessionStorage.removeItem(STUDIO_TOKEN_STORAGE_KEY);
   } catch {
     // Ignore storage unavailability
@@ -87,6 +92,10 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const studioApi = {
+  listProjects:(term='')=>fetchJson<Project[]>(`/api/projects${term?'?q='+encodeURIComponent(term):''}`),
+  getProject:(id:string)=>fetchJson<ProjectDetails>(`/api/projects/${encodeURIComponent(id)}`),
+  createProject:(info:ProjectInfo)=>fetchJson<ProjectDetails>('/api/projects',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(info)}),
+  changeProject:(id:string,revision:number,change:ProjectChange)=>fetchJson<ProjectDetails & {createdSession?:string}>(`/api/projects/${encodeURIComponent(id)}`,{method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({revision,change})}),
   getHealth: () => fetchJson<StudioHealth>("/api/health"),
   getDashboard: (runId?: string, benchmarkOnly = false) => {
     const params = new URLSearchParams();
@@ -137,12 +146,17 @@ export const studioApi = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  listChatSessions: (scope?: { runId?: string; targetCode?: string }) => {
+  listChatSessions: (scope?: ChatListQuery) => {
     const sp = new URLSearchParams();
     if (scope?.runId) sp.set("runId", scope.runId);
     if (scope?.targetCode) sp.set("targetCode", scope.targetCode);
+    if(scope?.query) sp.set('q',scope.query);
+    if(scope?.archived) sp.set('archived','1');
+    if(scope?.favorites) sp.set('favorites','1');
+    if(scope?.limit) sp.set('limit',String(scope.limit));
+    if(scope?.offset) sp.set('offset',String(scope.offset));
     const qs = sp.toString();
-    return fetchJson<{ sessions: ChatSessionSummary[] }>(
+    return fetchJson<{ sessions: ChatSessionSummary[]; hasMore:boolean }>(
       qs ? `/api/chat/sessions?${qs}` : "/api/chat/sessions",
     );
   },
@@ -152,6 +166,12 @@ export const studioApi = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  updateChatSession: (id:string, patch: ChatSessionPatch) => fetchJson<{ok:true}>(`/api/chat/sessions/${encodeURIComponent(id)}`,{
+    method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify(patch),
+  }),
+  favoriteMessage: (id:string, messageId:string, favorite:boolean)=>fetchJson<{ok:true}>(`/api/chat/sessions/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/favorite`,{
+    method:'PUT',headers:{'content-type':'application/json'},body:JSON.stringify({favorite}),
+  }),
   getChatSession: (id: string) =>
     fetchJson<ChatSessionDetail>(`/api/chat/sessions/${encodeURIComponent(id)}`),
   deleteChatSession: (id: string) =>
@@ -159,11 +179,7 @@ export const studioApi = {
       method: "DELETE",
     }),
   askInChatSession: (sessionId: string, question: string, workspace = false) =>
-    fetchJson<{
-      session: ChatSessionSummary;
-      userMessage: ChatMessageRecord;
-      assistantMessage: ChatMessageRecord;
-    }>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
+    fetchJson<ChatReply>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ question, workspace }),

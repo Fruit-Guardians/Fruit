@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   Database,
   FileText,
   FolderKanban,
+  Folders,
   GitCompareArrows,
   Home,
   LayoutDashboard,
@@ -28,6 +29,14 @@ import {
   Leaf,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/application/theme/theme-toggle";
+import { Button, ButtonLink } from "@/components/base/buttons/button";
+import { Chip } from "@/components/base/badges/chip";
+import { Counter } from "@/components/base/badges/counter";
+import { Kbd } from "@/components/base/kbd/kbd";
+import { Select, SelectItem } from "@/components/base/select/select";
+import { Tabs, TabList, Tab as BoardTab, TabPanel } from "@/components/base/tabs/tabs";
+import { Toaster } from "@/components/base/toast/toast";
+import { Skeleton, SkeletonText } from "@/components/base/skeleton/skeleton";
 import {
   CommandPalette,
   CommandPaletteItem,
@@ -47,26 +56,74 @@ import type {
 } from "../shared/types";
 import { setStudioAuthToken, studioApi, StudioApiError, fmtDuration, formatMissionOutcome } from "./api";
 import { benchPages, pages, tabs, useWorkspaceRoute, type Route, type Page, type Tab } from "./workspace";
-import { ChatWorkspaceView, type Question } from "./components/ChatWorkspaceView";
-import { RunDiffPanel, TriageBoardView } from "./components/DiffTriageViews";
+import type { Question } from "./components/ChatWorkspaceView";
 import { LauncherDrawer } from "./components/LauncherDrawer";
-import { OverviewHomeView } from "./components/OverviewHomeView";
-import { RunTableView } from "./components/RunTableView";
 import { TargetWorkbench, buildTargetMarkdown } from "./components/TargetWorkbench";
-import { TasksHubView } from "./components/TasksHubView";
 import { WorkspaceHomeView } from "./components/WorkspaceHomeView";
-import {
-  AssetsBoardView,
-  FindingsBoardView,
-  ModelsConfigView,
-  RunsCompareView,
-  SkillsBoardView,
-} from "./components/WorkspaceViews";
-import { ReportView } from "./components/DocumentView";
-import { ManagementView } from "./components/ManagementView";
+import { stash, recall } from "./restore";
+
+// 首屏只需打开工作台。图表、图谱、Markdown 和开发者视图按访问路径加载。
+import type { Project } from "../shared/projects";
+const ProjectsView = lazy(() =>
+  import("./components/ProjectsView").then((m) => ({ default: m.ProjectsView })),
+);
+const ChatWorkspaceView = lazy(() =>
+  import("./components/ChatWorkspaceView").then((m) => ({ default: m.ChatWorkspaceView })),
+);
+const ReportView = lazy(() => import("./components/DocumentView").then((m) => ({ default: m.ReportView })));
+const TasksHubView = lazy(() =>
+  import("./components/TasksHubView").then((m) => ({ default: m.TasksHubView })),
+);
+const ManagementView = lazy(() =>
+  import("./components/ManagementView").then((m) => ({ default: m.ManagementView })),
+);
+const RunTableView = lazy(() =>
+  import("./components/RunTableView").then((m) => ({ default: m.RunTableView })),
+);
+const OverviewHomeView = lazy(() =>
+  import("./components/OverviewHomeView").then((m) => ({ default: m.OverviewHomeView })),
+);
+const RunDiffPanel = lazy(() =>
+  import("./components/DiffTriageViews").then((m) => ({ default: m.RunDiffPanel })),
+);
+const TriageBoardView = lazy(() =>
+  import("./components/DiffTriageViews").then((m) => ({ default: m.TriageBoardView })),
+);
+const RunsCompareView = lazy(() =>
+  import("./components/WorkspaceViews").then((m) => ({ default: m.RunsCompareView })),
+);
+const AssetsBoardView = lazy(() =>
+  import("./components/WorkspaceViews").then((m) => ({ default: m.AssetsBoardView })),
+);
+const FindingsBoardView = lazy(() =>
+  import("./components/WorkspaceViews").then((m) => ({ default: m.FindingsBoardView })),
+);
+const ModelsConfigView = lazy(() =>
+  import("./components/WorkspaceViews").then((m) => ({ default: m.ModelsConfigView })),
+);
+const SkillsBoardView = lazy(() =>
+  import("./components/WorkspaceViews").then((m) => ({ default: m.SkillsBoardView })),
+);
+
+function ReadingSkeleton() {
+  return (
+    <div
+      className="mx-auto w-full max-w-4xl space-y-6 p-8"
+      role="status"
+      aria-label="正在加载"
+      aria-busy="true"
+    >
+      <Skeleton className="h-7 w-52" />
+      <SkeletonText lines={4} />
+      <Skeleton className="h-32 w-full" />
+      <SkeletonText lines={3} />
+    </div>
+  );
+}
 
 const icons = {
   home: Home,
+  projects: Folders,
   chat: MessageSquare,
   tasks: FolderKanban,
   findings: ShieldCheck,
@@ -83,13 +140,13 @@ const icons = {
   audit: Activity,
   settings: Settings,
 };
-const mainPages: Page[] = ["home", "chat", "tasks", "findings", "assets", "reports"];
+const mainPages: Page[] = ["home", "projects", "chat", "tasks", "findings", "assets", "reports"];
 const management: Page[] = ["models", "agents", "skills", "audit", "settings"];
 
 export function App() {
   const { route, go, revision } = useWorkspaceRoute();
   const { nav, target, session } = route;
-  const [sidebar, setSidebar] = useState(() => innerWidth >= 900);
+  const [sidebar, setSidebar] = useState(() => innerWidth >= 900 && recall("sidebar", true));
   const [search, setSearch] = useState(false);
   const [launcher, setLauncher] = useState<{
     mode: "mission" | "bench";
@@ -100,6 +157,8 @@ export function App() {
   const [auth, setAuth] = useState(false);
   const [token, setToken] = useState("");
   const [version, refresh] = useState(0);
+  const [sessionVersion, refreshSessions] = useState(0);
+  const [runVersion, refreshRun] = useState(0);
   const [health, setHealth] = useState<StudioHealth>();
   const [dashboard, setDashboard] = useState<DashboardData>();
   const [benchDashboard, setBenchDashboard] = useState<DashboardData>();
@@ -107,6 +166,11 @@ export function App() {
   const [config, setConfig] = useState<SystemConfigData | null>(null);
   const [reviews, setReviews] = useState<Record<string, FindingReviewRecord>>({});
   const [sessions, setSessions] = useState<ChatSessionSummary[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectVersion, refreshProjects] = useState(0);
+  const fromProject = projects.find((p) => p.id === route.project);
+  const favorites = projects.filter((p) => p.starred && !p.archived);
+  const returnToProject: Route = { nav: "projects", project: route.project, section: route.section };
   const [draft, setDraft] = useState<Question & { send: boolean }>();
   const [detail, setDetail] = useState<TargetDetail>();
   const [batch, setBatch] = useState<RunDetail>();
@@ -132,6 +196,7 @@ export function App() {
   const findings = dashboard?.missionFindings ?? [];
   const pending = findings.filter((f) => !reviews[f.id] || reviews[f.id].status === "pending").length;
   const badge = {
+    projects: projects.filter((p) => !p.archived).length,
     findings: pending,
     tasks: missions.length,
     reports: missions.filter((r) => r.hasReport).length,
@@ -184,22 +249,47 @@ export function App() {
     return () => window.removeEventListener("keydown", shortcut);
   }, []);
 
-  // 仅任务详情或评测页订阅对应运行，首页和独立会话不选择默认批次。
   useEffect(() => {
     if (auth) return;
     let active = true;
-    Promise.all([
-      studioApi.getHealth(),
-      studioApi.getDashboard(),
-      studioApi.listFindingReviews(),
-      studioApi.listChatSessions(),
-    ])
-      .then(([h, d, r, s]) => {
+    void studioApi
+      .listProjects()
+      .then((list) => {
+        if (active) setProjects(list);
+      })
+      .catch((e) => {
+        if (active) fail(e);
+      });
+    return () => {
+      active = false;
+    };
+  }, [auth, version, projectVersion, sessionVersion]);
+
+  // 对话写入仅失效会话列表，运行目录事件不重读设置、审计和历史对话。
+  useEffect(() => {
+    if (auth) return;
+    let active = true;
+    void studioApi
+      .listChatSessions()
+      .then((r) => {
+        if (active) setSessions(r.sessions);
+      })
+      .catch((e) => {
+        if (active) fail(e);
+      });
+    return () => {
+      active = false;
+    };
+  }, [auth, version, sessionVersion]);
+  useEffect(() => {
+    if (auth) return;
+    let active = true;
+    Promise.all([studioApi.getHealth(), studioApi.getDashboard(), studioApi.listFindingReviews()])
+      .then(([h, d, r]) => {
         if (!active) return;
         setHealth(h);
         setDashboard(d);
         setReviews(Object.fromEntries(r.reviews.map((item) => [item.findingId, item])));
-        setSessions(s.sessions);
       })
       .catch((e) => {
         if (active) fail(e);
@@ -214,11 +304,18 @@ export function App() {
     const guard = (e: unknown) => {
       if (active) fail(e);
     };
-    if (runId && (target || bench || nav === "agents"))
+    if (runId && (target || nav === "targets" || nav === "bench" || nav === "agents"))
       void studioApi
         .getRun(runId)
         .then((d) => {
-          if (active) setBatch(d);
+          if (active) {
+            setBatch(d);
+            // 运行详情仅保留当前批次，避免历史列表逐次积累所有事件和目标。
+            const { targets, recentEvents, activeLanes, ...overview } = d;
+            setDashboard(
+              (prev) => prev && { ...prev, runs: prev.runs.map((r) => (r.runId === runId ? overview : r)) },
+            );
+          }
         })
         .catch(guard);
     if (runId && target)
@@ -259,7 +356,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, [runId, target, nav, version, auth]);
+  }, [runId, target, nav, version, auth, runVersion]);
   useEffect(() => {
     setEvents([]);
     if (!runId || auth || (!target && !bench)) return;
@@ -272,7 +369,7 @@ export function App() {
         /* 忽略不完整事件 */
       }
     });
-    es.addEventListener("refresh", () => refresh((n) => n + 1));
+    es.addEventListener("refresh", () => refreshRun((n) => n + 1));
     return () => es.close();
   }, [runId, auth, target, bench]);
 
@@ -287,34 +384,43 @@ export function App() {
       >
         <Icon size={17} />
         {pages[page]}
-        {!!badge[page] && <span className="ml-auto text-xs">{badge[page]}</span>}
+        {!!badge[page] && (
+          <Counter color={nav === page ? "primary" : "neutral"} className="ml-auto">
+            {badge[page]}
+          </Counter>
+        )}
       </button>
     );
   };
   const chat = () => (
     <ChatWorkspaceView
       key={revision}
-      sessions={sessions}
+      version={sessionVersion + version}
       id={session}
       scope={target && runId ? { runId, targetCode: target } : undefined}
       initial={draft}
       consume={() => setDraft(undefined)}
-      refresh={() => refresh((n) => n + 1)}
+      refresh={() => refreshSessions((n) => n + 1)}
       onTarget={openTarget}
-      select={(id, replace) => navigate({ ...route, session: id }, replace)}
+      select={(id, replace) =>
+        navigate(nav === "chat" ? { nav: "chat", session: id } : { ...route, session: id }, replace)
+      }
     />
   );
-  const board = (benchmark = false) => (
+  const board = (benchmark = false, project?: Project) => (
     <FindingsBoardView
-      key={`${runId}-${target}-${route.pending}`}
+      key={`${runId}-${target}-${route.pending}-${project?.id}`}
+      projectId={project?.id}
       benchmark={benchmark}
       pendingOnly={!!route.pending}
       findings={
-        benchmark
-          ? records.filter((f) => f.runId === runId)
-          : target
-            ? findings.filter((f) => f.runId === runId && f.targetCode === target)
-            : findings
+        project
+          ? findings.filter((f) => project.runs.includes(f.runId))
+          : benchmark
+            ? records.filter((f) => f.runId === runId)
+            : target
+              ? findings.filter((f) => f.runId === runId && f.targetCode === target)
+              : findings
       }
       selectedRunId={target || benchmark ? runId || "" : ""}
       reviews={reviews}
@@ -322,7 +428,18 @@ export function App() {
         const saved = await studioApi.saveFindingReview(data);
         setReviews((prev) => ({ ...prev, [saved.findingId]: saved }));
       }}
-      onOpenTarget={(id, code) => openTarget(id, code, "trajectory")}
+      onOpenTarget={(id, code) =>
+        project
+          ? navigate({
+              nav: "tasks",
+              run: id,
+              target: code,
+              tab: "trajectory",
+              project: project.id,
+              section: "findings",
+            })
+          : openTarget(id, code, "trajectory")
+      }
       onAskAboutFinding={(f) => {
         setDraft({
           text: `请整理「${f.title}」的现有证据、可信度和仍待核实的部分。`,
@@ -339,32 +456,45 @@ export function App() {
     const neighbors = currentBatch?.targets ?? [];
     const index = neighbors.findIndex((item) => item.unique_code === target);
     const changeTab = (next: Tab) => {
-      const recent =
-        next === "discussion"
-          ? sessions.find((s) => s.runId === runId && s.targetCode === target)
-          : undefined;
-      navigate({ ...route, tab: next, session: recent?.id });
+      const slot = `last-discussion:${JSON.stringify([runId, target])}`;
+      if (tab === "discussion") stash(slot, session ?? null);
+      const recent = sessions.find((s) => s.runId === runId && s.targetCode === target);
+      const previous =
+        next === "discussion" ? recall<string | null | undefined>(slot, recent?.id) : undefined;
+      navigate({ ...route, tab: next, session: previous ?? undefined });
     };
     return (
-      <>
-        <section className="shrink-0 border-b border-separator-border bg-background-primary-default px-4 pt-4 md:px-6">
+      <Tabs
+        className="min-h-0 flex-1 gap-0"
+        selectedKey={tab}
+        onSelectionChange={(key) => changeTab(String(key) as Tab)}
+      >
+        <section className="shrink-0 bg-background-primary-default px-4 pt-4 md:px-6">
           <div className="flex items-center gap-3">
             <button
               aria-label="返回列表"
-              onClick={() => navigate(isMission ? { nav: "tasks" } : { nav: "targets", run: runId })}
+              onClick={() =>
+                navigate(
+                  route.project
+                    ? returnToProject
+                    : isMission
+                      ? { nav: "tasks" }
+                      : { nav: "targets", run: runId },
+                )
+              }
             >
               <ArrowLeft size={18} />
             </button>
             <h1 className="min-w-0 truncate text-lg font-semibold" title={t.name}>
               {t.name || t.unique_code}
             </h1>
-            <span className="shrink-0 rounded-full bg-background-secondary-default px-2 py-1 text-xs">
+            <Chip color={isMission ? formatMissionOutcome(t.mission_outcome).chip : "soft"} variant="caption">
               {isMission
                 ? run?.status === "running"
                   ? "进行中"
                   : formatMissionOutcome(t.mission_outcome).label
                 : `${t.accepted_flags}/${t.flag_count}`}
-            </span>
+            </Chip>
             {index >= 0 && neighbors.length > 1 && (
               <div className="ml-auto flex gap-3">
                 <button
@@ -384,84 +514,114 @@ export function App() {
               </div>
             )}
           </div>
-          <div className="mt-3 flex gap-5 overflow-x-auto text-sm">
-            {(Object.keys(tabs) as Tab[])
-              .filter((k) => isMission || k !== "findings")
-              .map((k) => (
-                <button
-                  key={k}
-                  className={`shrink-0 border-b-2 pb-2.5 ${tab === k ? "border-accent-500 font-medium text-accent-500" : "border-transparent text-text-secondary"}`}
-                  aria-current={tab === k ? "page" : undefined}
-                  onClick={() => changeTab(k)}
-                >
-                  {tabs[k]}
-                </button>
-              ))}
+          <div className="mt-3 overflow-x-auto">
+            <TabList aria-label="任务视图" className="min-w-max">
+              {(Object.keys(tabs) as Tab[])
+                .filter((k) => isMission || k !== "findings")
+                .map((k) => (
+                  <BoardTab key={k} id={k} count={k === "findings" ? t.verified_findings : undefined}>
+                    {tabs[k]}
+                  </BoardTab>
+                ))}
+            </TabList>
           </div>
         </section>
-        {tab === "discussion" ? (
-          chat()
-        ) : tab === "report" ? (
-          isMission && !run?.hasReport ? (
-            <p className="p-8">任务报告尚未生成。</p>
-          ) : (
-            <ReportView
-              key={d.runId + t.unique_code}
-              runId={d.runId}
-              content={isMission ? undefined : buildTargetMarkdown(d)}
-              onError={fail}
-            />
-          )
-        ) : tab === "findings" ? (
-          board()
-        ) : tab === "overview" ? (
-          <div className="flex-1 overflow-auto p-5 md:p-8">
-            <div className="mx-auto max-w-4xl space-y-5">
-              <section className="panel-box space-y-4 p-6">
-                <h2 className="font-semibold">任务目标</h2>
-                <p className="whitespace-pre-wrap break-words text-sm leading-7">
-                  {d.missionResult?.goal || t.name}
-                </p>
-                <div className="flex flex-wrap gap-4 text-sm text-text-secondary">
-                  <span>{t.unique_code}</span>
-                  <span>耗时 {fmtDuration(t.elapsed_sec)}</span>
-                  <span>已验证 {t.verified_findings ?? 0} 项</span>
-                  <span>待核实 {t.unverified_leads ?? 0} 项</span>
+        <TabPanel id={tab} className="flex min-h-0 flex-1 flex-col">
+          <Suspense fallback={<ReadingSkeleton />}>
+            {tab === "discussion" ? (
+              chat()
+            ) : tab === "report" ? (
+              isMission && !run?.hasReport ? (
+                <p className="p-8">任务报告尚未生成。</p>
+              ) : (
+                <ReportView
+                  key={d.runId + t.unique_code}
+                  runId={d.runId}
+                  content={isMission ? undefined : buildTargetMarkdown(d)}
+                  onError={fail}
+                />
+              )
+            ) : tab === "findings" ? (
+              board()
+            ) : tab === "overview" ? (
+              <div className="flex-1 overflow-auto p-5 md:p-8">
+                <div className="mx-auto max-w-4xl space-y-5">
+                  <section className="panel-box space-y-4 p-6">
+                    <h2 className="font-semibold">任务目标</h2>
+                    <p className="whitespace-pre-wrap break-words text-sm leading-7">
+                      {d.missionResult?.goal || t.name}
+                    </p>
+                    <div className="flex flex-wrap gap-4 text-sm text-text-secondary">
+                      <span>{t.unique_code}</span>
+                      <span>耗时 {fmtDuration(t.elapsed_sec)}</span>
+                      <span>已验证 {t.verified_findings ?? 0} 项</span>
+                      <span>待核实 {t.unverified_leads ?? 0} 项</span>
+                    </div>
+                    <div className="flex flex-wrap gap-3">
+                      <Button
+                        size="small"
+                        leadingIcon={MessageSquare}
+                        onClick={() => changeTab("discussion")}
+                      >
+                        讨论这项任务
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="small"
+                        leadingIcon={FileText}
+                        onClick={() => changeTab("report")}
+                      >
+                        阅读报告
+                      </Button>
+                    </div>
+                  </section>
+                  {d.missionResult?.verifiedFindings.map((f) => (
+                    <article className="panel-box space-y-2 p-5" key={f.id}>
+                      <h3 className="font-medium">{f.title}</h3>
+                      <p className="text-sm text-text-secondary">{f.summary}</p>
+                      {f.evidencePath && <p className="break-all text-xs">证据 · {f.evidencePath}</p>}
+                    </article>
+                  ))}
+                  {d.missionResult?.unverifiedLeads.map((l, i) => (
+                    <article className="panel-box p-5 text-sm" key={i}>
+                      待核实 · {l.title}
+                      <p className="mt-2 text-text-secondary">{l.detail}</p>
+                    </article>
+                  ))}
                 </div>
-                <div className="flex flex-wrap gap-3">
-                  <button className="studio-action" onClick={() => changeTab("discussion")}>
-                    讨论这项任务
-                  </button>
-                  <button className="studio-action" onClick={() => changeTab("report")}>
-                    阅读报告
-                  </button>
-                </div>
-              </section>
-              {d.missionResult?.verifiedFindings.map((f) => (
-                <article className="panel-box space-y-2 p-5" key={f.id}>
-                  <h3 className="font-medium">{f.title}</h3>
-                  <p className="text-sm text-text-secondary">{f.summary}</p>
-                  {f.evidencePath && <p className="break-all text-xs">证据 · {f.evidencePath}</p>}
-                </article>
-              ))}
-              {d.missionResult?.unverifiedLeads.map((l, i) => (
-                <article className="panel-box p-5 text-sm" key={i}>
-                  待核实 · {l.title}
-                  <p className="mt-2 text-text-secondary">{l.detail}</p>
-                </article>
-              ))}
-            </div>
-          </div>
-        ) : (
-          <TargetWorkbench key={d.runId + t.unique_code} detail={d} activeTab={tab} onSelectTab={changeTab} />
-        )}
-      </>
+              </div>
+            ) : (
+              <TargetWorkbench
+                key={d.runId + t.unique_code}
+                detail={d}
+                activeTab={tab}
+                onSelectTab={changeTab}
+              />
+            )}
+          </Suspense>
+        </TabPanel>
+      </Tabs>
     );
   }
 
   function body(d: DashboardData) {
-    if (target) return current ? targetPage(current) : !error && <p className="p-6">正在读取任务…</p>;
+    if (target) return current ? targetPage(current) : !error && <ReadingSkeleton />;
     switch (nav) {
+      case "projects":
+        return (
+          <ProjectsView
+            key={route.project ?? "index"}
+            projects={projects}
+            missions={missions}
+            findings={findings}
+            reviews={reviews}
+            route={route}
+            go={navigate}
+            version={version + sessionVersion}
+            refresh={(session) => (session ? refreshSessions((n) => n + 1) : refreshProjects((n) => n + 1))}
+            reviewBoard={(p) => board(false, p)}
+          />
+        );
       case "home":
         return (
           <WorkspaceHomeView
@@ -525,7 +685,12 @@ export function App() {
         );
       case "targets":
         return currentBatch ? (
-          <RunTableView run={currentBatch} liveEvents={events} onOpenTarget={openTarget} />
+          <RunTableView
+            key={currentBatch.runId}
+            run={currentBatch}
+            liveEvents={events}
+            onOpenTarget={openTarget}
+          />
         ) : (
           <p className="p-8">{runId ? "正在加载批次…" : "暂无评测记录"}</p>
         );
@@ -584,6 +749,7 @@ export function App() {
 
   return (
     <div className="flex h-dvh overflow-hidden bg-background-secondary-default text-text-primary">
+      <Toaster aria-label="工作空间通知" closeLabel="关闭通知" duration={3200} />
       {sidebar && !auth && (
         <>
           <button
@@ -591,21 +757,38 @@ export function App() {
             className="fixed inset-0 z-20 bg-black/25 min-[900px]:hidden"
             onClick={() => setSidebar(false)}
           />
-          <aside className="fixed inset-y-0 left-0 z-30 flex w-[224px] shrink-0 flex-col border-r border-separator-border bg-background-secondary-default p-3 min-[900px]:static min-[900px]:z-auto">
+          <aside className="fixed inset-y-2 left-2 z-30 flex w-[260px] max-w-[88vw] shrink-0 flex-col rounded-3xl border border-separator-border bg-background-primary-default p-3 shadow-sidebar min-[900px]:static min-[900px]:z-10 min-[900px]:m-2.5">
             <button
               className="flex items-center gap-2 px-2 py-3 text-lg font-semibold tracking-tight"
               onClick={() => navigate({ nav: "home" })}
             >
-              <Leaf className="text-accent-500" size={22} />
+              <span className="grid size-8 place-items-center rounded-2lg bg-button-primary text-white">
+                <Leaf size={19} />
+              </span>
               Fruit Studio
             </button>
-            <button className="studio-action my-3 justify-center" onClick={() => navigate({ nav: "chat" })}>
-              <SquarePen size={15} />
+            <Button className="my-3" leadingIcon={SquarePen} onClick={() => navigate({ nav: "chat" })}>
               新建对话
-            </button>
+            </Button>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <nav>{mainPages.map(navButton)}</nav>
-              {sessions.length > 0 && (
+              {!!favorites.length && (
+                <div className="mt-5">
+                  <h2 className="mb-1 px-3 text-xs text-text-tertiary">收藏项目</h2>
+                  {favorites.map((p) => (
+                    <button
+                      key={p.id}
+                      className="studio-nav"
+                      data-hue={p.color}
+                      onClick={() => navigate({ nav: "projects", project: p.id })}
+                    >
+                      <span className="project-dot" />
+                      <span className="truncate">{p.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {nav !== "chat" && tab !== "discussion" && sessions.length > 0 && (
                 <div className="mt-6">
                   <h2 className="mb-1 px-3 text-xs text-text-tertiary">最近对话</h2>
                   {sessions.slice(0, 5).map((s) => (
@@ -631,7 +814,10 @@ export function App() {
                     <div className="max-h-[35vh] overflow-y-auto pl-2">
                       {(g === "dev" ? benchPages : management).map(navButton)}
                       {g === "dev" && (
-                        <button className="studio-nav" onClick={() => setLauncher({ mode: "bench", tab: "new" })}>
+                        <button
+                          className="studio-nav"
+                          onClick={() => setLauncher({ mode: "bench", tab: "new" })}
+                        >
                           <Terminal size={16} />
                           评测与运维
                         </button>
@@ -646,61 +832,107 @@ export function App() {
       )}
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 shrink-0 items-center gap-3 border-b border-separator-border bg-background-primary-default px-4 text-sm">
-          <button aria-label="切换目录" onClick={() => setSidebar((v) => !v)}>
-            <PanelLeft size={18} />
-          </button>
+          <Button
+            variant="secondary"
+            size="small"
+            iconOnly
+            leadingIcon={PanelLeft}
+            aria-label="切换目录"
+            onClick={() => {
+              if (innerWidth >= 900) stash("sidebar", !sidebar);
+              setSidebar(!sidebar);
+            }}
+          />
           <button className="shrink-0 font-medium" onClick={() => navigate({ nav })}>
             {pages[nav]}
           </button>
+          {!auth && fromProject && nav !== "projects" && (
+            <button
+              className="min-w-0 truncate text-xs text-text-secondary hover:text-accent-500"
+              onClick={() => navigate(returnToProject)}
+            >
+              ← {fromProject.name}
+            </button>
+          )}
           {!auth && !target && (bench || nav === "assets" || nav === "agents") && choices.length > 0 && (
-            <select
+            <Select
               aria-label="选择记录"
-              className="max-w-[28vw] truncate rounded-md border border-separator-border bg-background-primary-default p-1 text-xs"
-              value={runId}
-              onChange={(e) => navigate({ nav, run: e.target.value })}
+              size="sm"
+              variant="compact"
+              className="w-52 max-w-[28vw]"
+              selectedKey={runId}
+              onSelectionChange={(key) => {
+                if (key) navigate({ nav, run: String(key) });
+              }}
             >
               {choices.map((r) => (
-                <option key={r.runId} value={r.runId}>
+                <SelectItem key={r.runId} id={r.runId} textValue={r.title || r.runId}>
                   {r.title || r.runId}
-                </option>
+                </SelectItem>
               ))}
-            </select>
+            </Select>
           )}
-          <div className="ml-auto flex items-center gap-4 text-text-secondary">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 text-text-secondary sm:gap-2">
             {!auth && (
               <>
                 {!!jobs && (
-                  <button onClick={() => setLauncher({ mode: "mission", tab: "jobs" })}>
-                    进程 {jobs}
-                  </button>
+                  <button onClick={() => setLauncher({ mode: "mission", tab: "jobs" })}>进程 {jobs}</button>
                 )}
                 {bench && runId && !target && (
-                  <a className="hidden sm:inline" href={studioApi.reportDownloadUrl(runId)}>
+                  <ButtonLink
+                    variant="secondary"
+                    size="small"
+                    className="hidden sm:inline-flex"
+                    href={studioApi.reportDownloadUrl(runId)}
+                  >
                     导出成绩单
-                  </a>
+                  </ButtonLink>
                 )}
-                <button className="studio-link" onClick={() => setSearch(true)} aria-label="快速跳转">
-                  <Search size={16} />
-                  <span className="hidden md:inline">搜索 ⌘K</span>
-                </button>
-                <button
+                <Button
+                  variant="secondary"
+                  size="small"
+                  leadingIcon={Search}
+                  onClick={() => setSearch(true)}
+                  aria-label="快速跳转"
+                >
+                  <span className="hidden md:inline">
+                    搜索 <Kbd className="ms-1">⌘K</Kbd>
+                  </span>
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="small"
+                  iconOnly
+                  leadingIcon={RefreshCw}
                   aria-label="刷新数据"
                   onClick={() => {
                     setError("");
                     refresh((n) => n + 1);
                   }}
-                >
-                  <RefreshCw size={15} />
-                </button>
+                />
               </>
             )}
-            <ThemeToggle appearance="segmented" />
+            <div className="hidden sm:block">
+              <ThemeToggle appearance="segmented" />
+            </div>
           </div>
         </header>
         <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {error && (
             <p role="alert" className="bg-status-rose-background p-3 text-sm text-status-rose-text">
-              {error}
+              {error}{" "}
+              {!auth && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => {
+                    setError("");
+                    refresh((n) => n + 1);
+                  }}
+                >
+                  重试
+                </Button>
+              )}
             </p>
           )}
           {auth ? (
@@ -723,12 +955,12 @@ export function App() {
                 onChange={(e) => setToken(e.target.value)}
                 placeholder="Studio 访问令牌"
               />
-              <button className="studio-action">验证并进入工作台</button>
+              <Button type="submit">验证并进入工作台</Button>
             </form>
           ) : dashboard ? (
-            body(dashboard)
+            <Suspense fallback={<ReadingSkeleton />}>{body(dashboard)}</Suspense>
           ) : (
-            !error && <p className="m-auto text-sm">正在打开工作空间…</p>
+            !error && <ReadingSkeleton />
           )}
         </main>
       </div>
@@ -758,7 +990,7 @@ export function App() {
             isOpen={search}
             onOpenChange={setSearch}
             aria-label="快速跳转"
-            placeholder="搜索页面、任务、对话或批次"
+            placeholder="搜索项目、页面、任务、对话或批次"
             emptyState="无匹配结果"
           >
             <CommandPaletteSection title="页面">
@@ -773,6 +1005,21 @@ export function App() {
                 </CommandPaletteItem>
               ))}
             </CommandPaletteSection>
+            {!!projects.length && (
+              <CommandPaletteSection title="项目">
+                {projects.map((p) => (
+                  <CommandPaletteItem
+                    key={p.id}
+                    id={"project:" + p.id}
+                    textValue={`${p.name} ${p.description}`}
+                    onAction={() => navigate({ nav: "projects", project: p.id })}
+                  >
+                    {p.name}
+                    {p.archived ? " · 已归档" : ""}
+                  </CommandPaletteItem>
+                ))}
+              </CommandPaletteSection>
+            )}
             <CommandPaletteSection title="对话">
               {sessions.map((s) => (
                 <CommandPaletteItem key={s.id} id={s.id} textValue={s.title} onAction={() => showSession(s)}>

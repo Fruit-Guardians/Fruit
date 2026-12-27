@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
+import { useTabState, useScrollMemory, recall, stash } from '../restore';
+import { toast } from '@/components/base/toast/toast';
 import {
   ArrowDown,
   ArrowUp,
@@ -61,7 +63,9 @@ export function FindingsBoardView({
   onAskAboutFinding,
   pendingOnly = false,
   benchmark = false,
+  projectId,
 }: {
+  projectId?: string;
   findings: GlobalFindingItem[];
   selectedRunId: string;
   reviews: Record<string, FindingReviewRecord>;
@@ -78,9 +82,11 @@ export function FindingsBoardView({
   benchmark?: boolean;
 }) {
   const scope = selectedRunId ? "run" : "all";
-  const [kind, setKind] = useState<"all" | GlobalFindingItem["kind"]>("all");
-  const [reviewFilter, setReviewFilter] = useState<"all" | FindingReviewStatus>(pendingOnly ? "pending" : "all");
-  const [query, setQuery] = useState("");
+  const slot = `findings:${projectId??selectedRunId}:${pendingOnly}:`;
+  const scroll=useScrollMemory(slot,findings.length>0);
+  const [kind, setKind] = useTabState<"all" | GlobalFindingItem["kind"]>(slot+'kind','all');
+  const [reviewFilter, setReviewFilter] = useTabState<"all" | FindingReviewStatus>(slot+'status',pendingOnly?'pending':'all');
+  const [query, setQuery] = useTabState(slot+'query','');
 
   const [reviewingFinding, setReviewingFinding] = useState<GlobalFindingItem | null>(null);
   const [draftStatus, setDraftStatus] = useState<FindingReviewStatus>("pending");
@@ -88,8 +94,15 @@ export function FindingsBoardView({
   const [savingReview, setSavingReview] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
 
+  useLayoutEffect(()=>{
+    if(!reviewingFinding) return;
+    const existing=reviews[reviewingFinding.id];
+    const dirty=draftNote!==(existing?.note??'') || draftStatus!==(existing?.status??'pending');
+    stash('review:'+reviewingFinding.id,dirty?{note:draftNote,status:draftStatus}:undefined);
+  },[draftNote,draftStatus,reviewingFinding,reviews]);
+
   const openReviewDrawer = (f: GlobalFindingItem) => {
-    const existing = reviews[f.id];
+    const existing = recall('review:'+f.id,reviews[f.id]);
     setReviewingFinding(f);
     setDraftStatus(existing?.status ?? "pending");
     setDraftNote(existing?.note ?? "");
@@ -108,7 +121,9 @@ export function FindingsBoardView({
         status: draftStatus,
         note: draftNote,
       });
+      stash('review:'+reviewingFinding.id,undefined);
       setReviewingFinding(null);
+      toast.success('已保存复核结论');
     } catch (err) {
       setReviewError(err instanceof Error ? err.message : "保存复核状态失败");
     } finally {
@@ -160,14 +175,14 @@ export function FindingsBoardView({
     sev === "critical" || sev === "high" ? "rose" : sev === "medium" ? "yellow" : "soft";
 
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+    <div ref={scroll} className="min-h-0 flex-1 overflow-y-auto px-4 py-5 md:px-6">
       <div className="mx-auto max-w-[1360px] space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <h1 className="text-title-3-semibold text-text-primary">{benchmark ? "近期评测记录" : "发现与证据"}</h1>
             <Counter>{filtered.length}</Counter>
           </div>
-          <span className="text-sm text-text-secondary">{selectedRunId || "全部任务"}</span>
+          <span className="text-sm text-text-secondary">{projectId ? '当前项目' : selectedRunId || "全部任务"}</span>
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2.5">
@@ -232,7 +247,7 @@ export function FindingsBoardView({
 
         <section className="overflow-hidden rounded-2xl border border-border-table bg-background-primary-default shadow-card">
           <div className="overflow-x-auto">
-            <table className="bui-table bui-table-sm">
+            <table className="bui-table bui-table-sm review-list">
               <thead>
                 <tr>
                   <th className="ps-4">等级 / 类型</th>
@@ -455,6 +470,8 @@ export function FindingsBoardView({
                   </label>
                   <textarea
                     rows={4}
+                    maxLength={4000}
+                    disabled={savingReview}
                     value={draftNote}
                     onChange={(e) => setDraftNote(e.target.value)}
                     placeholder="记录误报原因、修复建议、工单编号或复现确认说明..."
@@ -470,9 +487,10 @@ export function FindingsBoardView({
               </div>
             </DrawerBody>
             <DrawerFooter>
-              <Button variant="secondary" size="small" onClick={() => setReviewingFinding(null)}>
-                取消
-              </Button>
+              <Button variant="secondary" size="small" disabled={savingReview} onClick={()=>{
+                stash('review:'+reviewingFinding.id,undefined);setReviewingFinding(null);
+              }}>放弃草稿</Button>
+              <Button variant="secondary" size="small" onClick={() => setReviewingFinding(null)}>稍后继续</Button>
               <Button
                 variant="primary"
                 size="small"

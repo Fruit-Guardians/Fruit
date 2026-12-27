@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
+import { sections, type ProjectSection } from "../shared/projects";
 import type { TargetTab } from "./components/TargetWorkbench";
 
 export const pages = {
   home: "首页",
+  projects: "项目",
   chat: "对话",
   tasks: "任务",
   findings: "发现与证据",
@@ -38,6 +40,9 @@ export type Route = {
   tab?: Tab;
   session?: string;
   pending?: string;
+  project?: string;
+  section?: ProjectSection;
+  document?: string;
 };
 export const benchPages: Page[] = ["bench", "targets", "compare", "triage", "records"];
 
@@ -50,9 +55,14 @@ export function readRoute(search: string): Route {
   const nav =
     requested && Object.hasOwn(pages, requested) ? (requested as Page) : target ? "targets" : "home";
   const tab = get("tab");
+  const project = get("project");
+  const section = get("section");
   return {
     nav,
     target,
+    project,
+    section: project && section && Object.hasOwn(sections, section) ? (section as ProjectSection) : undefined,
+    document: project && section === "documents" ? get("document") : undefined,
     run:
       target || benchPages.includes(nav) || ["assets", "reports", "agents"].includes(nav)
         ? get("run")

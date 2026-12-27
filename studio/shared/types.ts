@@ -660,7 +660,25 @@ export interface ChatCitation {
   label: string;
 }
 
+export interface ChatListQuery {
+  runId?: string;
+  targetCode?: string;
+  query?: string;
+  archived?: boolean;
+  favorites?: boolean;
+  offset?: number;
+  limit?: number;
+}
+
+export interface ChatSessionPatch {
+  title?: string;
+  pinned?: boolean;
+  archived?: boolean;
+}
+
 export interface ChatSessionSummary {
+  pinned: boolean;
+  archived: boolean;
   id: string;
   title: string;
   runId?: string;
@@ -671,6 +689,7 @@ export interface ChatSessionSummary {
 }
 
 export interface ChatMessageRecord {
+  favorite: boolean;
   id: string;
   sessionId: string;
   role: "user" | "assistant";
@@ -678,6 +697,12 @@ export interface ChatMessageRecord {
   citations: ChatCitation[];
   model?: string;
   createdAt: number;
+}
+
+export interface ChatReply {
+  session: ChatSessionSummary;
+  userMessage: ChatMessageRecord;
+  assistantMessage: ChatMessageRecord;
 }
 
 export interface ChatSessionDetail {

@@ -13,6 +13,8 @@ import type { Tab } from "../workspace";
 const actions: Record<string, string> = {
   "chat.ask": "提问",
   "chat.ask_failed": "提问失败",
+  "chat.update": "更新会话",
+  "chat.favorite": "更新消息收藏",
   "chat.create": "创建对话",
   "chat.delete": "删除对话",
   "finding.review": "复核发现",
