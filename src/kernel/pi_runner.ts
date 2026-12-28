@@ -288,6 +288,7 @@ export class PiRpcWorker {
   private lastAssistantOutputTokens = 0;
   private lastAssistantHadToolCalls = false;
   private abortRequested = false;
+  private hitMaxTurns = false;
   private stderrChunks: string[] = [];
   private exited = false;
   private intentionalShutdown = false;
@@ -346,6 +347,11 @@ export class PiRpcWorker {
 
   wasAbortRequested(): boolean {
     return this.abortRequested;
+  }
+
+  /** 是否因触达本进程 `maxTurns` 上限而被运行时主动 `abort()` 中断 */
+  didHitMaxTurns(): boolean {
+    return this.hitMaxTurns;
   }
 
   getStderr(): string {
@@ -611,6 +617,7 @@ export class PiRpcWorker {
     if (record.type === "turn_end") {
       this.turnCount += 1;
       if (this.options.maxTurns && this.turnCount >= this.options.maxTurns) {
+        this.hitMaxTurns = true;
         void this.abort();
       }
     }
@@ -674,6 +681,9 @@ export class PiRpcWorker {
 
   async promptAndWait(message: string, timeoutMs = 600_000): Promise<string> {
     this.abortRequested = false;
+    this.hitMaxTurns = false;
+    this.lastAssistantStopReason = "";
+    this.lastMessageText = "";
     const prevAssistantText = this.lastAssistantText;
     this.lastAssistantText = "";
     let cleanupWaiter: (() => void) | undefined;

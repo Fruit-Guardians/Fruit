@@ -15,6 +15,9 @@ export { SharedTaskBoard, type CollabTaskRecord, type CollabTaskStatus } from ".
 
 export type CollabMode = "team" | "clean";
 
+/** 成员回合的确定性结算状态：严禁将达到轮次上限、异常中断或空回复伪装为正常完成 */
+export type WorkerTurnOutcome = "completed" | "max_turns" | "aborted" | "empty";
+
 export type CollabMessageKind =
   | "update"
   | "finding"
@@ -36,6 +39,14 @@ export interface CollabMessageRecord {
   attachments?: string[];
   urgent?: boolean;
   task_id?: string;
+  /** 仅用于 idle_report：区分自然结束、轮次打满、中断与空回复 */
+  turn_outcome?: WorkerTurnOutcome;
+  /** 模型末轮原始 stopReason（如 stop / aborted / error） */
+  stop_reason?: string;
+  /** 消息或报告正文超出 inline 上限被截断时必为 true，配合 raw_chars 与 full_report_path 保证零静默截断 */
+  truncated?: boolean;
+  raw_chars?: number;
+  full_report_path?: string;
 }
 
 export interface CollabMemberMeta {
@@ -69,10 +80,13 @@ function resolveCanonicalTargetPath(absPath: string): string {
   }
 }
 
+const CLEAN_ISOLATED_ARTIFACT_RE = /^artifacts\/(?:exec_|live_|report_|msg_|pinwhy_snapshot\.md)/i;
+
 /**
  * 规范化洁净室路径隔离守卫（Fail-Closed）：
  * 在剥离 `:start-end` 行号切片并完成 `path.resolve` + `realpathSync` 规范化后，
- * 拦截所有落在 `challengeDir` 之外，或指向 `workers/`、`.pinwhy/`、`.control/`、`mailbox.jsonl` 的路径引用。
+ * 拦截所有落在 `challengeDir` 之外，或指向 `workers/`、`.pinwhy/`、`.control/`、`mailbox.jsonl`、
+ * 运行日志（`trace.jsonl` / `llm_proxy.jsonl` / `.pi-sessions/`）及既有 Agent 叙事产物的路径引用。
  */
 export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boolean {
   const trimmed = rawRef.trim();
@@ -96,7 +110,11 @@ export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boole
     posixRel.startsWith(".pinwhy/") ||
     posixRel === ".control" ||
     posixRel.startsWith(".control/") ||
-    posixRel === "mailbox.jsonl"
+    posixRel === "mailbox.jsonl" ||
+    posixRel === "trace.jsonl" ||
+    posixRel === "llm_proxy.jsonl" ||
+    /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel) ||
+    CLEAN_ISOLATED_ARTIFACT_RE.test(posixRel)
   ) {
     return true;
   }
@@ -141,6 +159,8 @@ export function estimateMessagePayloadChars(msg: CollabMessageRecord): number {
  * - 支持按字符预算分页消费，绝不把截断丢失的消息提前标记已读。
  */
 export class CollabMailbox {
+  private readonly challengeDir: string;
+  private readonly artifactsDir: string;
   private readonly mailboxPath: string;
   private readonly members = new Map<string, CollabMemberMeta>();
   private readonly messages: CollabMessageRecord[] = [];
@@ -153,6 +173,8 @@ export class CollabMailbox {
 
   constructor(challengeDir: string, opts?: { leadPrincipal?: string }) {
     fs.mkdirSync(challengeDir, { recursive: true });
+    this.challengeDir = challengeDir;
+    this.artifactsDir = path.join(challengeDir, "artifacts");
     this.mailboxPath = path.join(challengeDir, "mailbox.jsonl");
     this.seq = readExistingMaxMailboxSeq(this.mailboxPath);
     this.members.set("lead", {
@@ -212,12 +234,19 @@ export class CollabMailbox {
     urgent?: boolean;
     task_id?: string;
     bypassRateLimit?: boolean;
+    turn_outcome?: WorkerTurnOutcome;
+    stop_reason?: string;
+    truncated?: boolean;
+    raw_chars?: number;
+    full_report_path?: string;
+    /** 广播 to='all' 时需要排除的不可达/已永久关闭成员，防止产出零有效收件人的假成功死信 */
+    excludeRecipients?: Set<string>;
   }): { ok: true; message: CollabMessageRecord; recipients: string[] } | { ok: false; error: string } {
     const from = input.from.trim();
     const to = input.to.trim();
-    const content = input.content.trim().slice(0, MAX_MESSAGE_CHARS);
+    const rawContent = input.content.trim();
     if (!from || !to) return { ok: false, error: "Both 'from' and 'to' are required." };
-    if (!content) return { ok: false, error: "Message content cannot be empty." };
+    if (!rawContent) return { ok: false, error: "Message content cannot be empty." };
     if (from === to) return { ok: false, error: "Cannot send a message to yourself." };
 
     const sender = this.members.get(from);
@@ -233,8 +262,24 @@ export class CollabMailbox {
     let recipients: string[] = [];
     if (to === "all") {
       recipients = Array.from(this.members.values())
-        .filter((m) => m.memberId !== from && m.mode === "team")
+        .filter((m) => m.memberId !== from && m.mode === "team" && !input.excludeRecipients?.has(m.memberId))
         .map((m) => m.memberId);
+      // P1-3 硬不变量：广播若无任何可达的 team 成员，严禁写入死信并返回 ok=true，直接给出可执行纠偏提示
+      if (recipients.length === 0) {
+        const reachableClean = Array.from(this.members.values())
+          .filter((m) => m.memberId !== from && m.mode === "clean" && !input.excludeRecipients?.has(m.memberId))
+          .map((m) => m.memberId);
+        if (from === "lead" && reachableClean.length > 0) {
+          return {
+            ok: false,
+            error: `No eligible team-mode recipients for to='all'. Active clean-mode member(s) [${reachableClean.join(", ")}] are excluded from broadcasts; message each clean member explicitly by worker_id.`,
+          };
+        }
+        return {
+          ok: false,
+          error: "No eligible active team-mode recipients for to='all'.",
+        };
+      }
     } else {
       const target = this.members.get(to);
       if (!target) return { ok: false, error: `Unknown recipient '${to}'.` };
@@ -271,9 +316,33 @@ export class CollabMailbox {
       .filter(Boolean)
       .slice(0, 4);
 
+    const nextSeq = ++this.seq;
+    let content = rawContent;
+    let truncated = Boolean(input.truncated);
+    let rawChars = input.raw_chars ?? rawContent.length;
+    let fullReportPath = input.full_report_path;
+
+    // P1-4 硬不变量：任何超出 inline 上限的消息/报告绝不静默截断，必落盘完整全文并回传 truncated/raw_chars/full_report_path
+    if (rawContent.length > MAX_MESSAGE_CHARS) {
+      truncated = true;
+      rawChars = Math.max(rawChars, rawContent.length);
+      content = rawContent.slice(0, MAX_MESSAGE_CHARS);
+      if (!fullReportPath) {
+        try {
+          fs.mkdirSync(this.artifactsDir, { recursive: true });
+          const safeFrom = (sender.principalId ?? from).replace(/[^a-zA-Z0-9._-]/g, "_");
+          const absPath = path.join(this.artifactsDir, `msg_${nextSeq}_${safeFrom}.md`);
+          fs.writeFileSync(absPath, rawContent, "utf-8");
+          fullReportPath = path.relative(this.challengeDir, absPath);
+        } catch {
+          // 落盘失败仍保留 truncated + raw_chars 诚实标识
+        }
+      }
+    }
+
     const record: CollabMessageRecord = {
-      seq: ++this.seq,
-      id: `msg-${this.seq}`,
+      seq: nextSeq,
+      id: `msg-${nextSeq}`,
       ts: Date.now(),
       from,
       ...(sender.principalId ? { from_principal: sender.principalId } : {}),
@@ -283,6 +352,10 @@ export class CollabMailbox {
       ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
       ...(input.urgent ? { urgent: true } : {}),
       ...(input.task_id ? { task_id: input.task_id } : {}),
+      ...(input.turn_outcome ? { turn_outcome: input.turn_outcome } : {}),
+      ...(input.stop_reason ? { stop_reason: input.stop_reason } : {}),
+      ...(truncated ? { truncated: true, raw_chars: rawChars } : {}),
+      ...(fullReportPath ? { full_report_path: fullReportPath } : {}),
     };
 
     this.messages.push(record);
@@ -396,8 +469,17 @@ export function formatTeamInboxBlock(
   const moreAttr = opts?.remainingCount && opts.remainingCount > 0 ? ` remaining="${opts.remainingCount}"` : "";
   const lines: string[] = [`<team_inbox count="${messages.length}"${moreAttr}>`];
   for (const m of messages) {
-    const header = `[${m.id} | from=${m.from} -> to=${m.to} | kind=${m.kind}${m.urgent ? " | URGENT" : ""}${m.task_id ? ` | task=${m.task_id}` : ""}]`;
+    const outcomeTag = m.turn_outcome ? ` | outcome=${m.turn_outcome}` : "";
+    const truncTag = m.truncated ? ` | TRUNCATED(${m.content.length}/${m.raw_chars ?? "?"})` : "";
+    const header = `[${m.id} | from=${m.from} -> to=${m.to} | kind=${m.kind}${outcomeTag}${truncTag}${m.urgent ? " | URGENT" : ""}${m.task_id ? ` | task=${m.task_id}` : ""}]`;
     lines.push(header, m.content);
+    if (m.truncated) {
+      lines.push(
+        m.full_report_path
+          ? `[Truncated: showing ${m.content.length}/${m.raw_chars ?? "?"} chars; full text archived at ${m.full_report_path}]`
+          : `[Truncated: showing ${m.content.length}/${m.raw_chars ?? "?"} chars]`,
+      );
+    }
     if (m.attachments?.length) {
       let included = 0;
       for (const ref of m.attachments) {

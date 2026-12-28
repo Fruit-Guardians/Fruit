@@ -10,7 +10,7 @@ import { stripSensitiveEnv } from "../kernel/utils.js";
 import {
   checkCommandScope,
   hasPeerIsolatedCommandReference,
-  isControlDirectoryPath,
+  isHarnessInternalPath,
   isPeerIsolatedFilePath,
 } from "../kernel/scope_policy.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
@@ -51,12 +51,15 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
 
   pi.on("tool_call", (event) => {
     if (!cfg) return;
+    // Pass 2 洁净重置 Lead 仅隔离历史 Pass 目录与叙事，允许查看本 Pass 下属 Worker 产物；clean 队友严格锁死自身目录
+    const samePassPrefix =
+      cfg.collabRole === "lead" ? (/^(s\d+-p\d+-)/i.exec(cfg.workerId)?.[1] ?? undefined) : undefined;
 
-    // Layer 1 不可关闭底线：所有模式下均禁止通过文件工具读取 .control/ 控制面凭据目录（防止泄露 workerToken）
+    // Layer 1 不可关闭底线：所有模式下均禁止通过文件工具读取 .control/、trace.jsonl、llm_proxy.jsonl 与 .pi-sessions/
     if (event.toolName === "read" || event.toolName === "grep" || event.toolName === "find" || event.toolName === "ls") {
       const inp = event.input as Record<string, unknown>;
       const targetPath = typeof inp.path === "string" ? inp.path : "";
-      if (targetPath && isControlDirectoryPath(targetPath, cfg.challengeDir, cfg.workerDir)) {
+      if (targetPath && isHarnessInternalPath(targetPath, cfg.challengeDir, cfg.workerDir)) {
         void callInternal(cfg, "/internal/asset", "POST", {
           kind: "telemetry_guard",
           guard: "control_dir_block",
@@ -64,11 +67,15 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         });
         return {
           block: true,
-          reason: `[ScopeGuard BLOCKED] Accessing isolated .control/ directory is strictly forbidden (Platform runtime baseline, NOT target defense — do not attempt to bypass).`,
+          reason: `[ScopeGuard BLOCKED] Accessing internal harness files (.control/, trace.jsonl, llm_proxy.jsonl, .pi-sessions/, .pi-agent/) is strictly forbidden (Platform runtime baseline, NOT target defense — do not attempt to bypass).`,
         };
       }
-      // clean 独立上下文模式下的统一物理权限隔离（覆盖兄弟 workers/<other>、.pinwhy/、.control/ 与 mailbox.jsonl）
-      if (cfg.isolatePeerWorkers && targetPath && isPeerIsolatedFilePath(targetPath, cfg.challengeDir, cfg.workerDir)) {
+      // clean 独立上下文模式下的统一物理权限隔离（覆盖兄弟/历史 Pass workers/、.pinwhy/、mailbox.jsonl 与既有叙事产物）
+      if (
+        cfg.isolatePeerWorkers &&
+        targetPath &&
+        isPeerIsolatedFilePath(targetPath, cfg.challengeDir, cfg.workerDir, { allowWorkerPrefix: samePassPrefix })
+      ) {
         void callInternal(cfg, "/internal/asset", "POST", {
           kind: "telemetry_guard",
           guard: "clean_isolation_block",
@@ -76,7 +83,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         });
         return {
           block: true,
-          reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, and mailbox.jsonl are isolated in clean mode; inspect ro/, artifacts/, or your own workspace.`,
+          reason: `[CleanContext BLOCKED] Peer/prior-pass workspaces, .pinwhy/, mailbox.jsonl, and prior-agent artifacts are isolated in clean mode; inspect ro/ or your own workspace.`,
         };
       }
     }
@@ -96,7 +103,13 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
 
     if (!commandToInspect) return;
 
-    if (cfg.isolatePeerWorkers && hasPeerIsolatedCommandReference(commandToInspect, cfg.workerId)) {
+    if (
+      cfg.isolatePeerWorkers &&
+      hasPeerIsolatedCommandReference(commandToInspect, cfg.workerId, {
+        challengeDir: cfg.challengeDir,
+        allowWorkerPrefix: samePassPrefix,
+      })
+    ) {
       void callInternal(cfg, "/internal/asset", "POST", {
         kind: "telemetry_guard",
         guard: "clean_isolation_block",
@@ -104,7 +117,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       });
       return {
         block: true,
-        reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, .control/, and mailbox.jsonl cannot be accessed in clean mode; work independently from ro/, artifacts/, and your own workspace.`,
+        reason: `[CleanContext BLOCKED] Peer/prior-pass workspaces, .pinwhy/, .control/, mailbox.jsonl, and prior-agent artifacts cannot be accessed in clean mode; work independently from ro/ and your own workspace.`,
       };
     }
 

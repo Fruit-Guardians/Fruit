@@ -50,6 +50,14 @@ const CLOUD_METADATA_HOSTS = new Set(["169.254.169.254", "metadata.google.intern
 const RUNTIME_SECRET_RE =
   /\b(?:benchmark_token|deepseek_api_key(?:_2)?|fruit_planner_api_key|fruit_fallback_api_key|fruit_worker_config)\b/i;
 const CONTROL_DIR_CMD_RE = /(?:^|[\s"'`/;(=])(?:\.\.\/)*\.control(?:\/|$|[\s"'`;|&)])/i;
+/** Layer 1 运行时内部遥测与会话文件：所有执行期 Worker 与 Team Lead 均禁止直接翻读（杜绝旁路内耗与隔离穿透） */
+const HARNESS_INTERNAL_CMD_RE =
+  /(?:^|[\s"'`/;(=])(?:\.\.\/)*(?:trace\.jsonl|llm_proxy\.jsonl|\.pi-sessions|\.pi-agent)(?:$|[\s"'`/;|&)])/i;
+const LOCAL_FS_PREFIX_RE =
+  /^(?:\.\.?|\$|~|\/(?:tmp|var|Users|home|opt|app|workspace|root|srv|mnt|private|etc)\b)|(?:^|\/)runs\//i;
+const PEER_ARTIFACT_REL_RE = /^artifacts\/(?:exec_|live_|report_|msg_|pinwhy_snapshot\.md)/i;
+const PEER_ARTIFACT_CMD_RE =
+  /(?:^|[\s"'`/;(=])(?:[^\s"'`;()]*\/)?artifacts\/((?:exec_|live_|report_|msg_)[^\s"'`;|&)]*|pinwhy_snapshot\.md)(?:$|[\s"'`;|&)])/gi;
 
 function stripBrackets(host: string): string {
   return host.replace(/^\[|\]$/g, "").toLowerCase();
@@ -98,37 +106,80 @@ function resolveNearestRealPath(absPath: string): string {
 }
 
 /**
- * clean 独立上下文模式下校验 bash/pty 命令是否企图越界读取兄弟 Worker 目录、.pinwhy/、.control/ 或 mailbox.jsonl：
- * - 精确放行当前 Worker 自身的工作目录（`/workers/<ownWorkerId>` 与 `../<ownWorkerId>`）以及 HTTP URL 路径；
- * - 严格拦截任何其他 `/workers/<other>`、裸 `/workers/` 列目录、`../workers`、`../s<N>-<other>`、`.pinwhy`、`.control` 与 `mailbox.jsonl`。
+ * clean 独立上下文模式下校验 bash/pty 命令是否企图越界读取兄弟 Worker 目录、.pinwhy/、.control/、mailbox.jsonl、
+ * 运行日志或既往 Agent 叙事产物：
+ * - 精确放行当前 Worker 自身目录（`ownWorkerId`）、Pass 2 Lead 同 Pass 下属目录（`allowWorkerPrefix`）及 HTTP URL / 相对 API 路由字符串（如 `"/v1/workers"`）；
+ * - 严格拦截任何本地文件系统路径下的 `/workers`、`$VAR/workers`、`../workers`、`../s<N>-<other>`、`.pinwhy`、`.control`、`mailbox.jsonl` 与历史产物。
  */
-export function hasPeerIsolatedCommandReference(command: string, ownWorkerId: string): boolean {
+export function hasPeerIsolatedCommandReference(
+  command: string,
+  ownWorkerId: string,
+  opts?: { challengeDir?: string; allowWorkerPrefix?: string },
+): boolean {
   if (!command) return false;
-  // 先剥离 http(s):// URL，防止靶机自身的 `/workers/...` Web 路由触发误拦
+  // 先剥离 http(s):// URL，防止靶机自身的 `/workers/...` 或 `/trace.jsonl` Web 路由触发误拦
   const stripped = command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
-  if (/(?:^|[\s"'`/;(=])(?:\.pinwhy|\.control|mailbox\.jsonl)(?:$|[\s"'`/;|&)])/i.test(stripped)) {
+  if (
+    /(?:^|[\s"'`/;(=])(?:\.pinwhy|\.control|mailbox\.jsonl|trace\.jsonl|llm_proxy\.jsonl|\.pi-sessions|\.pi-agent)(?:$|[\s"'`/;|&)])/i.test(
+      stripped,
+    )
+  ) {
     return true;
   }
+
+  const allowPrefix = opts?.allowWorkerPrefix;
+  const isAllowedWorkerSeg = (seg: string): boolean =>
+    Boolean(seg) && (seg === ownWorkerId || (Boolean(allowPrefix) && seg.startsWith(allowPrefix!)));
+
+  // 拦截既往 Agent 轨迹/汇报产物（含 live_*.md / exec_*.md / report_*.md / pinwhy_snapshot.md），放行 Pass 2 Lead 查阅本 Pass 下属产物
+  for (const m of stripped.matchAll(PEER_ARTIFACT_CMD_RE)) {
+    const fileName = m[1] ?? "";
+    if (allowPrefix && fileName.includes(allowPrefix)) continue;
+    return true;
+  }
+
   for (const m of stripped.matchAll(/(?:^|[\s"'`/;(=])\.\.\/([A-Za-z0-9._-]+)/g)) {
     const seg = m[1];
-    if (seg === "workers" || seg === "mailbox.jsonl") return true;
-    if (/^s\d+-/i.test(seg) && seg !== ownWorkerId) return true;
+    if (seg === "workers" || seg === "mailbox.jsonl" || seg === "trace.jsonl" || seg === "llm_proxy.jsonl") return true;
+    if (/^s\d+-/i.test(seg) && !isAllowedWorkerSeg(seg)) return true;
   }
-  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])[^\s"'`;()]*\/workers(?:\/([A-Za-z0-9._-]+))?/gi)) {
-    const seg = m[1];
-    if (!seg || seg !== ownWorkerId) return true;
+
+  // 若命令切到了上两级目录或直接引用 challengeDir 根路径，再单独访问 artifacts / workers 也视为越界
+  const challengeBase = opts?.challengeDir ? path.basename(path.resolve(opts.challengeDir)) : "";
+  if (
+    (/\.\.\/\.\./.test(stripped) || (opts?.challengeDir && stripped.includes(opts.challengeDir))) &&
+    /(?:^|[\s;&|])(?:ls|cat|head|tail|grep|rg|find|cd|less|more|awk|sed)\b[^\n;&|]*\b(?:workers|artifacts)\b/.test(stripped)
+  ) {
+    // 放行明确落在自身目录或本 Pass 下的命令
+    if (!stripped.includes(`/workers/${ownWorkerId}`) && !(allowPrefix && stripped.includes(`/workers/${allowPrefix}`))) {
+      return true;
+    }
+  }
+
+  // 仅对真实本地文件系统路径下的 `/workers` 拦截，杜绝误杀 Python 扫描脚本中的相对 API 路径如 `"/workers"`、`"/v1/workers"`
+  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])([^\s"'`;()]*)\/workers(?:\/([A-Za-z0-9._-]+))?/gi)) {
+    const prefix = m[1] ?? "";
+    const seg = m[2] ?? "";
+    if (seg && isAllowedWorkerSeg(seg)) continue;
+    const isLocalFsPrefix =
+      LOCAL_FS_PREFIX_RE.test(prefix) ||
+      Boolean(opts?.challengeDir && prefix.includes(opts.challengeDir)) ||
+      Boolean(challengeBase && prefix.endsWith(`/${challengeBase}`)) ||
+      /^s\d+-p\d+-/i.test(seg);
+    if (isLocalFsPrefix) return true;
   }
   return false;
 }
 
 /**
  * clean 独立上下文模式下的统一物理文件隔离判定（供文件工具 `read`/`grep`/`find`/`ls` 与协作附件共享契约）：
- * 经最近祖先 `realpathSync` 规范化后，严格封锁 `.pinwhy/`、`.control/`、`mailbox.jsonl` 以及除自身 `ownWorkerDir` 外的全部 `workers/` 路径。
+ * 经最近祖先 `realpathSync` 规范化后，严格封锁 `.pinwhy/`、`.control/`、`mailbox.jsonl`、运行日志、既往产物及除许可范围外的 `workers/` 路径。
  */
 export function isPeerIsolatedFilePath(
   rawTarget: string,
   challengeDir: string,
   ownWorkerDir: string,
+  opts?: { allowWorkerPrefix?: string },
 ): boolean {
   if (!rawTarget) return false;
   try {
@@ -144,20 +195,62 @@ export function isPeerIsolatedFilePath(
       posixRel.startsWith(".pinwhy/") ||
       posixRel === ".control" ||
       posixRel.startsWith(".control/") ||
-      posixRel === "mailbox.jsonl"
+      posixRel === "mailbox.jsonl" ||
+      posixRel === "trace.jsonl" ||
+      posixRel === "llm_proxy.jsonl" ||
+      /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
     ) {
       return true;
+    }
+    if (PEER_ARTIFACT_REL_RE.test(posixRel)) {
+      const base = path.basename(posixRel);
+      if (!(opts?.allowWorkerPrefix && base.includes(opts.allowWorkerPrefix))) {
+        return true;
+      }
     }
     if (
       (real === workersRoot || real.startsWith(workersRoot + path.sep)) &&
       real !== ownDir &&
       !real.startsWith(ownDir + path.sep)
     ) {
+      if (opts?.allowWorkerPrefix && real.startsWith(workersRoot + path.sep)) {
+        const subSeg = path.relative(workersRoot, real).split(path.sep)[0] ?? "";
+        if (subSeg.startsWith(opts.allowWorkerPrefix)) return false;
+      }
       return true;
     }
     return false;
   } catch {
-    return /(?:^|[/\\])(?:\.pinwhy|\.control|mailbox\.jsonl|workers)(?:[/\\]|$)/i.test(rawTarget);
+    return /(?:^|[/\\])(?:\.pinwhy|\.control|mailbox\.jsonl|trace\.jsonl|llm_proxy\.jsonl|workers)(?:[/\\]|$)/i.test(rawTarget);
+  }
+}
+
+/**
+ * Layer 1（不可关闭底线）：禁止任何执行期 Worker/Lead 通过文件工具读取 `.control/` 控制面凭据、
+ * Fruit 底层遥测日志（`trace.jsonl` / `llm_proxy.jsonl`）或 Pi 内部会话目录（`.pi-sessions/` / `.pi-agent/`）。
+ */
+export function isHarnessInternalPath(
+  rawTarget: string,
+  challengeDir: string,
+  baseDir: string,
+): boolean {
+  if (!rawTarget) return false;
+  try {
+    const chRoot = resolveNearestRealPath(challengeDir);
+    const resolved = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseDir, rawTarget);
+    const real = resolveNearestRealPath(resolved);
+    const rel = path.relative(chRoot, real);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
+    const posixRel = rel.split(path.sep).join("/");
+    return (
+      posixRel === ".control" ||
+      posixRel.startsWith(".control/") ||
+      posixRel === "trace.jsonl" ||
+      posixRel === "llm_proxy.jsonl" ||
+      /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
+    );
+  } catch {
+    return /(?:^|[/\\])(?:\.control|\.pi-sessions|\.pi-agent|trace\.jsonl|llm_proxy\.jsonl)(?:[/\\]|$)/i.test(rawTarget);
   }
 }
 
@@ -365,6 +458,15 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
       forbidden: true,
       layer: "runtime_baseline",
       reason: "Command attempts to access isolated .control/ directory",
+    };
+  }
+  // 剥离 URL 后拦截直接读取 Fruit 底层遥测与 Pi 会话文件（避免 100+ 次翻日志内耗及 clean 隔离旁路）
+  const commandWithoutUrls = command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
+  if (HARNESS_INTERNAL_CMD_RE.test(commandWithoutUrls)) {
+    return {
+      forbidden: true,
+      layer: "runtime_baseline",
+      reason: "Command attempts to access internal harness telemetry/session files (trace.jsonl, llm_proxy.jsonl, .pi-sessions, .pi-agent)",
     };
   }
   const proxyPortRe = new RegExp(`(?:127\\.0\\.0\\.1|localhost|\\[::1\\]|0\\.0\\.0\\.0)\\s+${ctx.proxyPort}\\b`);

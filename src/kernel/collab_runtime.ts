@@ -11,8 +11,10 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   buildForkBranchPrompt,
+  buildIdleSettlementPayload,
   buildTeammateInitialPrompt,
   prepareCleanForkSnapshot,
+  toCollabMemberSnapshot,
   type CollabEventKind,
   type CollabEventRecord,
   type CollabForkSpec,
@@ -20,6 +22,7 @@ import {
   type CollabMemberStatus,
   type CollabRuntimeOptions,
   type CollabSpawnSpec,
+  type ManagedTeamMember,
 } from "./collab_context.js";
 import {
   CollabEventBus,
@@ -54,37 +57,6 @@ export type {
   CollabSpawnSpec,
 };
 
-interface ManagedTeamMember {
-  workerId: string;
-  runtimeWorkerId: string;
-  title: string;
-  mode: CollabMode;
-  tier: "fast" | "sniper";
-  status: CollabMemberStatus;
-  worker?: PiRpcWorker;
-  workerDir: string;
-  sessionDir: string;
-  sessionFile?: string;
-  parentWorkerId?: string;
-  currentTaskId?: string;
-  startedAtMs: number;
-  lastActiveAtMs: number;
-  lastActiveSeq: number;
-  turns: number;
-  lastAction?: string;
-  lastReport?: string;
-  liveTracePath?: string;
-  artifactPath?: string;
-  artifactLines?: number;
-  closeRequested: boolean;
-  closeReason?: string;
-  /** 物理关闭进行中标记：cleanupWorker 真正完成前仍计入物理热池上限 maxWarmWorkers（R2-5） */
-  closing: boolean;
-  closingPromise: Promise<void> | null;
-  pendingWakeMessages: string[];
-  activeTurnPromise: Promise<void> | null;
-}
-
 const DEFAULT_CLOSE_BUDGET_MS = 22_000;
 const DEFAULT_WAIT_MAX_CHARS = 9_500;
 
@@ -114,6 +86,7 @@ export class CollabRuntime {
   private launchedForks = 0;
   private resumeCount = 0;
   private activitySeq = 0;
+  private reportSeq = 0;
   private leadWorker: PiRpcWorker | null = null;
   private leadSessionFile?: string;
   private shuttingDown = false;
@@ -205,24 +178,9 @@ export class CollabRuntime {
 
   listMemberSnapshots(): CollabMemberSnapshot[] {
     const now = Date.now();
-    return Array.from(this.members.values()).map((m) => ({
-      worker_id: m.workerId,
-      title: m.title,
-      mode: m.mode,
-      status: m.status,
-      tier: m.tier,
-      turns: m.worker ? Math.max(m.turns, m.worker.getTurnCount()) : m.turns,
-      elapsed_sec: Math.max(0, Math.round((now - m.startedAtMs) / 1000)),
-      context_tokens: this.opts.getWorkerContextTokens(m.runtimeWorkerId),
-      ...(m.parentWorkerId ? { parent_worker_id: m.parentWorkerId } : {}),
-      ...(m.currentTaskId ? { current_task_id: m.currentTaskId } : {}),
-      ...(m.lastReport ? { last_report_preview: m.lastReport.slice(0, 320) } : {}),
-      ...(m.lastAction ? { last_action: m.lastAction } : {}),
-      ...(m.status === "running" && m.liveTracePath ? { live_trace_path: m.liveTracePath } : {}),
-      ...(m.artifactPath ? { artifact_path: m.artifactPath } : {}),
-      ...(typeof m.artifactLines === "number" ? { artifact_lines: m.artifactLines } : {}),
-      ...(m.sessionFile ? { session_file: m.sessionFile } : {}),
-    }));
+    return Array.from(this.members.values()).map((m) =>
+      toCollabMemberSnapshot(m, now, this.opts.getWorkerContextTokens(m.runtimeWorkerId)),
+    );
   }
 
   private touchMember(member: ManagedTeamMember): void {
@@ -323,13 +281,23 @@ export class CollabRuntime {
           member.turns = Math.max(member.turns, w.getTurnCount());
           this.touchMember(member);
           this.refreshArtifacts(member);
-          const cleanReply = (reply || w.getLastAssistantText() || "(no final text response)").trim().slice(0, 3000);
-          member.lastReport = cleanReply;
+          const settlement = buildIdleSettlementPayload({
+            workerId: member.workerId, runtimeWorkerId: member.runtimeWorkerId, title: member.title, turns: member.turns,
+            rawReply: reply || w.getLastAssistantText() || "",
+            hitMaxTurns: typeof w.didHitMaxTurns === "function" ? w.didHitMaxTurns() : false,
+            stopReason: typeof w.getLastStopReason === "function" ? w.getLastStopReason() : "",
+            abortRequested: typeof w.wasAbortRequested === "function" ? w.wasAbortRequested() : false,
+            challengeDir: this.opts.challengeDir, artifactsDir: this.opts.store.artifactsDir, reportSeq: ++this.reportSeq,
+          });
+          member.lastTurnOutcome = settlement.turnOutcome;
+          member.lastReport = settlement.inlineReport;
+          member.lastReportTruncated = settlement.truncated;
+          member.lastReportPath = settlement.fullReportPath;
           if (this.shuttingDown || member.closeRequested || !w.isRunning()) break;
 
-          // P1-3：与 member.status = "idle" 之间零 await，原子排空尾部到达的未读消息原地续跑
-          const trailingUnread = this.mailbox.drainUnread(member.workerId);
-          const continuation: string[] = [...member.pendingWakeMessages.splice(0)];
+          // P1-3：与 member.status = "idle" 之间零 await，原子排空尾部到达的未读消息原地续跑（触达 max_turns 时不再续跑）
+          const trailingUnread = settlement.turnOutcome === "max_turns" ? [] : this.mailbox.drainUnread(member.workerId);
+          const continuation: string[] = settlement.turnOutcome === "max_turns" ? [] : [...member.pendingWakeMessages.splice(0)];
           if (trailingUnread.length > 0) {
             continuation.push(
               [
@@ -344,23 +312,25 @@ export class CollabRuntime {
             continue;
           }
 
-          // 写入规范信箱记录，并将 message_seq 绑定到 worker_idle 事件，实现单一消费态
+          // 写入规范信箱记录并绑定 message_seq + 真实 turn_outcome + 无损截断指针
           const posted = this.mailbox.postMessage({
-            from: member.workerId, to: "lead", kind: "idle_report",
-            content: cleanReply, task_id: member.currentTaskId, bypassRateLimit: true,
+            from: member.workerId, to: "lead", kind: "idle_report", content: settlement.inlineReport,
+            task_id: member.currentTaskId, bypassRateLimit: true, turn_outcome: settlement.turnOutcome,
+            stop_reason: settlement.stopReason, truncated: settlement.truncated, raw_chars: settlement.rawChars,
+            full_report_path: settlement.fullReportPath,
           });
           member.status = "idle";
           this.opts.onCollabEventLog?.("worker_idle", {
-            worker_id: member.workerId, turns: member.turns,
-            context_tokens: this.opts.getWorkerContextTokens(member.runtimeWorkerId),
-            artifact_path: member.artifactPath ?? null,
+            worker_id: member.workerId, turns: member.turns, turn_outcome: settlement.turnOutcome,
+            stop_reason: settlement.stopReason ?? null, truncated: settlement.truncated, raw_chars: settlement.rawChars,
+            full_report_path: settlement.fullReportPath ?? null,
+            context_tokens: this.opts.getWorkerContextTokens(member.runtimeWorkerId), artifact_path: member.artifactPath ?? null,
           });
           this.events.push({
-            kind: "worker_idle", worker_id: member.workerId,
-            summary: `${member.workerId} (${member.title}) settled into idle after ${member.turns} turn(s) — full report delivered.`,
-            final_report: cleanReply,
-            message_seq: posted.ok ? posted.message.seq : undefined,
-            task_id: member.currentTaskId, artifact_path: member.artifactPath,
+            kind: "worker_idle", worker_id: member.workerId, summary: settlement.summary, final_report: settlement.inlineReport,
+            turn_outcome: settlement.turnOutcome,
+            ...(settlement.truncated ? { truncated: true, raw_chars: settlement.rawChars, full_report_path: settlement.fullReportPath } : {}),
+            message_seq: posted.ok ? posted.message.seq : undefined, task_id: member.currentTaskId, artifact_path: member.artifactPath,
           });
           this.flushPendingWakeQueue();
           return;
@@ -714,11 +684,27 @@ export class CollabRuntime {
     );
   }
 
-  /** 发送跨 Agent 消息：urgent 走二阶段在途租约（claim -> steer -> commit/release），彻底防重复与丢消息（R2-3） */
+  private isMemberPermanentlyOffline(m: ManagedTeamMember, senderId: string): boolean {
+    if (m.status === "error" || m.closing) return true;
+    return m.status === "closed" && !(senderId === "lead" && m.closeReason === "lru_warm_eviction");
+  }
+
+  /** 发送跨 Agent 消息：先验可达性杜绝零送达死信（P1-3），urgent 走二阶段在途租约防重复与丢消息（R2-3） */
   async sendMessage(
     senderId: string,
     input: { to: string; kind?: CollabMessageKind; content: string; attachments?: string[]; urgent?: boolean; task_id?: string },
-  ): Promise<{ ok: boolean; message_id?: string; delivered?: string[]; error?: string }> {
+  ): Promise<{
+    ok: boolean; message_id?: string; delivered?: string[]; undelivered?: string[];
+    truncated?: boolean; raw_chars?: number; full_report_path?: string; error?: string;
+  }> {
+    const targetKey = input.to.trim();
+    if (targetKey && targetKey !== "all" && targetKey !== "lead") {
+      const direct = this.members.get(targetKey);
+      if (direct && this.isMemberPermanentlyOffline(direct, senderId)) {
+        return { ok: false, undelivered: [`${direct.workerId}:offline`], error: `Recipient '${direct.workerId}' is ${direct.closing ? "closing" : direct.status} and cannot receive messages.` };
+      }
+    }
+    const excludeRecipients = new Set(Array.from(this.members.values()).filter((m) => this.isMemberPermanentlyOffline(m, senderId)).map((m) => m.workerId));
     const kind: CollabMessageKind =
       input.kind === "finding" || input.kind === "question" || input.kind === "directive" ||
       input.kind === "handoff" || input.kind === "update"
@@ -726,32 +712,37 @@ export class CollabRuntime {
         : senderId === "lead" ? "directive" : "update";
     const urgent = Boolean(input.urgent && senderId === "lead");
     const posted = this.mailbox.postMessage({
-      from: senderId, to: input.to, kind, content: input.content,
-      attachments: input.attachments, urgent, task_id: input.task_id,
+      from: senderId, to: targetKey, kind, content: input.content,
+      attachments: input.attachments, urgent, task_id: input.task_id, excludeRecipients,
     });
     if (!posted.ok) return { ok: false, error: posted.error };
 
     const msg = posted.message;
-    this.opts.onCollabEventLog?.("team_message", { id: msg.id, from: msg.from, to: msg.to, kind: msg.kind, urgent });
+    this.opts.onCollabEventLog?.("team_message", {
+      id: msg.id, from: msg.from, to: msg.to, kind: msg.kind, urgent,
+      ...(msg.truncated ? { truncated: true, raw_chars: msg.raw_chars, full_report_path: msg.full_report_path ?? null } : {}),
+    });
 
     const delivered: string[] = [];
+    const undelivered: string[] = [];
     for (const rcpt of posted.recipients) {
       if (rcpt === "lead") {
         this.events.push({
           kind: "worker_message", worker_id: senderId,
           summary: `[${msg.kind}] ${senderId} -> lead: ${msg.content.slice(0, 180)}`,
           message: msg, message_seq: msg.seq, task_id: msg.task_id,
+          ...(msg.truncated ? { truncated: true, raw_chars: msg.raw_chars, full_report_path: msg.full_report_path } : {}),
         });
         delivered.push("lead:notified");
         continue;
       }
       const target = this.members.get(rcpt);
-      if (!target || target.status === "error" || target.closing) { delivered.push(`${rcpt}:offline`); continue; }
+      if (!target || target.status === "error" || target.closing) { undelivered.push(`${rcpt}:offline`); continue; }
       if (target.status === "closed") {
         if (senderId === "lead" && target.closeReason === "lru_warm_eviction" && (await this.resumeEvictedMember(target))) {
           delivered.push(`${rcpt}:resumed_from_session`);
         } else {
-          delivered.push(`${rcpt}:offline`);
+          undelivered.push(`${rcpt}:offline`);
         }
         continue;
       }
@@ -760,10 +751,7 @@ export class CollabRuntime {
       } else if (target.status === "running" && target.worker?.isRunning()) {
         if (urgent) {
           // 关键不变量（R2-3）：发起 steer RPC 前同步 claimInFlight，并发 inbox 消费绝不会重复投递同一条消息
-          if (!this.mailbox.claimInFlight(rcpt, msg.seq)) {
-            delivered.push(`${rcpt}:already_delivered`);
-            continue;
-          }
+          if (!this.mailbox.claimInFlight(rcpt, msg.seq)) { delivered.push(`${rcpt}:already_delivered`); continue; }
           const steerText = formatTeamInboxBlock([msg], this.opts.challengeDir, { blockPeerWorkers: target.mode === "clean" });
           try {
             await target.worker.steer(steerText);
@@ -771,7 +759,6 @@ export class CollabRuntime {
             delivered.push(`${rcpt}:steered_live`);
           } catch {
             this.mailbox.releaseInFlight(rcpt, msg.seq);
-            // 若 steer 失败时目标恰好已结算为 idle，立即补唤醒防滞留
             const latest = this.members.get(rcpt);
             if (latest && latest.status === "idle" && latest.worker?.isRunning() && !latest.closeRequested && !latest.closing) {
               this.wakeMemberWithInbox(latest);
@@ -783,9 +770,18 @@ export class CollabRuntime {
         }
       } else if (target.status === "running") {
         delivered.push(`${rcpt}:queued_for_next_tool_result`);
+      } else {
+        undelivered.push(`${rcpt}:offline`);
       }
     }
-    return { ok: true, message_id: msg.id, delivered };
+    if (delivered.length === 0) {
+      return { ok: false, message_id: msg.id, delivered: [], undelivered, error: "Message persisted in mailbox.jsonl but zero recipients were reachable for delivery." };
+    }
+    return {
+      ok: true, message_id: msg.id, delivered,
+      ...(undelivered.length > 0 ? { undelivered } : {}),
+      ...(msg.truncated ? { truncated: true, raw_chars: msg.raw_chars, full_report_path: msg.full_report_path } : {}),
+    };
   }
 
   /**
@@ -891,20 +887,13 @@ export class CollabRuntime {
       try {
         const w = member.worker;
         if (w && w.isRunning()) {
+          // P1-2 做减法：team_close 不再触发与 cleanupWorker 竞态的 10s 重复 LLM 总结（汇报已在信箱、轨迹由 refreshArtifacts 落盘、
+          // 知识沉淀统一由 Lead 端末完整 Warm Conclude 承接），收敛为纯粹确定性的 abort -> settle -> cleanup 状态机
           if (member.status === "running") {
-            await withBoundedTimeout(w.abort(), Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.2)), remainingMs()));
+            await withBoundedTimeout(w.abort(), Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), remainingMs()));
           }
           if (member.activeTurnPromise) {
-            await withBoundedTimeout(member.activeTurnPromise, Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.2)), remainingMs()));
-          }
-          const allSolved = this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
-          const cleanupReserveMs = Math.max(40, Math.floor(this.closeBudgetMs * 0.2));
-          const concludeAllowanceMs = Math.min(10_000, remainingMs() - cleanupReserveMs);
-          if (!allSolved && !this.shuttingDown && member.turns >= 2 && reason !== "lru_warm_eviction" && concludeAllowanceMs >= 80) {
-            await withBoundedTimeout(
-              this.opts.concludeWorker(w, member.runtimeWorkerId, `team_close:${member.closeReason}`, concludeAllowanceMs),
-              concludeAllowanceMs,
-            );
+            await withBoundedTimeout(member.activeTurnPromise, Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), remainingMs()));
           }
           await withBoundedTimeout(this.opts.cleanupWorker(w), remainingMs());
         }

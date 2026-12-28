@@ -61,7 +61,10 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
   } = opts;
   const acceptedCount = store.acceptedFlagCount();
   const isCleanReset = pass >= 2 && segment === 0;
-  const fileIndex = buildChallengeFileIndex(challengeDir);
+  const fileIndex = buildChallengeFileIndex(challengeDir, {
+    excludeInternalLogs: true,
+    ...(isCleanReset ? { cleanResetPass: pass } : {}),
+  });
 
   const lines: string[] = [
     `Challenge: ${ch.unique_code} — ${ch.name} (${acceptedCount}/${ch.flag_count} flags accepted)`,
@@ -120,8 +123,8 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     lines.push(
       "",
       "## Clean Fresh-Perspective Reset (Pass 2)",
-      "Pass 1 did not capture all required flags. Prior unverified hypotheses and narratives are intentionally omitted so you are not anchored to a dead end.",
-      `Analyze the target and ${store.roDir} independently from first principles. Optional raw logs from earlier attempts exist under ${store.artifactsDir} ONLY if you choose to cross-check them.`,
+      "Pass 1 did not capture all required flags. Prior unverified hypotheses, narratives, and Pass 1 workspaces/artifacts are intentionally isolated so you are not anchored to a dead end.",
+      `Analyze the target and ${store.roDir} independently from first principles. Your own Pass 2 teammates' workspaces and reports remain accessible to you.`,
     );
   }
 
@@ -161,7 +164,6 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
     getDeadlineMs: ctx.getDeadlineMs,
     getWorkerContextTokens: ctx.getWorkerContextTokens,
     spawnWorker: (wid, wOpts) => ctx.spawnWorker(wid, wOpts),
-    concludeWorker: (w, wid, reason) => ctx.concludeWorker(w, wid, reason),
     cleanupWorker: (w) => ctx.cleanupWorker(w),
     onWorkerErrorTag: ctx.onWorkerErrorTag,
     onCollabEventLog: (action, data) => {

@@ -14,7 +14,7 @@
 在 `env-and-scope-guard.ts` 显式拦截 `session_before_compact` 并返回 `cancel`，改用 **Prefix Cache First + 四级可控压缩**：
 1. **静态前缀与一致推理深度铁律**：System Prompt（`BASE_SYSTEM_PROMPT` + `<= 1536B` 领域 SOP）、工具 Schema 与 Pi CLI `--thinking` 档位（`FRUIT_THINKING_LEVEL`，DeepSeek 默认 `high`）全程不变；动态 `[Budget]` 与 `[TEAM SYNC]` 只追加在 `tool_result` 尾部；
 2. **L1 单条输出级**：`> 16KB` 或 `> 300` 行完整落盘 `artifacts/<wid>/step_XXXX.log`，正文缩为头 80 + 尾 140 行（超长单行文本按头尾 6000 字符切片防翻倍）或 HTML 语义骨架；
-3. **L2 会话内历史级（粘性水位线观测掩码）**：`prompt_tokens` 每跨越 `+200k` 台阶，单调推进 `cutIndex` 至倒数第 8 条（Worker）或倒数第 6 条（Lead 长会话）`tool` 消息之前，折叠其前 `>= 600` 字符的旧工具输出（Worker 保留 Flag/UID/私钥/`[TEAM SYNC]`；Lead 长会话仅强制豁免 `[FLAG ACCEPTED]`/`[SYSTEM]` 并保留无损 `[Ref: path:start-end]` 切片句柄，避免多主机场景含 `uid=`/`root:` 的旧读切片永久撑爆上下文）；两台阶之间复用同一 `cutIndex` 保前缀稳定；
+3. **L2 会话内历史级（粘性水位线观测掩码）**：`prompt_tokens` 每跨越粘性水位台阶（默认随该 Worker 的 `contextResetTokens × 0.7` 动态联动，下限 `120k`，如 DeepSeek `650k` 对应 `455k`；也可经 `FRUIT_MASK_WATERMARK_TOKENS` 显式覆盖），单调推进 `cutIndex` 至倒数第 8 条（Worker）或倒数第 6 条（Lead 长会话）`tool` 消息之前，折叠其前 `>= 600` 字符的旧工具输出（Worker 保留 Flag/UID/私钥/`[TEAM SYNC]`；Lead 长会话仅强制豁免 `[FLAG ACCEPTED]`/`[SYSTEM]` 并保留无损 `[Ref: path:start-end]` 切片句柄，避免多主机场景含 `uid=`/`root:` 的旧读切片永久撑爆上下文）；两台阶之间复用同一 `cutIndex` 保前缀稳定；
 4. **L3 会话终结/超限级**：达 `650k`（DeepSeek 默认 1M `contextWindow`，小窗口模型可通过 `FRUIT_CONTEXT_RESET_TOKENS` 下调）或停滞时，在原会话同一 `cutIndex` 与同一 `tools` 上执行 1 轮温热 `warmConclude`（120s 超时）提纯后 Clean Reset；
 5. **L4 跨 Agent 交接级**：通过 `live_<wid>.md`（6 步）与 `path:start-end` 精确切片避免整份轨迹二次灌入。
 
@@ -24,4 +24,4 @@
 
 ## 后果与演进边界（Consequences）
 - **收益**：在全量 104 题长程跑测中保持 **93.0% 全局缓存命中率**（Lead 达 **96.3%**），且所有被折叠的原始输出均有落盘文件可回读。
-- **已知代价与边界**：每次跨越 `+200k` 水位台阶会产生一次可控的局部前缀重建；仅 `executor`/`sniper` 计入上下文阈值，避免 `reasoner`/`advisor` 污染计数（[PM-002](../postmortems/002-proxy-context-pollution-and-keepalive-stalls.md)）。
+- **已知代价与边界**：每次跨越动态水位台阶（默认 `0.7 × contextResetTokens`）会产生一次可控的局部前缀重建；仅 `executor`/`sniper` 计入上下文阈值，避免 `reasoner`/`advisor` 污染计数（[PM-002](../postmortems/002-proxy-context-pollution-and-keepalive-stalls.md)）。

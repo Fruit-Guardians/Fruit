@@ -178,6 +178,24 @@ function extractUsageFromJson(obj: Record<string, unknown>): {
  * 2. `/internal/*` 受鉴权 IPC 面：
  *    - 供 Pi 扩展通过 `x-fruit-worker-token` 上报 Flag、资产、获取节奏/团队同步行以及执行 Depth=1 委派。
  */
+/**
+ * 计算每个 Worker 生效的粘性观测掩码水位线（Tokens）：
+ * - 若显式配置了 `options.observationMaskWatermarkTokens` 或 `FRUIT_MASK_WATERMARK_TOKENS`，尊重显式值（含 0 禁用）；
+ * - 否则按 Worker 真实 `contextResetTokens` 的 70% 动态联动（下限 120k，如 DeepSeek 650k -> 455k），
+ *   避免沿用旧 200k 固定值在深度会话中途过早腰斩上下文并打穿 KV-Cache。
+ */
+export function resolveObservationMaskWatermark(
+  explicitWatermark: number | undefined,
+  contextResetTokens: number | undefined,
+  modelName?: string,
+): number {
+  if (explicitWatermark !== undefined) return explicitWatermark;
+  if (typeof contextResetTokens === "number" && Number.isFinite(contextResetTokens) && contextResetTokens > 0) {
+    return Math.max(120_000, Math.round(contextResetTokens * 0.7));
+  }
+  return modelName?.toLowerCase().includes("deepseek") ? 450_000 : 200_000;
+}
+
 export class LocalLlmProxy {
   private readonly upstreamBaseUrl: string;
   private readonly apiKeys: string[];
@@ -189,7 +207,7 @@ export class LocalLlmProxy {
   private readonly fallbackBaseUrl?: string;
   private readonly fallbackApiKey?: string;
   private readonly fallbackModel?: string;
-  private readonly observationMaskWatermarkTokens: number;
+  private readonly explicitMaskWatermarkTokens?: number;
   private readonly upstreamHeadersTimeoutMs: number;
   private readonly streamIdleTimeoutMs: number;
   private readonly reasoningLoopOptions?: ReasoningLoopGuardOptions;
@@ -249,10 +267,14 @@ export class LocalLlmProxy {
     if (options.fallbackModel && options.fallbackModel.trim()) {
       this.fallbackModel = options.fallbackModel.trim();
     }
-    const envWatermark = Number(process.env.FRUIT_MASK_WATERMARK_TOKENS ?? "");
-    this.observationMaskWatermarkTokens =
-      options.observationMaskWatermarkTokens ??
-      (Number.isFinite(envWatermark) && envWatermark > 0 ? envWatermark : 200_000);
+    const rawEnvWatermark = (process.env.FRUIT_MASK_WATERMARK_TOKENS ?? "").trim();
+    const envWatermark = rawEnvWatermark ? Number(rawEnvWatermark) : Number.NaN;
+    this.explicitMaskWatermarkTokens =
+      options.observationMaskWatermarkTokens !== undefined
+        ? options.observationMaskWatermarkTokens
+        : Number.isFinite(envWatermark) && envWatermark >= 0
+          ? Math.floor(envWatermark)
+          : undefined;
     const envHeadersTimeout = Number(process.env.FRUIT_LLM_HEADERS_TIMEOUT_MS ?? "");
     this.upstreamHeadersTimeoutMs =
       options.upstreamHeadersTimeoutMs ??
@@ -539,11 +561,17 @@ export class LocalLlmProxy {
           let cutIndex = this.workerMaskedCutIndex.get(workerId) ?? 0;
           const lastWatermark = this.workerLastMaskWatermark.get(workerId) ?? 0;
           const keepRecentTools = isLeadSession ? 6 : 8;
+          const regWorker = Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
+          const effectiveWatermark = resolveObservationMaskWatermark(
+            this.explicitMaskWatermarkTokens,
+            regWorker?.contextResetTokens,
+            modelName,
+          );
 
           if (
             (role === "executor" || role === "sniper" || isLeadSession) &&
-            this.observationMaskWatermarkTokens > 0 &&
-            currentCtx >= lastWatermark + this.observationMaskWatermarkTokens
+            effectiveWatermark > 0 &&
+            currentCtx >= lastWatermark + effectiveWatermark
           ) {
             const toolIndices: number[] = [];
             for (let i = 0; i < msgs.length; i++) {

@@ -273,14 +273,20 @@ function walkRelFiles(rootDir: string, subDir: string, maxFiles: number, depthLi
  */
 export function buildChallengeFileIndex(
   challengeDir: string,
-  options: { recentArtifacts?: string[] } = {},
+  options: { recentArtifacts?: string[]; excludeInternalLogs?: boolean; cleanResetPass?: number } = {},
 ): string {
   const root = resolveChallengeRoot(challengeDir);
   const recentSet = new Set(options.recentArtifacts ?? []);
+  const isCleanPass = typeof options.cleanResetPass === "number" && options.cleanResetPass >= 2;
+  const passToken = isCleanPass ? `-p${options.cleanResetPass}-` : "";
   const sections: string[] = ["## Available Challenge Files (Inspect Freely via read_file / grep_files / list_dir)"];
 
-  // 1. 核心状态与图谱文件
-  const coreFiles = ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl", "trace.jsonl", "llm_proxy.jsonl"];
+  // 1. 核心状态与图谱文件（执行期 Team Lead 隐藏 trace.jsonl/llm_proxy.jsonl；Pass 2 洁净重置同步隐藏 Pass 1 图谱叙事）
+  const coreFiles = isCleanPass
+    ? ["assets.json"]
+    : options.excludeInternalLogs
+      ? ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl"]
+      : ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl", "trace.jsonl", "llm_proxy.jsonl"];
   const coreLines: string[] = [];
   for (const rel of coreFiles) {
     const abs = path.join(root, rel);
@@ -293,7 +299,7 @@ export function buildChallengeFileIndex(
   }
 
   // 2. 本波最新执行记录（优先置顶标注 [LATEST]）
-  if (recentSet.size > 0) {
+  if (recentSet.size > 0 && !isCleanPass) {
     const latestLines: string[] = [];
     for (const rel of recentSet) {
       const abs = path.join(root, rel);
@@ -315,10 +321,12 @@ export function buildChallengeFileIndex(
     );
   }
 
-  // 4. artifacts/ 历史执行记录、委派报告与工具输出日志
-  const artFiles = walkRelFiles(root, "artifacts", 40, 3).filter(
-    (rel) => rel !== "artifacts/pinwhy_snapshot.md" && !recentSet.has(rel),
-  );
+  // 4. artifacts/ 历史执行记录、委派报告与工具输出日志（Pass 2 洁净重置仅保留当前 Pass 产物，屏蔽 Pass 1 叙事）
+  const artFiles = walkRelFiles(root, "artifacts", 40, 3).filter((rel) => {
+    if (rel === "artifacts/pinwhy_snapshot.md" || recentSet.has(rel)) return false;
+    if (isCleanPass) return rel.includes(passToken);
+    return true;
+  });
   if (artFiles.length) {
     sections.push(
       "### Artifacts & Archived Logs (`artifacts/`)",
@@ -326,8 +334,10 @@ export function buildChallengeFileIndex(
     );
   }
 
-  // 5. workers/ 中各 Worker 产出的脚本与输出文件（不含 .pi-agent / 隐藏目录）
-  const workerFiles = walkRelFiles(root, "workers", 30, 2);
+  // 5. workers/ 中各 Worker 产出的脚本与输出文件（Pass 2 洁净重置屏蔽 Pass 1 目录）
+  const workerFiles = walkRelFiles(root, "workers", 30, 2).filter((rel) =>
+    isCleanPass ? rel.includes(passToken) : true,
+  );
   if (workerFiles.length) {
     sections.push(
       "### Worker Scripts & Outputs (`workers/`)",

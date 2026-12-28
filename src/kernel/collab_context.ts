@@ -11,6 +11,7 @@ import {
   type CollabMessageRecord,
   type CollabMode,
   type CollabTaskRecord,
+  type WorkerTurnOutcome,
 } from "./collab_mailbox.js";
 import { judgeReadFileRef } from "./evidence_index.js";
 import type { PiRpcWorker } from "./pi_runner.js";
@@ -18,6 +19,7 @@ import { listSharedPtySessions } from "./pty_tool.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { Challenge, PreflightResult } from "./types.js";
 
+export type { WorkerTurnOutcome };
 export type CollabMemberStatus = "running" | "idle" | "closed" | "error";
 
 export interface CollabMemberSnapshot {
@@ -31,7 +33,10 @@ export interface CollabMemberSnapshot {
   context_tokens: number;
   parent_worker_id?: string;
   current_task_id?: string;
+  last_turn_outcome?: WorkerTurnOutcome;
   last_report_preview?: string;
+  last_report_truncated?: boolean;
+  last_report_path?: string;
   last_action?: string;
   live_trace_path?: string;
   artifact_path?: string;
@@ -59,6 +64,11 @@ export interface CollabEventRecord {
   worker_id?: string;
   summary: string;
   final_report?: string;
+  /** 成员回合的真实终态（completed / max_turns / aborted / empty），严禁把异常停机包装为正常完成 */
+  turn_outcome?: WorkerTurnOutcome;
+  truncated?: boolean;
+  raw_chars?: number;
+  full_report_path?: string;
   message?: CollabMessageRecord;
   /** 关联的 CollabMailbox 消息序号：使被动收信与 waitEvents 共享同一份消费状态（消除双事实源） */
   message_seq?: number;
@@ -98,7 +108,8 @@ export interface CollabRuntimeOptions {
       onToolActivity: (toolName: string, action: string) => void;
     },
   ) => Promise<PiRpcWorker>;
-  concludeWorker: (worker: PiRpcWorker, wid: string, reason: string, timeoutMs?: number) => Promise<void>;
+  /** 保留可选签名以兼容历史调用；`closeMember` 已做减法直接归档轨迹与清理进程，不再跑竞态 LLM 总结 */
+  concludeWorker?: (worker: PiRpcWorker, wid: string, reason: string, timeoutMs?: number) => Promise<void>;
   cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
   onWorkerErrorTag?: () => void;
   onCollabEventLog?: (action: string, data: Record<string, unknown>) => void;
@@ -318,6 +329,155 @@ export function buildTeammateInitialPrompt(opts: {
   }
 
   return lines.join("\n");
+}
+
+export interface ManagedTeamMember {
+  workerId: string;
+  runtimeWorkerId: string;
+  title: string;
+  mode: CollabMode;
+  tier: "fast" | "sniper";
+  status: CollabMemberStatus;
+  worker?: PiRpcWorker;
+  workerDir: string;
+  sessionDir: string;
+  sessionFile?: string;
+  parentWorkerId?: string;
+  currentTaskId?: string;
+  startedAtMs: number;
+  lastActiveAtMs: number;
+  lastActiveSeq: number;
+  turns: number;
+  lastAction?: string;
+  lastTurnOutcome?: WorkerTurnOutcome;
+  lastReport?: string;
+  lastReportTruncated?: boolean;
+  lastReportPath?: string;
+  liveTracePath?: string;
+  artifactPath?: string;
+  artifactLines?: number;
+  closeRequested: boolean;
+  closeReason?: string;
+  /** 物理关闭进行中标记：cleanupWorker 真正完成前仍计入物理热池上限 maxWarmWorkers（R2-5） */
+  closing: boolean;
+  closingPromise: Promise<void> | null;
+  pendingWakeMessages: string[];
+  activeTurnPromise: Promise<void> | null;
+}
+
+export function toCollabMemberSnapshot(
+  m: ManagedTeamMember,
+  nowMs: number,
+  contextTokens: number,
+): CollabMemberSnapshot {
+  return {
+    worker_id: m.workerId,
+    title: m.title,
+    mode: m.mode,
+    status: m.status,
+    tier: m.tier,
+    turns: m.worker ? Math.max(m.turns, m.worker.getTurnCount()) : m.turns,
+    elapsed_sec: Math.max(0, Math.round((nowMs - m.startedAtMs) / 1000)),
+    context_tokens: contextTokens,
+    ...(m.parentWorkerId ? { parent_worker_id: m.parentWorkerId } : {}),
+    ...(m.currentTaskId ? { current_task_id: m.currentTaskId } : {}),
+    ...(m.lastTurnOutcome ? { last_turn_outcome: m.lastTurnOutcome } : {}),
+    ...(m.lastReport ? { last_report_preview: m.lastReport.slice(0, 320) } : {}),
+    ...(m.lastReportTruncated ? { last_report_truncated: true } : {}),
+    ...(m.lastReportPath ? { last_report_path: m.lastReportPath } : {}),
+    ...(m.lastAction ? { last_action: m.lastAction } : {}),
+    ...(m.status === "running" && m.liveTracePath ? { live_trace_path: m.liveTracePath } : {}),
+    ...(m.artifactPath ? { artifact_path: m.artifactPath } : {}),
+    ...(typeof m.artifactLines === "number" ? { artifact_lines: m.artifactLines } : {}),
+    ...(m.sessionFile ? { session_file: m.sessionFile } : {}),
+  };
+}
+
+export const INLINE_IDLE_REPORT_MAX_CHARS = 3_000;
+
+/**
+ * 确定性判定成员回合的真实结束状态与无损报告载荷（P1-1 + P1-4）：
+ * - 严格区分 `completed` / `max_turns` / `aborted` / `empty`，绝不将达到轮次上限或被中断的回合伪装成正常完成；
+ * - 超出 3000 字符 inline 上限时将完整原文无损落盘至 `artifacts/report_<runtimeWorkerId>_<seq>.md` 并显式标明截断元数据。
+ */
+export function buildIdleSettlementPayload(params: {
+  workerId: string;
+  runtimeWorkerId: string;
+  title: string;
+  turns: number;
+  rawReply: string;
+  hitMaxTurns: boolean;
+  stopReason: string;
+  abortRequested: boolean;
+  challengeDir: string;
+  artifactsDir: string;
+  reportSeq: number;
+}): {
+  turnOutcome: WorkerTurnOutcome;
+  stopReason?: string;
+  inlineReport: string;
+  truncated: boolean;
+  rawChars: number;
+  fullReportPath?: string;
+  summary: string;
+} {
+  const trimmed = params.rawReply.trim();
+  const stopReason = params.stopReason.trim();
+  let turnOutcome: WorkerTurnOutcome;
+  if (params.hitMaxTurns) {
+    turnOutcome = "max_turns";
+  } else if (stopReason === "aborted" || stopReason === "error" || params.abortRequested) {
+    turnOutcome = "aborted";
+  } else if (!trimmed) {
+    turnOutcome = "empty";
+  } else {
+    turnOutcome = "completed";
+  }
+
+  const effectiveText = trimmed || "(no final text response)";
+  const rawChars = trimmed.length;
+  let inlineReport = effectiveText;
+  let truncated = false;
+  let fullReportPath: string | undefined;
+
+  if (effectiveText.length > INLINE_IDLE_REPORT_MAX_CHARS) {
+    truncated = true;
+    inlineReport = effectiveText.slice(0, INLINE_IDLE_REPORT_MAX_CHARS);
+    try {
+      fs.mkdirSync(params.artifactsDir, { recursive: true });
+      const safeWid = params.runtimeWorkerId.replace(/[^a-zA-Z0-9._-]/g, "_");
+      const absPath = path.join(params.artifactsDir, `report_${safeWid}_${params.reportSeq}.md`);
+      fs.writeFileSync(absPath, effectiveText, "utf-8");
+      fullReportPath = path.relative(params.challengeDir, absPath);
+    } catch {
+      // 落盘失败仍保留 truncated + rawChars 诚实标识
+    }
+  }
+
+  const truncNote = truncated
+    ? ` (truncated ${inlineReport.length}/${rawChars} chars; full text at ${fullReportPath ?? "artifacts/"})`
+    : "";
+
+  let summary: string;
+  if (turnOutcome === "max_turns") {
+    summary = `${params.workerId} (${params.title}) hit max_turns cap (${params.turns} turns, aborted mid-run — NOT completed)${truncNote}.`;
+  } else if (turnOutcome === "aborted") {
+    summary = `${params.workerId} (${params.title}) stopped via abort (stop_reason=${stopReason || "aborted"} — NOT completed)${truncNote}.`;
+  } else if (turnOutcome === "empty") {
+    summary = `${params.workerId} (${params.title}) settled with no final text response after ${params.turns} turn(s).`;
+  } else {
+    summary = `${params.workerId} (${params.title}) completed turn after ${params.turns} turn(s)${truncNote}.`;
+  }
+
+  return {
+    turnOutcome,
+    ...(stopReason ? { stopReason } : {}),
+    inlineReport,
+    truncated,
+    rawChars,
+    ...(fullReportPath ? { fullReportPath } : {}),
+    summary,
+  };
 }
 
 /** 构造原生 `--fork` 分叉分支的首条引导指令（紧接在继承的源会话历史前缀之后） */

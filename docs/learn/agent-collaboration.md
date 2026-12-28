@@ -90,7 +90,8 @@ stateDiagram-v2
 - **`maxActiveWorkers`（并发执行槽上限，默认取 `profile.maxLiveWorkers`，如 `5`）**：只统计处于 **`running`** 状态的 Teammate；进入 `idle` 的队友**立即释放执行槽**，绝不阻塞 Lead 派生新任务。
 - **`maxWarmWorkers`（热进程总上限，默认 `Math.max(8, maxActiveWorkers + 3)`）**：统计 `running + idle` 总进程数。当需要新建/分叉 Worker 且总数触达上限时，L0 按严格单调活跃序淘汰**最久未活动的 `idle` Worker** 释放常驻进程，并完整保留其磁盘 `workers/<wid>/.pi-sessions/*.jsonl`；若 Lead 后续再次向该淘汰成员发消息，L0 自动经 Pi `--session` 透明恢复上下文续跑。
 - **满槽唤醒排队（Strict Concurrency Cap）**：若当前 `running` 数已达 `maxActiveWorkers`，Lead/队友发往 `idle` 成员的消息会安全进入唤醒队列（返回 `queued_at_capacity`），并在任意执行中队友结算进入 `idle` 或关闭后自动拉起，绝不击穿并发执行槽上限。
-- **原子容量准入、物理关闭计数与端到端停机预算**：所有会增加活跃或热成员的入口（`spawnMembers` / `forkMember` / `resumeEvictedMember`）均串行经过 `withCapacityLock` 并先预留槽位再执行异步 LRU 淘汰；正在关闭的成员在 `cleanupWorker` 物理退出前保持 `closing=true` 并继续计入 `maxWarmWorkers`，新申请自动等待 `closingPromise` 收敛后再准入。单次 `team_close` 对 `abort` / `activeTurn` / `warmConclude` / `cleanup` 共享 `22s` 端到端硬预算（并跳过慢速 120s 冷 fallback），严控在 `35s` IPC 超时以内；`shutdownAll()` 等待所有在途启动与关闭收敛后清理退出。
+- **原子容量准入、物理关闭计数与确定性停机**：所有会增加活跃或热成员的入口（`spawnMembers` / `forkMember` / `resumeEvictedMember`）均串行经过 `withCapacityLock` 并先预留槽位再执行异步 LRU 淘汰；正在关闭的成员在 `cleanupWorker` 物理退出前保持 `closing=true` 并继续计入 `maxWarmWorkers`，新申请自动等待 `closingPromise` 收敛后再准入。单次 `team_close` 收敛为纯粹确定性的 `abort` / `activeTurn` / `export artifact` / `cleanup`（共享 `22s` 端到端硬预算，不再在关闭路径跑竞态 LLM 总结）；`shutdownAll()` 等待所有在途启动与关闭收敛后清理退出。
+- **诚实回合终态（`turn_outcome`）与无损超长报告**：成员回合结算时确定性区分 `completed` / `max_turns` / `aborted` / `empty`，绝不把触达 `maxTurns` 中断或空回复包装为正常完成；超 3000 字符的报告自动落盘 `artifacts/report_<wid>_<seq>.md` 并附带 `truncated: true`、`raw_chars` 与 `full_report_path`。
 
 ---
 
@@ -116,7 +117,7 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 | 模式 | 团队花名册可见 | 允许 `send_message` 目标 | 接收队友消息 | 共享任务板 | 磁盘隔离 | 适用场景 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`team`**（协作队友） | 是 | `"lead"` / 任意 `team` 队友 ID / `"all"` | 是 | 读写（查看/更新/认领 `claimable`） | 正常共享只读 `ro/` 与 `artifacts/` | 多模块联调、源码分析↔动态验证双向配合、分支接力 |
-| **`clean`**（洁净室） | 否 | **仅限 `"lead"`**（L0 物理拦截其他目标） | 否（物理屏蔽队友群聊与广播） | 否 | 物理隔离兄弟 `workers/*` 与 `.pinwhy/` | 独立视角复核、反确认偏误、避免先验污染 |
+| **`clean`**（洁净室） | 否 | **仅限 `"lead"`**（L0 物理拦截其他目标） | 否（物理屏蔽队友群聊与广播） | 否 | 物理隔离兄弟 `workers/*`、`.pinwhy/`、`mailbox.jsonl`、运行日志与既往叙事产物 | 独立视角复核、反确认偏误、避免先验污染 |
 
 ### 5.2 持久化消息契约（`challengeDir/mailbox.jsonl`）
 
@@ -137,7 +138,9 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 ```
 
 - `kind` 枚举：`"update" | "finding" | "question" | "directive" | "handoff" | "idle_report"`。
-- `attachments`：经 `judgeReadFileRef()` 校验的安全工作区内行切片引用（`clean` 模式下依然遵循路径安全校验，封锁 `.control/`）。
+- `turn_outcome`（仅 `idle_report`）：`"completed" | "max_turns" | "aborted" | "empty"`；超出 inline 上限时必附 `truncated: true`、`raw_chars`、`full_report_path`。
+- **真实投递语义**：`to="all"` 若无任何可达 `team` 成员（如全为 `clean` 成员）或直发已永久关闭目标时直接拒绝并返回 `ok: false`，不写入死信。
+- `attachments`：经 `judgeReadFileRef()` 校验的安全工作区内行切片引用（`clean` 模式下依然遵循路径安全校验，封锁 `.control/` 与运行日志）。
 
 ### 5.3 投递语义与「零死锁请示」
 

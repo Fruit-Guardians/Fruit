@@ -18,7 +18,8 @@ import {
   CollabRuntime,
   prepareCleanForkSnapshot,
 } from "../src/kernel/collab_runtime.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { buildChallengeFileIndex } from "../src/kernel/evidence_index.js";
+import { LocalLlmProxy, resolveObservationMaskWatermark } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker, resolveWorkerRuntimeSpec } from "../src/kernel/pi_runner.js";
 import {
   appendRunEvent,
@@ -27,7 +28,12 @@ import {
   formatRunDiagnosticsMarkdown,
 } from "../src/kernel/report.js";
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
-import { hasPeerIsolatedCommandReference, isPeerIsolatedFilePath } from "../src/kernel/scope_policy.js";
+import {
+  checkCommandScope,
+  hasPeerIsolatedCommandReference,
+  isHarnessInternalPath,
+  isPeerIsolatedFilePath,
+} from "../src/kernel/scope_policy.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge } from "../src/kernel/types.js";
@@ -1777,8 +1783,8 @@ test("C2-16: Review R2-5 & R2-9 — Closing processes stay counted in physical m
     await rt1.shutdownAll();
   }
 
-  // Part B (R2-9): End-to-end closeMember budget holds even when abort, activeTurn, conclude, and cleanup ALL stall!
-  let observedConcludeTimeout = 0;
+  // Part B (R2-9 + P1-2): End-to-end closeMember budget holds when abort/activeTurn/cleanup stall AND never invokes racy LLM concludeWorker!
+  let concludeCalls = 0;
   const rt2 = new CollabRuntime({
     challenge: ch,
     challengeDir: chDir,
@@ -1804,8 +1810,8 @@ test("C2-16: Review R2-5 & R2-9 — Closing processes stay counted in physical m
         shutdown: async () => { running = false; },
       } as unknown as PiRpcWorker;
     },
-    concludeWorker: async (_w, _wid, _reason, timeoutMs) => {
-      observedConcludeTimeout = timeoutMs ?? 0;
+    concludeWorker: async () => {
+      concludeCalls += 1;
       await new Promise<void>(() => undefined);
     },
     cleanupWorker: async () => new Promise<void>(() => undefined),
@@ -1820,7 +1826,7 @@ test("C2-16: Review R2-5 & R2-9 — Closing processes stay counted in physical m
     const elapsedMs = Date.now() - t0;
     assert.equal(closeRes.ok, true);
     assert.ok(elapsedMs < 650, `End-to-end closeMember must stay within closeBudgetMs=260 (took ${elapsedMs}ms)`);
-    assert.ok(observedConcludeTimeout <= 260, `concludeWorker timeoutMs must be bounded by close budget (got ${observedConcludeTimeout})`);
+    assert.equal(concludeCalls, 0, "closeMember must NOT invoke racy LLM concludeWorker during shutdown");
   } finally {
     clearTimeout(loopGuard);
     fs.rmSync(chDir, { recursive: true, force: true });
@@ -1952,6 +1958,355 @@ test("C2-18: Review R2-7 — HTTP 503 platform response is treated as transientE
     assert.ok(serverHits >= 2, `Expected retry to reach platform again (hits=${serverHits})`);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-19: Live Review P1-1 & P1-4 — Explicit turn_outcome separates completed/max_turns/aborted/empty AND oversized reports archive full text with truncation metadata", async () => {
+  const chDir = makeTempDir("fruit-c2-p1-1-4-live-");
+  const ch: Challenge = {
+    unique_code: "outcome-01",
+    name: "Turn Outcome & Truncation Honesty",
+    description: "Verify honest idle turn outcomes and lossless oversized report archiving",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  const longReport = `HEAD_MARKER_${"A".repeat(3_400)}_TAIL_VERBATIM_END`;
+  const runtime = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 4,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 50_000,
+    spawnWorker: async (runtimeWid, opts) => {
+      let running = true;
+      const isW1 = runtimeWid.endsWith("-w1");
+      const isW2 = runtimeWid.endsWith("-w2");
+      const isW3 = runtimeWid.endsWith("-w3");
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => (isW2 ? 80 : 3),
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        didHitMaxTurns: () => isW2,
+        getLastStopReason: () => (isW2 || isW3 ? "aborted" : "stop"),
+        wasAbortRequested: () => isW2 || isW3,
+        getLastAssistantText: () => (isW1 ? longReport : isW2 ? "partial work before cap" : ""),
+        promptAndWait: async () => (isW1 ? longReport : isW2 ? "partial work before cap" : ""),
+        steer: async () => undefined,
+        abort: async () => undefined,
+        shutdown: async () => { running = false; },
+      } as unknown as PiRpcWorker;
+    },
+    cleanupWorker: async (w) => w.shutdown(),
+  });
+
+  try {
+    await runtime.spawnMembers([
+      { title: "Long Normal", task: "Do 1", mode: "team" },
+      { title: "Hit Max Turns", task: "Do 2", mode: "team" },
+      { title: "Aborted Mid-Run", task: "Do 3", mode: "team" },
+      { title: "Empty Stop", task: "Do 4", mode: "team" },
+    ]);
+    await runtime.waitEvents({ mode: "all", timeout_sec: 5 });
+
+    const snaps = Object.fromEntries(runtime.listMemberSnapshots().map((m) => [m.worker_id, m]));
+    assert.equal(snaps.w1.last_turn_outcome, "completed");
+    assert.equal(snaps.w1.last_report_truncated, true);
+    assert.ok(snaps.w1.last_report_path, "Oversized report must persist full_report_path");
+    assert.equal(
+      fs.readFileSync(path.join(chDir, snaps.w1.last_report_path!), "utf-8"),
+      longReport,
+      "Archived report file must contain complete untruncated text",
+    );
+    assert.equal(snaps.w2.last_turn_outcome, "max_turns");
+    assert.equal(snaps.w3.last_turn_outcome, "aborted");
+    assert.equal(snaps.w4.last_turn_outcome, "empty");
+
+    // Verify persisted mailbox.jsonl carries honest turn_outcome + truncation metadata
+    const persisted = fs
+      .readFileSync(runtime.mailbox.getMailboxPath(), "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const byFrom = Object.fromEntries(persisted.map((m) => [String(m.from), m]));
+    assert.equal(byFrom.w1.turn_outcome, "completed");
+    assert.equal(byFrom.w1.truncated, true);
+    assert.equal(byFrom.w1.raw_chars, longReport.length);
+    assert.equal(byFrom.w2.turn_outcome, "max_turns");
+    assert.equal(byFrom.w2.stop_reason, "aborted");
+    assert.equal(byFrom.w3.turn_outcome, "aborted");
+    assert.equal(byFrom.w4.turn_outcome, "empty");
+
+    // Regular oversized team_message also archives lossless full text instead of silent slicing
+    const oversizedMsg = `DIRECTIVE_${"Z".repeat(3_500)}_END`;
+    const sendRes = await runtime.sendMessage("lead", { to: "w1", kind: "directive", content: oversizedMsg });
+    assert.equal(sendRes.ok, true);
+    assert.equal(sendRes.truncated, true);
+    assert.equal(sendRes.raw_chars, oversizedMsg.length);
+    assert.ok(sendRes.full_report_path);
+    assert.equal(fs.readFileSync(path.join(chDir, sendRes.full_report_path!), "utf-8"), oversizedMsg);
+  } finally {
+    await runtime.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-20: Live Review P1-3 — Broadcast to='all' with only clean members or messaging permanently closed targets returns ok=false with zero dead letters", async () => {
+  const chDir = makeTempDir("fruit-c2-p1-3-live-");
+  const ch: Challenge = {
+    unique_code: "delivery-01",
+    name: "Honest Delivery Semantics",
+    description: "Ensure zero-recipient broadcasts and offline targets never report ok=true",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  const holdByWorker = new Map<string, () => void>();
+  const runtime = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 2,
+    maxActiveWorkers: 3,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 10_000,
+    spawnWorker: async (runtimeWid, opts) => {
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => 1,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => "ok",
+        promptAndWait: async () => {
+          await new Promise<void>((r) => { holdByWorker.set(runtimeWid, r); });
+          return "ok";
+        },
+        steer: async () => undefined,
+        abort: async () => {
+          holdByWorker.get(runtimeWid)?.();
+          holdByWorker.delete(runtimeWid);
+        },
+        shutdown: async () => { running = false; },
+      } as unknown as PiRpcWorker;
+    },
+    cleanupWorker: async (w) => w.shutdown(),
+  });
+
+  try {
+    // 1. Exact bctf2026-23 Pass 2 scenario: Lead spawns clean w1 & w2, then broadcasts to="all"
+    await runtime.spawnMembers([
+      { title: "Clean 1", task: "Recon 1", mode: "clean" },
+      { title: "Clean 2", task: "Recon 2", mode: "clean" },
+    ]);
+    const deadBroadcast = await runtime.sendMessage("lead", { to: "all", kind: "directive", content: "MAJOR BREAKTHROUGH" });
+    assert.equal(deadBroadcast.ok, false, "to='all' with zero team-mode recipients MUST fail instead of returning ok=true");
+    assert.match(deadBroadcast.error ?? "", /w1.*w2|clean-mode/i);
+    assert.equal(runtime.mailbox.getMessageCount(), 0, "Rejected broadcast must NOT write a dead letter to mailbox.jsonl");
+
+    // 2. Explicitly close w1, then attempt direct message to permanently closed w1 -> rejected with ok=false
+    await runtime.closeMember("w1", "done");
+    const closedDirect = await runtime.sendMessage("lead", { to: "w1", kind: "directive", content: "Are you there?" });
+    assert.equal(closedDirect.ok, false);
+    assert.deepEqual(closedDirect.undelivered, ["w1:offline"]);
+    assert.equal(runtime.mailbox.getMessageCount(), 0);
+
+    // 3. Spawn a team-mode w3 -> broadcast now succeeds and delivers strictly to live team member w3
+    await runtime.spawnMembers([{ title: "Team 3", task: "Work 3", mode: "team" }]);
+    const okBroadcast = await runtime.sendMessage("lead", { to: "all", kind: "directive", content: "Team update" });
+    assert.equal(okBroadcast.ok, true);
+    assert.deepEqual(okBroadcast.delivered, ["w3:queued_for_next_tool_result"]);
+  } finally {
+    for (const r of holdByWorker.values()) r();
+    holdByWorker.clear();
+    await runtime.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-21: Runtime-log bypass closure, '/workers' API route false-positive fix, and Pass 2 clean-reset granularity", () => {
+  const chDir = makeTempDir("fruit-c2-isolation-live-");
+  try {
+    const roDir = path.join(chDir, "ro");
+    const artDir = path.join(chDir, "artifacts");
+    const p1LeadDir = path.join(chDir, "workers", "s1-p1-lead");
+    const p2LeadDir = path.join(chDir, "workers", "s1-p2-lead");
+    const p2W1Dir = path.join(chDir, "workers", "s1-p2-w1");
+    const p2CleanDir = path.join(chDir, "workers", "s1-p2-w2");
+    for (const d of [roDir, artDir, p1LeadDir, p2LeadDir, p2W1Dir, p2CleanDir, path.join(chDir, ".pinwhy"), path.join(p1LeadDir, ".pi-sessions")]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(chDir, "trace.jsonl"), '{"type":"agent_start"}\n');
+    fs.writeFileSync(path.join(chDir, "llm_proxy.jsonl"), '{"status":200}\n');
+    fs.writeFileSync(path.join(chDir, "assets.json"), '{"flags":[]}\n');
+    fs.writeFileSync(path.join(chDir, ".pinwhy", "events.jsonl"), '{}\n');
+    fs.writeFileSync(path.join(roDir, "app.py"), "print(1)\n");
+    fs.writeFileSync(path.join(artDir, "live_s1-p1-w1.md"), "pass1\n");
+    fs.writeFileSync(path.join(artDir, "report_s1-p2-w1_1.md"), "pass2\n");
+    fs.writeFileSync(path.join(artDir, "pinwhy_snapshot.md"), "snap\n");
+    fs.writeFileSync(path.join(p1LeadDir, "admin.html"), "<html/>\n");
+    fs.writeFileSync(path.join(p1LeadDir, ".pi-sessions", "s.jsonl"), "{}\n");
+    fs.writeFileSync(path.join(p2W1Dir, "out.txt"), "pass2_out\n");
+
+    // 1. Layer 1 blocks trace.jsonl, llm_proxy.jsonl, .pi-sessions/ for ALL workers/leads, while allowing target URLs
+    assert.equal(isHarnessInternalPath(path.join(chDir, "trace.jsonl"), chDir, p2W1Dir), true);
+    assert.equal(isHarnessInternalPath("../../llm_proxy.jsonl", chDir, p2W1Dir), true);
+    assert.equal(isHarnessInternalPath(path.join(p1LeadDir, ".pi-sessions", "s.jsonl"), chDir, p2W1Dir), true);
+    assert.equal(isHarnessInternalPath(path.join(roDir, "app.py"), chDir, p2W1Dir), false);
+    assert.equal(checkCommandScope("grep foo ../../trace.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("cat llm_proxy.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("ls .pi-sessions/", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("curl http://10.0.0.5/trace.jsonl", { proxyPort: 9999 }).forbidden, false);
+
+    // 2. Exact bctf2026-23 false-positive regression: relative API paths "/workers", "/v1/workers", "/api/v1/workers" MUST pass
+    const apiScanCmd = `cd ${p2LeadDir}; python3 - <<'EOF'\npaths=["/workers","/v1/workers","/api/v1/workers"]\nprint(paths)\nEOF`;
+    assert.equal(
+      hasPeerIsolatedCommandReference(apiScanCmd, "s1-p2-lead", { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" }),
+      false,
+      "Relative web API paths like '/workers' and '/v1/workers' must NOT trigger clean_isolation_block",
+    );
+
+    // 3. Pass 2 Lead (allowWorkerPrefix="s1-p2-") blocks Pass 1 workers & Pass 1 artifacts, but ALLOWS its own Pass 2 teammates!
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(p2W1Dir, "out.txt"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
+      false,
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(artDir, "report_s1-p2-w1_1.md"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
+      false,
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(p1LeadDir, "admin.html"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
+      true,
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(artDir, "live_s1-p1-w1.md"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
+      true,
+    );
+    assert.equal(
+      hasPeerIsolatedCommandReference(`cat ${artDir}/live_s1-p1-w1.md`, "s1-p2-lead", { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" }),
+      true,
+    );
+    assert.equal(
+      hasPeerIsolatedCommandReference(`C=${chDir}; grep foo $C/workers`, "s1-p2-lead", { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" }),
+      true,
+    );
+
+    // 4. Clean teammate (no allowWorkerPrefix) stays strictly quarantined even from same-pass peers & artifacts
+    assert.equal(isPeerIsolatedFilePath(path.join(p2W1Dir, "out.txt"), chDir, p2CleanDir), true);
+    assert.equal(isPeerIsolatedFilePath(path.join(artDir, "report_s1-p2-w1_1.md"), chDir, p2CleanDir), true);
+    assert.equal(isPeerIsolatedFilePath(path.join(roDir, "app.py"), chDir, p2CleanDir), false);
+
+    // 5. buildChallengeFileIndex with excludeInternalLogs & cleanResetPass hides internal logs and Pass 1 files
+    const p2Index = buildChallengeFileIndex(chDir, { excludeInternalLogs: true, cleanResetPass: 2 });
+    assert.match(p2Index, /ro\/app\.py/);
+    assert.match(p2Index, /workers\/s1-p2-w1\/out\.txt/);
+    assert.doesNotMatch(p2Index, /trace\.jsonl|llm_proxy\.jsonl|\.pinwhy|live_s1-p1-w1|s1-p1-lead/);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-22: Dynamic observation masking watermark scales with worker contextResetTokens instead of premature 200k truncation", async () => {
+  assert.equal(resolveObservationMaskWatermark(60_000, 650_000, "deepseek"), 60_000);
+  assert.equal(resolveObservationMaskWatermark(0, 650_000, "deepseek"), 0);
+  assert.equal(resolveObservationMaskWatermark(undefined, 650_000, "deepseek"), 455_000);
+  assert.equal(resolveObservationMaskWatermark(undefined, 150_000, "other"), 120_000);
+  assert.equal(resolveObservationMaskWatermark(undefined, undefined, "opencode/deepseek-v4.1-flash"), 450_000);
+  assert.equal(resolveObservationMaskWatermark(undefined, undefined, "other-model"), 200_000);
+
+  // End-to-end proxy verification: 650k worker stays UNMASKED at 210k prompt_tokens and masks once crossing 455k
+  const observedToolContents: string[][] = [];
+  let nextReportedPrompt = 210_000;
+  const upstream = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c.toString("utf-8"); });
+    req.on("end", () => {
+      const body = JSON.parse(raw) as { messages: Array<{ role: string; content: string }> };
+      observedToolContents.push(body.messages.filter((m) => m.role === "tool").map((m) => m.content));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-wm",
+          object: "chat.completion",
+          choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: nextReportedPrompt, completion_tokens: 20 },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const upPort = (upstream.address() as AddressInfo).port;
+  const chDir = makeTempDir("fruit-c2-wm-");
+
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"], hosted: false });
+  try {
+    const proxyPort = await proxy.start();
+    proxy.registerWorker({
+      workerId: "s1-p1-w1",
+      workerToken: "tok-wm",
+      challengeCode: "wm-01",
+      challengeDir: chDir,
+      proxyLogPath: path.join(chDir, "llm_proxy.jsonl"),
+      deadlineMs: Date.now() + 60_000,
+      contextResetTokens: 650_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    const toolMsgs = Array.from({ length: 10 }, (_, i) => ({
+      role: "tool",
+      tool_call_id: `tc-${i}`,
+      content: `TOOL_OUT_${i}_` + "x".repeat(800),
+    }));
+    const sendOnce = async () => {
+      const r = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer local-proxy",
+          "x-fruit-worker-id": "s1-p1-w1",
+          "x-fruit-role": "executor",
+        },
+        body: JSON.stringify({ model: "opencode/deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }, ...toolMsgs] }),
+      });
+      assert.equal(r.status, 200);
+      await r.json();
+    };
+
+    // Req 1 reports prompt_tokens=210k -> Req 2 MUST NOT mask (< 455k watermark!)
+    nextReportedPrompt = 210_000;
+    await sendOnce();
+    nextReportedPrompt = 460_000;
+    await sendOnce();
+    assert.equal(
+      observedToolContents[1][0].startsWith("[masked-observation:"),
+      false,
+      "At 210k prompt_tokens on a 650k worker, tool outputs MUST remain unmasked to preserve KV-Cache",
+    );
+
+    // Req 2 reported prompt_tokens=460k (>= 455k) -> Req 3 MUST mask old tool outputs (keeping last 8 intact)
+    await sendOnce();
+    assert.equal(observedToolContents[2][0].startsWith("[masked-observation:"), true);
+    assert.equal(observedToolContents[2][1].startsWith("[masked-observation:"), true);
+    assert.equal(observedToolContents[2][2].startsWith("TOOL_OUT_2_"), true);
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });
