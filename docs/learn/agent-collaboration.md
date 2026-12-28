@@ -4,6 +4,7 @@
 
 > - 全局微内核与四级压缩见 [architecture.md](architecture.md)；
 > - 本设计的架构取舍与备选方案见 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)；
+> - 团队收尾、任务未结算与执行中断的独立统计见 [运行对账](../reference/configuration-and-cli.md) 与 [ADR-0009](../adr/0009-ownership-and-accounting.md)；
 > - CLI 参数、Profile 与落盘路径见 [configuration-and-cli.md](../reference/configuration-and-cli.md)。
 
 ---

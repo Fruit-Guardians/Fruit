@@ -35,11 +35,14 @@ export interface RunSummaryMeta {
   gitSha?: string;
   effectiveProfile?: Record<string, unknown>;
   wallElapsedSec?: number;
-  status?: "running" | "completed" | "interrupted";
+  status?: "running" | "completed" | "interrupted" | "unknown";
+  currentRunId?: string;
+  scoreScope?: "batch" | "resume" | "directory";
 }
 
 /** L0 控制面结构化观测事件类型（全部向后兼容纯文本 events.jsonl，不干扰任何 Agent 执行路径） */
 export type RunEventKind =
+  | "run_end"
   | "attempt_start"
   | "attempt_end"
   | "conclude"
@@ -122,6 +125,7 @@ export function writeRunSummary(
     `# Fruit Run Summary`,
     "",
     `- **Status**: ${meta.status ?? "completed"}${meta.profile ? ` (profile=\`${meta.profile}\`, model=\`${meta.model ?? "unknown"}\`)` : ""}`,
+    `- **统计范围**：${meta.scoreScope === "directory" ? "目录重建" : meta.scoreScope === "resume" ? "本批及续跑合并" : "本批汇总"} ${summaries.length} 题；运行对账按目录累计。`,
     `- **Score**: ${capturedFlags}/${totalFlags} Flags (**${scorePct}%**) — ${solvedCount}/${summaries.length} challenges solved`,
     `- **Timing**: Active ${formatDuration(totalActiveSec)} (Avg ${avgSec}s/challenge)${meta.wallElapsedSec !== undefined ? ` | Wall ${formatDuration(meta.wallElapsedSec)}` : ""}`,
     `- **Prompt Cache Hit Rate**: ${cacheRate}% (${totalCached.toLocaleString()} / ${totalPrompt.toLocaleString()} prompt tokens; ${totalCompletion.toLocaleString()} completion)`,
@@ -138,7 +142,7 @@ export function writeRunSummary(
     );
   }
 
-  if (summaries.length > 0 || diagnostics.runtimeHealth || Object.keys(diagnostics.llmByRole).length > 0) {
+  if (diagnostics.accounting.starts || summaries.length > 0 || diagnostics.runtimeHealth || Object.keys(diagnostics.llmByRole).length > 0) {
     lines.push(...formatRunDiagnosticsMarkdown(diagnostics, meta));
   }
 
@@ -147,6 +151,7 @@ export function writeRunSummary(
   writeFileAtomic(outPath, `${lines.join("\n")}\n`);
 
   const liveStatus = {
+    score_scope: meta.scoreScope ?? "batch",
     updated_at: new Date().toISOString(),
     status: meta.status ?? "completed",
     profile: meta.profile,

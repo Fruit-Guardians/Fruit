@@ -9,7 +9,7 @@ import { rewriteHostedUrl, TSecClient } from "../src/kernel/tsec_client.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
-test("TSecClient rewrites Hosted URLs, reuses available containers, retries 409 stop_pending, and reclaims orphans", async () => {
+test("TSecClient rewrites Hosted URLs, reuses available containers, retries 409 stop_pending, and only inventories unowned containers", async () => {
   assert.equal(
     rewriteHostedUrl("https://api.deepseek.com/v1", true),
     "http://api.deepseek.com.tsecbench.gw/v1",
@@ -60,8 +60,10 @@ test("TSecClient rewrites Hosted URLs, reuses available containers, retries 409 
     await client.closeWithRetry("web-01");
     assert.equal(mock.closeCalls.filter((c) => c === "web-01").length, 2);
 
-    const reclaimed = await client.reclaimOrphanContainers(new Set());
-    assert.ok(reclaimed.includes("bin-01"));
+    const before = [...mock.closeCalls];
+    assert.ok((await client.listCleanupCandidates()).includes("bin-01"));
+    await assert.rejects(client.closeWithRetry("bin-01"), /ownership unknown/);
+    assert.deepEqual(mock.closeCalls, before);
   } finally {
     await mock.stop();
   }

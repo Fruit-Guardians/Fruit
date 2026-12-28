@@ -440,7 +440,6 @@ test("Phase 1.1 P0+P1: Watchdog & AttemptLease concurrent release is single-shot
   });
   lease.begin();
   watchdog.trackLease(lease);
-  lease.markContainerAttempted();
   watchdog.trackContainer("m-concurrent");
   lease.markContainerTracked();
   lease.attachWorker(fakeWorker);
@@ -470,7 +469,6 @@ test("Phase 1.1 P0+P1: Watchdog & AttemptLease concurrent release is single-shot
     killSharedPty: () => undefined,
   });
   failingLease.begin();
-  failingLease.markContainerAttempted();
   failingLease.markContainerTracked();
 
   const failRes = await failingLease.release();
@@ -502,7 +500,6 @@ test("Phase 1.1 P0+P1: Watchdog & AttemptLease concurrent release is single-shot
   });
   comboLease.begin();
   comboWatchdog.trackLease(comboLease);
-  comboLease.markContainerAttempted();
   comboWatchdog.trackContainer("m-combo-fail");
   comboLease.markContainerTracked();
 
@@ -618,7 +615,7 @@ test("Phase 1.1 E2E: DualTrackScheduler emits unified 3D attempt_end fields and 
       watchdog,
       profile: makeTestProfile({ maxConcurrency: 1 }),
       runsDir: tmp,
-      onlyCodes: ["bin-01"],
+      onlyCodes: ["java-01"],
       strategy: {
         preflight: async () => {
           throw new Error("preflight_boom");
@@ -627,9 +624,9 @@ test("Phase 1.1 E2E: DualTrackScheduler emits unified 3D attempt_end fields and 
     });
     const summaries = await scheduler.runAll();
     assert.equal(summaries.length, 1);
-    assert.equal(summaries[0].unique_code, "bin-01");
+    assert.equal(summaries[0].unique_code, "java-01");
     assert.equal(summaries[0].attempts, 1);
-    assert.equal(arena.closeCalls.filter((c) => c === "bin-01").length, 1);
+    assert.equal(arena.closeCalls.filter((c) => c === "java-01").length, 1);
 
     const events = fs
       .readFileSync(path.join(tmp, "events.jsonl"), "utf-8")

@@ -106,7 +106,6 @@ export class AttemptLease {
   private executionState: ExecutionState = "pending";
   private _releaseStatus: ReleaseStatus = "not_started";
   private _unconfirmedResources: string[] = [];
-  private containerAttempted = false;
   private containerTracked = false;
   private releasePromise: Promise<ReleaseResult> | null = null;
 
@@ -138,13 +137,8 @@ export class AttemptLease {
     this.hooks.activeWorkersByMission.set(this.hooks.missionCode, this.activeWorkers);
   }
 
-  /** 在发起容器启动请求前立即标记，确保即使启动中途超时/抛错也会执行一次幂等清理 */
-  markContainerAttempted(): void {
-    this.containerAttempted = true;
-  }
-
+  /** 只有确认获得本次申请的资源才登记；发起请求不代表获得关闭权。 */
   markContainerTracked(): void {
-    this.containerAttempted = true;
     this.containerTracked = true;
   }
 
@@ -171,7 +165,7 @@ export class AttemptLease {
    * 1. 强制停止所有仍在注册表内的残留 Worker 子进程（含部分初始化失败已登记的 Worker）；
    * 2. 摘除活跃 Worker / 邻槽 IP 注册与 UI 槽位；
    * 3. 销毁整题共享 PTY Server；
-   * 4. 若本 Attempt 发起过容器启动，仅执行一次远端容器关闭；仅在关闭成功确认后才解除 Watchdog 追踪；
+   * 4. 若本 Attempt 已登记自有容器，仅执行一次远端容器关闭；仅在关闭成功确认后才解除 Watchdog 追踪；
    * 5. 释放任务运行占槽标记，并诚实输出 `confirmed` 或 `failed`（附 `unconfirmedResources`）。
    */
   release(): Promise<ReleaseResult> {
@@ -224,16 +218,16 @@ export class AttemptLease {
         killer(code);
       });
 
-      // 4. 若尝试启动过容器，执行单次远端关闭；仅在关闭成功确认后才解除 Watchdog 追踪
+      // 4. 若已登记自有容器，执行单次远端关闭；仅在关闭成功确认后才解除 Watchdog 追踪
       let containerCloseConfirmed = true;
-      if (this.containerAttempted) {
+      if (this.containerTracked) {
         containerCloseConfirmed = await runStep(
           "close_container",
           `container:${code}`,
           () => this.hooks.closeContainer(code),
         );
       }
-      if (containerCloseConfirmed && (this.containerTracked || this.containerAttempted)) {
+      if (containerCloseConfirmed && this.containerTracked) {
         await runStep("untrack_container", null, () => this.hooks.untrackContainer(code));
       }
 

@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { RunAccounting, accountingMarkdown } from "./run_accounting.js";
 import { newRuntimeHealth, readRuntimeHealth, healthMarkdown, type RuntimeHealth } from "./runtime_health.js";
 import type { RunEventRecord, RunSummaryMeta } from "./report.js";
 import type { ChallengeRunSummary, LlmUsageRecord } from "./types.js";
@@ -27,6 +28,7 @@ export interface RoleLlmStats {
 }
 
 export interface RunDiagnostics {
+  accounting: ReturnType<RunAccounting["finish"]>;
   runtimeHealth?: RuntimeHealth;
   context: {
     peakTokensP50: number | null;
@@ -239,6 +241,7 @@ export function buildRunDiagnostics(
   let flagDuplicate = 0;
 
   const health = newRuntimeHealth();
+  const ledger = new RunAccounting();
   const expectedMail = new Set<string>();
   const eventsPath = path.join(absDir, "events.jsonl");
   if (fs.existsSync(eventsPath)) {
@@ -256,7 +259,9 @@ export function buildRunDiagnostics(
       } catch {
         continue;
       }
-      if (!ev?.kind || !ev.data) continue;
+      if (!ev || typeof ev !== "object") continue;
+      ledger.observe(ev);
+      if (!ev.kind || !ev.data) continue;
       const d = ev.data;
       if (ev.kind === "attempt_end") {
         attempts += 1;
@@ -459,6 +464,7 @@ export function buildRunDiagnostics(
   }
 
   return {
+    accounting: ledger.finish(absDir, meta),
     ...(terminal ? { runtimeHealth: health } : {}),
     context: { peakTokensP50, peakTokensP95, peakTokensMax, resetLimit, ctxResetCount },
     llmByRole,
@@ -519,6 +525,7 @@ function formatKvPairs(map: Record<string, number>): string {
 export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSummaryMeta = {}): string[] {
   const out: string[] = ["", "## Harness Diagnostics（参数与瓶颈体检）", ""];
 
+  out.push(...accountingMarkdown(diag.accounting));
   if (diag.runtimeHealth) out.push(...healthMarkdown(diag.runtimeHealth));
   if (diag.alerts.length > 0) {
     out.push("### 调参告警", ...diag.alerts.map((a) => `- ${a}`), "");

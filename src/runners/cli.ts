@@ -4,6 +4,7 @@
  * - 负责加载 `config/profiles.yaml` 与环境变量覆盖、初始化 `TSecClient` / `LocalLlmProxy` / `KernelWatchdog` / `TerminalUI` / 策略钩子，
  *   并处理 `--resume` 断点续跑时的历史已解题跳过与最终报告合并。
  */
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +14,7 @@ import { createDefaultStrategyHooks } from "../strategy/index.js";
 import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
 import { LocalLlmProxy } from "../kernel/llm_proxy.js";
 import { resolveCodemodeExtensionPath, resolvePiBinary } from "../kernel/pi_runner.js";
-import { formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "../kernel/report.js";
+import { appendRunEvent, formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "../kernel/report.js";
 import { DualTrackScheduler } from "../kernel/scheduler.js";
 import { TSecClient } from "../kernel/tsec_client.js";
 import type { ChallengeDomain, ChallengeRunSummary, ProfileConfig } from "../kernel/types.js";
@@ -90,7 +91,7 @@ Usage:
   npm run mission -- --target <u|ip> --goal "<text>"
                                               Run autonomous security assessment (no benchmark platform required)
   npm run doctor                              Pre-flight environment & connectivity check
-  npm run clean-orphans                       Reclaim orphaned live containers on platform
+  npm run clean-orphans                       List live containers for review (read-only)
   npm run report -- <runs/run-id> [--plain]   Rebuild & display scorecard for a run dir
   npm run inspect -- <runs/run-id/code>       Inspect single challenge timeline, guards & graph
 
@@ -318,7 +319,7 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
       ok(`TSecBench API reachable (${benchUrl}): ${list.length} total, ${solved} solved, ${list.length - solved} remaining`);
       if (liveOrphans.length > 0) {
         warn(
-          `${liveOrphans.length} live container(s) currently active: ${liveOrphans.map((c) => c.unique_code).join(", ")} (run 'npm run clean-orphans' if orphaned)`,
+          `${liveOrphans.length} live container(s) currently active: ${liveOrphans.map((c) => c.unique_code).join(", ")} (run 'npm run clean-orphans' for a read-only inventory)`,
         );
       }
     } catch (err) {
@@ -344,12 +345,10 @@ async function runCleanOrphans(flags: Record<string, string>): Promise<void> {
     process.exit(1);
   }
   const client = new TSecClient({ baseUrl, token });
-  console.log(`Scanning ${client.baseUrl} for active orphan containers...`);
-  const reclaimed = await client.reclaimOrphanContainers(new Set());
-  if (reclaimed.length === 0) {
-    console.log("No active containers found. All slots are clean.");
-  } else {
-    console.log(`Reclaimed ${reclaimed.length} container(s): ${reclaimed.join(", ")}`);
+  const candidates = await client.listCleanupCandidates();
+  console.log(`Read-only inventory: ${candidates.length} candidate(s); no containers closed.`);
+  for (const code of candidates) {
+    console.log(`Skipped ${JSON.stringify(code)}: ownership unknown; verify manually.`);
   }
 }
 
@@ -389,7 +388,9 @@ function runReportCommand(targetDir: string | undefined, flags: Record<string, s
   }
   const summaries = reconstructSummariesFromRunDir(absDir);
   const summaryPath = writeRunSummary(absDir, summaries, {
-    status: "completed",
+    // 离线重建不能把陈旧的 running 快照当作运行已退出的证明。
+    status: prevMeta.status === "completed" || prevMeta.status === "interrupted" ? prevMeta.status : "unknown",
+    scoreScope: "directory",
     profile: typeof prevMeta.profile === "string" ? prevMeta.profile : undefined,
     model: typeof prevMeta.model === "string" ? prevMeta.model : undefined,
     plannerModel: typeof prevMeta.planner_model === "string" ? prevMeta.planner_model : undefined,
@@ -724,6 +725,7 @@ async function main(): Promise<void> {
   });
 
   const runStartMs = Date.now();
+  const runInstanceId = randomUUID();
   const gitSha = readGitShortSha();
   // 脱敏参数快照：仅记录纯调优数值与配置项，物理隔离任何密钥与敏感 URL
   const effectiveProfileSnapshot: Record<string, unknown> = { ...profile };
@@ -738,7 +740,13 @@ async function main(): Promise<void> {
       merged.set(s.unique_code, s);
     }
     latestSummaries = Array.from(merged.values());
+    if (status !== "running") {
+      appendRunEvent(runsDir, { ts: Date.now(), scope: "run", level: "INFO", kind: "run_end",
+        message: status, data: { run_id: runInstanceId, status } });
+    }
     return writeRunSummary(runsDir, latestSummaries, {
+      currentRunId: runInstanceId,
+      scoreScope: priorSummariesByCode.size ? "resume" : "batch",
       profile: profileName,
       model: profile.model,
       plannerModel: profile.plannerModel,
@@ -791,6 +799,7 @@ async function main(): Promise<void> {
 
   try {
     const scheduler = new DualTrackScheduler({
+      runId: runInstanceId,
       client,
       proxy,
       watchdog,

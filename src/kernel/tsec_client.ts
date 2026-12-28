@@ -2,8 +2,8 @@
  * TSecBench 平台 OpenAPI 客户端（L0 控制面独占调用，真实 `BENCHMARK_TOKEN` 绝不进入 Worker）。
  * 核心特性：
  * - Hosted 模式自动将 `https://<host>` 降级为 `http://<host>.tsecbench.gw` 并自动补齐 `NO_PROXY`；
- * - 容器生命周期容错：`available` 靶机直接复用不重开、`/close` 遇 409 `stop_pending/invalid_state` 指数退避、孤儿容器一键回收；
- * - 幂等端点（GET、`/submit`、`/close`）对瞬态 429/502/503/504 及网络抖动自动重试。
+ * - 容器生命周期容错：`available` 靶机直接复用不重开、`/close` 遇 409 `stop_pending/invalid_state` 指数退避、跨运行资源只读盘点；
+ * - 幂等端点（GET、`/submit`）对瞬态 429/502/503/504 及网络抖动自动重试。
  */
 import type { Challenge, StartResult, SubmitResult } from "./types.js";
 import { sleep } from "./utils.js";
@@ -55,6 +55,8 @@ export class TSecClient {
   private readonly transientRetryBackoffMs: number[];
   private readonly requestTimeoutMs: number;
   private readonly startTimeoutMs: number;
+  // 只有本客户端成功申请的实例才持有释放权；列表可见、复用或启动失败都不是凭证。
+  private readonly owned = new Map<string, { addresses: string; id?: string; closing?: Promise<void> }>();
 
   constructor(options: TSecClientOptions) {
     this.hosted = options.hosted ?? process.env.TSECBENCH_HOSTED === "true";
@@ -120,6 +122,7 @@ export class TSecClient {
         is_completed: Boolean(r.is_completed),
         container_status: r.container_status !== undefined ? String(r.container_status) : undefined,
         container_addr,
+        container_id: r.container_id == null ? undefined : String(r.container_id),
       };
     });
   }
@@ -129,6 +132,7 @@ export class TSecClient {
    */
   async ensureStarted(ch: Challenge): Promise<StartResult> {
     if (ch.container_status === "available" && Array.isArray(ch.container_addr) && ch.container_addr.length > 0) {
+      this.owned.delete(ch.unique_code);
       return {
         unique_code: ch.unique_code,
         container_addr: ch.container_addr,
@@ -140,6 +144,7 @@ export class TSecClient {
   }
 
   async startChallenge(uniqueCode: string): Promise<StartResult> {
+    this.owned.delete(uniqueCode);
     const q = encodeURIComponent(uniqueCode);
     const res = await this.rawFetch(
       `/openapi/v1/challenges/start?unique_code=${q}`,
@@ -152,11 +157,23 @@ export class TSecClient {
     const body = (await res.json()) as Record<string, unknown>;
     const addrRaw = body.container_addr ?? (body.data as Record<string, unknown> | undefined)?.container_addr ?? [];
     const container_addr = Array.isArray(addrRaw) ? addrRaw.map(String) : [String(addrRaw)].filter(Boolean);
+    const data = body.data as Record<string, unknown> | undefined;
+    const id = body.container_id ?? data?.container_id;
+    const reused = Boolean(body.reused || data?.reused);
+    const responseCode = body.unique_code ?? data?.unique_code ?? uniqueCode;
+    const validAddresses = (Array.isArray(addrRaw) ? addrRaw : [addrRaw])
+      .every(a => typeof a === "string" && a.trim().length > 0);
+    if (!reused && responseCode === uniqueCode && container_addr.length && validAddresses) {
+      this.owned.set(uniqueCode, {
+        addresses: JSON.stringify([...container_addr].sort()),
+        id: id == null ? undefined : String(id),
+      });
+    }
     return {
       unique_code: uniqueCode,
       container_addr,
       container_status: String(body.container_status ?? "available"),
-      reused: false,
+      reused,
     };
   }
 
@@ -242,8 +259,34 @@ export class TSecClient {
    * 带指数退避的容器关闭：针对平台 409 `stop_pending / start_pending / invalid_state` 自动轮询等待释放。
    */
   async closeWithRetry(uniqueCode: string): Promise<void> {
+    const receipt = this.owned.get(uniqueCode);
+    if (!receipt) throw new Error("close skipped: ownership unknown");
+    if (receipt.closing) return receipt.closing;
+    receipt.closing = this.closeOwned(uniqueCode, receipt);
+    try {
+      await receipt.closing;
+      if (this.owned.get(uniqueCode) === receipt) this.owned.delete(uniqueCode);
+    } finally {
+      receipt.closing = undefined;
+    }
+  }
+
+  private async closeOwned(uniqueCode: string, receipt: { addresses: string; id?: string }): Promise<void> {
     const q = encodeURIComponent(uniqueCode);
     for (let attempt = 0; attempt <= this.closeBackoffMs.length; attempt++) {
+      // 每次重试前都要复核；旧 API 无条件关闭，地址仅用于否决已变化的本地凭证，不用于认领。
+      const list = await this.listChallenges().catch(() => {
+        throw new Error("close skipped: inventory unavailable");
+      });
+      const matches = list.filter(c => c.unique_code === uniqueCode);
+      const live = matches[0];
+      if (matches.length !== 1 || this.owned.get(uniqueCode) !== receipt ||
+          live.container_id !== receipt.id ||
+          JSON.stringify([...(live.container_addr ?? [])].sort()) !== receipt.addresses ||
+          !["running", "available"].includes((live.container_status ?? "").toLowerCase())) {
+        if (this.owned.get(uniqueCode) === receipt) this.owned.delete(uniqueCode);
+        throw new Error("close skipped: instance changed or unconfirmed");
+      }
       const res = await this.rawFetch(`/openapi/v1/challenges/close?unique_code=${q}`, {
         method: "POST",
       });
@@ -265,41 +308,22 @@ export class TSecClient {
       if (res.status === 409 && body.toLowerCase().includes("already_closed")) {
         return;
       }
-      throw new Error(`closeWithRetry(${uniqueCode}) failed: HTTP ${res.status} ${body}`);
+      throw new Error(`closeWithRetry(${uniqueCode}) failed: HTTP ${res.status}`);
     }
   }
 
-  /**
-   * 孤儿容器回收：扫描平台上所有活跃/启动中但不在本进程 `activelyManagedCodes` 中的容器并逐一关闭，
-   * 防止 `/start` 超时或异常退出引发 409 最大并发槽位级联卡死。
-   */
-  async reclaimOrphanContainers(activelyManagedCodes: Set<string>): Promise<string[]> {
-    const reclaimed: string[] = [];
+  /** 平台列表没有跨进程租约；只读列出候选，绝不根据“本进程没见过”认定孤儿。 */
+  async listCleanupCandidates(): Promise<string[]> {
     const list = await this.listChallenges();
-    for (const ch of list) {
-      const status = (ch.container_status ?? "").toLowerCase();
-      const isLive =
-        status === "available" ||
-        status === "running" ||
-        status === "start_pending" ||
-        status === "starting";
-      if (isLive && !activelyManagedCodes.has(ch.unique_code)) {
-        try {
-          await this.closeWithRetry(ch.unique_code);
-          reclaimed.push(ch.unique_code);
-        } catch {
-          // Best-effort cleanup
-        }
-      }
-    }
-    return reclaimed;
+    return list.filter(c => ["available", "running", "start_pending", "starting"]
+      .includes((c.container_status ?? "").toLowerCase())).map(c => c.unique_code);
   }
 
   private async rawFetch(path: string, init: RequestInit, timeoutMs = this.requestTimeoutMs): Promise<Response> {
     const method = (init.method ?? "GET").toUpperCase();
-    // 仅对幂等端点（GET、/submit、/close）开启瞬态 429/5xx/断链重试；非幂等 /start 绝不盲目重试
+    // 仅对幂等端点（GET、/submit）开启瞬态 429/5xx/断链重试；非幂等 /start 绝不盲目重试
     const retryableEndpoint =
-      method === "GET" || path.includes("/challenges/submit") || path.includes("/challenges/close");
+      method === "GET" || path.includes("/challenges/submit");
     const maxAttempts = retryableEndpoint ? this.transientRetryBackoffMs.length + 1 : 1;
 
     let lastErr: unknown;

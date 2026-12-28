@@ -249,11 +249,12 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             const isBudgetExpiry = ctx.getDeadlineMs() - Date.now() <= 20_000;
             if (!isBudgetExpiry && store.acceptedFlagCount() < ch.flag_count) ctx.onWorkerErrorTag();
             if (leadWorker.isRunning()) await leadWorker.abort().catch(() => undefined);
-            ctx.log(
-              isBudgetExpiry ? "INFO" : "WARN",
-              ch.unique_code,
-              `[TEAM] Lead ${leadId} ${isBudgetExpiry ? "reached challenge time budget" : `turn interrupted: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`}`,
-            );
+            // 执行中断与随后的 Conclude 独立记账；剩余时间本身不能证明等待超时。
+            const cause = err instanceof Error && /timed out waiting for agent_settled/.test(err.message)
+              ? "settle_timeout" : "interrupted";
+            ctx.recordEvent("WARN", ch.unique_code, "team:lead_interrupted", "team",
+              { pass, action: "lead_interrupted", worker_id: leadId, cause });
+            ctx.log(isBudgetExpiry ? "INFO" : "WARN", ch.unique_code, `[TEAM] Lead ${leadId} stopped: ${cause}`);
             break;
           }
 

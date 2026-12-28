@@ -27,6 +27,7 @@ export interface Challenge {
   is_completed: boolean;
   container_status?: string;
   container_addr?: string[];
+  container_id?: string;
 }
 
 export interface StartResult {

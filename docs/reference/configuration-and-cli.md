@@ -12,7 +12,7 @@
 | `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域） |
 | `npm run ask -- [opts]` | `--question "<text>"` `--model <id>` `--profile <name>`，或通过 stdin 传入 JSON `{ question, history?, contextSummary?, model? }` | 零工具纯只读分析通道（供 CLI 与 Studio Chat 调用） |
 | `npm run doctor` | `[--base-url <url>] [--token <tok>] [--plain]` | 6 项起跑前体检（Node 22、Pi/codemode、tmux/微传感器、LLM 连通性、平台与孤儿预警） |
-| `npm run clean-orphans` | `[--base-url <url>] [--token <tok>]` | 一键回收评测平台上残留的孤儿活容器 |
+| `npm run clean-orphans` | `[--base-url <url>] [--token <tok>]` | 只读列出活跃/启动中候选及跳过原因；不发送关闭请求 |
 | `npm run report -- <runs/id>` | `[--plain]` | 基于 `events.jsonl` 与 `llm_proxy.jsonl` 同源离线重建 `summary.md` 与 `live_status.json` |
 | `npm run inspect -- <runs/id/code>` | `[--limit <N>] [--all]` | 输出单题时间线、`finish_reason` 分布、护栏计数与图谱摘要 |
 | `npm run evolve -- <runs/id>` | — | 基于全批次 Trace 生成策略复盘与演化建议简报 |
@@ -99,6 +99,11 @@ runs/<run-id>/
 - **Mission 模式附加产物**：`mission_report.md`、`mission_result.json`。
 
 ### 终态战报：运行健康度
+
+**运行对账**（[ADR-0009](../adr/0009-ownership-and-accounting.md)）：`score_scope` 区分本批汇总（`batch`）、续跑合并（`resume`）与离线目录重建（`directory`）。离线缺少可信终态时显示 `unknown`，不把旧的 running 推断为完成。运行中与离线均在 `diagnostics.accounting` 返回目录累计值及最后事件时间 `lastEventMs`（毫秒；0 表示未知），不以快照题数代替目录事件覆盖数。
+- `attempt_start/end` 增加每次运行的 `run_id` 和每次尝试的 `attempt_id`。同一目录中的不同进程、续跑与重试不共享身份。`run_end` 只证明对应实例已结束。未配对开始分为当前运行进行中、已结束缺终态、待核对。旧记录重叠时只报告净差与歧义组数。
+- `team.action=lead_interrupted` 记录执行中断，`attempt_end.lead_interruption` 保留原因；总结成功、资源释放与目标验收另算。未取得远程释放权时不将本地清理成功记为远程释放成功。
+- 协作任务只读回放 Pinwhy。已验收题目下的 active 和末次团队已结束题目下的 active 可能重叠；不是进程数。统计只输出计数，不包含消息正文、地址或凭证。
 
 终态（含中断）和离线重建在 `summary.md`、`live_status.json → diagnostics.runtimeHealth` 增加同源计数。运行中不扫描大 Trace。验收结果、失败标签与运行异常是三个独立维度，未通过验收不再自动推断为 `LOOP_STUCK`。
 

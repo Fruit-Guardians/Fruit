@@ -143,7 +143,7 @@ sequenceDiagram
 
 ### 跨题双轨调度与幂等生命周期（`scheduler.ts` + `lifecycle.ts`）
 - **Pass 1 / Pass 2 双轨**：最多占 `maxConcurrency` 个容器槽；单旗题遇阻且仍有未开始题目排队时 Park 让槽，**多旗题（`flag_count > 1`）绝不中途 `/close`** 并随进展动态续命；Pass 2 对未拿齐 Flag 题目复攻，配置 `FRUIT_SNIPER_MODELS` 时自动强制路由跨家族 Sniper 模型池。
-- **四层生命周期与三维正交终态**：`Run → Mission/Challenge → Attempt → Worker`；每个 Attempt 独立记录 `ExecutionState × TerminationReason × ObjectiveResult`（区分策略停止 `strategy_stop` 与外部 `cancelled`）；资源由单点幂等 `AttemptLease` 统一托管，远端 `/close` 失败绝不伪装成 `confirmed`。
+- **四层生命周期与三维正交终态**：`Run → Mission/Challenge → Attempt → Worker`；每个 Attempt 独立记录 `ExecutionState × TerminationReason × ObjectiveResult`（区分策略停止 `strategy_stop` 与外部 `cancelled`）；资源由单点幂等 `AttemptLease` 统一托管，远端 `/close` 失败绝不伪装成 `confirmed`。资源归属判断与跨运行隔离见 [ADR-0009](../adr/0009-ownership-and-accounting.md)。
 
 ---
 

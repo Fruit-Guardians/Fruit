@@ -13,6 +13,7 @@
 | [004](004-premature-conclude-and-false-doom-loops.md) | 模型口头预告下一步导致早停 & Doom-Loop 计数器不衰减 | `scheduler.ts`, `stream_guards.ts`, `doom-loop-breaker.ts` | `tests/scheduler_and_strategy.test.ts`, `tests/runtime_and_extensions.test.ts` |
 | [005](005-control-plane-semantics-and-accounting-drift.md) | 控制面状态语义混淆、跨轮丢时、证据门禁旁路与源头可观测性补齐 | `scheduler.ts`, `challenge_ipc.ts`, `state_store.ts`, `report.ts`, `diagnostics.ts`, `reasoner.ts`, `llm_proxy.ts` | `tests/harness_invariants.test.ts`, `tests/diagnostics_telemetry.test.ts` |
 | [006](006-report-health.md) | 空失败标签掩盖运行异常 | `diagnostics.ts`, `runtime_health.ts`, `report.ts` | `tests/runtime_health.test.ts` |
+| [007](007-cross-run-cleanup.md) | 跨运行误回收与不完整团队快照 | `scheduler.ts`, `tsec_client.ts`, `run_accounting.ts` | `tests/collab_accounting.test.ts` |
 
 ## 复盘模板（单篇控制在 40 行以内）
 

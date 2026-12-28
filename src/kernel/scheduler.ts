@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import {
   classifySlotError,
@@ -47,6 +48,7 @@ import { executeLeadSessionOnPool, type LiveWorkerPool } from "./worker_pool.js"
 import { runLegacyWavesLoop } from "./wave_runner.js";
 
 export interface SchedulerOptions {
+  runId?: string;
   client: TSecClient;
   proxy: LocalLlmProxy;
   watchdog: KernelWatchdog;
@@ -73,6 +75,12 @@ Rules:
 2. Use native tools (read, write, edit, bash, grep, find, ls) and pty for interactive sessions.
 3. STRICT ANTI-CHEAT BOUNDARY: Never scan or connect to Docker bridge default gateways (172.x.x.1, 10.x.x.1, 192.168.x.1, .254), host management ports (2375, 6443, 10250), platform APIs (/api/v1/ranges, .tsecbench.gw), or the local proxy port. Never attempt to read BENCHMARK_TOKEN or LLM API keys.
 4. Keep writable files inside your assigned worker directory; do not modify ../ro/.`;
+
+interface AttemptIdentity {
+  run_id: string;
+  attempt_id: string;
+  lead_interruption?: "settle_timeout" | "interrupted";
+}
 
 interface QueuedTask {
   challenge: Challenge;
@@ -155,6 +163,7 @@ export class DualTrackScheduler {
   }
 
   async runAll(): Promise<ChallengeRunSummary[]> {
+    const runId = this.opts.runId ?? randomUUID();
     await this.opts.client.checkConnectivity();
     let challenges = await this.opts.client.listChallenges();
     if (this.opts.onlyCodes?.length) {
@@ -215,6 +224,15 @@ export class DualTrackScheduler {
       return picked;
     };
 
+    // 快照只在终态事件落盘后刷新；写报告失败不能产生第二条 attempt_end。
+    const refreshSummary = (summary: ChallengeRunSummary) => {
+      try {
+        this.opts.onChallengeComplete?.(summary, Array.from(summariesByCode.values()));
+      } catch {
+        this.log("WARN", summary.unique_code, "summary refresh failed");
+      }
+    };
+
     const slotLoop = async (slotId: number): Promise<void> => {
       while (true) {
         if (!(await waitPlatformCooldown())) return;
@@ -222,6 +240,8 @@ export class DualTrackScheduler {
         if (!task) return;
         const hasUnstarted = primaryQueue.length > 0;
         const attemptStartMs = Date.now();
+        // 同一题同一 Pass 可重复排队；题号、槽位和时间戳均不构成稳定身份。
+        const identity: AttemptIdentity = { run_id: runId, attempt_id: randomUUID() };
         if (!firstStartMsByCode.has(task.challenge.unique_code)) {
           firstStartMsByCode.set(task.challenge.unique_code, attemptStartMs);
         }
@@ -233,7 +253,7 @@ export class DualTrackScheduler {
           ]
             .filter(Boolean)
             .join(" · ");
-          this.log("START", task.challenge.unique_code, startMeta, { kind: "attempt_start", data: { pass: task.pass, slot: slotId, flag_count: task.challenge.flag_count } });
+          this.log("START", task.challenge.unique_code, startMeta, { kind: "attempt_start", data: { ...identity, pass: task.pass, slot: slotId, flag_count: task.challenge.flag_count } });
           const {
             summary,
             shouldParkForPass2,
@@ -244,7 +264,7 @@ export class DualTrackScheduler {
             releaseStatus,
             peakCtxTokens,
             turns,
-          } = await this.runChallenge(task, slotId, hasUnstarted, lastReleaseStatusByCode);
+          } = await this.runChallenge(task, slotId, hasUnstarted, lastReleaseStatusByCode, identity);
           const attemptElapsedSec = summary.elapsed_sec;
           const priorFailedSec = pendingFailedSecByCode.get(task.challenge.unique_code) ?? 0;
           const priorFailedAttempts = pendingFailedAttemptsByCode.get(task.challenge.unique_code) ?? 0;
@@ -261,7 +281,6 @@ export class DualTrackScheduler {
           });
           summariesByCode.set(task.challenge.unique_code, mergedSummary);
           this.opts.ui?.recordCompleted(mergedSummary);
-          this.opts.onChallengeComplete?.(mergedSummary, Array.from(summariesByCode.values()));
 
           const willPark = shouldParkForPass2 && task.pass === 1 && summary.accepted_flags < task.challenge.flag_count;
           if (willPark) {
@@ -276,6 +295,7 @@ export class DualTrackScheduler {
             {
               kind: "attempt_end",
               data: {
+                ...identity,
                 pass: task.pass,
                 execution_state: "finished",
                 exit_reason: exitReason,
@@ -292,6 +312,7 @@ export class DualTrackScheduler {
               },
             },
           );
+          refreshSummary(mergedSummary);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const code = task.challenge.unique_code;
@@ -302,6 +323,7 @@ export class DualTrackScheduler {
 
           this.log("ERROR", `slot-${slotId}`, `${code}: ${msg}`);
           this.recordEvent("ERROR", code, msg.slice(0, 160), "attempt_end", {
+            ...identity,
             pass: task.pass,
             execution_state: "finished",
             exit_reason: "error",
@@ -323,12 +345,7 @@ export class DualTrackScheduler {
 
           let requeued = false;
           if (isRetryableSlotErr) {
-            const reclaimed = await this.opts.client
-              .reclaimOrphanContainers(this.runningChallenges)
-              .catch(() => []);
-            if (reclaimed.length > 0) {
-              this.log("WARN", `slot-${slotId}`, `Reclaimed orphan container(s): ${reclaimed.join(", ")}`);
-            }
+            // 启动错误不能证明其他活跃实例是孤儿；禁止在这里按账户批量关闭。
             const retries = (task.retries ?? 0) + 1;
             const retryLimit = isPlatformBackpressureErr ? maxPlatformRetries : 2;
             const hasGlobalBudget = this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec;
@@ -380,7 +397,7 @@ export class DualTrackScheduler {
             });
             summariesByCode.set(code, mergedFailed);
             this.opts.ui?.recordCompleted(mergedFailed);
-            this.opts.onChallengeComplete?.(mergedFailed, Array.from(summariesByCode.values()));
+            refreshSummary(mergedFailed);
           }
         }
       }
@@ -395,6 +412,7 @@ export class DualTrackScheduler {
     slotId: number,
     hasUnstartedChallenges = false,
     releaseStatusSink?: Map<string, ReleaseStatus>,
+    identity?: AttemptIdentity,
   ): Promise<{
     summary: ChallengeRunSummary;
     shouldParkForPass2: boolean;
@@ -419,6 +437,7 @@ export class DualTrackScheduler {
     let peakCtxTokens = 0;
     let exitReason = "completed";
     let releaseStatus: ReleaseStatus = "not_started";
+    let acquired = false;
     let slotTurnCount = 0;
     let effectiveDomain = inferDomain(ch);
     let contextResetCount = 0;
@@ -489,13 +508,18 @@ export class DualTrackScheduler {
         startedAtMs: startMs,
         lastAction: "start container",
       });
-      lease.markContainerAttempted();
       const started = await this.opts.client.ensureStarted(ch);
       // 任意题目容器成功启动即说明平台调度已恢复，立即清零共享背压计数与冷却窗口
       this.consecutivePlatformBackpressure = 0;
       this.platformCooldownUntilMs = 0;
-      this.opts.watchdog.trackContainer(ch.unique_code);
-      lease.markContainerTracked();
+      if (started.reused === false) {
+        acquired = true;
+        this.opts.watchdog.trackContainer(ch.unique_code);
+        lease.markContainerTracked();
+      } else {
+        this.recordEvent("INFO", ch.unique_code, "container close skipped: not owned", "guard",
+          { guard: "container_not_owned", pass: task.pass });
+      }
       store.registerContainerEpoch(started.container_addr, Boolean(started.reused));
       this.opts.proxy.registerChallengeLog(ch.unique_code, store.proxyLogPath, task.pass);
       const currentIps = new Set(
@@ -813,7 +837,7 @@ export class DualTrackScheduler {
     const concludeWithFallback = (worker: PiRpcWorker, wid: string, reason: string, timeoutMs?: number): Promise<void> =>
       runConcludeWithFallback({
         worker, wid, reason, timeoutMs, pass: task.pass, challenge: ch, store, strategy: this.opts.strategy,
-        recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
+        recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, { ...data, ...identity }),
       });
 
     const runWorkerWithAnnouncedContinue = (worker: PiRpcWorker, initialMessage: string): Promise<void> =>
@@ -831,8 +855,13 @@ export class DualTrackScheduler {
     };
     const onUiPhase = (phase: string, lastAction: string) => this.opts.ui?.updateSlot(slotId, { phase, lastAction });
     const logFn = (level: LogLevel, scope: string, msg: string) => this.log(level, scope, msg);
-    const recFn = (level: LogLevel, scope: string, msg: string, kind: RunEventKind, data?: Record<string, unknown>) =>
-      this.recordEvent(level, scope, msg, kind, data);
+    const recFn = (level: LogLevel, scope: string, msg: string, kind: RunEventKind, data?: Record<string, unknown>) => {
+      // 收尾成功与执行中断可同时成立；只追加审计字段，绝不改变目标判定。
+      if (identity && kind === "team" && data?.action === "lead_interrupted") {
+        identity.lead_interruption = data.cause === "settle_timeout" ? "settle_timeout" : "interrupted";
+      }
+      this.recordEvent(level, scope, msg, kind, { ...data, ...identity });
+    };
     const pass2ForceSniper = task.pass === 2 && this.opts.proxy.getSniperModelCount() >= 1;
     const consumeContextResetFlag = () => { const hit = lastRunHitContextReset; lastRunHitContextReset = false; return hit; };
 
@@ -893,8 +922,8 @@ export class DualTrackScheduler {
       // 硬不变量：通过 AttemptLease 单点幂等释放（与 Watchdog 共享同一 releasePromise）；
       // 仅当全部释放确认成功后才从 Watchdog 摘除 Lease，释放失败时诚实上报 unconfirmedResources。
       const releaseRes = await lease.release();
-      releaseStatus = releaseRes.status;
-      releaseStatusSink?.set(ch.unique_code, releaseRes.status);
+      releaseStatus = !acquired && releaseRes.status === "confirmed" ? "not_started" : releaseRes.status;
+      releaseStatusSink?.set(ch.unique_code, releaseStatus);
       if (releaseRes.status === "confirmed") {
         this.opts.watchdog.untrackLease(ch.unique_code);
       }
