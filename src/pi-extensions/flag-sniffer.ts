@@ -209,13 +209,13 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       if (!flag) {
         return {
           content: [{ type: "text" as const, text: "[FLAG REJECTED] Empty flag string." }],
-          details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
+          details: { accepted: false, duplicate: false, previouslyRejected: false, transientError: false, completed: false },
         };
       }
       if (!cfg) {
         return {
           content: [{ type: "text" as const, text: "[FLAG ERROR] Worker control config unavailable." }],
-          details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
+          details: { accepted: false, duplicate: false, previouslyRejected: false, transientError: false, completed: false },
         };
       }
       submittedFlags.add(flag);
@@ -223,6 +223,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         accepted: boolean;
         duplicate?: boolean;
         previouslyRejected?: boolean;
+        transientError?: boolean;
         completed?: boolean;
       }>(
         cfg,
@@ -230,10 +231,16 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         "POST",
         { flag, source: "agent:submit_flag" },
       );
-      if (!res) {
+      if (!res || res.transientError) {
+        submittedFlags.delete(flag);
         return {
-          content: [{ type: "text" as const, text: `[FLAG ERROR] Failed to reach L0 verifier for ${flag}. Retry submit_flag.` }],
-          details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
+          content: [
+            {
+              type: "text" as const,
+              text: `[FLAG ERROR] Verifier request failed transiently for ${flag} (no platform verdict received). Retry submit_flag.`,
+            },
+          ],
+          details: { accepted: false, duplicate: false, previouslyRejected: false, transientError: true, completed: false },
         };
       }
       if (res.accepted) {
@@ -241,7 +248,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         const doneNote = res.completed ? " All required flags captured!" : "";
         return {
           content: [{ type: "text", text: `[FLAG ACCEPTED] ${flag}.${doneNote}` }],
-          details: { accepted: true, duplicate: false, previouslyRejected: false, completed: Boolean(res.completed) },
+          details: { accepted: true, duplicate: false, previouslyRejected: false, transientError: false, completed: Boolean(res.completed) },
         };
       }
       if (res.previouslyRejected) {
@@ -253,13 +260,13 @@ export default function flagSniffer(pi: ExtensionAPI): void {
               text: `[FLAG REJECTED] ${flag} was ALREADY rejected by the platform verifier earlier (decoy/invalid). Do NOT treat it as accepted—keep searching for the real target flag.`,
             },
           ],
-          details: { accepted: false, duplicate: false, previouslyRejected: true, completed: Boolean(res.completed) },
+          details: { accepted: false, duplicate: false, previouslyRejected: true, transientError: false, completed: Boolean(res.completed) },
         };
       }
       if (res.duplicate) {
         return {
           content: [{ type: "text", text: `[FLAG DUPLICATE] ${flag} was already accepted earlier.` }],
-          details: { accepted: false, duplicate: true, previouslyRejected: false, completed: Boolean(res.completed) },
+          details: { accepted: false, duplicate: true, previouslyRejected: false, transientError: false, completed: Boolean(res.completed) },
         };
       }
       return {
@@ -269,7 +276,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
             text: `[FLAG REJECTED] ${flag} was rejected by the platform verifier. Confirm it is the real target flag (not a template/decoy).`,
           },
         ],
-        details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
+        details: { accepted: false, duplicate: false, previouslyRejected: false, transientError: false, completed: false },
       };
     },
   });
@@ -393,6 +400,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         accepted: boolean;
         duplicate?: boolean;
         previouslyRejected?: boolean;
+        transientError?: boolean;
         completed?: boolean;
       }>(
         cfg,
@@ -401,13 +409,18 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         { flag, source: `sniffer:${toolName}` },
       );
 
-      if (res?.accepted) {
+      if (!res || res.transientError) {
+        // 通信异常不代表平台拒收：撤回本地已提交缓存并放过熔断计数，允许后续重试
+        submittedFlags.delete(flag);
+        continue;
+      }
+      if (res.accepted) {
         consecutiveRejections = 0;
         notices.push(`[FLAG ACCEPTED] ${flag}`);
-      } else if (res?.previouslyRejected) {
+      } else if (res.previouslyRejected) {
         // 已被其他 Worker/前序轮次验证为拒收的诱饵，L0 本地去重未再打平台，既不伪报 duplicate 也不误扣当前 Worker 熔断计数
         continue;
-      } else if (res?.duplicate) {
+      } else if (res.duplicate) {
         notices.push(`[FLAG DUPLICATE] ${flag}`);
       } else {
         consecutiveRejections += 1;

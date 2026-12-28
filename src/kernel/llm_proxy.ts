@@ -33,7 +33,13 @@ export interface RegisteredWorkerContext {
   onFlag: (
     flag: string,
     source: string,
-  ) => Promise<{ accepted: boolean; duplicate?: boolean; previouslyRejected?: boolean; completed?: boolean }>;
+  ) => Promise<{
+    accepted: boolean;
+    duplicate?: boolean;
+    previouslyRejected?: boolean;
+    transientError?: boolean;
+    completed?: boolean;
+  }>;
   onAsset: (payload: Record<string, unknown>) => Promise<{ accepted: boolean; reason?: string }>;
   onDelegate?: (req: DelegateRequest) => Promise<DelegateResponse>;
   /** Collab V2 内部协作路由回调（处理 /internal/collab/* 请求） */

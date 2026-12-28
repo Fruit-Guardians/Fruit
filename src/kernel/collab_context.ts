@@ -6,7 +6,12 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import type { CollabMessageRecord, CollabMode, CollabTaskRecord } from "./collab_mailbox.js";
+import {
+  isCleanIsolatedPath,
+  type CollabMessageRecord,
+  type CollabMode,
+  type CollabTaskRecord,
+} from "./collab_mailbox.js";
 import { judgeReadFileRef } from "./evidence_index.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import { listSharedPtySessions } from "./pty_tool.js";
@@ -250,7 +255,7 @@ export function buildTeammateInitialPrompt(opts: {
   if (spec.focus_files?.length) {
     const excerpts: string[] = [];
     for (const rel of spec.focus_files.slice(0, 6)) {
-      if (isClean && (/^(?:\.\/)?workers(?:\/|$)/.test(rel) || /^(?:\.\/)?\.pinwhy(?:\/|$)/.test(rel))) continue;
+      if (isCleanIsolatedPath(challengeDir, rel) && isClean) continue;
       const content = judgeReadFileRef(challengeDir, rel, 100);
       if (!content.startsWith("Error:")) excerpts.push(content);
     }
@@ -311,7 +316,7 @@ export function buildTeammateInitialPrompt(opts: {
   return lines.join("\n");
 }
 
-/** 构造原生 `--fork` 分叉分支的首条引导指令（紧接在继承的完整前缀之后，首轮吃满 KV-Cache） */
+/** 构造原生 `--fork` 分叉分支的首条引导指令（紧接在继承的源会话历史前缀之后） */
 export function buildForkBranchPrompt(opts: {
   workerId: string;
   sourceId: string;

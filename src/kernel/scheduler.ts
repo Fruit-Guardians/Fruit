@@ -790,7 +790,8 @@ export class DualTrackScheduler {
         bindRuntimeHooks: (hooks) => { activeCollabHooks = hooks; },
       });
       ({ exitReason, shouldParkForPass2, hotForked } = teamRes);
-      resets = Math.max(0, teamRes.spawns + teamRes.forks);
+      // teamRes.spawns 已为实际成功启动的总队友数（含 fork），不再重复叠加 teamRes.forks
+      resets = Math.max(0, teamRes.spawns);
     } else if (this.opts.profile.orchestration === "lead" && this.opts.strategy?.runLeadSession) {
       const leadRes = await executeLeadSessionOnPool({
         poolOptions: {

@@ -1,6 +1,6 @@
 # Learn：Fruit Agent 协作内核（Collab V2）设计指南
 
-本文是 **Fruit Collab V2（`--orchestration team`，默认协作编排模式）** 的唯一权威设计文档，面向后续参与内核开发、策略迭代与 Studio 联调的工程师，完整说明 **全能型 Pi Lead、热保活 Worker 池、原生上下文分叉（`--fork`）、策略分层双向信箱与共享 DAG 任务板** 的架构边界、状态机、协议契约与防失控护栏。
+本文是 **Fruit Collab V2（`--orchestration team`，通过 CLI 参数或 `FRUIT_ORCHESTRATION=team` 启用；`config/profiles.yaml` 默认仍保留稳定对照 `lead` 直至线上实战 A/B 验证完成）** 的唯一权威设计文档，面向后续参与内核开发、策略迭代与 Studio 联调的工程师，完整说明 **全能型 Pi Lead、热保活 Worker 池、原生上下文分叉（`--fork`）、策略分层双向信箱与 Pinwhy 共享 DAG 任务板** 的架构边界、状态机、协议契约与工程护栏。
 
 > - 全局微内核与四级压缩见 [architecture.md](architecture.md)；
 > - 本设计的架构取舍与备选方案见 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)；
@@ -16,13 +16,13 @@ Fruit 的多智能体编排经历了三代演进：
 | :--- | :--- | :--- | :--- | :--- |
 | V0 | `--orchestration waves` | 固定批处理波次（Phase A → Reasoner → Parallel Waves） | 基础并行探索 | 慢尾阻塞、波次间不可纠偏 |
 | V1 | `--orchestration lead` | 无 `bash` 的只读 Lead + 异步 `LiveWorkerPool` | 打破固定批处理，实现事件驱动调度 | ① Lead 没手，单链任务也必须付传话税；② Worker 用完即杀，无法带着热上下文追问续跑；③ Worker 哑巴，Lead 靠翻命令行尾部日志猜进度；④ 无法复用上下文前缀分叉 |
-| **V2** | **`--orchestration team`（默认）** | **全能型 Pi Lead + 热保活三态池 + 原生 `--fork` + 策略分层双向信箱 + 共享 DAG 任务板** | **融合单主控深度与真团队并行**：既能亲手直打，也能原地分叉自己、与热队友双向协作 | 见第 8 节工程护栏与演进边界 |
+| **V2** | **`--orchestration team`（显式启用 / A/B 演进中）** | **全能型 Pi Lead + 热保活三态池 + 原生 `--fork` + 策略分层双向信箱 + Pinwhy 共享 DAG 任务板** | **融合单主控深度与真团队并行**：既能亲手直打，也能原地分叉自己、与热队友双向协作 | 见第 8 节工程护栏与演进边界 |
 
 Collab V2 围绕四条第一性原理构建：
-1. **消除「传话税（Telephone Tax）」**：Lead 本身是拥有全部本地执行工具的 Pi 会话，且可通过 `--fork` 把自己或任意队友的热上下文字节级分叉出去，首轮即命中 95%+ KV-Cache；
+1. **消除「传话税（Telephone Tax）」**：Lead 本身是拥有全部本地执行工具的 Pi 会话，且可通过 `--fork` 将自己或任意队友的已闭环历史会话继承到分支队友中（注：因 Lead 与 Member 工具 Schema 存在差异，首轮真实 KV-Cache 命中率取决于上游缓存键策略，应以线上实测为准）；
 2. **让 Worker 开口说人话，让文件系统做证据锚点**：Lead 收到的一手汇报来自 Worker 自己的自然语言总结与主动消息，原始日志与脚本只在需要核验细节或转发精确切片时按指针查阅；
-3. **零机械认知裁决（Zero Mechanical Judgment）**：L0 只守物理/安全/死循环/硬预算底线并上报纯客观运行态，「有没有进展、要不要追问、分叉还是止损」100% 由模型自主决策；
-4. **严格保护 Prefix Cache**：一切动态状态（预算、团队广播、未读信箱 `<team_inbox>`）均只追加在 `tool_result` 尾部或以 `prompt` 续写，绝不修改 System Prompt 或历史前缀。
+3. **零机械认知裁决（Zero Mechanical Judgment）**：L0 只守物理/安全/死循环/硬预算底线并上报纯客观运行态，「有没有进展、要不要追问、分叉还是止损」交由模型自主决策；
+4. **保护 Prefix Cache**：动态状态（预算、团队广播、未读信箱 `<team_inbox>`）均只追加在 `tool_result` 尾部或以 `prompt` 续写，避免改动既有历史消息与静态 System Prompt。
 
 ---
 
@@ -59,9 +59,11 @@ flowchart TB
 
 | 模块路径 | 层级 | 职责边界 |
 | :--- | :--- | :--- |
-| `src/kernel/collab_mailbox.ts` | Kernel | 持久化双向信箱（`mailbox.jsonl`）、`team`/`clean` 路由策略强制校验、聊天风暴限流、共享 DAG 任务板（投影到 `ChallengeStateStore` 的 Pinwhy `intent` 节点，严守单一事实源） |
+| `src/kernel/collab_mailbox.ts` | Kernel | 持久化双向信箱（`mailbox.jsonl`，按接收者逐条确认 `deliveredSeqs` 避免非连续 `steer` 丢消息）、`team`/`clean` 路由策略与规范化路径隔离守卫（`isCleanIsolatedPath`）、聊天风暴限流 |
+| `src/kernel/collab_tasks.ts` | Kernel | 共享 DAG 任务板（无内存影子表，完全投影自 Pinwhy `intent` 单一事实源）、`blocked_by` 依赖强制校验与任务归属/字段级 L0 权限校验 |
 | `src/kernel/collab_context.ts` | Kernel | Collab V2 契约类型、干净分叉快照裁剪（`prepareCleanForkSnapshot`）与队友/分叉提示词组装 |
-| `src/kernel/collab_runtime.ts` | Kernel | 热保活进程池（`running`/`idle`/`closed`）、并发执行槽与热进程上限解耦（单调 LRU 回收与满槽唤醒队列）、LRU 淘汰成员透明 `--session` 恢复、事件队列与 `team_wait` 唤醒、收尾统一清理 |
+| `src/kernel/collab_ipc.ts` | Kernel | `CollabEventBus` 事件队列/等待器与 `/internal/collab/*` 角色鉴权路由（物理锁死 Depth=1） |
+| `src/kernel/collab_runtime.ts` | Kernel | 热保活进程池（`running`/`idle`/`closed`）、原子容量准入锁（`withCapacityLock` + 同步槽位预留）、单调 LRU 回收与满槽唤醒队列、透明 `--session` 恢复、在途启停追踪（`inFlightLaunches`） |
 | `src/kernel/pi_runner.ts` | Kernel | 扩展 `PiRpcWorker` 支持 `sessionDir` / `forkFromSessionPath` / `resumeSessionPath`（原生 `--session-dir`、`--fork` 与 `--session`）、采集 `get_state.sessionFile`、支持按 `collabRole: "lead" | "member"` 挂载协作扩展 |
 | `src/kernel/llm_proxy.ts` | Kernel | 在 `/internal/collab/*` 暴露经 `x-fruit-worker-token` 鉴权的协作路由，将请求转发给注册在 Worker 上下文上的 `onCollab` 处理器 |
 | `src/pi-extensions/team-collab.ts` | Extension | 仅挂载于 Team Lead 进程：注册 6 个团队编排工具，并在 Lead 自身任意 `tool_result` 尾部被动投递未读 `<team_inbox>` |
@@ -88,7 +90,7 @@ stateDiagram-v2
 - **`maxActiveWorkers`（并发执行槽上限，默认取 `profile.maxLiveWorkers`，如 `5`）**：只统计处于 **`running`** 状态的 Teammate；进入 `idle` 的队友**立即释放执行槽**，绝不阻塞 Lead 派生新任务。
 - **`maxWarmWorkers`（热进程总上限，默认 `Math.max(8, maxActiveWorkers + 3)`）**：统计 `running + idle` 总进程数。当需要新建/分叉 Worker 且总数触达上限时，L0 按严格单调活跃序淘汰**最久未活动的 `idle` Worker** 释放常驻进程，并完整保留其磁盘 `workers/<wid>/.pi-sessions/*.jsonl`；若 Lead 后续再次向该淘汰成员发消息，L0 自动经 Pi `--session` 透明恢复上下文续跑。
 - **满槽唤醒排队（Strict Concurrency Cap）**：若当前 `running` 数已达 `maxActiveWorkers`，Lead/队友发往 `idle` 成员的消息会安全进入唤醒队列（返回 `queued_at_capacity`），并在任意执行中队友结算进入 `idle` 或关闭后自动拉起，绝不击穿并发执行槽上限。
-- **零僵尸保证**：所有 `running` 与 `idle` 进程均挂在当前 Attempt 的 `AttemptLease` 下；整题结束或异常中断时，`CollabRuntime.shutdownAll()` 与 `AttemptLease.release()` 保证 100% 清理。
+- **原子容量准入与停机收敛**：所有会增加活跃或热成员的入口（`spawnMembers` / `forkMember` / `resumeEvictedMember`）均串行经过 `withCapacityLock` 并先预留槽位再执行异步 LRU 淘汰；任何启动失败都会释放预留且不污染任务归属。`shutdownAll()` 会先等待在途 `spawnWorker` 握手落定并回收新进程，再清理全部既有 `running`/`idle` 成员，配合外层 `AttemptLease` 共同防止子进程残留。
 
 ---
 
@@ -101,8 +103,9 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
   2. **干净回合边界裁剪（`prepareCleanForkSnapshot`）**：
      - **为什么必须裁剪**：当 Lead 在自身工具调用 `team_fork(source="self")` 执行到一半时，或者分叉一个正在 `running` 中的队友时，源 `session.jsonl` 末尾必然挂着一条**尚未收到 `toolResult` 的 `assistant(toolCall)`**。如果直接原样 `--fork`，下游 OpenAI/DeepSeek API 会立刻报 `400: assistant message with tool_calls must be followed by tool messages`。
      - **确定性算法**：按行解析源 JSONL（保留首行 `{ type: "session" }` 头），向后扫描匹配 `assistant(toolCall)` 与对应的 `toolResult`；若末尾存在未闭环的在途 `toolCall` 或不完整的半截回合，回退裁掉该未闭环尾部，写入目标目录下的 `.fork-source.jsonl` 快照。
-  3. L0 为新队友分配独立 `workerDir`（防文件互踩），传 `--session-dir workers/<newWid>/.pi-sessions --fork <cleanSnapshot>` 启动 Pi；
-  4. 启动后发一条简洁的分支任务 `prompt`（说明新身份、新工作目录与分支目标）——历史消息前缀字节级不变，首轮即享受 **95%+ KV-Cache 命中**。
+  3. **洁净室边界限制**：`team_fork` 因会继承源会话的全部已闭环历史，**L0 物理禁止 `mode="clean"`**；需要无先验偏见的独立视角时必须使用全新 `team_spawn(mode="clean")`；
+  4. L0 为新队友分配独立 `workerDir`（防文件互踩），传 `--session-dir workers/<newWid>/.pi-sessions --fork <cleanSnapshot>` 启动 Pi；
+  5. 启动后发一条简洁的分支任务 `prompt`（说明新身份、新工作目录与分支目标），使分支队友在已有上下文基础上直接推进（注：Lead 与 Teammate 工具 Schema 存在差异，首轮缓存命中率受上游缓存键对工具定义敏感度的影响，不作固定百分比承诺）。
 
 ---
 
@@ -142,9 +145,9 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 | :--- | :--- | :--- |
 | **接收方是 `lead`（正在 `team_wait`）** | 立即唤醒 `team_wait` 返回事件与完整消息体 | 零延迟响应 |
 | **接收方是 `lead`（正在自己执行 `bash`/`read`）** | 在 Lead **下一条 `tool_result` 尾部**由 `team-collab.ts` 自动排空未读队列并追加 `<team_inbox>` 块 | **零轮询开销、零 Prefix Cache 破坏**；Lead 边干活边实时看到队友回报 |
-| **接收方是 `running` Worker（普通消息）** | 写入未读信箱，在 Worker **下一条 `tool_result` 尾部**由 `team-member.ts` 批量注入 `<team_inbox>` | 不打断在途工具执行、不破坏前缀缓存 |
-| **接收方是 `running` Worker（`urgent: true`）** | 仅 Lead 可用：立刻通过 Pi RPC `steer` 在当前工具间隙插队注入 | 紧急转向/止损 |
-| **接收方是 `idle` Worker** | 立刻通过 Pi RPC `prompt` 唤醒进入 `running`，将消息（含解析后的 `attachments` 原文切片）作为新回合输入 | 热上下文原地续跑；Worker 此前若发了 `question` 进入 `idle`，此刻自然拿到回复继续执行，**结构上 100% 零死锁** |
+| **接收方是 `running` Worker（普通消息）** | 写入未读信箱：优先在下一条 `tool_result` 尾部由 `team-member.ts` 批量注入 `<team_inbox>`；若消息在最后一次工具调用之后到达，回合结束转 `idle` 前 `startMemberTurn` 会原子排空未读并原地衔接下一回合 | 不打断在途工具执行、不滞留于 `running → idle` 窗口 |
+| **接收方是 `running` Worker（`urgent: true`）** | 仅 Lead 可用：立刻尝试通过 Pi RPC `steer` 插队注入；**仅在 `steer()` 成功返回后才标记该单条 `seq` 已投递**（绝不吞掉更早的未读普通消息），失败则保留未读并返回 `steer_failed_queued` | 紧急转向/止损，且失败自动降级补投 |
+| **接收方是 `idle` Worker** | 若活跃数未满上限，立刻通过 Pi RPC `prompt` 唤醒进入 `running`；满槽时入队等待空槽自动拉起（`queued_at_capacity`）。Worker 此前若发了 `question` 后结束回合进入 `idle`，回复后自然原地续跑，避免同步阻塞互等 | 热上下文原地续跑；通过异步回合交接避免同步阻塞死锁 |
 
 ---
 
@@ -158,6 +161,8 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
   - `blocked_by?: string[]`（前置依赖任务 ID 列表；只要存在未 `done` 的前置依赖，对外视图自动计算为 `blocked`）；
   - `claimable?: boolean`（**默认 `false`**，避免探索型任务在前提已变时被队友盲目抢单；仅当 Lead 显式标记 `claimable: true` 时，`mode="team"` 队友可通过 `team_tasks(action="claim")` 自动认领下一个未阻塞任务）；
   - `result_summary?: string`、`evidence_paths?: string[]`。
+- **纯粹 Pinwhy 单一事实源（`src/kernel/collab_tasks.ts`）**：无任何内存影子表，所有创建/认领/更新直接通过 `addNode` / `patchNode` 持久化到 `.pinwhy/events.jsonl` 的 `intent` 节点，新建 `SharedTaskBoard` 实例即可完整还原状态；持久化异常如实返回，绝不吞错。
+- **DAG 阻断与权限边界**：只要存在未 `done` 的前置依赖，对外状态恒为 `blocked`，L0 拒绝创建/流转为 `in_progress` 或 `done`；`update` 在 L0 校验归属——非 Lead 仅可更新自己名下（`owner === senderId`）的任务，且不可篡改 `owner` / `claimable`。
 - **自动解锁通知**：当某个任务被更新为 `done` 且导致下游任务全部前置依赖满足时，L0 向 Lead 推送 `task_unblocked` 事件。
 
 ---
@@ -180,8 +185,8 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 1. **防聊天风暴限流（Chat Storm Guard）**：
    - 每个 Worker 维护 `consecutiveMessageOnlyCalls` 与每分钟出站上限（如连续 3 次只发消息未做实质工具操作，或单 Worker 累计发送超限，L0 返回明确限流提示要求先执行实质工作再汇报）；
    - `all` 广播仅发给 `mode="team"` 成员，且同一轮内多条未读消息自动合并为单个 `<team_inbox>` 块，防打断风暴。
-2. **Lead 停下但队友仍在跑时的自动续接（Auto-Wake Loop）**：
-   - 若 Lead 某回合输出纯文本停下（未调用 `team_wait`），但仍有 `running` Teammate 在后台执行且未完成全部外部目标：外层 `strategy/team.ts` 不直接判死结束，而是自动等待下一个 `worker_idle` / `worker_message` / `flag_accepted` 事件到达后，将其作为新 `prompt` 送回同一热 Lead 会话唤醒继续决策（同时尊重最大连续静默止损，防止死等）。
+2. **Lead 停下时的完整收敛唤醒（Auto-Wake Loop）**：
+   - 若 Lead 某回合输出纯文本停下（未调用 `team_wait`），只要后台仍有 `running` Teammate **或**存在尚未被 Lead 消费的协作事件/未读信箱（`hasPendingLeadUpdates()`），且未完成全部外部目标：外层 `strategy/team.ts` 立刻拉取下一批事件/汇报作为新 `prompt` 送回同一热 Lead 会话唤醒继续决策，防止最后一位队友刚进入 `idle` 时 Lead 漏读结项报告直接收工（受最大连续静默止损约束）。
 3. **外部验收唯一权威**：
    - 与全系统一致，无论 Lead 或 Teammate 在文本中如何声明完成，唯有平台外部验收 `accepted_flags >= flag_count` 才是终态权威；Pass 1 未拿齐全部 Flag 时统一泊入 Pass 2（Pass 2 执行纯净视角重置，不灌入 Pass 1 未验证叙事）。
 4. **不可信数据安全边界**：

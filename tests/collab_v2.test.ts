@@ -7,9 +7,12 @@ import { replay as replayPinwhy } from "../vendor/pinwhy-core/lib/core.js";
 import {
   CollabMailbox,
   formatTeamInboxBlock,
+  isCleanIsolatedPath,
   SharedTaskBoard,
 } from "../src/kernel/collab_mailbox.js";
+import { createWorkerIpcCallbacks } from "../src/kernel/challenge_ipc.js";
 import {
+  buildTeammateInitialPrompt,
   CollabRuntime,
   prepareCleanForkSnapshot,
 } from "../src/kernel/collab_runtime.js";
@@ -26,7 +29,9 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
-import { createDefaultStrategyHooks } from "../src/strategy/index.js";
+import outputAndPacing, { resolveNextArtifactStepOffset } from "../src/pi-extensions/output-and-pacing.js";
+import { createDefaultStrategyHooks, runTeamOrchestrator } from "../src/strategy/index.js";
+import { runWarmConclude } from "../src/strategy/conclude.js";
 import { makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
@@ -491,6 +496,7 @@ test("C2-5: REAL Pi 1.11.0 RPC E2E — Full-Capability Lead forks ITSELF mid-tur
     const summaries = await scheduler.runAll();
     assert.equal(summaries.length, 1);
     assert.equal(summaries[0].accepted_flags, 1, "Platform must accept flag captured by woken forked teammate");
+    assert.equal(summaries[0].resets, 1, "Single fork must be counted once in resets, not double-counted as spawns+forks");
     assert.equal(forkedWorkerSawLeadHistory, true, "Forked w1 MUST inherit Lead's prior bash output via native Pi --fork");
     assert.equal(leadSawW1IdleReport, true, "Lead MUST receive w1's verbatim natural-language final report on worker_idle");
     assert.equal(w1ReceivedWakeDirective, true, "Idle w1 MUST wake up in its warm session upon receiving team_message");
@@ -640,6 +646,644 @@ test("C2-6: Production hardening — unique multi-slot runtime IDs, strict maxAc
     assert.match(md, /\*\*Team Collaboration \(Collab V2\)\*\*: 1 session\(s\) · spawns=1 · forks=1 · msgs=1 · idleReports=1 · resumes=1/);
   } finally {
     fs.rmSync(runDir, { recursive: true, force: true });
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-7: Review P1-1 & P2-8 — Atomic capacity admission blocks TOCTOU cap bypass AND shutdownAll cleanly aborts in-flight spawn without starting turn", async () => {
+  const chDir = makeTempDir("fruit-c2-p1-1-");
+  const ch: Challenge = {
+    unique_code: "cap-01",
+    name: "Atomic Cap",
+    description: "Verify atomic capacity & shutdown race",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  // Part A: Concurrent cap=1 TOCTOU test across spawnMembers
+  let holdSpawn1Resolve: (() => void) | null = null;
+  let holdTurnResolve: (() => void) | null = null;
+  const runtime1 = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 1,
+    maxWarmWorkers: 1,
+    maxTotalSpawns: 1,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 10_000,
+    spawnWorker: async (runtimeWid, opts) => {
+      await new Promise<void>((r) => {
+        if (!holdSpawn1Resolve) holdSpawn1Resolve = r;
+        else r();
+      });
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => 1,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => "ok",
+        promptAndWait: async () => {
+          await new Promise<void>((r) => {
+            holdTurnResolve = r;
+          });
+          return "done";
+        },
+        steer: async () => undefined,
+        abort: async () => {
+          holdTurnResolve?.();
+        },
+        shutdown: async () => {
+          running = false;
+        },
+      } as unknown as PiRpcWorker;
+    },
+    concludeWorker: async () => undefined,
+    cleanupWorker: async (w) => w.shutdown(),
+  });
+
+  try {
+    const p1 = runtime1.spawnMembers([{ title: "A", task: "Do A", mode: "team" }]);
+    const p2 = runtime1.spawnMembers([{ title: "B", task: "Do B", mode: "team" }]);
+    await new Promise((r) => setTimeout(r, 15));
+    holdSpawn1Resolve?.();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    const okCount = [r1.spawned[0].ok, r2.spawned[0].ok].filter(Boolean).length;
+    assert.equal(okCount, 1, "Only 1 concurrent spawn may succeed when cap=1");
+    const stats = runtime1.getStats();
+    assert.equal(stats.spawns, 1);
+    assert.equal(stats.active, 1);
+    assert.equal(stats.warm, 1);
+  } finally {
+    holdSpawn1Resolve?.();
+    holdTurnResolve?.();
+    await runtime1.shutdownAll();
+  }
+
+  // Part B (P2-8): shutdownAll during in-flight spawnWorker must clean up and NEVER call promptAndWait
+  let releaseHandshake: (() => void) | null = null;
+  let promptCalls = 0;
+  let cleanupCalls = 0;
+  const runtime2 = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 2,
+    maxWarmWorkers: 2,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 0,
+    spawnWorker: async (runtimeWid, opts) => {
+      await new Promise<void>((r) => {
+        releaseHandshake = r;
+      });
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => 0,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => "",
+        promptAndWait: async () => {
+          promptCalls += 1;
+          return "should-never-run";
+        },
+        steer: async () => undefined,
+        abort: async () => undefined,
+        shutdown: async () => {
+          running = false;
+        },
+      } as unknown as PiRpcWorker;
+    },
+    concludeWorker: async () => undefined,
+    cleanupWorker: async (w) => {
+      cleanupCalls += 1;
+      await w.shutdown();
+    },
+  });
+
+  try {
+    const spawnP = runtime2.spawnMembers([{ title: "Slow Handshake", task: "Wait", mode: "team" }]);
+    await new Promise((r) => setTimeout(r, 15));
+    const shutdownP = runtime2.shutdownAll();
+    releaseHandshake?.();
+    const [spawnRes] = await Promise.all([spawnP, shutdownP]);
+    assert.equal(spawnRes.spawned[0].ok, false);
+    assert.equal(promptCalls, 0, "Worker spawned during shutdown must NEVER start a turn");
+    assert.equal(cleanupCalls, 1, "Worker spawned during shutdown must be cleaned up");
+    assert.equal(runtime2.listMemberSnapshots().every((m) => m.status === "closed"), true);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-8: Review P1-2 & P1-3 — Urgent steer never swallows earlier ordinary messages, steer failure reports truthfully, and running->idle never strands trailing messages", async () => {
+  const chDir = makeTempDir("fruit-c2-p1-2-3-");
+  const ch: Challenge = {
+    unique_code: "msg-01",
+    name: "Message Reliability",
+    description: "Verify per-seq ack and zero stranding",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  let holdTurn1Resolve: (() => void) | null = null;
+  let steerShouldThrow = false;
+  const steerLog: string[] = [];
+  const promptLog: string[] = [];
+
+  const runtime = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 2,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 5_000,
+    spawnWorker: async (runtimeWid, opts) => {
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => promptLog.length,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => `reply_${promptLog.length}`,
+        promptAndWait: async (msg: string) => {
+          promptLog.push(msg);
+          if (promptLog.length === 1) {
+            await new Promise<void>((r) => {
+              holdTurn1Resolve = r;
+            });
+          }
+          return `reply_${promptLog.length}`;
+        },
+        steer: async (text: string) => {
+          if (steerShouldThrow) throw new Error("rpc_steer_broken");
+          steerLog.push(text);
+        },
+        abort: async () => {
+          holdTurn1Resolve?.();
+        },
+        shutdown: async () => {
+          running = false;
+        },
+      } as unknown as PiRpcWorker;
+    },
+    concludeWorker: async () => undefined,
+    cleanupWorker: async (w) => w.shutdown(),
+  });
+
+  try {
+    await runtime.spawnMembers([{ title: "Worker 1", task: "Initial", mode: "team" }]);
+    // 1. Send ordinary A, ordinary B, then urgent C (steer succeeds)
+    const rA = await runtime.sendMessage("lead", { to: "w1", kind: "directive", content: "ORDINARY_A" });
+    const rB = await runtime.sendMessage("lead", { to: "w1", kind: "directive", content: "ORDINARY_B" });
+    const rC = await runtime.sendMessage("lead", { to: "w1", kind: "directive", content: "URGENT_C", urgent: true });
+    assert.deepEqual(rA.delivered, ["w1:queued_for_next_tool_result"]);
+    assert.deepEqual(rB.delivered, ["w1:queued_for_next_tool_result"]);
+    assert.deepEqual(rC.delivered, ["w1:steered_live"]);
+    assert.equal(steerLog.length, 1);
+    assert.match(steerLog[0], /URGENT_C/);
+    // Earlier ordinary A & B MUST remain unread in w1's mailbox!
+    assert.deepEqual(
+      runtime.mailbox.peekUnread("w1").map((m) => m.content),
+      ["ORDINARY_A", "ORDINARY_B"],
+    );
+
+    // 2. Urgent D when steer() throws -> MUST report steer_failed_queued and KEEP URGENT_D unread!
+    steerShouldThrow = true;
+    const rD = await runtime.sendMessage("lead", { to: "w1", kind: "directive", content: "URGENT_D_FAILED", urgent: true });
+    assert.deepEqual(rD.delivered, ["w1:steer_failed_queued"]);
+    assert.deepEqual(
+      runtime.mailbox.peekUnread("w1").map((m) => m.content),
+      ["ORDINARY_A", "ORDINARY_B", "URGENT_D_FAILED"],
+    );
+
+    // 3. P1-3: Release Turn 1 with NO tool_result inbox drain -> startMemberTurn MUST drain trailing unread and run Turn 2 automatically!
+    holdTurn1Resolve?.();
+    await runtime.waitEvents({ mode: "all", timeout_sec: 5 });
+    assert.equal(promptLog.length, 2, "Trailing unread messages must auto-continue Turn 2 before entering idle");
+    assert.match(promptLog[1], /ORDINARY_A/);
+    assert.match(promptLog[1], /ORDINARY_B/);
+    assert.match(promptLog[1], /URGENT_D_FAILED/);
+    assert.doesNotMatch(promptLog[1], /URGENT_C/, "Already steered URGENT_C must not be duplicated");
+    assert.deepEqual(runtime.mailbox.peekUnread("w1"), []);
+    assert.equal(runtime.listMemberSnapshots().find((m) => m.worker_id === "w1")?.status, "idle");
+  } finally {
+    holdTurn1Resolve?.();
+    await runtime.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-9: Review P1-4 — Lead auto-wakes to consume final worker_idle report even when last worker settled before Lead's turn ended", async () => {
+  const chDir = makeTempDir("fruit-c2-p1-4-");
+  const ch: Challenge = {
+    unique_code: "wake-01",
+    name: "Lead Final Report Wake",
+    description: "Ensure Lead never exits with unread worker_idle reports",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  let leadOnCollab: ((subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>) | undefined;
+  const leadPrompts: string[] = [];
+
+  try {
+    const res = await runTeamOrchestrator({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      maxWarmWorkers: 2,
+      pass2ForceSniper: false,
+      getDeadlineMs: () => Date.now() + 300_000,
+      consumeContextResetFlag: () => false,
+      getWorkerContextTokens: () => 5_000,
+      spawnWorker: async (wid, opts) => {
+        if (opts.collabRole === "lead") {
+          leadOnCollab = opts.onCollab;
+          let running = true;
+          return {
+            workerId: wid,
+            isRunning: () => running,
+            wasAbortRequested: () => false,
+            didLastMessageCallTools: () => false,
+            getLastMessageText: () => "Done for now.",
+            getLastAssistantText: () => "Done for now.",
+            getTurnCount: () => leadPrompts.length,
+            getSessionFile: () => path.join(opts.sessionDir ?? chDir, "lead.jsonl"),
+            promptAndWait: async (msg: string) => {
+              leadPrompts.push(msg);
+              if (leadPrompts.length === 1) {
+                // Lead spawns w1, and w1 finishes into idle BEFORE Lead finishes Turn 1!
+                await leadOnCollab!("spawn", { workers: [{ title: "Fast Worker", task: "Check quickly", mode: "team" }] });
+                await new Promise((r) => setTimeout(r, 40));
+              }
+              return "Done for now.";
+            },
+            abort: async () => undefined,
+            shutdown: async () => {
+              running = false;
+            },
+          } as unknown as PiRpcWorker;
+        }
+        // Fast teammate settles immediately while Lead is still in Turn 1
+        let running = true;
+        return {
+          workerId: wid,
+          isRunning: () => running,
+          getTurnCount: () => 1,
+          getSessionFile: () => path.join(opts.sessionDir ?? chDir, `${wid}.jsonl`),
+          getLastAssistantText: () => "CRITICAL_FINAL_WORKER_REPORT",
+          promptAndWait: async () => "CRITICAL_FINAL_WORKER_REPORT",
+          steer: async () => undefined,
+          abort: async () => undefined,
+          shutdown: async () => {
+            running = false;
+          },
+        } as unknown as PiRpcWorker;
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async (w) => w.shutdown(),
+      onWorkerErrorTag: () => undefined,
+      onUiPhase: () => undefined,
+      log: () => undefined,
+      recordEvent: () => undefined,
+    });
+
+    assert.equal(res.exitReason, "completed");
+    assert.equal(leadPrompts.length, 2, "Lead MUST receive auto-wake Turn 2 to consume unread worker_idle report");
+    assert.match(leadPrompts[1], /CRITICAL_FINAL_WORKER_REPORT/);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-10: Review P1-5, P1-6 & P2-9 — Pure Pinwhy SSOT task board rebuilds cleanly, enforces ownership ACL, blocks premature in_progress/done, and leaves task clean on spawn failure", async () => {
+  const chDir = makeTempDir("fruit-c2-p1-5-6-9-");
+  const ch: Challenge = {
+    unique_code: "ssot-01",
+    name: "SSOT & ACL",
+    description: "Verify Pinwhy SSOT, ACL, and DAG invariants",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  try {
+    const board1 = new SharedTaskBoard(store);
+    const tA = board1.createTask({ title: "Step A", owner: "w1", claimable: false });
+    // P2-9: Blocked task created WITH an owner MUST stay 'blocked' (never 'in_progress')!
+    const tB = board1.createTask({ title: "Step B", owner: "w2", blocked_by: [tA.id], claimable: false });
+    const tC = board1.createTask({ title: "Step C", blocked_by: [tA.id], claimable: true });
+
+    assert.equal(tA.status, "in_progress");
+    assert.equal(tB.status, "blocked", "Blocked task with pre-assigned owner must remain blocked");
+    assert.equal(tC.status, "blocked");
+
+    // P2-9: Cannot force blocked task B into in_progress or done while A is unfinished
+    assert.equal(board1.updateTask(tB.id, { status: "in_progress" }).ok, false);
+    assert.equal(board1.updateTask(tB.id, { status: "done" }).ok, false);
+
+    // P1-5: Non-owner w2 CANNOT finish w1's task A, nor reassign owner / flip claimable
+    const hijacked = board1.handleAction({
+      senderId: "w2",
+      isLead: false,
+      senderMode: "team",
+      body: { action: "update", task_id: tA.id, status: "done", result_summary: "hijacked" },
+      roster: [],
+    });
+    assert.equal(hijacked.ok, false);
+    assert.equal(board1.getTask(tA.id)?.status, "in_progress");
+    assert.equal(board1.getTask(tC.id)?.status, "blocked");
+
+    const illegalField = board1.handleAction({
+      senderId: "w1",
+      isLead: false,
+      senderMode: "team",
+      body: { action: "update", task_id: tA.id, claimable: true },
+      roster: [],
+    });
+    assert.equal(illegalField.ok, false);
+
+    // Owner w1 validly finishes tA -> unlocks tB and tC!
+    const legitDone = board1.handleAction({
+      senderId: "w1",
+      isLead: false,
+      senderMode: "team",
+      body: { action: "update", task_id: tA.id, status: "done", result_summary: "verified A", evidence_paths: ["ro/a.txt"] },
+      roster: [],
+    });
+    assert.equal(legitDone.ok, true);
+    const claimedC = board1.claimNextClaimable("w2");
+    assert.equal(claimedC?.id, tC.id);
+    assert.equal(claimedC?.status, "in_progress");
+
+    // P1-6: Pinwhy SSOT immediately reflects claim ('active' + assignee='w2') AND a brand new SharedTaskBoard reconstructs 100% state!
+    const g = replayPinwhy(chDir);
+    assert.equal(g.nodes[tC.id]?.status, "active");
+    assert.equal(g.nodes[tC.id]?.assignee, "w2");
+
+    const boardRebuilt = new SharedTaskBoard(store);
+    const rebuiltTasks = boardRebuilt.listTasks();
+    assert.equal(rebuiltTasks.length, 3, "Rebuilt SharedTaskBoard must reconstruct all tasks from Pinwhy");
+    assert.equal(boardRebuilt.getTask(tA.id)?.status, "done");
+    assert.equal(boardRebuilt.getTask(tA.id)?.result_summary, "verified A");
+    assert.deepEqual(boardRebuilt.getTask(tA.id)?.evidence_paths, ["ro/a.txt"]);
+    assert.equal(boardRebuilt.getTask(tC.id)?.status, "in_progress");
+    assert.equal(boardRebuilt.getTask(tC.id)?.owner, "w2");
+
+    // P2-9: Worker spawn failure MUST NOT leave orphaned task ownership or in_progress state
+    const tFail = boardRebuilt.createTask({ title: "Will fail spawn" });
+    const runtime = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      getDeadlineMs: () => Date.now() + 300_000,
+      getWorkerContextTokens: () => 0,
+      spawnWorker: async () => {
+        throw new Error("simulated_pi_crash");
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+    });
+    const sp = await runtime.spawnMembers([{ title: "Failing Worker", task: "Try", task_id: tFail.id }]);
+    assert.equal(sp.spawned[0].ok, false);
+    assert.equal(boardRebuilt.getTask(tFail.id)?.status, "open");
+    assert.equal(boardRebuilt.getTask(tFail.id)?.owner, undefined);
+    await runtime.shutdownAll();
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-11: Review P1-7 — team_fork rejects mode='clean' AND canonical path guard blocks ../ traversal, symlinks, and mailbox.jsonl", async () => {
+  const chDir = makeTempDir("fruit-c2-p1-7-");
+  const ch: Challenge = {
+    unique_code: "clean-01",
+    name: "Clean Isolation",
+    description: "Verify clean fork rejection and canonical path guard",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  try {
+    fs.mkdirSync(path.join(chDir, "ro", "sub"), { recursive: true });
+    fs.mkdirSync(path.join(chDir, "workers", "w1"), { recursive: true });
+    fs.writeFileSync(path.join(chDir, "ro", "safe.txt"), "SAFE_CONTENT\n", "utf-8");
+    fs.writeFileSync(path.join(chDir, "workers", "w1", "secret_peer.txt"), "PEER_CONTAMINATION\n", "utf-8");
+    fs.writeFileSync(path.join(chDir, "mailbox.jsonl"), '{"from":"w1","content":"TEAM_SECRET"}\n', "utf-8");
+    fs.symlinkSync(path.join(chDir, "workers", "w1", "secret_peer.txt"), path.join(chDir, "ro", "link_to_peer.txt"));
+
+    // 1. Canonical path guard blocks direct, ../ normalized, symlink, .pinwhy, .control, and mailbox.jsonl while allowing safe ro/safe.txt
+    assert.equal(isCleanIsolatedPath(chDir, "ro/safe.txt:1-2"), false);
+    assert.equal(isCleanIsolatedPath(chDir, "ro/../workers/w1/secret_peer.txt:1-2"), true);
+    assert.equal(isCleanIsolatedPath(chDir, "ro/sub/../../.pinwhy/events.jsonl"), true);
+    assert.equal(isCleanIsolatedPath(chDir, "ro/link_to_peer.txt"), true);
+    assert.equal(isCleanIsolatedPath(chDir, "mailbox.jsonl"), true);
+
+    // 2. Both formatTeamInboxBlock and buildTeammateInitialPrompt filter traversal & symlink escapes in clean mode
+    const mb = new CollabMailbox(chDir);
+    mb.registerMember({ memberId: "w_clean", title: "Clean", mode: "clean" });
+    mb.postMessage({
+      from: "lead",
+      to: "w_clean",
+      kind: "directive",
+      content: "Check safe file",
+      attachments: ["ro/../workers/w1/secret_peer.txt", "ro/link_to_peer.txt", "mailbox.jsonl", "ro/safe.txt:1-2"],
+    });
+    const block = formatTeamInboxBlock(mb.drainUnread("w_clean"), chDir, { blockPeerWorkers: true });
+    assert.match(block, /SAFE_CONTENT/);
+    assert.doesNotMatch(block, /PEER_CONTAMINATION/);
+    assert.doesNotMatch(block, /TEAM_SECRET/);
+
+    const prompt = buildTeammateInitialPrompt({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      workerId: "w_clean",
+      workerDir: path.join(chDir, "workers", "w_clean"),
+      spec: {
+        title: "Clean Audit",
+        task: "Inspect independently",
+        mode: "clean",
+        focus_files: ["ro/../workers/w1/secret_peer.txt", "ro/link_to_peer.txt", "ro/safe.txt"],
+      },
+      mode: "clean",
+      tier: "fast",
+      roster: [],
+      tasks: [],
+    });
+    assert.match(prompt, /SAFE_CONTENT/);
+    assert.doesNotMatch(prompt, /PEER_CONTAMINATION/);
+
+    // 3. team_fork MUST reject mode="clean" at L0
+    const runtime = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      getDeadlineMs: () => Date.now() + 300_000,
+      getWorkerContextTokens: () => 0,
+      spawnWorker: async () => {
+        throw new Error("should_not_spawn_clean_fork");
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+    });
+    const forkRes = await runtime.forkMember({
+      source: "self",
+      title: "Illegal Clean Fork",
+      task: "Try clean fork",
+      mode: "clean",
+    });
+    assert.equal(forkRes.ok, false);
+    assert.match(forkRes.error ?? "", /team_spawn\(mode='clean'\)/);
+    await runtime.shutdownAll();
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-12: Review P2-10, P2-11 & P2-12 — Monotonic step artifacts across LRU resume, transient submitFlag timeout never fabricates rejection, and team_close uses 15s conclude cap", async () => {
+  const chDir = makeTempDir("fruit-c2-p2-10-11-12-");
+  const ch: Challenge = {
+    unique_code: "misc-01",
+    name: "Artifact & IPC Integrity",
+    description: "Verify monotonic artifacts, transient flag errors, and team_close timeout",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  try {
+    // 1. P2-10: Monotonic stepCounter offset preserves historical step_0001_read.log across resumed worker lifecycles
+    const artDir = path.join(chDir, "artifacts", "s1-p1-w2");
+    fs.mkdirSync(artDir, { recursive: true });
+    assert.equal(resolveNextArtifactStepOffset(artDir), 0);
+    const controlCfgPath = path.join(chDir, "ctrl_w2.json");
+    fs.writeFileSync(
+      controlCfgPath,
+      JSON.stringify({
+        workerId: "s1-p1-w2",
+        workerToken: "tok",
+        proxyPort: 1,
+        challengeDir: chDir,
+        artifactsDir: path.join(chDir, "artifacts"),
+        allowedTargets: [],
+        forbiddenHosts: [],
+      }),
+      "utf-8",
+    );
+    const prevCfgEnv = process.env.FRUIT_WORKER_CONFIG;
+    process.env.FRUIT_WORKER_CONFIG = controlCfgPath;
+    try {
+      const invokeLife = async (payload: string) => {
+        let handler: ((ev: Record<string, unknown>) => Promise<unknown>) | undefined;
+        outputAndPacing({
+          on: (name: string, fn: (ev: Record<string, unknown>) => Promise<unknown>) => {
+            if (name === "tool_result") handler = fn;
+          },
+        } as unknown as Parameters<typeof outputAndPacing>[0]);
+        assert.ok(handler);
+        await handler({ toolName: "read", content: [{ type: "text", text: payload }], details: {} });
+      };
+      // Life 1 writes >16KB -> archives step_0001_read.log
+      await invokeLife("BEFORE_LIFE_1_".repeat(1500));
+      // Life 2 (simulating LRU --session resume with SAME workerId) -> archives step_0002_read.log without overwriting step_0001!
+      await invokeLife("AFTER_LIFE_2_".repeat(1500));
+      const files = fs.readdirSync(artDir).sort();
+      assert.deepEqual(files, ["step_0001_read.log", "step_0002_read.log"]);
+      assert.match(fs.readFileSync(path.join(artDir, "step_0001_read.log"), "utf-8"), /^BEFORE_LIFE_1_/);
+      assert.match(fs.readFileSync(path.join(artDir, "step_0002_read.log"), "utf-8"), /^AFTER_LIFE_2_/);
+      assert.equal(resolveNextArtifactStepOffset(artDir), 2);
+    } finally {
+      if (prevCfgEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;
+      else process.env.FRUIT_WORKER_CONFIG = prevCfgEnv;
+    }
+
+    // 2. P2-11: Concurrent submitFlag timeout MUST NOT return previouslyRejected=true to waiter or record rejection in store
+    const submittingFlags = new Set<string>();
+    const client = {
+      submitFlag: async () => {
+        await new Promise((r) => setTimeout(r, 25));
+        throw new Error("mock_network_timeout");
+      },
+    } as unknown as TSecClient;
+    const ipc = createWorkerIpcCallbacks({
+      worker: {} as PiRpcWorker,
+      workerId: "w1",
+      challenge: ch,
+      effectiveDomain: "web",
+      isMultiFlag: false,
+      store,
+      client,
+      proxyPort: 0,
+      siblingTargetIps: () => [],
+      submittingFlags,
+      doomReasons: new Set(),
+      log: () => undefined,
+      onFlagsUpdated: () => undefined,
+      onMilestoneResetStall: () => undefined,
+      extendMultiFlagDeadline: () => undefined,
+      grantSingleFlagMilestoneBonus: () => undefined,
+      abortAllChallengeWorkers: () => undefined,
+    });
+
+    const firstP = ipc.onFlag("flag{transient_timeout_case}", "agent:submit_flag");
+    const waiterP = ipc.onFlag("flag{transient_timeout_case}", "sniffer:bash");
+    await assert.rejects(firstP, /mock_network_timeout/);
+    const waiterRes = await waiterP;
+    assert.equal(waiterRes.accepted, false);
+    assert.equal(waiterRes.duplicate, false);
+    assert.equal(waiterRes.previouslyRejected, undefined, "Transient timeout must NEVER fabricate previouslyRejected=true");
+    assert.equal(waiterRes.transientError, true);
+    assert.equal(store.getFlagStatus("flag{transient_timeout_case}"), undefined);
+
+    // 3. P2-12: runWarmConclude applies 15s fast timeout to team_close:* reasons (matching 30s IPC contract)
+    let capturedTimeoutMs = 0;
+    const fakeWorker = {
+      workerId: "s1-p1-w1",
+      isRunning: () => true,
+      wasAbortRequested: () => false,
+      promptAndWait: async (_msg: string, timeoutMs?: number) => {
+        capturedTimeoutMs = timeoutMs ?? 0;
+        return '{"confirmed_facts":[],"dead_ends":[],"open_leads":[],"credentials":[],"internal_hosts":[]}';
+      },
+    } as unknown as PiRpcWorker;
+    await runWarmConclude(fakeWorker, store, { allowedTargets: [], forbiddenHosts: [] }, "team_close:lead_closed");
+    assert.equal(capturedTimeoutMs, 15_000, "team_close:* must use 15s fast warmConclude timeout");
+  } finally {
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });

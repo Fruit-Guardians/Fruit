@@ -174,8 +174,8 @@ export async function runWarmConclude(
     await worker.waitForIdleAfterAbort(2_500);
     if (!worker.isRunning()) return null;
   }
-  const effectiveTimeoutMs =
-    timeoutMs ?? (reason.startsWith("lead_stop:") ? WARM_CONCLUDE_STOP_TIMEOUT_MS : WARM_CONCLUDE_TIMEOUT_MS);
+  const isQuickClose = reason.startsWith("lead_stop:") || reason.startsWith("team_close:");
+  const effectiveTimeoutMs = timeoutMs ?? (isQuickClose ? WARM_CONCLUDE_STOP_TIMEOUT_MS : WARM_CONCLUDE_TIMEOUT_MS);
   const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, effectiveTimeoutMs);
   const report = parseConcludeJson(reply);
   if (!report) return null;

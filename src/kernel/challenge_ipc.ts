@@ -10,10 +10,12 @@ import type { TSecClient } from "./tsec_client.js";
 import type { Challenge, ChallengeDomain, FlagAsset } from "./types.js";
 import { shortWorkerLabel, type LogLevel } from "./ui.js";
 
-/** 按 `submittingFlags` 集合绑定在途提测 Promise，使并发重复提交等待真实终态后再回传（绝不把并发诱饵误判成已接受） */
-const inFlightFlagVerdicts = new WeakMap<Set<string>, Map<string, Promise<FlagAsset["status"]>>>();
+type InFlightFlagVerdict = FlagAsset["status"] | "error";
 
-function getInFlightMap(set: Set<string>): Map<string, Promise<FlagAsset["status"]>> {
+/** 按 `submittingFlags` 集合绑定在途提测 Promise，使并发重复提交等待真实终态后再回传（绝不把并发诱饵或通信异常误判成已接受/明确拒收） */
+const inFlightFlagVerdicts = new WeakMap<Set<string>, Map<string, Promise<InFlightFlagVerdict>>>();
+
+function getInFlightMap(set: Set<string>): Map<string, Promise<InFlightFlagVerdict>> {
   let map = inFlightFlagVerdicts.get(set);
   if (!map) {
     map = new Map();
@@ -55,7 +57,13 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
   onFlag: (
     flag: string,
     source: string,
-  ) => Promise<{ accepted: boolean; duplicate?: boolean; previouslyRejected?: boolean; completed?: boolean }>;
+  ) => Promise<{
+    accepted: boolean;
+    duplicate?: boolean;
+    previouslyRejected?: boolean;
+    transientError?: boolean;
+    completed?: boolean;
+  }>;
   onAsset: (payload: Record<string, unknown>) => Promise<{ accepted: boolean; reason?: string }>;
 } {
   const { challenge: ch, store, worker, workerId } = ctx;
@@ -79,10 +87,14 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
     const pending = inFlightMap.get(flag);
     if (pending || ctx.submittingFlags.has(flag)) {
       if (pending) {
-        const resolvedStatus = await pending.catch(() => "rejected" as const);
+        const resolvedStatus = await pending.catch(() => "error" as const);
         const completedNow = store.acceptedFlagCount() >= ch.flag_count;
         if (resolvedStatus === "accepted" || resolvedStatus === "duplicate") {
           return { accepted: false, duplicate: true, completed: completedNow };
+        }
+        // 关键不变量（P2-11）：上游网络/超时异常不是平台明确拒收，严禁向等待者伪造 previouslyRejected=true
+        if (resolvedStatus === "error") {
+          return { accepted: false, duplicate: false, transientError: true, completed: completedNow };
         }
         return { accepted: false, duplicate: false, previouslyRejected: true, completed: completedNow };
       }
@@ -90,14 +102,14 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
     }
 
     ctx.submittingFlags.add(flag);
-    let resolveInFlight!: (status: FlagAsset["status"]) => void;
-    const verdictPromise = new Promise<FlagAsset["status"]>((resolve) => {
+    let resolveInFlight!: (status: InFlightFlagVerdict) => void;
+    const verdictPromise = new Promise<InFlightFlagVerdict>((resolve) => {
       resolveInFlight = resolve;
     });
     inFlightMap.set(flag, verdictPromise);
 
     let sub;
-    let status: FlagAsset["status"] = "rejected";
+    let status: InFlightFlagVerdict = "error";
     try {
       sub = await ctx.client.submitFlag(ch.unique_code, flag);
       status = sub.correct ? (sub.duplicate ? "duplicate" : "accepted") : "rejected";

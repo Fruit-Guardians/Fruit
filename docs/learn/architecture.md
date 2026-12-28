@@ -108,7 +108,7 @@ flowchart LR
 
 ## 6. Agent 协作循环与双轨调度
 
-### 题内活协作（默认 `--orchestration team` Collab V2，详尽设计与协议见 [agent-collaboration.md](agent-collaboration.md) 与 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)；兼容 `--orchestration lead` 见 [ADR-0001](../adr/0001-live-lead-pool-over-batch-waves.md)）
+### 题内活协作（稳定默认 `--orchestration lead` 见 [ADR-0001](../adr/0001-live-lead-pool-over-batch-waves.md)；下一代 `--orchestration team` Collab V2 见 [agent-collaboration.md](agent-collaboration.md) 与 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)）
 
 ```mermaid
 sequenceDiagram

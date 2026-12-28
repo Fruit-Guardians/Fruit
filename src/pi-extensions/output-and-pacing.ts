@@ -201,9 +201,30 @@ export function shapeToolOutput(
  * 1. 全量归档与整形：将超大输出归档至 `artifacts/<workerId>/step_<n>.log`（超 50KB 时优先复制 Pi 的 `fullOutputPath` 防前半段丢失），再执行 HTML 骨架化或头尾截断；
  * 2. 零缓存破坏节奏注入：轮询 `GET /internal/pacing-and-sync`，仅在 `tool_result` 尾部追加 `[Budget: ...]` 与增量 `[TEAM SYNC]`，绝不改动 System Prompt 破坏 KV-Cache。
  */
+/**
+ * 扫描既有归档目录中的最大 step 序号作为起点：
+ * 防止同一 `workerId` 经 LRU `--session` 透明恢复重启新 Pi 进程后，从 `step_0001` 重头编号覆盖历史证据文件（P2-10）。
+ */
+export function resolveNextArtifactStepOffset(workerArtifactsDir: string): number {
+  try {
+    if (!fs.existsSync(workerArtifactsDir)) return 0;
+    let maxStep = 0;
+    for (const entry of fs.readdirSync(workerArtifactsDir)) {
+      const m = /^step_(\d+)_.*\.log$/.exec(entry);
+      if (m) {
+        const num = Number(m[1]);
+        if (Number.isFinite(num) && num > maxStep) maxStep = num;
+      }
+    }
+    return maxStep;
+  } catch {
+    return 0;
+  }
+}
+
 export default function outputAndPacing(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
-  let stepCounter = 0;
+  let stepCounter = cfg ? resolveNextArtifactStepOffset(path.join(cfg.artifactsDir, cfg.workerId)) : 0;
 
   pi.on("tool_result", async (event) => {
     if (!cfg) return;

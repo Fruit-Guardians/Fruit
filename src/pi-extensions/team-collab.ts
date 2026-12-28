@@ -38,11 +38,10 @@ const TeamSpawnParams = Type.Object({
 const TeamForkParams = Type.Object({
   source: Type.String({
     description:
-      "Source session to fork context from: 'self' (fork Lead's own live context for 95%+ KV-Cache hit) or an existing teammate ID like 'w1'.",
+      "Source session to fork context from: 'self' (Lead's own live session) or an existing teammate ID like 'w1'. Always runs in 'team' mode (use team_spawn(mode='clean') for isolated fresh-eyes review).",
   }),
   title: Type.String({ description: "Short mission title for the forked branch." }),
   task: Type.String({ description: "Specific branch mission to explore from the inherited context." }),
-  mode: Type.Optional(ModeSchema),
   tier: Type.Optional(TierSchema),
   boundaries: Type.Optional(Type.String({ description: "Explicit scope boundaries to prevent overlap." })),
   task_id: Type.Optional(Type.String({ description: "Optional shared task ID." })),
@@ -130,7 +129,7 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
     name: "team_fork",
     label: "Fork Warm Context",
     description:
-      "Fork a new teammate directly from 'self' (Lead's own live context) or an existing teammate (e.g. 'w1') using native session forking. The forked teammate inherits the complete prior conversation prefix (95%+ KV-Cache hit on Turn 1) in a fresh writable workspace—ideal for branching parallel hypotheses without telephone-game loss.",
+      "Fork a new 'team' mode teammate directly from 'self' (Lead's own live session) or an existing teammate (e.g. 'w1') using native session forking. The forked teammate inherits completed prior turns in a fresh writable workspace—ideal for branching parallel hypotheses without telephone-game loss. For cognitively isolated fresh eyes, use team_spawn(mode='clean') instead.",
     parameters: TeamForkParams,
     async execute(_id, rawParams) {
       const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/fork", "POST", rawParams, 60_000);

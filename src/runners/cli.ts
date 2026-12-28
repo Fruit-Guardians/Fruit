@@ -112,7 +112,7 @@ Options:
   --run-id <id>             Custom run directory name under runs/
   --runs-dir <path>         Explicit absolute/relative output directory
   --max-concurrency <N>     Override profile maxConcurrency slots
-  --orchestration <mode>    Orchestration mode: team (Collab V2 full-cap Lead, default) | lead | deep | waves
+  --orchestration <mode>    Orchestration mode: lead (default) | team (Collab V2 full-cap Lead) | deep | waves
   --max-live-workers <N>    Max concurrent workers per challenge in lead mode
   --base-url <url>          Override BENCHMARK_BASE_URL
   --token <token>           Override BENCHMARK_TOKEN

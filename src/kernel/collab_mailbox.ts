@@ -1,14 +1,16 @@
 /**
- * Collab V2 策略分层双向信箱与共享 DAG 任务板（L0 纯确定性核心模块）：
+ * Collab V2 策略分层双向信箱与洁净室路径隔离守卫（L0 纯确定性核心模块）：
  * - `CollabMailbox`：将全部跨 Agent 消息追加持久化至 `challengeDir/mailbox.jsonl`，
- *   物理强制 `mode="clean"` 单线隔离（仅允许与 `lead` 双向通信），并对非 Lead 成员实施聊天风暴限流；
- * - `SharedTaskBoard`：直接投影到 `ChallengeStateStore` 的 Pinwhy `intent` 节点（严守单一事实源），
- *   维护 `blocked_by` 依赖边自动解锁与显式 `claimable` 自治认领开关（默认 `false`，避免探索任务盲目抢单）。
+ *   采用**逐条已投递序号集合**（而非单高水位游标），彻底消除紧急 `steer` 跳过并吞掉更早未读普通消息的缺陷；
+ * - 物理强制 `mode="clean"` 单线隔离（仅允许与 `lead` 双向通信），并对非 Lead 成员实施聊天风暴限流；
+ * - `isCleanIsolatedPath`：在 `path.resolve + realpathSync` 规范化之后判定路径是否落入兄弟 `workers/`、
+ *   `.pinwhy/`、`.control/` 或 `mailbox.jsonl`，防止相对路径穿越（`foo/../workers/...`）与符号链接绕过。
  */
 import fs from "node:fs";
 import path from "node:path";
 import { judgeReadFileRef } from "./evidence_index.js";
-import type { ChallengeStateStore } from "./state_store.js";
+
+export { SharedTaskBoard, type CollabTaskRecord, type CollabTaskStatus } from "./collab_tasks.js";
 
 export type CollabMode = "team" | "clean";
 
@@ -33,22 +35,6 @@ export interface CollabMessageRecord {
   task_id?: string;
 }
 
-export type CollabTaskStatus = "open" | "in_progress" | "blocked" | "done" | "abandoned";
-
-export interface CollabTaskRecord {
-  id: string;
-  title: string;
-  description: string;
-  status: CollabTaskStatus;
-  owner?: string;
-  blocked_by: string[];
-  claimable: boolean;
-  result_summary?: string;
-  evidence_paths?: string[];
-  created_ts: number;
-  updated_ts: number;
-}
-
 export interface CollabMemberMeta {
   memberId: string;
   title: string;
@@ -59,16 +45,70 @@ const MAX_CONSECUTIVE_MSG_ONLY = 3;
 const MAX_OUTBOUND_PER_MEMBER = 24;
 const MAX_MESSAGE_CHARS = 3_200;
 
+/** 将可能不存在末级文件的目标路径沿最近存在祖先做 `realpathSync` 规范化，用于防符号链接与 `..` 穿越 */
+function resolveCanonicalTargetPath(absPath: string): string {
+  const normalized = path.resolve(absPath);
+  const missingTail: string[] = [];
+  let probe = normalized;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    missingTail.unshift(path.basename(probe));
+    probe = parent;
+  }
+  try {
+    const realBase = fs.realpathSync(probe);
+    return missingTail.length > 0 ? path.join(realBase, ...missingTail) : realBase;
+  } catch {
+    return normalized;
+  }
+}
+
+/**
+ * 规范化洁净室路径隔离守卫（Fail-Closed）：
+ * 在剥离 `:start-end` 行号切片并完成 `path.resolve` + `realpathSync` 规范化后，
+ * 拦截所有落在 `challengeDir` 之外，或指向 `workers/`、`.pinwhy/`、`.control/`、`mailbox.jsonl` 的路径引用。
+ */
+export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boolean {
+  const trimmed = rawRef.trim();
+  if (!trimmed) return true;
+  const filePart = trimmed.replace(/:\d+(?:-\d+)?$/, "").trim();
+  if (!filePart) return true;
+
+  const realRoot = resolveCanonicalTargetPath(challengeDir);
+  const candidateAbs = path.isAbsolute(filePart) ? filePart : path.resolve(realRoot, filePart);
+  const canonicalTarget = resolveCanonicalTargetPath(candidateAbs);
+
+  const rel = path.relative(realRoot, canonicalTarget);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    return true;
+  }
+  const posixRel = rel.split(path.sep).join("/");
+  if (
+    posixRel === "workers" ||
+    posixRel.startsWith("workers/") ||
+    posixRel === ".pinwhy" ||
+    posixRel.startsWith(".pinwhy/") ||
+    posixRel === ".control" ||
+    posixRel.startsWith(".control/") ||
+    posixRel === "mailbox.jsonl"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 持久化双向信箱（`challengeDir/mailbox.jsonl`）：
- * - 统一管理成员路由权限、未读游标与防聊天风暴限流；
- * - 所有发出的消息即时落盘，供人类审计、CLI `inspect` 与 Studio 实时还原团队对话流。
+ * - 使用 `joinedAtSeq` + `deliveredSeqs: Set<number>` 逐条确认投递，绝不因非连续 `steer` 丢失早先普通消息；
+ * - 统一管理成员路由权限与防聊天风暴限流；所有发出消息即时落盘供 `inspect` 与 Studio 还原。
  */
 export class CollabMailbox {
   private readonly mailboxPath: string;
   private readonly members = new Map<string, CollabMemberMeta>();
   private readonly messages: CollabMessageRecord[] = [];
-  private readonly readCursors = new Map<string, number>();
+  private readonly joinedAtSeq = new Map<string, number>();
+  private readonly deliveredSeqs = new Map<string, Set<number>>();
   private readonly consecutiveMsgOnly = new Map<string, number>();
   private readonly outboundCounts = new Map<string, number>();
   private seq = 0;
@@ -77,6 +117,8 @@ export class CollabMailbox {
     fs.mkdirSync(challengeDir, { recursive: true });
     this.mailboxPath = path.join(challengeDir, "mailbox.jsonl");
     this.members.set("lead", { memberId: "lead", title: "Team Lead", mode: "team" });
+    this.joinedAtSeq.set("lead", 0);
+    this.deliveredSeqs.set("lead", new Set());
   }
 
   getMailboxPath(): string {
@@ -85,9 +127,12 @@ export class CollabMailbox {
 
   registerMember(meta: CollabMemberMeta): void {
     this.members.set(meta.memberId, meta);
-    // 新成员从当前序列号起步，避免被加入前已过时的历史广播刷屏
-    if (!this.readCursors.has(meta.memberId)) {
-      this.readCursors.set(meta.memberId, this.seq);
+    // 新成员仅消费加入之后的新消息，避免被历史广播刷屏
+    if (!this.joinedAtSeq.has(meta.memberId)) {
+      this.joinedAtSeq.set(meta.memberId, this.seq);
+    }
+    if (!this.deliveredSeqs.has(meta.memberId)) {
+      this.deliveredSeqs.set(meta.memberId, new Set());
     }
   }
 
@@ -217,30 +262,55 @@ export class CollabMailbox {
     return { ok: true, message: record, recipients };
   }
 
-  /** 将指定消息对某接收者标记为已读（例如 urgent steer 直投后避免在 tool_result 尾部重复注入） */
-  markReadUpTo(recipientId: string, seq: number): void {
-    const cur = this.readCursors.get(recipientId) ?? 0;
-    if (seq > cur) this.readCursors.set(recipientId, seq);
+  /**
+   * 仅确认某一条已实际成功投递的消息（例如 urgent steer 成功返回后）；
+   * 严禁按高水位游标批量确认更早的未读普通消息。
+   */
+  markMessageDelivered(recipientId: string, seq: number): void {
+    let set = this.deliveredSeqs.get(recipientId);
+    if (!set) {
+      set = new Set();
+      this.deliveredSeqs.set(recipientId, set);
+    }
+    set.add(seq);
   }
 
-  /** 拉取并标记已读某成员的未读消息队列 */
-  drainUnread(recipientId: string): CollabMessageRecord[] {
+  /** 无副作用查看指定成员当前全部未投递消息 */
+  peekUnread(recipientId: string): CollabMessageRecord[] {
     const member = this.members.get(recipientId);
     if (!member) return [];
-    const cursor = this.readCursors.get(recipientId) ?? 0;
-    const unread = this.messages.filter((m) => {
-      if (m.seq <= cursor || m.from === recipientId) return false;
+    const joinedAt = this.joinedAtSeq.get(recipientId) ?? 0;
+    const delivered = this.deliveredSeqs.get(recipientId);
+    return this.messages.filter((m) => {
+      if (m.seq <= joinedAt || m.from === recipientId) return false;
+      if (delivered?.has(m.seq)) return false;
       if (m.to === recipientId) return true;
       if (m.to === "all" && member.mode === "team") return true;
       return false;
     });
-    if (unread.length > 0) {
-      this.readCursors.set(recipientId, unread[unread.length - 1].seq);
+  }
+
+  /** 快速检测指定成员是否存在未读消息（供 Lead 终态检查使用，不消费消息） */
+  hasUnread(recipientId: string): boolean {
+    return this.peekUnread(recipientId).length > 0;
+  }
+
+  /** 拉取并逐条标记已投递某成员的全部未读消息 */
+  drainUnread(recipientId: string): CollabMessageRecord[] {
+    const unread = this.peekUnread(recipientId);
+    if (unread.length === 0) return [];
+    let set = this.deliveredSeqs.get(recipientId);
+    if (!set) {
+      set = new Set();
+      this.deliveredSeqs.set(recipientId, set);
+    }
+    for (const m of unread) {
+      set.add(m.seq);
     }
     return unread;
   }
 
-  /** 获取最近 N 条全部消息（用于复盘/诊断，不移动任何游标） */
+  /** 获取最近 N 条全部消息（用于复盘/诊断，不改变投递状态） */
   getRecentMessages(limit = 20): CollabMessageRecord[] {
     return this.messages.slice(-Math.max(1, limit));
   }
@@ -248,7 +318,7 @@ export class CollabMailbox {
 
 /**
  * 将未读信箱消息格式化为紧凑 `<team_inbox>` 注入块：
- * 显式标注发送者与消息类型，并经 `judgeReadFileRef` 解析安全文件切片（自动封锁 `.control/`），
+ * 显式标注发送者与消息类型，并经规范化路径守卫 + `judgeReadFileRef` 解析安全文件切片（自动封锁 `.control/`），
  * 仅追加在 `tool_result` 尾部或作为 `idle` 唤醒 `prompt`，严格保护 KV-Cache 前缀。
  */
 export function formatTeamInboxBlock(
@@ -262,17 +332,17 @@ export function formatTeamInboxBlock(
     const header = `[${m.id} | from=${m.from} -> to=${m.to} | kind=${m.kind}${m.urgent ? " | URGENT" : ""}${m.task_id ? ` | task=${m.task_id}` : ""}]`;
     lines.push(header, m.content);
     if (m.attachments?.length) {
-      for (const ref of m.attachments.slice(0, 3)) {
-        // clean 模式下同样阻止借附件指针窥探兄弟 workers/ 或 .pinwhy/
-        if (
-          opts?.blockPeerWorkers &&
-          (/^(?:\.\/)?workers(?:\/|$)/.test(ref) || /^(?:\.\/)?\.pinwhy(?:\/|$)/.test(ref))
-        ) {
+      let included = 0;
+      for (const ref of m.attachments) {
+        if (included >= 3) break;
+        // clean 模式下经规范化真实路径守卫拦截兄弟 workers/、.pinwhy/、.control/ 与 mailbox.jsonl
+        if (opts?.blockPeerWorkers && isCleanIsolatedPath(challengeDir, ref)) {
           continue;
         }
         const excerpt = judgeReadFileRef(challengeDir, ref, 60);
         if (!excerpt.startsWith("Error:")) {
           lines.push(excerpt);
+          included += 1;
         }
       }
     }
@@ -280,234 +350,4 @@ export function formatTeamInboxBlock(
   }
   lines.push("</team_inbox>");
   return lines.join("\n").trim();
-}
-
-interface InternalTaskEntry {
-  id: string;
-  title: string;
-  description: string;
-  rawStatus: "open" | "in_progress" | "done" | "abandoned";
-  owner?: string;
-  blocked_by: string[];
-  claimable: boolean;
-  result_summary?: string;
-  evidence_paths?: string[];
-  created_ts: number;
-  updated_ts: number;
-}
-
-/**
- * 共享 DAG 任务板（投影于 `ChallengeStateStore` 的 Pinwhy `intent` 单一事实源）：
- * - 每条任务在 Pinwhy 中落盘对应原生 `intent` 节点，绝不另建重复的 `tasks.json`；
- * - 动态计算 `blocked` 态（任意前置依赖未 `done` 即为 `blocked`），依赖满足后自动解锁并通知 Lead；
- * - 默认 `claimable: false` 由 Lead 统筹派活，显式标 `claimable: true` 时允许 `team` 队友自治认领。
- */
-export class SharedTaskBoard {
-  private readonly store: ChallengeStateStore;
-  private readonly tasks = new Map<string, InternalTaskEntry>();
-
-  constructor(store: ChallengeStateStore) {
-    this.store = store;
-  }
-
-  private toPublicRecord(entry: InternalTaskEntry): CollabTaskRecord {
-    const isBlocked =
-      entry.rawStatus === "open" &&
-      entry.blocked_by.some((depId) => {
-        const dep = this.tasks.get(depId);
-        return dep !== undefined && dep.rawStatus !== "done";
-      });
-    return {
-      id: entry.id,
-      title: entry.title,
-      description: entry.description,
-      status: isBlocked ? "blocked" : entry.rawStatus,
-      ...(entry.owner ? { owner: entry.owner } : {}),
-      blocked_by: [...entry.blocked_by],
-      claimable: entry.claimable,
-      ...(entry.result_summary ? { result_summary: entry.result_summary } : {}),
-      ...(entry.evidence_paths?.length ? { evidence_paths: [...entry.evidence_paths] } : {}),
-      created_ts: entry.created_ts,
-      updated_ts: entry.updated_ts,
-    };
-  }
-
-  createTask(input: {
-    title: string;
-    description?: string;
-    owner?: string;
-    blocked_by?: string[];
-    claimable?: boolean;
-  }): CollabTaskRecord {
-    const title = input.title.trim().slice(0, 120) || "Untitled task";
-    const description = (input.description ?? title).trim().slice(0, 600);
-    const blockedBy = Array.from(new Set((input.blocked_by ?? []).map((s) => s.trim()).filter(Boolean))).filter((id) =>
-      this.tasks.has(id),
-    );
-    const claimable = Boolean(input.claimable);
-    const now = Date.now();
-    const detail = [
-      description,
-      blockedBy.length > 0 ? `[blocked_by=${blockedBy.join(",")}]` : "",
-      claimable ? "[claimable=true]" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-
-    const intent = this.store.createIntent(title, detail);
-    const entry: InternalTaskEntry = {
-      id: intent.id,
-      title,
-      description,
-      rawStatus: input.owner ? "in_progress" : "open",
-      owner: input.owner,
-      blocked_by: blockedBy,
-      claimable,
-      created_ts: now,
-      updated_ts: now,
-    };
-    this.tasks.set(entry.id, entry);
-    return this.toPublicRecord(entry);
-  }
-
-  getTask(taskId: string): CollabTaskRecord | undefined {
-    const e = this.tasks.get(taskId);
-    return e ? this.toPublicRecord(e) : undefined;
-  }
-
-  listTasks(): CollabTaskRecord[] {
-    return Array.from(this.tasks.values()).map((e) => this.toPublicRecord(e));
-  }
-
-  updateTask(
-    taskId: string,
-    patch: {
-      status?: "open" | "in_progress" | "done" | "abandoned";
-      owner?: string;
-      result_summary?: string;
-      evidence_paths?: string[];
-      claimable?: boolean;
-    },
-  ): { ok: true; task: CollabTaskRecord; unblocked: CollabTaskRecord[] } | { ok: false; error: string } {
-    const entry = this.tasks.get(taskId);
-    if (!entry) return { ok: false, error: `Unknown task '${taskId}'.` };
-
-    const previouslyBlocked = new Set<string>();
-    for (const t of this.tasks.values()) {
-      if (this.toPublicRecord(t).status === "blocked") previouslyBlocked.add(t.id);
-    }
-
-    if (patch.status) entry.rawStatus = patch.status;
-    if (patch.owner !== undefined) entry.owner = patch.owner || undefined;
-    if (patch.result_summary !== undefined) entry.result_summary = patch.result_summary.trim().slice(0, 800);
-    if (patch.evidence_paths !== undefined) {
-      entry.evidence_paths = patch.evidence_paths.map((s) => s.trim()).filter(Boolean).slice(0, 6);
-    }
-    if (typeof patch.claimable === "boolean") entry.claimable = patch.claimable;
-    entry.updated_ts = Date.now();
-
-    if (patch.status === "done" || patch.status === "abandoned") {
-      try {
-        this.store.finishIntent(
-          entry.id,
-          patch.status === "done" ? "done" : "dead",
-          entry.result_summary || `${patch.status} by ${entry.owner ?? "lead"}`,
-        );
-      } catch {
-        // Ignore duplicate finish transitions
-      }
-    }
-
-    const unblocked: CollabTaskRecord[] = [];
-    if (entry.rawStatus === "done") {
-      for (const t of this.tasks.values()) {
-        if (previouslyBlocked.has(t.id)) {
-          const pub = this.toPublicRecord(t);
-          if (pub.status === "open") unblocked.push(pub);
-        }
-      }
-    }
-
-    return { ok: true, task: this.toPublicRecord(entry), unblocked };
-  }
-
-  /** 仅允许认领显式标记 `claimable=true` 且全部前置依赖已满足的任务 */
-  claimNextClaimable(workerId: string): CollabTaskRecord | null {
-    for (const entry of this.tasks.values()) {
-      if (!entry.claimable || entry.rawStatus !== "open") continue;
-      const pub = this.toPublicRecord(entry);
-      if (pub.status !== "open") continue;
-      entry.rawStatus = "in_progress";
-      entry.owner = workerId;
-      entry.updated_ts = Date.now();
-      return this.toPublicRecord(entry);
-    }
-    return null;
-  }
-
-  /** 统一处理 `/internal/collab/tasks` 请求与权限校验，解耦运行时路由逻辑 */
-  handleAction(opts: {
-    senderId: string;
-    isLead: boolean;
-    senderMode?: CollabMode;
-    body: Record<string, unknown>;
-    roster: CollabMemberMeta[];
-    onClaimed?: (taskId: string) => void;
-    onUnblocked?: (taskId: string, unlocked: CollabTaskRecord) => void;
-    onLog?: (action: string, data: Record<string, unknown>) => void;
-  }): Record<string, unknown> {
-    const { senderId, isLead, senderMode, body, roster } = opts;
-    if (!isLead && senderMode === "clean") {
-      return { ok: false, error: "Clean-mode members do not have access to the shared task board." };
-    }
-    const action = String(body.action ?? "list");
-    if (action === "list") {
-      return { ok: true, tasks: this.listTasks(), roster };
-    }
-    if (action === "create") {
-      if (!isLead) return { ok: false, error: "Only Lead may create shared tasks." };
-      const task = this.createTask({
-        title: String(body.title ?? ""),
-        description: typeof body.description === "string" ? body.description : undefined,
-        owner: typeof body.owner === "string" ? body.owner : undefined,
-        blocked_by: Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
-        claimable: Boolean(body.claimable),
-      });
-      opts.onLog?.("task_create", { task_id: task.id, title: task.title, claimable: task.claimable });
-      return { ok: true, task };
-    }
-    if (action === "claim") {
-      if (isLead) return { ok: false, error: "Lead assigns tasks via create/update; claim is for team members." };
-      const claimed = this.claimNextClaimable(senderId);
-      if (!claimed) return { ok: false, error: "No unblocked claimable tasks currently available." };
-      opts.onClaimed?.(claimed.id);
-      opts.onLog?.("task_claim", { task_id: claimed.id, worker_id: senderId });
-      return { ok: true, task: claimed };
-    }
-    if (action === "update") {
-      const taskId = String(body.task_id ?? "");
-      const res = this.updateTask(taskId, {
-        status:
-          body.status === "open" || body.status === "in_progress" || body.status === "done" || body.status === "abandoned"
-            ? body.status
-            : undefined,
-        owner: typeof body.owner === "string" ? body.owner : undefined,
-        result_summary: typeof body.result_summary === "string" ? body.result_summary : undefined,
-        evidence_paths: Array.isArray(body.evidence_paths) ? body.evidence_paths.map(String) : undefined,
-        claimable: typeof body.claimable === "boolean" ? body.claimable : undefined,
-      });
-      if (!res.ok) return res;
-      for (const unlocked of res.unblocked) {
-        opts.onUnblocked?.(taskId, unlocked);
-      }
-      opts.onLog?.("task_update", {
-        task_id: taskId,
-        status: res.task.status,
-        by: senderId,
-        unblocked: res.unblocked.length,
-      });
-      return { ok: true, task: res.task, unblocked: res.unblocked };
-    }
-    return { ok: false, error: `Unknown tasks action '${action}'.` };
-  }
 }

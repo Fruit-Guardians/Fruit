@@ -1,5 +1,5 @@
 /**
- * Collab V2 全能型 Pi Lead 协作编排器（`--orchestration team`，默认模式）：
+ * Collab V2 全能型 Pi Lead 协作编排器（`--orchestration team`）：
  * - Lead 本身是一个长寿命全能力 `PiRpcWorker`（直持 bash/read/write/pty/codemode/submit_flag + 650k/1M 上下文 + `team-collab.ts`）；
  * - 简单/单链深度任务可直接亲手推进（零传话税）；多面/多假设任务随时 `team_spawn` 或 `team_fork(source="self")` 原地分叉热队友，
  *   通过 `mailbox.jsonl` 双向通信与热 `idle` 态原地复用，兼顾深度、吞吐与 KV-Cache 效率；
@@ -131,7 +131,7 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     "## Team Lead Operating Model (Collab V2)",
     "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `submit_flag`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`).",
     "- **Work directly when a task is single-threaded and fast**: do initial recon, inspect key source files, or verify a direct lead yourself with zero telephone-game overhead.",
-    "- **Fork yourself (`team_fork(source='self', ...)`) when branching**: after gathering shared baseline context, fork yourself onto competing hypotheses or parallel modules so teammates inherit your exact context prefix (95%+ KV-Cache hit on Turn 1).",
+    "- **Fork yourself (`team_fork(source='self', ...)`) when branching**: after gathering shared baseline context, fork yourself into a `team` mode teammate onto competing hypotheses or parallel modules so the branch inherits completed prior turns directly without telephone-game loss (for clean-room isolation, use `team_spawn(mode='clean')`).",
     "- **Spawn fresh teammates (`team_spawn`) when you need orthogonal exploration**: use `mode='team'` (default) for collaborative teammates that can coordinate directly and share `team_tasks`; use `mode='clean'` for an isolated fresh-eyes worker quarantined from prior assumptions (talks only to Lead).",
     "- **Persistent warm reuse**: when a teammate finishes a turn, it enters `idle` (zero cost, warm context preserved) and delivers its full natural-language report directly into your inbox. Use `team_message` to ask follow-up questions or assign the next step to the SAME warm teammate, or `team_close` to retire it.",
     "- **Passive inbox delivery**: while you execute your own tools, unread teammate reports/messages arrive automatically at the tail of your tool results as `<team_inbox>`. Use `team_wait` when you want to wait for active teammates to report back.",
@@ -261,9 +261,10 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             continue;
           }
 
-          // 2. 自动续接：Lead 停下但后台仍有 running 队友时，等待下一批队友事件/汇报并唤醒同一热 Lead 会话
+          // 2. 自动续接：后台仍有 running 队友，或存在尚未被 Lead 消费的队友汇报/事件时，唤醒同一热 Lead 会话
+          // 关键不变量（P1-4）：仅判断 hasRunningMembers 会漏掉在 Lead 生成最终文本期间刚刚进入 idle 的最后一份报告
           if (
-            runtime.hasRunningMembers() &&
+            (runtime.hasRunningMembers() || runtime.hasPendingLeadUpdates()) &&
             autoWakeCount < MAX_AUTO_WAKE_CYCLES &&
             ctx.getDeadlineMs() - Date.now() > 35_000
           ) {
