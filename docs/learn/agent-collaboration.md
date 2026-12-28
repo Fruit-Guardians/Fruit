@@ -90,7 +90,7 @@ stateDiagram-v2
 - **`maxActiveWorkers`（并发执行槽上限，默认取 `profile.maxLiveWorkers`，如 `5`）**：只统计处于 **`running`** 状态的 Teammate；进入 `idle` 的队友**立即释放执行槽**，绝不阻塞 Lead 派生新任务。
 - **`maxWarmWorkers`（热进程总上限，默认 `Math.max(8, maxActiveWorkers + 3)`）**：统计 `running + idle` 总进程数。当需要新建/分叉 Worker 且总数触达上限时，L0 按严格单调活跃序淘汰**最久未活动的 `idle` Worker** 释放常驻进程，并完整保留其磁盘 `workers/<wid>/.pi-sessions/*.jsonl`；若 Lead 后续再次向该淘汰成员发消息，L0 自动经 Pi `--session` 透明恢复上下文续跑。
 - **满槽唤醒排队（Strict Concurrency Cap）**：若当前 `running` 数已达 `maxActiveWorkers`，Lead/队友发往 `idle` 成员的消息会安全进入唤醒队列（返回 `queued_at_capacity`），并在任意执行中队友结算进入 `idle` 或关闭后自动拉起，绝不击穿并发执行槽上限。
-- **原子容量准入与停机收敛**：所有会增加活跃或热成员的入口（`spawnMembers` / `forkMember` / `resumeEvictedMember`）均串行经过 `withCapacityLock` 并先预留槽位再执行异步 LRU 淘汰；任何启动失败都会释放预留且不污染任务归属。`shutdownAll()` 会先等待在途 `spawnWorker` 握手落定并回收新进程，再清理全部既有 `running`/`idle` 成员，配合外层 `AttemptLease` 共同防止子进程残留。
+- **原子容量准入、物理关闭计数与端到端停机预算**：所有会增加活跃或热成员的入口（`spawnMembers` / `forkMember` / `resumeEvictedMember`）均串行经过 `withCapacityLock` 并先预留槽位再执行异步 LRU 淘汰；正在关闭的成员在 `cleanupWorker` 物理退出前保持 `closing=true` 并继续计入 `maxWarmWorkers`，新申请自动等待 `closingPromise` 收敛后再准入。单次 `team_close` 对 `abort` / `activeTurn` / `warmConclude` / `cleanup` 共享 `22s` 端到端硬预算（并跳过慢速 120s 冷 fallback），严控在 `35s` IPC 超时以内；`shutdownAll()` 等待所有在途启动与关闭收敛后清理退出。
 
 ---
 
@@ -143,10 +143,9 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 
 | 接收方状态 | 投递机制 | 对接收方的影响 |
 | :--- | :--- | :--- |
-| **接收方是 `lead`（正在 `team_wait`）** | 立即唤醒 `team_wait` 返回事件与完整消息体 | 零延迟响应 |
-| **接收方是 `lead`（正在自己执行 `bash`/`read`）** | 在 Lead **下一条 `tool_result` 尾部**由 `team-collab.ts` 自动排空未读队列并追加 `<team_inbox>` 块 | **零轮询开销、零 Prefix Cache 破坏**；Lead 边干活边实时看到队友回报 |
+| **接收方是 `lead`（`team_wait` 或被动 `<team_inbox>`）** | **单一消费态 + 预算分页**：`worker_idle` 与 `worker_message` 事件均绑定其规范 `message_seq`；被动收信与 `waitEvents` 共享同一份 `deliveredSeqs`，读过即不重复推送。`waitEvents` 按 `max_chars`（默认 9.5k-10k）逐条装箱，仅标记本页实际完整装下的项已读，溢出报告保留未读并在 `has_more_pending` 标记后由下一轮完整续收 | 绝不因字符串截断丢失报告，亦不跨渠道重复展示 |
 | **接收方是 `running` Worker（普通消息）** | 写入未读信箱：优先在下一条 `tool_result` 尾部由 `team-member.ts` 批量注入 `<team_inbox>`；若消息在最后一次工具调用之后到达，回合结束转 `idle` 前 `startMemberTurn` 会原子排空未读并原地衔接下一回合 | 不打断在途工具执行、不滞留于 `running → idle` 窗口 |
-| **接收方是 `running` Worker（`urgent: true`）** | 仅 Lead 可用：立刻尝试通过 Pi RPC `steer` 插队注入；**仅在 `steer()` 成功返回后才标记该单条 `seq` 已投递**（绝不吞掉更早的未读普通消息），失败则保留未读并返回 `steer_failed_queued` | 紧急转向/止损，且失败自动降级补投 |
+| **接收方是 `running` Worker（`urgent: true`）** | 仅 Lead 可用：走**二阶段在途租约**——发起 `steer()` 前同步 `claimInFlight(rcpt, seq)` 避免并发 `inbox` 重复消费；成功 `commitInFlight` 仅确认该单条 `seq`（绝不吞早先普通消息），失败 `releaseInFlight` 并在目标已转 `idle` 时自动补唤醒 | 紧急转向/止损，无并发双投且失败自动降级补投 |
 | **接收方是 `idle` Worker** | 若活跃数未满上限，立刻通过 Pi RPC `prompt` 唤醒进入 `running`；满槽时入队等待空槽自动拉起（`queued_at_capacity`）。Worker 此前若发了 `question` 后结束回合进入 `idle`，回复后自然原地续跑，避免同步阻塞互等 | 热上下文原地续跑；通过异步回合交接避免同步阻塞死锁 |
 
 ---
@@ -161,8 +160,8 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
   - `blocked_by?: string[]`（前置依赖任务 ID 列表；只要存在未 `done` 的前置依赖，对外视图自动计算为 `blocked`）；
   - `claimable?: boolean`（**默认 `false`**，避免探索型任务在前提已变时被队友盲目抢单；仅当 Lead 显式标记 `claimable: true` 时，`mode="team"` 队友可通过 `team_tasks(action="claim")` 自动认领下一个未阻塞任务）；
   - `result_summary?: string`、`evidence_paths?: string[]`。
-- **纯粹 Pinwhy 单一事实源（`src/kernel/collab_tasks.ts`）**：无任何内存影子表，所有创建/认领/更新直接通过 `addNode` / `patchNode` 持久化到 `.pinwhy/events.jsonl` 的 `intent` 节点，新建 `SharedTaskBoard` 实例即可完整还原状态；持久化异常如实返回，绝不吞错。
-- **DAG 阻断与权限边界**：只要存在未 `done` 的前置依赖，对外状态恒为 `blocked`，L0 拒绝创建/流转为 `in_progress` 或 `done`；`update` 在 L0 校验归属——非 Lead 仅可更新自己名下（`owner === senderId`）的任务，且不可篡改 `owner` / `claimable`。
+- **纯粹 Pinwhy 单一事实源与跨 Pass 权限主体（`src/kernel/collab_tasks.ts`）**：无任何内存影子表，所有创建/认领/更新直接通过 `addNode` / `patchNode` 持久化到 `.pinwhy/events.jsonl` 的 `intent` 节点；同时持久化显示别名 `owner`（如 `w1`）与跨 Pass 唯一权限主体 `owner_principal`（如 `s1-p1-w1`），新 Pass 复用 `w1` 别名绝不会越权修改前 Pass 的旧任务；`mailbox.jsonl` 启动时同样继承磁盘最大序号确保全局单调不重复。
+- **DAG 阻断与权限边界**：创建时显式拒绝不存在的 `blocked_by` 依赖 ID；只要存在未 `done` 的前置依赖，对外状态恒为 `blocked` 且禁止流转为 `in_progress` 或 `done`；已预分配 `owner` 的任务解除阻塞后不会被其他成员 `claim` 抢领；握手期间若任务重新阻塞导致绑定失败，L0 立刻清理新进程并如实返回错误；`update` 在 L0 强制校验 `owner_principal === senderPrincipal` 且禁止非 Lead 篡改 `owner` / `claimable`。
 - **自动解锁通知**：当某个任务被更新为 `done` 且导致下游任务全部前置依赖满足时，L0 向 Lead 推送 `task_unblocked` 事件。
 
 ---

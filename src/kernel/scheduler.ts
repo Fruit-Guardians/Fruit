@@ -750,9 +750,9 @@ export class DualTrackScheduler {
       syncSlotGraphStats();
     };
 
-    const concludeWithFallback = (worker: PiRpcWorker, wid: string, reason: string): Promise<void> =>
+    const concludeWithFallback = (worker: PiRpcWorker, wid: string, reason: string, timeoutMs?: number): Promise<void> =>
       runConcludeWithFallback({
-        worker, wid, reason, pass: task.pass, challenge: ch, store, strategy: this.opts.strategy,
+        worker, wid, reason, timeoutMs, pass: task.pass, challenge: ch, store, strategy: this.opts.strategy,
         recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
       });
 

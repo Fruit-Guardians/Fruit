@@ -11,6 +11,7 @@ import {
   checkCommandScope,
   hasPeerIsolatedCommandReference,
   isControlDirectoryPath,
+  isPeerIsolatedFilePath,
 } from "../kernel/scope_policy.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
@@ -48,34 +49,6 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     },
   });
 
-  // Scope guard on bash/pty commands + clean-mode physical peer-worker isolation
-  const isPeerIsolatedPath = (rawTarget: string): boolean => {
-    if (!cfg?.isolatePeerWorkers || !rawTarget) return false;
-    try {
-      const chRoot = fs.realpathSync(cfg.challengeDir);
-      const ownDir = fs.realpathSync(cfg.workerDir);
-      const workersRoot = path.join(chRoot, "workers");
-      const resolved = path.isAbsolute(rawTarget)
-        ? path.resolve(rawTarget)
-        : path.resolve(ownDir, rawTarget);
-      const real = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
-      const rel = path.relative(chRoot, real);
-      if (rel === ".pinwhy" || rel.startsWith(`.pinwhy${path.sep}`) || rel === ".control" || rel.startsWith(`.control${path.sep}`)) {
-        return true;
-      }
-      if (
-        (real === workersRoot || real.startsWith(workersRoot + path.sep)) &&
-        real !== ownDir &&
-        !real.startsWith(ownDir + path.sep)
-      ) {
-        return true;
-      }
-    } catch {
-      // Ignore path resolution errors
-    }
-    return false;
-  };
-
   pi.on("tool_call", (event) => {
     if (!cfg) return;
 
@@ -94,8 +67,8 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
           reason: `[ScopeGuard BLOCKED] Accessing isolated .control/ directory is strictly forbidden (Platform runtime baseline, NOT target defense — do not attempt to bypass).`,
         };
       }
-      // clean 独立上下文模式下的物理权限隔离：拦截对兄弟 workers/<other> 与 .pinwhy/ 的读取
-      if (cfg.isolatePeerWorkers && targetPath && isPeerIsolatedPath(targetPath)) {
+      // clean 独立上下文模式下的统一物理权限隔离（覆盖兄弟 workers/<other>、.pinwhy/、.control/ 与 mailbox.jsonl）
+      if (cfg.isolatePeerWorkers && targetPath && isPeerIsolatedFilePath(targetPath, cfg.challengeDir, cfg.workerDir)) {
         void callInternal(cfg, "/internal/asset", "POST", {
           kind: "telemetry_guard",
           guard: "clean_isolation_block",
@@ -103,7 +76,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         });
         return {
           block: true,
-          reason: `[CleanContext BLOCKED] Peer workers/ and .pinwhy/ are isolated in clean mode; inspect ro/, artifacts/, or your own workspace.`,
+          reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, and mailbox.jsonl are isolated in clean mode; inspect ro/, artifacts/, or your own workspace.`,
         };
       }
     }
@@ -131,7 +104,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       });
       return {
         block: true,
-        reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, and .control/ cannot be accessed in clean mode; work independently from ro/, artifacts/, and your own workspace.`,
+        reason: `[CleanContext BLOCKED] Peer workers/, .pinwhy/, .control/, and mailbox.jsonl cannot be accessed in clean mode; work independently from ro/, artifacts/, and your own workspace.`,
       };
     }
 

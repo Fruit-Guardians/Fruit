@@ -42,6 +42,9 @@ export interface SubmitResult {
   correct: boolean;
   duplicate?: boolean;
   invalid_state?: boolean;
+  /** 平台返回 5xx/429/408 或无业务裁决字段的非 2xx HTTP 响应（非明确拒收，严禁持久化为 rejected） */
+  transient_error?: boolean;
+  http_status?: number;
   message?: string;
   correct_flag_count?: number;
 }
@@ -547,7 +550,7 @@ export interface DeepSessionContext {
     },
   ) => Promise<PiRpcWorker>;
   runWorker: (worker: PiRpcWorker, initialPrompt: string) => Promise<void>;
-  concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string) => Promise<void>;
+  concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string, timeoutMs?: number) => Promise<void>;
   cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
   onWorkerErrorTag: () => void;
   onUiPhase: (phase: string, lastAction: string) => void;
@@ -598,7 +601,7 @@ export interface TeamSessionContext {
       onToolActivity?: (toolName: string, action: string) => void;
     },
   ) => Promise<PiRpcWorker>;
-  concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string) => Promise<void>;
+  concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string, timeoutMs?: number) => Promise<void>;
   cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
   onWorkerErrorTag: () => void;
   onUiPhase: (phase: string, lastAction: string) => void;
@@ -628,7 +631,12 @@ export interface TeamSessionResult {
 export interface StrategyHooks {
   buildSystemPrompt?: (domain: ChallengeDomain) => string;
   preflight?: (ch: Challenge, started: StartResult, store: ChallengeStateStore) => Promise<PreflightResult>;
-  warmConclude?: (worker: PiRpcWorker, store: ChallengeStateStore, reason: string) => Promise<ConcludeReport | null>;
+  warmConclude?: (
+    worker: PiRpcWorker,
+    store: ChallengeStateStore,
+    reason: string,
+    timeoutMs?: number,
+  ) => Promise<ConcludeReport | null>;
   fallbackConclude?: (workerId: string, store: ChallengeStateStore, crashReason: string) => Promise<ConcludeReport | null>;
   reason?: (
     ch: Challenge,

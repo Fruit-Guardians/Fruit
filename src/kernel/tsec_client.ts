@@ -201,10 +201,22 @@ export class TSecClient {
     }
 
     if (!res.ok) {
+      // 关键不变量（R2-7）：5xx/429/408 及不含明确业务裁决字段的非 2xx HTTP 响应属于传输/服务异常，
+      // 严禁伪装成平台明确拒收（correct=false 且无 transient_error）导致永久写入 rejected
+      const hasExplicitVerdict =
+        res.status >= 400 &&
+        res.status < 500 &&
+        res.status !== 408 &&
+        res.status !== 429 &&
+        res.status !== 401 &&
+        res.status !== 403 &&
+        ("correct" in parsed || "is_correct" in parsed || parsed.status === "incorrect" || parsed.status === "wrong");
       return {
         unique_code: uniqueCode,
         flag,
         correct: false,
+        transient_error: !hasExplicitVerdict,
+        http_status: res.status,
         message: `HTTP ${res.status}: ${String(parsed.message ?? text)}`,
       };
     }

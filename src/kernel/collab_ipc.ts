@@ -1,25 +1,138 @@
 /**
  * Collab V2 事件等待总线与 `/internal/collab/*` 权限路由（从 `collab_runtime.ts` 拆出，保持微内核单文件精简与职责单一）：
- * - `CollabEventBus`：维护事件队列、消费游标与等待者唤醒（`waitFor` 使用 `.unref()` 定时器防阻塞进程退出）；
- * - `routeCollabInternalRequest`：按角色（Lead / team / clean）严格分发并鉴权所有 `/internal/collab/*` 请求，
- *   物理锁死非 Lead 成员不可调用 `spawn` / `fork` / `wait` / `close`（Depth=1）。
+ * - `CollabEventBus`：与 `CollabMailbox` 共享单一消费状态（若事件绑定了 `message_seq` 且对应信箱消息已投递，
+ *   则该事件自动视为已消费，彻底消除被动收信与 `waitEvents` 间的双重消费/重复交付）；
+ * - 按页逐条确认事件（`peekUnread` + `markDelivered`），配合预算分页绝不把截断遗漏的报告误标已读；
+ * - `routeCollabInternalRequest`：按角色（Lead / team / clean）与跨 Pass 唯一主体（`principal`）鉴权分发 IPC 请求。
  */
 import type { CollabEventRecord, CollabForkSpec, CollabSpawnSpec } from "./collab_context.js";
 import {
+  estimateMessagePayloadChars,
   formatTeamInboxBlock,
   type CollabMailbox,
   type CollabMessageKind,
+  type CollabMessageRecord,
 } from "./collab_mailbox.js";
 import type { SharedTaskBoard } from "./collab_tasks.js";
 
 export type WaitWakeReason = "events" | "all_settled" | "all_flags_captured" | "timeout" | "no_running_workers";
 
-/** 单题作用域内的协作事件队列与等待唤醒器 */
+/** 带 `.unref()` 的有界异步超时封装，确保 `team_close` 全阶段严格收敛在端到端预算内 */
+export function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+  const ms = Math.max(10, Math.floor(timeoutMs));
+  return new Promise<T | undefined>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(undefined);
+      }
+    }, ms);
+    timer.unref?.();
+    promise.then(
+      (val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(val);
+        }
+      },
+      () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(undefined);
+        }
+      },
+    );
+  });
+}
+
+function estimateEventPayloadChars(ev: CollabEventRecord): number {
+  return (ev.summary?.length ?? 0) + (ev.final_report?.length ?? 0) + (ev.message?.content.length ?? 0) + 220;
+}
+
+/**
+ * 统一预算分页消费（R2-2 + EventBus/Mailbox 单一消费态）：
+ * 仅把 `maxChars` 预算内实际完整装下的事件与未读消息标记为已消费，
+ * 溢出事件及其关联 `message_seq` 保持未读留待下一页，绝不因截断丢报告，亦不跨渠道重复交付。
+ */
+export function collectBudgetedLeadUpdates(params: {
+  events: CollabEventBus;
+  mailbox: CollabMailbox;
+  maxChars: number;
+  metaOverheadChars: number;
+}): {
+  events: CollabEventRecord[];
+  unreadMessages: CollabMessageRecord[];
+  hasMorePending: boolean;
+  remainingPendingCount: number;
+} {
+  const { events, mailbox, maxChars, metaOverheadChars } = params;
+  const itemBudget = Math.max(3_600, maxChars - metaOverheadChars);
+
+  const pendingEvents = events.peekUnread();
+  const takenEvents: CollabEventRecord[] = [];
+  let usedChars = 0;
+  for (const ev of pendingEvents) {
+    const est = estimateEventPayloadChars(ev);
+    if (takenEvents.length > 0 && usedChars + est > itemBudget) break;
+    takenEvents.push(ev);
+    usedChars += est;
+  }
+  if (takenEvents.length > 0) {
+    events.markDelivered(takenEvents.map((e) => e.seq));
+    for (const ev of takenEvents) {
+      if (ev.message_seq !== undefined) mailbox.markMessageDelivered("lead", ev.message_seq);
+    }
+  }
+
+  // 滞留到下一页的溢出事件对应的 message_seq 不可被本页 unread_messages 偷跑或提前标已读
+  const deferredEventMsgSeqs = new Set(
+    pendingEvents
+      .slice(takenEvents.length)
+      .map((e) => e.message_seq)
+      .filter((s): s is number => typeof s === "number"),
+  );
+  const remainingMail = mailbox.peekUnread("lead").filter((m) => !deferredEventMsgSeqs.has(m.seq));
+  const takenMessages: CollabMessageRecord[] = [];
+  for (const m of remainingMail) {
+    const est = estimateMessagePayloadChars(m);
+    if ((takenEvents.length > 0 || takenMessages.length > 0) && usedChars + est > itemBudget) break;
+    takenMessages.push(m);
+    usedChars += est;
+    mailbox.markMessageDelivered("lead", m.seq);
+  }
+
+  const remainingPendingCount =
+    (pendingEvents.length - takenEvents.length) + (remainingMail.length - takenMessages.length);
+  return {
+    events: takenEvents,
+    unreadMessages: takenMessages,
+    hasMorePending: remainingPendingCount > 0,
+    remainingPendingCount,
+  };
+}
+
+/** 单题作用域内的协作事件队列与等待唤醒器（与 Mailbox 共享单消费态 + 逐条确认） */
 export class CollabEventBus {
   private readonly eventQueue: CollabEventRecord[] = [];
+  private readonly deliveredEventSeqs = new Set<number>();
   private readonly waiters = new Set<() => void>();
+  private readonly isLinkedMessageDelivered?: (messageSeq: number) => boolean;
   private eventSeq = 0;
-  private readCursor = 0;
+
+  constructor(isLinkedMessageDelivered?: (messageSeq: number) => boolean) {
+    this.isLinkedMessageDelivered = isLinkedMessageDelivered;
+  }
+
+  private isConsumed(ev: CollabEventRecord): boolean {
+    if (this.deliveredEventSeqs.has(ev.seq)) return true;
+    if (ev.message_seq !== undefined && this.isLinkedMessageDelivered?.(ev.message_seq)) {
+      return true;
+    }
+    return false;
+  }
 
   push(ev: Omit<CollabEventRecord, "seq" | "ts">): void {
     this.eventQueue.push({ seq: ++this.eventSeq, ts: Date.now(), ...ev });
@@ -29,13 +142,22 @@ export class CollabEventBus {
     this.notifyAll();
   }
 
+  peekUnread(): CollabEventRecord[] {
+    return this.eventQueue.filter((e) => !this.isConsumed(e));
+  }
+
   hasUnread(): boolean {
-    return this.eventQueue.some((e) => e.seq > this.readCursor);
+    return this.eventQueue.some((e) => !this.isConsumed(e));
+  }
+
+  /** 仅标记本页实际交付给 Lead 的事件序号为已消费 */
+  markDelivered(seqs: number[]): void {
+    for (const s of seqs) this.deliveredEventSeqs.add(s);
   }
 
   drain(): CollabEventRecord[] {
-    const unread = this.eventQueue.filter((e) => e.seq > this.readCursor);
-    if (unread.length > 0) this.readCursor = unread[unread.length - 1].seq;
+    const unread = this.peekUnread();
+    this.markDelivered(unread.map((e) => e.seq));
     return unread;
   }
 
@@ -96,6 +218,7 @@ export interface CollabRouterTarget {
   challengeDir: string;
   mailbox: CollabMailbox;
   taskBoard: SharedTaskBoard;
+  resolvePrincipal: (alias: string) => string;
   setMemberCurrentTask: (workerId: string, taskId: string) => void;
   pushTaskUnblocked: (depId: string, unlockedId: string, unlockedTitle: string) => void;
   onCollabEventLog?: (action: string, data: Record<string, unknown>) => void;
@@ -116,11 +239,12 @@ export interface CollabRouterTarget {
     mode?: "any" | "all";
     timeout_sec?: number;
     worker_ids?: string[];
+    max_chars?: number;
   }) => Promise<Record<string, unknown>>;
   closeMember: (workerId: string, reason?: string) => Promise<Record<string, unknown>>;
 }
 
-/** 统一分发 `/internal/collab/*` 内部 IPC 请求并强制校验角色权限（Lead vs team vs clean） */
+/** 统一分发 `/internal/collab/*` 内部 IPC 请求并强制校验角色权限（Lead vs team vs clean + 跨 Pass 主体） */
 export async function routeCollabInternalRequest(
   target: CollabRouterTarget,
   senderId: string,
@@ -131,11 +255,19 @@ export async function routeCollabInternalRequest(
   const senderMeta = target.mailbox.getMember(senderId);
 
   if (subPath === "inbox") {
-    const unread = target.mailbox.drainUnread(senderId);
+    const { messages: unread, remainingCount } = target.mailbox.drainUnreadBudgeted(senderId, 10_000);
     const formatted = formatTeamInboxBlock(unread, target.challengeDir, {
       blockPeerWorkers: senderMeta?.mode === "clean",
+      remainingCount,
     });
-    return { ok: true, count: unread.length, formatted, messages: unread };
+    return {
+      ok: true,
+      count: unread.length,
+      has_more: remainingCount > 0,
+      remaining_count: remainingCount,
+      formatted,
+      messages: unread,
+    };
   }
 
   if (subPath === "message") {
@@ -152,6 +284,8 @@ export async function routeCollabInternalRequest(
   if (subPath === "tasks") {
     return target.taskBoard.handleAction({
       senderId,
+      senderPrincipal: target.resolvePrincipal(senderId),
+      resolvePrincipal: (alias) => target.resolvePrincipal(alias),
       isLead,
       senderMode: senderMeta?.mode,
       body,
@@ -162,7 +296,6 @@ export async function routeCollabInternalRequest(
     });
   }
 
-  // 以下原语严格仅限 Lead 调用（物理锁死 Depth=1，队友绝不可递归派人/分叉/杀队友）
   if (!isLead) {
     return { ok: false, error: `Forbidden: '/internal/collab/${subPath}' is restricted to Lead.` };
   }
@@ -179,6 +312,7 @@ export async function routeCollabInternalRequest(
       mode: body.mode === "all" ? "all" : "any",
       timeout_sec: typeof body.timeout_sec === "number" ? body.timeout_sec : undefined,
       worker_ids: Array.isArray(body.worker_ids) ? body.worker_ids.map(String) : undefined,
+      max_chars: typeof body.max_chars === "number" ? body.max_chars : undefined,
     });
   }
   if (subPath === "close") {

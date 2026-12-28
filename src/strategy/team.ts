@@ -17,7 +17,7 @@ import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult 
 
 const MAX_LEAD_SEGMENTS = 3;
 const LEAD_MAX_TURNS = 240;
-const MAX_AUTO_WAKE_CYCLES = 8;
+const MAX_AUTO_WAKE_CYCLES = 24;
 const MIN_REMAINING_START_MS = 30_000;
 const MIN_REMAINING_RELAY_MS = 60_000;
 
@@ -269,24 +269,30 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             ctx.getDeadlineMs() - Date.now() > 35_000
           ) {
             autoWakeCount += 1;
-            const waited = await runtime.waitEvents({ mode: "any", timeout_sec: 120 });
+            // 关键不变量（R2-2）：按 max_chars 预算分页拉取，严禁对已标记消费的报告再做尾部截断；溢出报告保留未读由下轮续收
+            const waited = await runtime.waitEvents({ mode: "any", timeout_sec: 120, max_chars: 9_500 });
             if (store.acceptedFlagCount() >= ch.flag_count) {
               exitReason = "solved";
               break;
             }
+            const moreHint = waited.has_more_pending
+              ? ` | more_pending=${waited.remaining_pending_count} (will auto-deliver next turn or on team_wait)`
+              : "";
             nextMessage = [
-              `[TEAM AUTO-WAKE #${autoWakeCount} | woke_by=${waited.woke_by}]`,
+              `[TEAM AUTO-WAKE #${autoWakeCount} | woke_by=${waited.woke_by}${moreHint}]`,
               JSON.stringify(
                 {
                   events: waited.events,
                   unread_messages: waited.unread_messages,
+                  has_more_pending: waited.has_more_pending,
+                  remaining_pending_count: waited.remaining_pending_count,
                   members: waited.members,
                   tasks: waited.tasks,
                   external_acceptance: waited.external_acceptance,
                 },
                 null,
                 2,
-              ).slice(0, 12_000),
+              ),
               "",
               "Review the teammate updates above and decide your next move (execute directly, team_message an idle teammate, team_fork, team_spawn, team_close, or finish if all avenues are exhausted).",
             ].join("\n");

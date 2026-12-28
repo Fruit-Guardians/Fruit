@@ -79,13 +79,14 @@ export async function runConcludeWithFallback(opts: {
   worker: PiRpcWorker;
   wid: string;
   reason: string;
+  timeoutMs?: number;
   pass: number;
   challenge: Challenge;
   store: ChallengeStateStore;
   strategy?: StrategyHooks;
   recordEvent: (level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>) => void;
 }): Promise<void> {
-  const { worker, wid, reason, pass, challenge: ch, store, strategy, recordEvent } = opts;
+  const { worker, wid, reason, timeoutMs, pass, challenge: ch, store, strategy, recordEvent } = opts;
   const allFlagsCaptured = () => ch.flag_count > 0 && store.acceptedFlagCount() >= ch.flag_count;
   if (allFlagsCaptured()) return;
   let report: Awaited<ReturnType<NonNullable<StrategyHooks["warmConclude"]>>> = null;
@@ -94,7 +95,7 @@ export async function runConcludeWithFallback(opts: {
     const dg0 = store.getDowngradedCount();
     let warmErr: unknown;
     try {
-      report = await strategy.warmConclude(worker, store, reason);
+      report = await strategy.warmConclude(worker, store, reason, timeoutMs);
     } catch (e) {
       warmErr = e;
     }
@@ -112,7 +113,8 @@ export async function runConcludeWithFallback(opts: {
       downgraded: store.getDowngradedCount() - dg0,
     });
   }
-  if (!report && !allFlagsCaptured() && strategy?.fallbackConclude) {
+  // team_close 紧预算关停受 30s IPC 契约约束，跳过最长 120s 的冷 fallback（完整原始轨迹已由 refreshArtifacts 落盘）
+  if (!report && !allFlagsCaptured() && strategy?.fallbackConclude && !reason.startsWith("team_close:")) {
     const t0 = Date.now();
     const dg0 = store.getDowngradedCount();
     const fb = await strategy.fallbackConclude(wid, store, `${reason}:warm_conclude_empty`).catch(() => null);

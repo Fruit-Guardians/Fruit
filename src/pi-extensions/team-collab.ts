@@ -100,7 +100,8 @@ const TeamTasksParams = Type.Object({
 
 function formatJsonResult(data: unknown): string {
   const s = JSON.stringify(data ?? { ok: false, error: "collab_ipc_failed" }, null, 2);
-  return s.length > 14_000 ? `${s.slice(0, 14_000)}\n... [truncated]` : s;
+  // 服务端 waitEvents 已按 9.5k-10k 预算分页，此处保留 24k 安全上限确保分页内的报告绝不被二次截断（R2-2）
+  return s.length > 24_000 ? `${s.slice(0, 24_000)}\n... [truncated]` : s;
 }
 
 /**
@@ -158,7 +159,13 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
     async execute(_id, rawParams) {
       const p = (rawParams ?? {}) as { timeout_sec?: number };
       const reqTimeoutMs = Math.min(260_000, Math.max(30_000, ((p.timeout_sec ?? 90) + 15) * 1000));
-      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/wait", "POST", rawParams, reqTimeoutMs);
+      const resp = await callInternal<Record<string, unknown>>(
+        cfg,
+        "/internal/collab/wait",
+        "POST",
+        { ...(rawParams ?? {}), max_chars: 10_000 },
+        reqTimeoutMs,
+      );
       return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
     },
   });
@@ -169,7 +176,8 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
     description: "Gracefully close and archive a teammate when its line of work is finished or no longer needed.",
     parameters: TeamCloseParams,
     async execute(_id, rawParams) {
-      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/close", "POST", rawParams, 30_000);
+      // L0 closeMember 端到端硬预算 22s，此处留足 35s IPC 宽限防止正常收尾被误判超时（R2-9）
+      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/close", "POST", rawParams, 35_000);
       return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
     },
   });

@@ -60,6 +60,8 @@ export interface CollabEventRecord {
   summary: string;
   final_report?: string;
   message?: CollabMessageRecord;
+  /** 关联的 CollabMailbox 消息序号：使被动收信与 waitEvents 共享同一份消费状态（消除双事实源） */
+  message_seq?: number;
   task_id?: string;
   artifact_path?: string;
 }
@@ -74,6 +76,8 @@ export interface CollabRuntimeOptions {
   maxActiveWorkers: number;
   maxWarmWorkers?: number;
   maxTotalSpawns?: number;
+  /** 单次 team_close 端到端硬预算（默认 22000ms，严控在 30s+ IPC 超时以内） */
+  closeBudgetMs?: number;
   pass2ForceSniper?: boolean;
   getDeadlineMs: () => number;
   getWorkerContextTokens: (workerId: string) => number;
@@ -94,7 +98,7 @@ export interface CollabRuntimeOptions {
       onToolActivity: (toolName: string, action: string) => void;
     },
   ) => Promise<PiRpcWorker>;
-  concludeWorker: (worker: PiRpcWorker, wid: string, reason: string) => Promise<void>;
+  concludeWorker: (worker: PiRpcWorker, wid: string, reason: string, timeoutMs?: number) => Promise<void>;
   cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
   onWorkerErrorTag?: () => void;
   onCollabEventLog?: (action: string, data: Record<string, unknown>) => void;

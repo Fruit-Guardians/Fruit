@@ -112,12 +112,32 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
     let status: InFlightFlagVerdict = "error";
     try {
       sub = await ctx.client.submitFlag(ch.unique_code, flag);
-      status = sub.correct ? (sub.duplicate ? "duplicate" : "accepted") : "rejected";
-      store.recordFlag(flag, status, source, workerId);
+      // 关键不变量（R2-7）：HTTP 5xx/429/408 或容器 invalid_state 不是平台业务拒收，严禁持久化为 rejected
+      if (sub.transient_error || sub.invalid_state) {
+        status = "error";
+      } else {
+        status = sub.correct ? (sub.duplicate ? "duplicate" : "accepted") : "rejected";
+        store.recordFlag(flag, status, source, workerId);
+      }
     } finally {
       ctx.submittingFlags.delete(flag);
       inFlightMap.delete(flag);
       resolveInFlight(status);
+    }
+
+    if (status === "error") {
+      ctx.recordEvent?.("WARN", ch.unique_code, `flag transient_error (${source}): ${sub?.message ?? "no_verdict"}`, "flag", {
+        status: "transient_error",
+        http_status: sub?.http_status ?? null,
+        source,
+        worker: workerId,
+      });
+      return {
+        accepted: false,
+        duplicate: false,
+        transientError: true,
+        completed: store.acceptedFlagCount() >= ch.flag_count,
+      };
     }
 
     ctx.recordEvent?.("INFO", ch.unique_code, `flag ${status} (${source})`, "flag", {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -25,6 +27,7 @@ import {
   formatRunDiagnosticsMarkdown,
 } from "../src/kernel/report.js";
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
+import { hasPeerIsolatedCommandReference, isPeerIsolatedFilePath } from "../src/kernel/scope_policy.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge } from "../src/kernel/types.js";
@@ -1284,6 +1287,656 @@ test("C2-12: Review P2-10, P2-11 & P2-12 — Monotonic step artifacts across LRU
     await runWarmConclude(fakeWorker, store, { allowedTargets: [], forbiddenHosts: [] }, "team_close:lead_closed");
     assert.equal(capturedTimeoutMs, 15_000, "team_close:* must use 15s fast warmConclude timeout");
   } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-13: Review R2-1 — Cross-Pass runtime principals prevent alias collision on Pinwhy tasks AND keep mailbox.jsonl message IDs globally monotonic", async () => {
+  const chDir = makeTempDir("fruit-c2-r2-1-");
+  const ch: Challenge = {
+    unique_code: "xpass-01",
+    name: "Cross Pass Identity",
+    description: "Verify pass-scoped principal isolation and monotonic mailbox IDs",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  const makeMockRuntime = (slotId: number, pass: 1 | 2) =>
+    new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      slotId,
+      pass,
+      maxActiveWorkers: 2,
+      getDeadlineMs: () => Date.now() + 300_000,
+      getWorkerContextTokens: () => 1_000,
+      spawnWorker: async (runtimeWid, opts) => {
+        let running = true;
+        return {
+          workerId: runtimeWid,
+          isRunning: () => running,
+          getTurnCount: () => 1,
+          getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+          getLastAssistantText: () => `${runtimeWid}_ok`,
+          promptAndWait: async () => `${runtimeWid}_ok`,
+          steer: async () => undefined,
+          abort: async () => undefined,
+          shutdown: async () => {
+            running = false;
+          },
+        } as unknown as PiRpcWorker;
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async (w) => w.shutdown(),
+    });
+
+  const rt1 = makeMockRuntime(1, 1);
+  let rt2: CollabRuntime | null = null;
+  try {
+    // Pass 1 spawns w1 (principal s1-p1-w1), creates task owned by w1, posts message
+    const sp1 = await rt1.spawnMembers([{ title: "P1 Worker", task: "Do P1", mode: "team" }]);
+    assert.equal(sp1.spawned[0].worker_id, "w1");
+    await rt1.waitEvents({ mode: "all", timeout_sec: 5 });
+
+    const created = (await rt1.handleInternalRequest("lead", "tasks", {
+      action: "create",
+      title: "Pass 1 Task",
+      owner: "w1",
+    })) as { ok: boolean; task: { id: string; owner: string; owner_principal: string } };
+    assert.equal(created.ok, true);
+    assert.equal(created.task.owner, "w1");
+    assert.equal(created.task.owner_principal, "s1-p1-w1");
+
+    const msg1 = await rt1.sendMessage("w1", { to: "lead", kind: "finding", content: "P1 finding" });
+    assert.equal(msg1.ok, true);
+    await rt1.shutdownAll();
+
+    // Pass 2 on the SAME challengeDir also spawns alias 'w1' (principal s2-p2-w1)
+    rt2 = makeMockRuntime(2, 2);
+    const sp2 = await rt2.spawnMembers([{ title: "P2 Worker", task: "Do P2", mode: "team" }]);
+    assert.equal(sp2.spawned[0].worker_id, "w1");
+    await rt2.waitEvents({ mode: "all", timeout_sec: 5 });
+
+    // Pass 2 'w1' MUST NOT be allowed to finish Pass 1 'w1''s task!
+    const hijack = await rt2.handleInternalRequest("w1", "tasks", {
+      action: "update",
+      task_id: created.task.id,
+      status: "done",
+      result_summary: "hijacked across passes",
+    });
+    assert.equal(hijack.ok, false, "Pass 2 w1 must be denied updating Pass 1 w1 task");
+    assert.equal(rt2.taskBoard.getTask(created.task.id)?.status, "in_progress");
+
+    const msg2 = await rt2.sendMessage("w1", { to: "lead", kind: "finding", content: "P2 finding" });
+    assert.equal(msg2.ok, true);
+
+    // Verify mailbox.jsonl IDs are strictly monotonic with zero duplicates and distinct principals
+    const records = fs
+      .readFileSync(path.join(chDir, "mailbox.jsonl"), "utf-8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { id: string; seq: number; from_principal?: string; content: string });
+    const ids = records.map((r) => r.id);
+    assert.equal(new Set(ids).size, ids.length, `mailbox.jsonl must have strictly unique IDs (got ${ids.join(",")})`);
+    const p1Rec = records.find((r) => r.content === "P1 finding");
+    const p2Rec = records.find((r) => r.content === "P2 finding");
+    assert.equal(p1Rec?.from_principal, "s1-p1-w1");
+    assert.equal(p2Rec?.from_principal, "s2-p2-w1");
+    assert.ok((p2Rec?.seq ?? 0) > (p1Rec?.seq ?? 0));
+  } finally {
+    await rt1.shutdownAll();
+    if (rt2) await rt2.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-14: Review R2-2 & Section 4 — Multi-report pagination delivers all 5x2900-char reports intact with zero truncation drops, and passive inbox shares single delivery state with EventBus", async () => {
+  const chDir = makeTempDir("fruit-c2-r2-2-");
+  const ch: Challenge = {
+    unique_code: "page-01",
+    name: "Paginated Delivery & Unified State",
+    description: "Verify 5 large reports delivered completely across pages and unified passive/wait consumption",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  // Part A (R2-2): 5 workers each return ~2900 chars -> Lead MUST receive ALL 5 completely across paginated auto-wake turns
+  let leadOnCollab: ((subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>) | undefined;
+  const leadPrompts: string[] = [];
+  let workerIdx = 0;
+
+  try {
+    const res = await runTeamOrchestrator({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 5,
+      maxWarmWorkers: 6,
+      pass2ForceSniper: false,
+      getDeadlineMs: () => Date.now() + 300_000,
+      consumeContextResetFlag: () => false,
+      getWorkerContextTokens: () => 5_000,
+      spawnWorker: async (wid, opts) => {
+        if (opts.collabRole === "lead") {
+          leadOnCollab = opts.onCollab;
+          let running = true;
+          return {
+            workerId: wid,
+            isRunning: () => running,
+            wasAbortRequested: () => false,
+            didLastMessageCallTools: () => false,
+            getLastMessageText: () => "Noted.",
+            getLastAssistantText: () => "Noted.",
+            getTurnCount: () => leadPrompts.length,
+            getSessionFile: () => path.join(opts.sessionDir ?? chDir, "lead.jsonl"),
+            promptAndWait: async (msg: string) => {
+              leadPrompts.push(msg);
+              if (leadPrompts.length === 1) {
+                await leadOnCollab!("spawn", {
+                  workers: [1, 2, 3, 4, 5].map((i) => ({ title: `W${i}`, task: `Run ${i}`, mode: "team" })),
+                });
+                await new Promise((r) => setTimeout(r, 60));
+              }
+              return "Noted.";
+            },
+            abort: async () => undefined,
+            shutdown: async () => {
+              running = false;
+            },
+          } as unknown as PiRpcWorker;
+        }
+        const myNum = ++workerIdx;
+        const body = `REPORT_W${myNum}_START_` + "X".repeat(2800) + `_REPORT_W${myNum}_END`;
+        let running = true;
+        return {
+          workerId: wid,
+          isRunning: () => running,
+          getTurnCount: () => 1,
+          getSessionFile: () => path.join(opts.sessionDir ?? chDir, `${wid}.jsonl`),
+          getLastAssistantText: () => body,
+          promptAndWait: async () => body,
+          steer: async () => undefined,
+          abort: async () => undefined,
+          shutdown: async () => {
+            running = false;
+          },
+        } as unknown as PiRpcWorker;
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async (w) => w.shutdown(),
+      onWorkerErrorTag: () => undefined,
+      onUiPhase: () => undefined,
+      log: () => undefined,
+      recordEvent: () => undefined,
+    });
+
+    assert.equal(res.exitReason, "completed");
+    assert.ok(leadPrompts.length >= 3, `Expected paginated multi-turn wake for 5x2900 reports (got ${leadPrompts.length} prompts)`);
+    const combined = leadPrompts.slice(1).join("\n");
+    for (let i = 1; i <= 5; i++) {
+      assert.match(combined, new RegExp(`REPORT_W${i}_START_`), `Lead missing start of w${i} report`);
+      assert.match(combined, new RegExp(`_REPORT_W${i}_END`), `Lead received truncated/missing end of w${i} report`);
+    }
+
+    // Part B (Section Four): Passive inbox consumption marks linked worker_idle event consumed too (zero dual-state!)
+    const chDir2 = makeTempDir("fruit-c2-unified-state-");
+    const store2 = new ChallengeStateStore(chDir2, ch);
+    const rt = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir2,
+      store: store2,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      getDeadlineMs: () => Date.now() + 300_000,
+      getWorkerContextTokens: () => 1_000,
+      spawnWorker: async (runtimeWid, opts) => {
+        let running = true;
+        return {
+          workerId: runtimeWid,
+          isRunning: () => running,
+          getTurnCount: () => 1,
+          getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+          getLastAssistantText: () => "PASSIVE_ONCE_REPORT",
+          promptAndWait: async () => "PASSIVE_ONCE_REPORT",
+          steer: async () => undefined,
+          abort: async () => undefined,
+          shutdown: async () => { running = false; },
+        } as unknown as PiRpcWorker;
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async (w) => w.shutdown(),
+    });
+    try {
+      await rt.spawnMembers([{ title: "Solo", task: "Work", mode: "team" }]);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(rt.hasPendingLeadUpdates(), true);
+      const passive = (await rt.handleInternalRequest("lead", "inbox", {})) as { count: number; formatted: string };
+      assert.equal(passive.count, 1);
+      assert.match(passive.formatted, /PASSIVE_ONCE_REPORT/);
+      assert.equal(rt.hasPendingLeadUpdates(), false, "Passive inbox drain must clear linked EventBus worker_idle pending state");
+      const nextWait = await rt.waitEvents({ mode: "any", timeout_sec: 1 });
+      assert.equal(nextWait.woke_by, "no_running_workers");
+      assert.equal(nextWait.events.length, 0, "Already passively read report must NOT be re-delivered via waitEvents");
+      assert.equal(nextWait.unread_messages.length, 0);
+    } finally {
+      await rt.shutdownAll();
+      fs.rmSync(chDir2, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-15: Review R2-3 & R2-4 — Two-phase in-flight steer prevents duplicate delivery during concurrent inbox drain AND task-bind failure aborts launch cleanly", async () => {
+  const chDir = makeTempDir("fruit-c2-r2-3-4-");
+  const ch: Challenge = {
+    unique_code: "steer-bind-01",
+    name: "In-flight Steer & Task Bind",
+    description: "Verify zero duplicate urgent delivery and task-bind rollback",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  // Part A (R2-3): Pause steer() RPC while concurrent inbox drain runs
+  let holdTurnResolve: (() => void) | null = null;
+  let releaseSteerResolve: (() => void) | null = null;
+  let steerSeen = "";
+  const rt1 = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 2,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 1_000,
+    spawnWorker: async (runtimeWid, opts) => {
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => 1,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => "ok",
+        promptAndWait: async () => {
+          await new Promise<void>((r) => { holdTurnResolve = r; });
+          return "ok";
+        },
+        steer: async (text: string) => {
+          steerSeen = text;
+          await new Promise<void>((r) => { releaseSteerResolve = r; });
+        },
+        abort: async () => { holdTurnResolve?.(); },
+        shutdown: async () => { running = false; },
+      } as unknown as PiRpcWorker;
+    },
+    concludeWorker: async () => undefined,
+    cleanupWorker: async (w) => w.shutdown(),
+  });
+
+  try {
+    await rt1.spawnMembers([{ title: "Runner", task: "Work", mode: "team" }]);
+    await rt1.sendMessage("lead", { to: "w1", kind: "directive", content: "ORDINARY_FIRST" });
+    const steerPromise = rt1.sendMessage("lead", { to: "w1", kind: "directive", content: "URGENT_IN_FLIGHT", urgent: true });
+    await new Promise((r) => setTimeout(r, 15));
+    // While steer() is still awaiting confirmation, w1 concurrently drains inbox on tool_result!
+    const concurrentInbox = (await rt1.handleInternalRequest("w1", "inbox", {})) as { messages: Array<{ content: string }> };
+    assert.deepEqual(
+      concurrentInbox.messages.map((m) => m.content),
+      ["ORDINARY_FIRST"],
+      "Concurrent inbox drain MUST NOT duplicate in-flight urgent steer message",
+    );
+    releaseSteerResolve?.();
+    const steerRes = await steerPromise;
+    assert.deepEqual(steerRes.delivered, ["w1:steered_live"]);
+    assert.match(steerSeen, /URGENT_IN_FLIGHT/);
+    assert.deepEqual(rt1.mailbox.peekUnread("w1"), []);
+  } finally {
+    releaseSteerResolve?.();
+    holdTurnResolve?.();
+    await rt1.shutdownAll();
+  }
+
+  // Part B (R2-4): Dependency re-opens during spawnWorker handshake -> task bind fails -> launch aborts, cleans up, promptCalls === 0
+  let releaseHandshake: (() => void) | null = null;
+  let promptCalls = 0;
+  let cleanupCalls = 0;
+  const rt2 = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 2,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 0,
+    spawnWorker: async (runtimeWid, opts) => {
+      await new Promise<void>((r) => { releaseHandshake = r; });
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => 0,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => "",
+        promptAndWait: async () => { promptCalls += 1; return "bad"; },
+        steer: async () => undefined,
+        abort: async () => undefined,
+        shutdown: async () => { running = false; },
+      } as unknown as PiRpcWorker;
+    },
+    concludeWorker: async () => undefined,
+    cleanupWorker: async (w) => { cleanupCalls += 1; await w.shutdown(); },
+  });
+
+  try {
+    const dep = rt2.taskBoard.createTask({ title: "Dep A" });
+    rt2.taskBoard.updateTask(dep.id, { status: "done" });
+    const targetTask = rt2.taskBoard.createTask({ title: "Target B", blocked_by: [dep.id] });
+    assert.equal(targetTask.status, "open");
+
+    const spawnP = rt2.spawnMembers([{ title: "Task B Worker", task: "Do B", task_id: targetTask.id }]);
+    await new Promise((r) => setTimeout(r, 15));
+    // Re-open Dep A while handshake is in-flight so Target B becomes blocked!
+    rt2.taskBoard.updateTask(dep.id, { status: "open" });
+    assert.equal(rt2.taskBoard.getTask(targetTask.id)?.status, "blocked");
+    releaseHandshake?.();
+
+    const spRes = await spawnP;
+    assert.equal(spRes.spawned[0].ok, false, "Spawn MUST fail when post-handshake task bind fails");
+    assert.equal(promptCalls, 0, "Worker must NEVER receive a prompt when task bind fails");
+    assert.equal(cleanupCalls, 1, "Spawned process must be cleaned up immediately on task bind failure");
+    assert.equal(rt2.taskBoard.getTask(targetTask.id)?.status, "blocked");
+    assert.equal(rt2.getStats().spawns, 0);
+  } finally {
+    releaseHandshake?.();
+    await rt2.shutdownAll();
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-16: Review R2-5 & R2-9 — Closing processes stay counted in physical maxWarmWorkers until cleanup finishes AND closeMember honors end-to-end budget", async () => {
+  const chDir = makeTempDir("fruit-c2-r2-5-9-");
+  const ch: Challenge = {
+    unique_code: "close-cap-01",
+    name: "Physical Warm Cap & Close Budget",
+    description: "Verify closing process occupies warm cap and closeMember stays within budget",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  // Part A (R2-5): maxWarmWorkers=1; closeMember(w1) paused in abort; concurrent spawnMembers(w2) MUST wait until w1 physically cleans up!
+  let livePhysical = 0;
+  let maxLivePhysical = 0;
+  let releaseAbortW1: (() => void) | null = null;
+  let holdW1Turn: (() => void) | null = null;
+  let holdW2Turn: (() => void) | null = null;
+  const rt1 = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 1,
+    maxWarmWorkers: 1,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 1_000,
+    spawnWorker: async (runtimeWid, opts) => {
+      livePhysical += 1;
+      maxLivePhysical = Math.max(maxLivePhysical, livePhysical);
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => 1,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => "ok",
+        promptAndWait: async () => {
+          if (runtimeWid.endsWith("-w1")) {
+            await new Promise<void>((r) => { holdW1Turn = r; });
+          } else {
+            await new Promise<void>((r) => { holdW2Turn = r; });
+          }
+          return "ok";
+        },
+        steer: async () => undefined,
+        abort: async () => {
+          if (runtimeWid.endsWith("-w1")) {
+            await new Promise<void>((r) => { releaseAbortW1 = r; });
+            holdW1Turn?.();
+          } else {
+            holdW2Turn?.();
+          }
+        },
+        shutdown: async () => {
+          if (running) {
+            running = false;
+            livePhysical -= 1;
+          }
+        },
+      } as unknown as PiRpcWorker;
+    },
+    concludeWorker: async () => undefined,
+    cleanupWorker: async (w) => w.shutdown(),
+  });
+
+  try {
+    await rt1.spawnMembers([{ title: "W1", task: "Hold", mode: "team" }]);
+    const closeP = rt1.closeMember("w1", "lead_closed");
+    await new Promise((r) => setTimeout(r, 15));
+    // While w1's abort is pending, physical live is 1 AND reported warm MUST still be 1!
+    assert.equal(livePhysical, 1);
+    assert.equal(rt1.getStats().warm, 1, "Closing worker must still count toward physical warm capacity");
+
+    const spawnW2P = rt1.spawnMembers([{ title: "W2", task: "After close", mode: "team" }]);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(livePhysical, 1, "W2 must NOT spawn physically while W1 is still closing at maxWarmWorkers=1");
+
+    releaseAbortW1?.();
+    await closeP;
+    const spW2 = await spawnW2P;
+    assert.equal(spW2.spawned[0].ok, true);
+    assert.equal(maxLivePhysical, 1, "Physical live warm process count must NEVER exceed maxWarmWorkers=1");
+  } finally {
+    releaseAbortW1?.();
+    holdW1Turn?.();
+    holdW2Turn?.();
+    await rt1.shutdownAll();
+  }
+
+  // Part B (R2-9): End-to-end closeMember budget holds even when abort, activeTurn, conclude, and cleanup ALL stall!
+  let observedConcludeTimeout = 0;
+  const rt2 = new CollabRuntime({
+    challenge: ch,
+    challengeDir: chDir,
+    store,
+    preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+    slotId: 1,
+    pass: 1,
+    maxActiveWorkers: 1,
+    closeBudgetMs: 260,
+    getDeadlineMs: () => Date.now() + 300_000,
+    getWorkerContextTokens: () => 1_000,
+    spawnWorker: async (runtimeWid, opts) => {
+      let running = true;
+      return {
+        workerId: runtimeWid,
+        isRunning: () => running,
+        getTurnCount: () => 4,
+        getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+        getLastAssistantText: () => "ok",
+        promptAndWait: async () => new Promise<string>(() => undefined),
+        steer: async () => undefined,
+        abort: async () => new Promise<void>(() => undefined),
+        shutdown: async () => { running = false; },
+      } as unknown as PiRpcWorker;
+    },
+    concludeWorker: async (_w, _wid, _reason, timeoutMs) => {
+      observedConcludeTimeout = timeoutMs ?? 0;
+      await new Promise<void>(() => undefined);
+    },
+    cleanupWorker: async () => new Promise<void>(() => undefined),
+  });
+
+  // withBoundedTimeout uses .unref() per AGENTS.md; keep one ref'd guard handle alive for this micro-test so Node waits for the 260ms budget
+  const loopGuard = setTimeout(() => undefined, 2_000);
+  try {
+    await rt2.spawnMembers([{ title: "Stalled", task: "Hang", mode: "team" }]);
+    const t0 = Date.now();
+    const closeRes = await rt2.closeMember("w1", "hang_test");
+    const elapsedMs = Date.now() - t0;
+    assert.equal(closeRes.ok, true);
+    assert.ok(elapsedMs < 650, `End-to-end closeMember must stay within closeBudgetMs=260 (took ${elapsedMs}ms)`);
+    assert.ok(observedConcludeTimeout <= 260, `concludeWorker timeoutMs must be bounded by close budget (got ${observedConcludeTimeout})`);
+  } finally {
+    clearTimeout(loopGuard);
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-17: Review R2-6 & R2-8 — DAG rejects unknown blocked_by & protects pre-assigned owner from claim; clean isolation covers mailbox.jsonl across file tools and bash", () => {
+  const chDir = makeTempDir("fruit-c2-r2-6-8-");
+  const ch: Challenge = {
+    unique_code: "dag-clean-01",
+    name: "DAG & Complete Clean Isolation",
+    description: "Verify unknown dependency rejection, owner protection, and mailbox.jsonl isolation",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  try {
+    const board = new SharedTaskBoard(store);
+    // R2-6a: Unknown blocked_by dependency IDs MUST be explicitly rejected (never silently dropped)
+    assert.throws(() => board.createTask({ title: "Bad Dep", blocked_by: ["missing-dep-id"] }), /Unknown blocked_by/);
+    const createViaAction = board.handleAction({
+      senderId: "lead",
+      isLead: true,
+      body: { action: "create", title: "Bad Dep Action", blocked_by: ["nonexistent-99"] },
+      roster: [],
+    });
+    assert.equal(createViaAction.ok, false);
+
+    // R2-6b: Pre-assigned owner on a blocked claimable task is protected from being stolen by another worker after unblock
+    const t1 = board.createTask({ title: "Prereq" });
+    const t2 = board.createTask({ title: "Reserved for w1", owner: "w1", owner_principal: "s1-p1-w1", blocked_by: [t1.id], claimable: true });
+    assert.equal(t2.status, "blocked");
+    assert.equal(t2.owner, "w1");
+    board.updateTask(t1.id, { status: "done" });
+    assert.equal(board.getTask(t2.id)?.status, "open");
+    assert.equal(board.claimNextClaimable("w2", "s1-p1-w2"), null, "w2 MUST NOT steal task pre-assigned to w1");
+    const claimedByOwner = board.claimNextClaimable("w1", "s1-p1-w1");
+    assert.equal(claimedByOwner?.id, t2.id);
+
+    // R2-8: Clean isolation covers mailbox.jsonl, .pinwhy/, .control/, and peer workers/ across file tools AND bash commands
+    const ownDir = path.join(chDir, "workers", "s1-p1-w_clean");
+    const peerDir = path.join(chDir, "workers", "s1-p1-w1");
+    fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
+    fs.mkdirSync(ownDir, { recursive: true });
+    fs.mkdirSync(peerDir, { recursive: true });
+    fs.writeFileSync(path.join(chDir, "mailbox.jsonl"), '{"id":"msg-1"}\n', "utf-8");
+    fs.writeFileSync(path.join(chDir, "ro", "safe.txt"), "ok\n", "utf-8");
+    fs.writeFileSync(path.join(ownDir, "mine.txt"), "mine\n", "utf-8");
+    fs.symlinkSync(path.join(chDir, "mailbox.jsonl"), path.join(chDir, "ro", "mail_link.txt"));
+
+    assert.equal(isPeerIsolatedFilePath("../../mailbox.jsonl", chDir, ownDir), true);
+    assert.equal(isPeerIsolatedFilePath(path.join(chDir, "mailbox.jsonl"), chDir, ownDir), true);
+    assert.equal(isPeerIsolatedFilePath(path.join(chDir, "ro", "mail_link.txt"), chDir, ownDir), true);
+    assert.equal(isPeerIsolatedFilePath("../s1-p1-w1/notes.txt", chDir, ownDir), true);
+    assert.equal(isPeerIsolatedFilePath("../../.pinwhy/events.jsonl", chDir, ownDir), true);
+    assert.equal(isPeerIsolatedFilePath("mine.txt", chDir, ownDir), false);
+    assert.equal(isPeerIsolatedFilePath(path.join(chDir, "ro", "safe.txt"), chDir, ownDir), false);
+
+    assert.equal(hasPeerIsolatedCommandReference("cat ../../mailbox.jsonl", "s1-p1-w_clean"), true);
+    assert.equal(hasPeerIsolatedCommandReference("grep w1 mailbox.jsonl", "s1-p1-w_clean"), true);
+    assert.equal(hasPeerIsolatedCommandReference("cat ro/safe.txt", "s1-p1-w_clean"), false);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-18: Review R2-7 — HTTP 503 platform response is treated as transientError and NEVER persisted as rejected", async () => {
+  const chDir = makeTempDir("fruit-c2-r2-7-");
+  const ch: Challenge = {
+    unique_code: "http503-01",
+    name: "HTTP 503 Verdict Integrity",
+    description: "Ensure 5xx/429 responses never persist permanent rejected status",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+  };
+  const store = new ChallengeStateStore(chDir, ch);
+
+  let serverHits = 0;
+  const server = http.createServer((_req, res) => {
+    serverHits += 1;
+    res.writeHead(503, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ message: "upstream temporarily unavailable" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  try {
+    const client = new TSecClient({ baseUrl: `http://127.0.0.1:${port}`, token: "tok", hosted: false });
+    const submittingFlags = new Set<string>();
+    const ipc = createWorkerIpcCallbacks({
+      worker: {} as PiRpcWorker,
+      workerId: "w1",
+      challenge: ch,
+      effectiveDomain: "web",
+      isMultiFlag: false,
+      store,
+      client,
+      proxyPort: 0,
+      siblingTargetIps: () => [],
+      submittingFlags,
+      doomReasons: new Set(),
+      log: () => undefined,
+      onFlagsUpdated: () => undefined,
+      onMilestoneResetStall: () => undefined,
+      extendMultiFlagDeadline: () => undefined,
+      grantSingleFlagMilestoneBonus: () => undefined,
+      abortAllChallengeWorkers: () => undefined,
+    });
+
+    const [r1, r2] = await Promise.all([
+      ipc.onFlag("flag{http_503_transient}", "agent:submit_flag"),
+      ipc.onFlag("flag{http_503_transient}", "sniffer:bash"),
+    ]);
+    assert.equal(r1.accepted, false);
+    assert.equal(r1.transientError, true);
+    assert.equal(r1.previouslyRejected, undefined);
+    assert.equal(r2.accepted, false);
+    assert.equal(r2.transientError, true);
+    assert.equal(r2.previouslyRejected, undefined);
+    assert.equal(store.getFlagStatus("flag{http_503_transient}"), undefined, "HTTP 503 must NEVER persist rejected status");
+
+    // Subsequent retry hits the server again instead of short-circuiting with fake previouslyRejected=true
+    const r3 = await ipc.onFlag("flag{http_503_transient}", "agent:submit_flag");
+    assert.equal(r3.transientError, true);
+    assert.equal(r3.previouslyRejected, undefined);
+    assert.ok(serverHits >= 2, `Expected retry to reach platform again (hits=${serverHits})`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });

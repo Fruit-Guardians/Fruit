@@ -31,12 +31,13 @@ export function createDefaultStrategyHooks(options: {
     buildSystemPrompt: (domain) => buildStaticSystemPrompt(domain),
     preflight: async (ch: Challenge, started: StartResult, store: ChallengeStateStore) =>
       runPreflight(ch, started, store),
-    warmConclude: async (worker, store, reason) =>
+    warmConclude: async (worker, store, reason, timeoutMs) =>
       runWarmConclude(
         worker,
         store,
         { proxyPort: options.proxyPort(), benchmarkHost: options.benchmarkHost },
         reason,
+        timeoutMs,
       ),
     fallbackConclude: async (workerId, store, crashReason) =>
       runFallbackConclude(

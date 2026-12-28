@@ -1,10 +1,11 @@
 /**
  * Collab V2 策略分层双向信箱与洁净室路径隔离守卫（L0 纯确定性核心模块）：
  * - `CollabMailbox`：将全部跨 Agent 消息追加持久化至 `challengeDir/mailbox.jsonl`，
- *   采用**逐条已投递序号集合**（而非单高水位游标），彻底消除紧急 `steer` 跳过并吞掉更早未读普通消息的缺陷；
- * - 物理强制 `mode="clean"` 单线隔离（仅允许与 `lead` 双向通信），并对非 Lead 成员实施聊天风暴限流；
- * - `isCleanIsolatedPath`：在 `path.resolve + realpathSync` 规范化之后判定路径是否落入兄弟 `workers/`、
- *   `.pinwhy/`、`.control/` 或 `mailbox.jsonl`，防止相对路径穿越（`foo/../workers/...`）与符号链接绕过。
+ *   启动时扫描既有 `mailbox.jsonl` 继承单调序号基线，杜绝跨 Pass 重生重复 `msg-1`；
+ * - 逐条投递与二阶段在途租约（R2-3）：使用 `deliveredSeqs` + `inFlightSeqs` 协同管理，
+ *   `urgent` steer 发起前先 `claimInFlight` 避免并发 `inbox` 重复消费，成功 `commitInFlight`、失败 `releaseInFlight`；
+ * - 预算分页消费（R2-2）：`drainUnreadBudgeted` 仅确认本页实际装得下的消息，溢出消息保留未读不丢失；
+ * - `isCleanIsolatedPath`：经 `path.resolve + realpathSync` 规范化封锁 `workers/`、`.pinwhy/`、`.control/` 与 `mailbox.jsonl`。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -27,6 +28,8 @@ export interface CollabMessageRecord {
   id: string;
   ts: number;
   from: string;
+  /** 发送者跨 Pass 全局唯一主体 ID（如 s1-p1-w1 / lead:p1），用于历史审计与 Studio 归属区分 */
+  from_principal?: string;
   to: string;
   kind: CollabMessageKind;
   content: string;
@@ -37,6 +40,8 @@ export interface CollabMessageRecord {
 
 export interface CollabMemberMeta {
   memberId: string;
+  /** 跨 Pass 唯一主体 ID（如 s1-p1-w1 / lead:p1） */
+  principalId?: string;
   title: string;
   mode: CollabMode;
 }
@@ -98,10 +103,42 @@ export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boole
   return false;
 }
 
+/** 启动时读取既有 `mailbox.jsonl` 最大 seq，保证同一 Challenge 跨 Pass 续跑时消息序号全局单调不冲突（R2-1） */
+function readExistingMaxMailboxSeq(mailboxPath: string): number {
+  if (!fs.existsSync(mailboxPath)) return 0;
+  try {
+    const raw = fs.readFileSync(mailboxPath, "utf-8");
+    let maxSeq = 0;
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as { seq?: unknown; id?: unknown };
+        if (typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq > maxSeq) {
+          maxSeq = parsed.seq;
+        } else if (typeof parsed.id === "string") {
+          const m = /^msg-(\d+)$/.exec(parsed.id);
+          if (m && Number(m[1]) > maxSeq) maxSeq = Number(m[1]);
+        }
+      } catch {
+        // 忽略尾行残缺 JSON
+      }
+    }
+    return maxSeq;
+  } catch {
+    return 0;
+  }
+}
+
+export function estimateMessagePayloadChars(msg: CollabMessageRecord): number {
+  return msg.content.length + 180 + (msg.attachments?.length ?? 0) * 80;
+}
+
 /**
  * 持久化双向信箱（`challengeDir/mailbox.jsonl`）：
- * - 使用 `joinedAtSeq` + `deliveredSeqs: Set<number>` 逐条确认投递，绝不因非连续 `steer` 丢失早先普通消息；
- * - 统一管理成员路由权限与防聊天风暴限流；所有发出消息即时落盘供 `inspect` 与 Studio 还原。
+ * - 跨 Pass 全局单调 `seq`，历史 `mailbox.jsonl` 审计绝不产生重复 `msg-1`；
+ * - 使用 `deliveredSeqs` + `inFlightSeqs` 双集合实现「逐条确认 + 紧急 steer 在途互斥」，防吞消息与重复投递；
+ * - 支持按字符预算分页消费，绝不把截断丢失的消息提前标记已读。
  */
 export class CollabMailbox {
   private readonly mailboxPath: string;
@@ -109,16 +146,24 @@ export class CollabMailbox {
   private readonly messages: CollabMessageRecord[] = [];
   private readonly joinedAtSeq = new Map<string, number>();
   private readonly deliveredSeqs = new Map<string, Set<number>>();
+  private readonly inFlightSeqs = new Map<string, Set<number>>();
   private readonly consecutiveMsgOnly = new Map<string, number>();
   private readonly outboundCounts = new Map<string, number>();
-  private seq = 0;
+  private seq: number;
 
-  constructor(challengeDir: string) {
+  constructor(challengeDir: string, opts?: { leadPrincipal?: string }) {
     fs.mkdirSync(challengeDir, { recursive: true });
     this.mailboxPath = path.join(challengeDir, "mailbox.jsonl");
-    this.members.set("lead", { memberId: "lead", title: "Team Lead", mode: "team" });
-    this.joinedAtSeq.set("lead", 0);
+    this.seq = readExistingMaxMailboxSeq(this.mailboxPath);
+    this.members.set("lead", {
+      memberId: "lead",
+      principalId: opts?.leadPrincipal ?? "lead",
+      title: "Team Lead",
+      mode: "team",
+    });
+    this.joinedAtSeq.set("lead", this.seq);
     this.deliveredSeqs.set("lead", new Set());
+    this.inFlightSeqs.set("lead", new Set());
   }
 
   getMailboxPath(): string {
@@ -127,12 +172,14 @@ export class CollabMailbox {
 
   registerMember(meta: CollabMemberMeta): void {
     this.members.set(meta.memberId, meta);
-    // 新成员仅消费加入之后的新消息，避免被历史广播刷屏
     if (!this.joinedAtSeq.has(meta.memberId)) {
       this.joinedAtSeq.set(meta.memberId, this.seq);
     }
     if (!this.deliveredSeqs.has(meta.memberId)) {
       this.deliveredSeqs.set(meta.memberId, new Set());
+    }
+    if (!this.inFlightSeqs.has(meta.memberId)) {
+      this.inFlightSeqs.set(meta.memberId, new Set());
     }
   }
 
@@ -140,32 +187,22 @@ export class CollabMailbox {
     return this.members.get(memberId);
   }
 
-  /** 成员执行了实质非通信工具调用时清零连续纯聊计数 */
   recordConcreteWork(memberId: string): void {
     this.consecutiveMsgOnly.set(memberId, 0);
   }
 
-  /** 列出对指定观察者可见的团队花名册（clean 成员只看见 lead 与自己，防止偏见串扰） */
   listVisibleRoster(viewerId: string): CollabMemberMeta[] {
     const viewer = this.members.get(viewerId);
     if (viewer?.mode === "clean") {
       return [this.members.get("lead")!, viewer].filter(Boolean);
     }
-    return Array.from(this.members.values()).filter(
-      (m) => m.mode === "team" || viewerId === "lead",
-    );
+    return Array.from(this.members.values()).filter((m) => m.mode === "team" || viewerId === "lead");
   }
 
   getMessageCount(): number {
     return this.messages.length;
   }
 
-  /**
-   * 写入一条跨 Agent 消息并执行策略校验与防聊天风暴限流：
-   * - `clean` 隔离边界：`clean` 成员只能发给 `"lead"`；非 `"lead"` 成员也不能私聊 `clean` 成员；
-   * - `"all"` 广播仅投递给 `mode="team"` 成员（`clean` 成员物理屏蔽广播）；
-   * - `idle_report`（回合自然结项直报）不受聊天风暴限流影响，保证每轮结论必达 Lead。
-   */
   postMessage(input: {
     from: string;
     to: string;
@@ -186,7 +223,6 @@ export class CollabMailbox {
     const sender = this.members.get(from);
     if (!sender) return { ok: false, error: `Unknown sender '${from}'.` };
 
-    // 策略边界 1：clean 洁净室成员物理锁死仅可向 lead 发消息，防止确认偏误横向传染
     if (sender.mode === "clean" && to !== "lead") {
       return {
         ok: false,
@@ -201,10 +237,7 @@ export class CollabMailbox {
         .map((m) => m.memberId);
     } else {
       const target = this.members.get(to);
-      if (!target) {
-        return { ok: false, error: `Unknown recipient '${to}'.` };
-      }
-      // 策略边界 2：非 lead 成员不能向 clean 洁净室成员投递消息
+      if (!target) return { ok: false, error: `Unknown recipient '${to}'.` };
       if (target.mode === "clean" && from !== "lead") {
         return {
           ok: false,
@@ -214,7 +247,6 @@ export class CollabMailbox {
       recipients = [target.memberId];
     }
 
-    // 聊天风暴限流（仅约束非 lead 的主动消息；idle_report 结项直报始终豁免）
     if (from !== "lead" && input.kind !== "idle_report" && !input.bypassRateLimit) {
       const consec = this.consecutiveMsgOnly.get(from) ?? 0;
       if (consec >= MAX_CONSECUTIVE_MSG_ONLY) {
@@ -244,6 +276,7 @@ export class CollabMailbox {
       id: `msg-${this.seq}`,
       ts: Date.now(),
       from,
+      ...(sender.principalId ? { from_principal: sender.principalId } : {}),
       to,
       kind: input.kind,
       content,
@@ -262,11 +295,13 @@ export class CollabMailbox {
     return { ok: true, message: record, recipients };
   }
 
-  /**
-   * 仅确认某一条已实际成功投递的消息（例如 urgent steer 成功返回后）；
-   * 严禁按高水位游标批量确认更早的未读普通消息。
-   */
+  isDelivered(recipientId: string, seq: number): boolean {
+    return this.deliveredSeqs.get(recipientId)?.has(seq) ?? false;
+  }
+
+  /** 逐条确认指定消息已成功投递（绝不影响更早未读消息） */
   markMessageDelivered(recipientId: string, seq: number): void {
+    this.inFlightSeqs.get(recipientId)?.delete(seq);
     let set = this.deliveredSeqs.get(recipientId);
     if (!set) {
       set = new Set();
@@ -275,42 +310,74 @@ export class CollabMailbox {
     set.add(seq);
   }
 
-  /** 无副作用查看指定成员当前全部未投递消息 */
+  /** 二阶段在途租约：发起 urgent steer 前先声明在途，防止并发 inbox 消费导致同一条消息被双通道重复投递（R2-3） */
+  claimInFlight(recipientId: string, seq: number): boolean {
+    if (this.deliveredSeqs.get(recipientId)?.has(seq)) return false;
+    let inFlight = this.inFlightSeqs.get(recipientId);
+    if (!inFlight) {
+      inFlight = new Set();
+      this.inFlightSeqs.set(recipientId, inFlight);
+    }
+    if (inFlight.has(seq)) return false;
+    inFlight.add(seq);
+    return true;
+  }
+
+  /** steer RPC 成功后提交在途租约为已投递 */
+  commitInFlight(recipientId: string, seq: number): void {
+    this.markMessageDelivered(recipientId, seq);
+  }
+
+  /** steer RPC 失败后释放租约，使消息立刻回到未读视图供 tool_result 或回合结算补投 */
+  releaseInFlight(recipientId: string, seq: number): void {
+    this.inFlightSeqs.get(recipientId)?.delete(seq);
+  }
+
+  /** 无副作用查看指定成员当前可投递的未读消息（自动跳过已投递与在途 steer 租约中的消息） */
   peekUnread(recipientId: string): CollabMessageRecord[] {
     const member = this.members.get(recipientId);
     if (!member) return [];
     const joinedAt = this.joinedAtSeq.get(recipientId) ?? 0;
     const delivered = this.deliveredSeqs.get(recipientId);
+    const inFlight = this.inFlightSeqs.get(recipientId);
     return this.messages.filter((m) => {
       if (m.seq <= joinedAt || m.from === recipientId) return false;
-      if (delivered?.has(m.seq)) return false;
+      if (delivered?.has(m.seq) || inFlight?.has(m.seq)) return false;
       if (m.to === recipientId) return true;
       if (m.to === "all" && member.mode === "team") return true;
       return false;
     });
   }
 
-  /** 快速检测指定成员是否存在未读消息（供 Lead 终态检查使用，不消费消息） */
   hasUnread(recipientId: string): boolean {
     return this.peekUnread(recipientId).length > 0;
   }
 
-  /** 拉取并逐条标记已投递某成员的全部未读消息 */
-  drainUnread(recipientId: string): CollabMessageRecord[] {
+  /** 按字符预算分页消费未读消息：只标记本页实际交付的消息已读，溢出消息留待下一页（R2-2） */
+  drainUnreadBudgeted(
+    recipientId: string,
+    maxChars = 10_000,
+  ): { messages: CollabMessageRecord[]; remainingCount: number } {
     const unread = this.peekUnread(recipientId);
-    if (unread.length === 0) return [];
-    let set = this.deliveredSeqs.get(recipientId);
-    if (!set) {
-      set = new Set();
-      this.deliveredSeqs.set(recipientId, set);
-    }
+    if (unread.length === 0) return { messages: [], remainingCount: 0 };
+
+    const taken: CollabMessageRecord[] = [];
+    let usedChars = 0;
     for (const m of unread) {
-      set.add(m.seq);
+      const est = estimateMessagePayloadChars(m);
+      if (taken.length > 0 && usedChars + est > maxChars) break;
+      taken.push(m);
+      usedChars += est;
+      this.markMessageDelivered(recipientId, m.seq);
     }
-    return unread;
+    return { messages: taken, remainingCount: unread.length - taken.length };
   }
 
-  /** 获取最近 N 条全部消息（用于复盘/诊断，不改变投递状态） */
+  /** 拉取并逐条标记已投递某成员的全部未读消息 */
+  drainUnread(recipientId: string): CollabMessageRecord[] {
+    return this.drainUnreadBudgeted(recipientId, Number.POSITIVE_INFINITY).messages;
+  }
+
   getRecentMessages(limit = 20): CollabMessageRecord[] {
     return this.messages.slice(-Math.max(1, limit));
   }
@@ -318,16 +385,16 @@ export class CollabMailbox {
 
 /**
  * 将未读信箱消息格式化为紧凑 `<team_inbox>` 注入块：
- * 显式标注发送者与消息类型，并经规范化路径守卫 + `judgeReadFileRef` 解析安全文件切片（自动封锁 `.control/`），
- * 仅追加在 `tool_result` 尾部或作为 `idle` 唤醒 `prompt`，严格保护 KV-Cache 前缀。
+ * 显式标注发送者与消息类型，并经规范化路径守卫 + `judgeReadFileRef` 解析安全文件切片（自动封锁 `.control/`）。
  */
 export function formatTeamInboxBlock(
   messages: CollabMessageRecord[],
   challengeDir: string,
-  opts?: { blockPeerWorkers?: boolean },
+  opts?: { blockPeerWorkers?: boolean; remainingCount?: number },
 ): string {
   if (messages.length === 0) return "";
-  const lines: string[] = [`<team_inbox count="${messages.length}">`];
+  const moreAttr = opts?.remainingCount && opts.remainingCount > 0 ? ` remaining="${opts.remainingCount}"` : "";
+  const lines: string[] = [`<team_inbox count="${messages.length}"${moreAttr}>`];
   for (const m of messages) {
     const header = `[${m.id} | from=${m.from} -> to=${m.to} | kind=${m.kind}${m.urgent ? " | URGENT" : ""}${m.task_id ? ` | task=${m.task_id}` : ""}]`;
     lines.push(header, m.content);
@@ -335,7 +402,6 @@ export function formatTeamInboxBlock(
       let included = 0;
       for (const ref of m.attachments) {
         if (included >= 3) break;
-        // clean 模式下经规范化真实路径守卫拦截兄弟 workers/、.pinwhy/、.control/ 与 mailbox.jsonl
         if (opts?.blockPeerWorkers && isCleanIsolatedPath(challengeDir, ref)) {
           continue;
         }
@@ -347,6 +413,9 @@ export function formatTeamInboxBlock(
       }
     }
     lines.push("");
+  }
+  if (opts?.remainingCount && opts.remainingCount > 0) {
+    lines.push(`[Note: ${opts.remainingCount} additional unread message(s) queued for next turn/wait.]`);
   }
   lines.push("</team_inbox>");
   return lines.join("\n").trim();

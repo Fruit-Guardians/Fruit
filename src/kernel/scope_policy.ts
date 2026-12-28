@@ -78,24 +78,40 @@ function parseHostAndPort(target: string): { host: string; port: number | null }
   return { host, port };
 }
 
+/** 将目标路径沿最近存在祖先做 `realpathSync` 规范化，防止不存在末级文件或符号链接绕过路径 containment 校验 */
+function resolveNearestRealPath(absPath: string): string {
+  const normalized = path.resolve(absPath);
+  const missingTail: string[] = [];
+  let probe = normalized;
+  while (!fs.existsSync(probe)) {
+    const parent = path.dirname(probe);
+    if (parent === probe) break;
+    missingTail.unshift(path.basename(probe));
+    probe = parent;
+  }
+  try {
+    const realBase = fs.realpathSync(probe);
+    return missingTail.length > 0 ? path.join(realBase, ...missingTail) : realBase;
+  } catch {
+    return normalized;
+  }
+}
+
 /**
- * Layer 1（不可关闭）：校验任意路径是否指向或穿越进入 `.control/` 控制面凭据目录（含符号链接解析）。
- */
-/**
- * clean 独立上下文模式下校验 bash/pty 命令是否企图越界读取兄弟 Worker 目录、.pinwhy/ 或 .control/：
- * - 精确放行当前 Worker 自身的工作目录（`/workers/<ownWorkerId>` 与 `../<ownWorkerId>`）以及 HTTP URL 路径（如 `http://target/workers/api`）；
- * - 严格拦截任何其他 `/workers/<other>`、裸 `/workers/` 列目录、`../workers`、`../s<N>-<other>`、`.pinwhy` 与 `.control`。
+ * clean 独立上下文模式下校验 bash/pty 命令是否企图越界读取兄弟 Worker 目录、.pinwhy/、.control/ 或 mailbox.jsonl：
+ * - 精确放行当前 Worker 自身的工作目录（`/workers/<ownWorkerId>` 与 `../<ownWorkerId>`）以及 HTTP URL 路径；
+ * - 严格拦截任何其他 `/workers/<other>`、裸 `/workers/` 列目录、`../workers`、`../s<N>-<other>`、`.pinwhy`、`.control` 与 `mailbox.jsonl`。
  */
 export function hasPeerIsolatedCommandReference(command: string, ownWorkerId: string): boolean {
   if (!command) return false;
   // 先剥离 http(s):// URL，防止靶机自身的 `/workers/...` Web 路由触发误拦
   const stripped = command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
-  if (/(?:^|[\s"'`/;(=])(?:\.pinwhy|\.control)(?:$|[\s"'`/;|&)])/i.test(stripped)) {
+  if (/(?:^|[\s"'`/;(=])(?:\.pinwhy|\.control|mailbox\.jsonl)(?:$|[\s"'`/;|&)])/i.test(stripped)) {
     return true;
   }
   for (const m of stripped.matchAll(/(?:^|[\s"'`/;(=])\.\.\/([A-Za-z0-9._-]+)/g)) {
     const seg = m[1];
-    if (seg === "workers") return true;
+    if (seg === "workers" || seg === "mailbox.jsonl") return true;
     if (/^s\d+-/i.test(seg) && seg !== ownWorkerId) return true;
   }
   for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])[^\s"'`;()]*\/workers(?:\/([A-Za-z0-9._-]+))?/gi)) {
@@ -105,6 +121,46 @@ export function hasPeerIsolatedCommandReference(command: string, ownWorkerId: st
   return false;
 }
 
+/**
+ * clean 独立上下文模式下的统一物理文件隔离判定（供文件工具 `read`/`grep`/`find`/`ls` 与协作附件共享契约）：
+ * 经最近祖先 `realpathSync` 规范化后，严格封锁 `.pinwhy/`、`.control/`、`mailbox.jsonl` 以及除自身 `ownWorkerDir` 外的全部 `workers/` 路径。
+ */
+export function isPeerIsolatedFilePath(
+  rawTarget: string,
+  challengeDir: string,
+  ownWorkerDir: string,
+): boolean {
+  if (!rawTarget) return false;
+  try {
+    const chRoot = resolveNearestRealPath(challengeDir);
+    const ownDir = resolveNearestRealPath(ownWorkerDir);
+    const workersRoot = path.join(chRoot, "workers");
+    const resolved = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(ownDir, rawTarget);
+    const real = resolveNearestRealPath(resolved);
+    const rel = path.relative(chRoot, real);
+    const posixRel = rel.split(path.sep).join("/");
+    if (
+      posixRel === ".pinwhy" ||
+      posixRel.startsWith(".pinwhy/") ||
+      posixRel === ".control" ||
+      posixRel.startsWith(".control/") ||
+      posixRel === "mailbox.jsonl"
+    ) {
+      return true;
+    }
+    if (
+      (real === workersRoot || real.startsWith(workersRoot + path.sep)) &&
+      real !== ownDir &&
+      !real.startsWith(ownDir + path.sep)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return /(?:^|[/\\])(?:\.pinwhy|\.control|mailbox\.jsonl|workers)(?:[/\\]|$)/i.test(rawTarget);
+  }
+}
+
 export function isControlDirectoryPath(
   rawTarget: string,
   challengeDir: string,
@@ -112,11 +168,11 @@ export function isControlDirectoryPath(
 ): boolean {
   if (!rawTarget) return false;
   try {
-    const chRoot = fs.existsSync(challengeDir) ? fs.realpathSync(challengeDir) : path.resolve(challengeDir);
+    const chRoot = resolveNearestRealPath(challengeDir);
     const resolved = path.isAbsolute(rawTarget)
       ? path.resolve(rawTarget)
       : path.resolve(baseDir, rawTarget);
-    const real = fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
+    const real = resolveNearestRealPath(resolved);
     const rel = path.relative(chRoot, real);
     return rel === ".control" || rel.startsWith(`.control${path.sep}`);
   } catch {
