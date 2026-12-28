@@ -45,6 +45,8 @@ export type RunEventKind =
   | "conclude"
   | "reasoner"
   | "lead"
+  | "team"
+  | "deep"
   | "flag"
   | "guard"
   | "delegate";
@@ -643,6 +645,25 @@ export function formatChallengeInspectReport(
     }
   }
 
+  const mailboxPath = path.join(absDir, "mailbox.jsonl");
+  let mailboxCount = 0;
+  if (fs.existsSync(mailboxPath)) {
+    for (const line of fs.readFileSync(mailboxPath, "utf-8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const m = JSON.parse(line) as { ts?: number; from?: string; to?: string; kind?: string; content?: string };
+        mailboxCount += 1;
+        timeline.push({
+          ts: Number(m.ts ?? 0),
+          tag: `MAIL(${m.from ?? "?"}->${m.to ?? "?"})`,
+          detail: `[${m.kind ?? "msg"}] ${sanitizeInlineText(m.content ?? "", 82)}`,
+        });
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
   for (const pe of proxyErrors) {
     timeline.push({
       ts: pe.ts,
@@ -682,7 +703,7 @@ export function formatChallengeInspectReport(
     `Guards    ${guardSummary}`,
     `Workers   ${workerNames.length} (${workerNames.join(", ") || "none"})`,
     `Assets    targets=${assets.targets.filter((t) => t.active).length} · endpoints=${assets.endpoints.length} · creds=${assets.credentials.length} · hosts=${assets.internal_hosts.length} · milestones=${(assets.milestones ?? []).length} · primitives=${(assets.primitives ?? []).length} · pocs=${assets.pocs.length}`,
-    `Pinwhy    facts=${facts.length} · openHyp=${openHyps} · deadEnds=${deadEnds} · intents=${intents.length}`,
+    `Pinwhy    facts=${facts.length} · openHyp=${openHyps} · deadEnds=${deadEnds} · intents=${intents.length}${mailboxCount > 0 ? ` · mailbox=${mailboxCount} msgs` : ""}`,
   ];
 
   if (stderrWarnings.length > 0) {

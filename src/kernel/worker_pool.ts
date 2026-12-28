@@ -37,7 +37,6 @@ export interface LiveWorkerSpawnCallbacks {
       role: "executor" | "sniper";
       laneIndex: number;
       isolatePeerWorkers: boolean;
-      stallTurnLimit: number;
       maxTurns: number;
     },
   ) => Promise<PiRpcWorker>;
@@ -57,9 +56,6 @@ export interface LiveWorkerPoolOptions {
   pass: 1 | 2;
   maxActiveWorkers: number;
   maxTotalSpawns?: number;
-  defaultStallTurns: number;
-  /** 单 Worker 无新进展的墙钟早醒阈值（秒，默认 240s；检测慢轮询/长 sleep 盲区） */
-  wallIdleAlertSec?: number;
   getDeadlineMs: () => number;
   pass2ForceSniper?: boolean;
   callbacks: LiveWorkerSpawnCallbacks;
@@ -72,7 +68,6 @@ interface ManagedWorkerEntry {
   tier: "fast" | "sniper";
   contextMode: DelegateContextMode;
   startedAtMs: number;
-  lastProgressAtMs: number;
   status: "running" | "completed" | "stopped" | "error";
   worker?: PiRpcWorker;
   intentId?: string;
@@ -84,17 +79,14 @@ interface ManagedWorkerEntry {
   artifactLines?: number;
   liveTracePath?: string;
   receipt?: WorkerExecutionReceipt;
-  startCounts: { facts: number; creds: number; milestones: number; pivots: number; flags: number };
-  hadProgress: boolean;
+  startCounts: { facts: number; creds: number; milestones: number; pivots: number };
   finishReason?: string;
   lastAction?: string;
   recentActions: string[];
   lastResultPreview?: string;
   turns: number;
-  turnsSinceMilestone: number;
-  doomSteers: number;
-  halfwayAlerted: boolean;
-  wallIdleAlerted: boolean;
+  contextTokens: number;
+  exactLoopSteers: number;
   donePromise: Promise<void>;
 }
 
@@ -111,8 +103,6 @@ export class LiveWorkerPool implements LivePoolHandle {
   private maxConcurrentObserved = 0;
   private steersDelivered = 0;
   private earlyStops = 0;
-  private consecutiveZeroProgressFinishes = 0;
-  private recentZeroProgressTitles: string[] = [];
   private shuttingDown = false;
 
   constructor(opts: LiveWorkerPoolOptions) {
@@ -123,33 +113,12 @@ export class LiveWorkerPool implements LivePoolHandle {
     this.maxTotalSpawns = Math.max(this.maxActiveWorkers, opts.maxTotalSpawns ?? scaledDefaultSpawns);
   }
 
-  /** 由 L0 IPC 回调在运行时主动推送外部验收/里程碑/凭据事件，立刻唤醒正在 wait 的 Lead */
+  /** 由 L0 IPC 回调在运行时推送纯客观外部验收/凭据/立足点/里程碑事件，立刻唤醒正在 wait 的 Lead */
   notifyExternalEvent(
     kind: LivePoolEvent["kind"],
     summary: string,
     workerId?: string,
   ): void {
-    // 多目标任务已有验收目标时，重复看到已有 flag_file 不应清零连续零进展计数，否则会屏蔽 representation_reset_hint
-    const isRedundantFlagFile =
-      kind === "milestone" &&
-      this.opts.challenge.flag_count > 1 &&
-      this.opts.store.acceptedFlagCount() > 0 &&
-      /\bflag_file\b/i.test(summary);
-    if (
-      !isRedundantFlagFile &&
-      (kind === "flag_accepted" || kind === "all_flags_captured" || kind === "milestone" || kind === "credential" || kind === "pivot")
-    ) {
-      this.consecutiveZeroProgressFinishes = 0;
-      this.recentZeroProgressTitles = [];
-      if (workerId) {
-        const entry = this.entries.get(workerId);
-        if (entry) {
-          entry.hadProgress = true;
-          entry.lastProgressAtMs = Date.now();
-          entry.wallIdleAlerted = false;
-        }
-      }
-    }
     this.pushEvent({ kind, summary, worker_id: workerId });
     if (kind === "all_flags_captured" || this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
       for (const entry of this.entries.values()) {
@@ -162,39 +131,8 @@ export class LiveWorkerPool implements LivePoolHandle {
     }
   }
 
-  /**
-   * 墙钟维度早醒检测（补齐按轮次计数对长 `sleep`/慢轮询的盲区）：
-   * 若活 Worker 持续无实质进展超过 wallIdleAlertSec（默认 240s），或处于 sleep 轮询超 150s，
-   * 立刻推送 worker_struggling 唤醒 Lead 止损或利用空闲槽并行开新路。
-   */
-  private checkWallClockStruggling(nowMs = Date.now()): void {
-    if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) return;
-    const wallSec = Math.max(1, this.opts.wallIdleAlertSec ?? 240);
-    const sleepPollSec = Math.min(wallSec, Math.max(1, Math.round(wallSec * 0.625)));
-    for (const entry of this.activeEntries()) {
-      if (entry.wallIdleAlerted) continue;
-      const idleSec = (nowMs - entry.lastProgressAtMs) / 1000;
-      const isSleepPolling =
-        /\bsleep\s+\d+/.test(entry.lastAction ?? "") ||
-        entry.recentActions.some((a) => /\bsleep\s+\d+/.test(a));
-      const thresholdSec = isSleepPolling ? sleepPollSec : wallSec;
-      if (idleSec >= thresholdSec) {
-        entry.wallIdleAlerted = true;
-        const livePath = this.refreshLiveTail(entry);
-        const idleSlots = Math.max(0, this.maxActiveWorkers - this.activeEntries().length);
-        const reasonTag = isSleepPolling ? "sleep polling" : `${entry.turnsSinceMilestone} turns`;
-        this.pushEvent({
-          kind: "worker_struggling",
-          worker_id: entry.workerId,
-          summary: `${entry.workerId} (${entry.title}) ran ${Math.round(idleSec)}s w/o new progress (${reasonTag}; idle_slots=${idleSlots})${livePath ? ` — inspect ${livePath} to steer, stop, or fan out orthogonal workers` : ""}`,
-          artifact_path: livePath,
-        });
-      }
-    }
-  }
-
-  /** 记录运行中 Worker 的最新工具动作与轮次（更新轮次时绝不用空值或 turn_end 覆盖真实动作），并在半程停滞时主动早唤醒 Lead */
-  updateWorkerActivity(workerId: string, action?: string, turns?: number): void {
+  /** 记录运行中 Worker 的客观运行态（最新动作、轮次、实时 Prompt 上下文消耗），不做任何机械停滞裁决 */
+  updateWorkerActivity(workerId: string, action?: string, turns?: number, contextTokens?: number): void {
     const entry = this.entries.get(workerId);
     if (!entry) return;
     if (action && action !== "turn_end") {
@@ -206,27 +144,11 @@ export class LiveWorkerPool implements LivePoolHandle {
       }
     }
     if (typeof turns === "number" && turns > entry.turns) {
-      const delta = turns - entry.turns;
       entry.turns = turns;
-      entry.turnsSinceMilestone += delta;
-      const halfway = Math.max(10, Math.floor(this.opts.defaultStallTurns / 2));
-      if (
-        entry.status === "running" &&
-        !entry.halfwayAlerted &&
-        entry.turnsSinceMilestone >= halfway &&
-        this.opts.store.acceptedFlagCount() < this.opts.challenge.flag_count
-      ) {
-        entry.halfwayAlerted = true;
-        const livePath = this.refreshLiveTail(entry);
-        this.pushEvent({
-          kind: "worker_struggling",
-          worker_id: workerId,
-          summary: `${workerId} (${entry.title}) reached ${entry.turnsSinceMilestone}/${this.opts.defaultStallTurns} turns w/o milestone${entry.lastResultPreview ? ` (${entry.lastResultPreview})` : ""}${livePath ? ` — inspect ${livePath} to steer or stop` : ""}`,
-          artifact_path: livePath,
-        });
-      }
     }
-    this.checkWallClockStruggling();
+    if (typeof contextTokens === "number" && contextTokens >= 0) {
+      entry.contextTokens = contextTokens;
+    }
   }
 
   /** 记录运行中 Worker 的最新工具结果微摘要，零额外 LLM 成本为 Lead 提供实时透视 */
@@ -236,35 +158,16 @@ export class LiveWorkerPool implements LivePoolHandle {
     entry.lastResultPreview = formatConciseResultPreview(toolName, rawText, isError);
   }
 
-  /** 里程碑重置该 Worker 的无进展计数与半程告警标记（多目标已有验收时 flag_file 不重置全局停滞计数） */
-  recordMilestone(workerId: string, milestoneKind?: string): void {
-    const entry = this.entries.get(workerId);
-    if (!entry) return;
-    const isRedundantFlagFile =
-      milestoneKind === "flag_file" &&
-      this.opts.challenge.flag_count > 1 &&
-      this.opts.store.acceptedFlagCount() > 0;
-    entry.turnsSinceMilestone = 0;
-    entry.halfwayAlerted = false;
-    if (!isRedundantFlagFile) {
-      entry.lastProgressAtMs = Date.now();
-      entry.wallIdleAlerted = false;
-      entry.hadProgress = true;
-      this.consecutiveZeroProgressFinishes = 0;
-      this.recentZeroProgressTitles = [];
-    }
-  }
-
-  /** Worker 触发 doom_steer（重复命令/WAF 撞墙）时立刻推一条 worker_struggling 早唤醒 Lead 介入会诊 */
+  /** 仅当物理逐字死循环熔断器（exact_loop）真实触发时，向 Lead 发出客观循环提醒并刷新最近 6 步轨迹 */
   recordDoomSteer(workerId: string, reason: string): void {
     const entry = this.entries.get(workerId);
     if (!entry || entry.status !== "running") return;
-    entry.doomSteers += 1;
+    entry.exactLoopSteers += 1;
     const livePath = this.refreshLiveTail(entry);
     this.pushEvent({
-      kind: "worker_struggling",
+      kind: "worker_loop_alert",
       worker_id: workerId,
-      summary: `${workerId} (${entry.title}) hit doom_steer (${reason}, #${entry.doomSteers})${livePath ? ` — inspect ${livePath} to steer or stop` : ""}`,
+      summary: `${workerId} (${entry.title}) hit verbatim loop alert (${reason}, #${entry.exactLoopSteers})${livePath ? ` — inspect ${livePath}` : ""}`,
       artifact_path: livePath,
     });
   }
@@ -336,8 +239,8 @@ export class LiveWorkerPool implements LivePoolHandle {
       if (e.status === "running" || !compactFinished) {
         return {
           ...base,
-          turns_since_milestone: e.turnsSinceMilestone,
-          ...(e.doomSteers > 0 ? { doom_steers: e.doomSteers } : {}),
+          ...(e.contextTokens > 0 ? { context_tokens: e.contextTokens } : {}),
+          ...(e.exactLoopSteers > 0 ? { exact_loop_steers: e.exactLoopSteers } : {}),
           ...(e.lastAction ? { last_action: e.lastAction } : {}),
           ...(e.recentActions.length > 0 ? { recent_actions: [...e.recentActions] } : {}),
           ...(e.lastResultPreview ? { last_result_preview: e.lastResultPreview } : {}),
@@ -390,9 +293,6 @@ export class LiveWorkerPool implements LivePoolHandle {
     for (const p of newPivots) deltaFindings.push(`pivot(${p.host}:${p.access})`);
     const factDelta = Math.max(0, this.opts.store.confirmedFactCount() - entry.startCounts.facts);
     if (factDelta > 0) deltaFindings.push(`+${factDelta} confirmed fact(s)`);
-    if (newCreds.length > 0 || newMs.length > 0 || newPivots.length > 0 || this.opts.store.acceptedFlagCount() > entry.startCounts.flags) {
-      entry.hadProgress = true;
-    }
     const receipt = extractWorkerExecutionReceipt({
       challengeDir: this.opts.challengeDir,
       tracePath: this.opts.store.tracePath,
@@ -450,7 +350,7 @@ export class LiveWorkerPool implements LivePoolHandle {
         this.opts.pass2ForceSniper || rawSpec.tier === "sniper" ? "sniper" : "fast";
       const contextMode: DelegateContextMode =
         rawSpec.context_mode === "shared_facts" ? "shared_facts" : "clean";
-      const maxTurns = Math.max(6, Math.min(45, Number(rawSpec.max_turns) || 28));
+      const maxTurns = Math.max(6, Math.min(180, Number(rawSpec.max_turns) || 120));
 
       const intent = this.opts.store.createIntent(
         title,
@@ -476,7 +376,6 @@ export class LiveWorkerPool implements LivePoolHandle {
         tier,
         contextMode,
         startedAtMs: nowSpawn,
-        lastProgressAtMs: nowSpawn,
         status: "running",
         intentId: intent.id,
         stopRequested: false,
@@ -485,15 +384,11 @@ export class LiveWorkerPool implements LivePoolHandle {
           creds: assetsNow.credentials.filter((c) => c.epoch === curEpoch).length,
           milestones: (assetsNow.milestones ?? []).filter((m) => m.epoch === curEpoch).length,
           pivots: (assetsNow.pivots ?? []).filter((p) => p.epoch === curEpoch).length,
-          flags: this.opts.store.acceptedFlagCount(),
         },
-        hadProgress: false,
         recentActions: [],
         turns: 0,
-        turnsSinceMilestone: 0,
-        doomSteers: 0,
-        halfwayAlerted: false,
-        wallIdleAlerted: false,
+        contextTokens: 0,
+        exactLoopSteers: 0,
         donePromise: Promise.resolve(),
       };
       this.entries.set(workerId, entry);
@@ -505,7 +400,6 @@ export class LiveWorkerPool implements LivePoolHandle {
           role: tier === "sniper" ? "sniper" : "executor",
           laneIndex: (seq - 1) % this.maxActiveWorkers,
           isolatePeerWorkers: isCleanMode,
-          stallTurnLimit: this.opts.defaultStallTurns,
           maxTurns,
         });
         entry.worker = w;
@@ -556,14 +450,6 @@ export class LiveWorkerPool implements LivePoolHandle {
             const receipt = this.collectDeltaFindingsAndReceipt(entry);
             entry.status = entry.stopRequested ? "stopped" : hadError ? "error" : "completed";
             entry.finishReason = entry.stopRequested ? entry.stopReason ?? "lead_stopped" : finishReason;
-            if (entry.hadProgress) {
-              this.consecutiveZeroProgressFinishes = 0;
-              this.recentZeroProgressTitles = [];
-            } else if (!allSolved && !this.shuttingDown) {
-              this.consecutiveZeroProgressFinishes += 1;
-              this.recentZeroProgressTitles.push(title);
-              if (this.recentZeroProgressTitles.length > 4) this.recentZeroProgressTitles.shift();
-            }
             if (entry.intentId) {
               try {
                 this.opts.store.finishIntent(
@@ -613,7 +499,6 @@ export class LiveWorkerPool implements LivePoolHandle {
     workers: LiveWorkerStatusSnapshot[];
     external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
     frontier_coverage?: FrontierCoverageSummary;
-    representation_reset_hint?: string;
   }> {
     const mode = opts?.mode === "all" ? "all" : "any";
     const targetIds = opts?.worker_ids?.length ? new Set(opts.worker_ids) : null;
@@ -645,25 +530,18 @@ export class LiveWorkerPool implements LivePoolHandle {
       });
       const frontier = this.buildFrontierSummary();
       const ext = this.getExternalStatus();
-      const repResetHint =
-        ext.accepted_flags < ext.flag_count && this.consecutiveZeroProgressFinishes >= 3
-          ? `${this.consecutiveZeroProgressFinishes} consecutive workers finished with zero new milestones/credentials/flags (${this.recentZeroProgressTitles.slice(-3).join(" | ")}). Challenge your current problem framing: inspect unique_anomalies/untested surfaces in frontier_coverage, pivot to an orthogonal attack class, or dispatch a clean sniper worker.`
-          : undefined;
       return {
         woke_by: wokeBy,
         events,
         workers: this.buildWorkerSnapshots(true),
         external_acceptance: ext,
         ...(frontier ? { frontier_coverage: frontier } : {}),
-        ...(repResetHint ? { representation_reset_hint: repResetHint } : {}),
       };
     };
 
     if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
       return finishWait("all_flags_captured", drainUnread());
     }
-
-    this.checkWallClockStruggling();
 
     // 零丢事件保证：若在 Lead 翻文件期间已有新事件到达，mode="any" 立刻返回
     if (mode === "any") {
@@ -717,7 +595,6 @@ export class LiveWorkerPool implements LivePoolHandle {
       check();
     });
 
-    this.checkWallClockStruggling();
     return finishWait(wokeReason, drainUnread());
   }
 

@@ -23,21 +23,21 @@ import type {
 } from "../kernel/types.js";
 import { sleep } from "../kernel/utils.js";
 
-const BASE_LEAD_TURNS = 80;
+/** 单旗深度黑盒题含查阅 Artifact + 多次 wait/steer，80 轮易在时间充裕时被硬切，基础预算提升至 140 轮 */
+const BASE_LEAD_TURNS = 140;
 const EXTRA_TURNS_PER_FLAG = 40;
-const MAX_BASE_LEAD_TURNS = 260;
+const MAX_BASE_LEAD_TURNS = 280;
 const PROGRESS_BONUS_LEAD_TURNS = 30;
-const HARD_CAP_LEAD_TURNS = 320;
+const HARD_CAP_LEAD_TURNS = 360;
 
-/** 池内无活跃 Worker 时连续纯读轮次的提醒/软门禁阈值（一旦有活 Worker 运行即不受此限） */
-export const IDLE_READ_WARN_TURNS = 4;
-export const IDLE_READ_GATE_TURNS = 10;
-
-const READ_ONLY_TOOLS = new Set(["list_dir", "read_file", "grep_files"]);
+const LEAD_HEADERS_TIMEOUT_MS = 120_000;
+const LEAD_STREAM_IDLE_TIMEOUT_MS = 120_000;
+const LEAD_STREAM_TOTAL_TIMEOUT_MS = 420_000;
+const LEAD_LLM_RETRY_BACKOFF_MS = [1500, 4000];
 
 /**
  * 按任务目标规模计算 Lead 编排轮次预算：
- * - 单目标维持 80 轮防失控空转；多目标按目标数线性放大，避免多段纵深任务在时间充裕时被 80 轮硬切；
+ * - 单目标提供 140 轮防长链黑盒题被读盘/等待轮次提前腰斩；多目标按目标数线性放大至 260 轮；
  * - 外部平台每新增确认一枚目标，追加 +30 轮进度顺延（总硬上限 320），与 `attempt_control.ts` 时间顺延对齐。
  */
 export function computeLeadTurnBudget(flagCount: number): {
@@ -54,6 +54,188 @@ export function computeLeadTurnBudget(flagCount: number): {
   };
 }
 
+/**
+ * 统一消费 Lead Chat Completions 响应（兼容 SSE 流式与普通 JSON）：
+ * - 生产路径发送 `stream: true` 经 L0 代理流式回传：只要上游持续吐出思考/文本/工具分片，活动重置空闲超时就不会误杀深度思考回合（彻底修复非流式 120s 硬超时 `lead_error`）；
+ * - 若上游或测试桩返回 `application/json`，自动无缝降级解析，保持完全向后兼容。
+ */
+export async function readLeadChatCompletionResponse(
+  res: Response,
+  opts?: { idleTimeoutMs?: number; totalTimeoutMs?: number; onTimeout?: (reason: string) => void },
+): Promise<Record<string, unknown>> {
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  if (!contentType.includes("text/event-stream") || !res.body) {
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  const idleTimeoutMs = opts?.idleTimeoutMs ?? LEAD_STREAM_IDLE_TIMEOUT_MS;
+  const totalTimeoutMs = opts?.totalTimeoutMs ?? LEAD_STREAM_TOTAL_TIMEOUT_MS;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+
+  let timedOutReason = "";
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let totalTimer: ReturnType<typeof setTimeout> | null = null;
+  let rejectOnTimeout!: (err: Error) => void;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectOnTimeout = reject;
+  });
+
+  const cancelStream = (reason: string) => {
+    if (timedOutReason) return;
+    timedOutReason = reason;
+    opts?.onTimeout?.(reason);
+    void reader.cancel(new Error(reason)).catch(() => undefined);
+    rejectOnTimeout(new Error(reason));
+  };
+  const armIdleTimer = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => cancelStream(`lead_stream_idle_timeout_${idleTimeoutMs}ms`), idleTimeoutMs);
+    idleTimer.unref();
+  };
+  totalTimer = setTimeout(() => cancelStream(`lead_stream_total_timeout_${totalTimeoutMs}ms`), totalTimeoutMs);
+  totalTimer.unref();
+  armIdleTimer();
+
+  const contentParts: string[] = [];
+  const reasoningContentParts: string[] = [];
+  const reasoningParts: string[] = [];
+  let finishReason: string | undefined;
+  let sawAnyChunk = false;
+
+  interface AccToolCall {
+    id: string;
+    type: string;
+    name: string;
+    arguments: string;
+  }
+  const toolCallMap = new Map<number, AccToolCall>();
+  let lastToolIdx = -1;
+  let lineBuf = "";
+
+  const processLine = (rawLine: string): boolean => {
+    const line = rawLine.replace(/\r$/, "").trim();
+    if (!line || !line.startsWith("data:")) return false;
+    const payload = line.slice(5).trim();
+    if (!payload) return false;
+    if (payload === "[DONE]") {
+      sawAnyChunk = true;
+      return true;
+    }
+    let chunk: Record<string, unknown>;
+    try {
+      chunk = JSON.parse(payload) as Record<string, unknown>;
+    } catch {
+      return false;
+    }
+    sawAnyChunk = true;
+    const choices = Array.isArray(chunk.choices) ? (chunk.choices as Array<Record<string, unknown>>) : [];
+    const c0 = choices[0];
+    if (!c0) return false;
+    if (typeof c0.finish_reason === "string" && c0.finish_reason) {
+      finishReason = c0.finish_reason;
+    }
+    const delta = (c0.delta && typeof c0.delta === "object" ? c0.delta : c0.message) as
+      | Record<string, unknown>
+      | undefined;
+    if (!delta) return false;
+
+    if (typeof delta.content === "string") contentParts.push(delta.content);
+    if (typeof delta.reasoning_content === "string") reasoningContentParts.push(delta.reasoning_content);
+    if (typeof delta.reasoning === "string") reasoningParts.push(delta.reasoning);
+
+    if (Array.isArray(delta.tool_calls)) {
+      for (const rawTc of delta.tool_calls as Array<Record<string, unknown>>) {
+        const fn = (rawTc.function && typeof rawTc.function === "object" ? rawTc.function : {}) as Record<
+          string,
+          unknown
+        >;
+        let idx: number;
+        if (typeof rawTc.index === "number" && Number.isFinite(rawTc.index)) {
+          idx = rawTc.index;
+        } else if (rawTc.id || fn.name || lastToolIdx < 0) {
+          idx = lastToolIdx + 1;
+        } else {
+          idx = lastToolIdx;
+        }
+        lastToolIdx = Math.max(lastToolIdx, idx);
+        const cur = toolCallMap.get(idx) ?? { id: "", type: "function", name: "", arguments: "" };
+        if (typeof rawTc.id === "string" && rawTc.id) cur.id = rawTc.id;
+        if (typeof rawTc.type === "string" && rawTc.type) cur.type = rawTc.type;
+        if (typeof fn.name === "string" && fn.name) cur.name += fn.name;
+        if (typeof fn.arguments === "string" && fn.arguments) cur.arguments += fn.arguments;
+        toolCallMap.set(idx, cur);
+      }
+    }
+    return false;
+  };
+
+  try {
+    let done = false;
+    while (!done) {
+      const { value, done: readerDone } = await Promise.race([reader.read(), timeoutPromise]);
+      if (timedOutReason) throw new Error(timedOutReason);
+      if (readerDone) break;
+      if (value && value.byteLength > 0) {
+        armIdleTimer();
+        lineBuf += decoder.decode(value, { stream: true });
+        let nlIdx = lineBuf.indexOf("\n");
+        while (nlIdx !== -1) {
+          const line = lineBuf.slice(0, nlIdx);
+          lineBuf = lineBuf.slice(nlIdx + 1);
+          if (processLine(line)) {
+            done = true;
+            break;
+          }
+          nlIdx = lineBuf.indexOf("\n");
+        }
+      }
+    }
+    if (timedOutReason) throw new Error(timedOutReason);
+    lineBuf += decoder.decode();
+    if (lineBuf.trim()) {
+      for (const rem of lineBuf.split("\n")) {
+        if (processLine(rem)) break;
+      }
+    }
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (totalTimer) clearTimeout(totalTimer);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if reader already cancelled
+    }
+  }
+
+  if (!sawAnyChunk) {
+    throw new Error("lead_stream_empty_eof");
+  }
+
+  const orderedToolCalls = Array.from(toolCallMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([idx, tc]) => ({
+      id: tc.id || `lead_stream_tc_${idx}`,
+      type: tc.type || "function",
+      function: {
+        name: tc.name,
+        arguments: tc.arguments || "{}",
+      },
+    }));
+
+  const msg: Record<string, unknown> = {
+    role: "assistant",
+    content: contentParts.length > 0 ? contentParts.join("") : orderedToolCalls.length > 0 ? null : "",
+    ...(reasoningContentParts.length > 0 ? { reasoning_content: reasoningContentParts.join("") } : {}),
+    ...(reasoningParts.length > 0 ? { reasoning: reasoningParts.join("") } : {}),
+    ...(orderedToolCalls.length > 0 ? { tool_calls: orderedToolCalls } : {}),
+  };
+
+  return {
+    choices: [{ index: 0, message: msg, ...(finishReason ? { finish_reason: finishReason } : {}) }],
+  };
+}
+
 const LEAD_SYSTEM_PROMPT = `You are the Lead Orchestrator of an autonomous offensive security studio.
 You do NOT have a shell or bash tool. Instead, you collaborate with real execution workers through a live worker pool and inspect objective files directly.
 
@@ -64,10 +246,10 @@ Core Operating Philosophy (Live Studio Collaboration — NOT Rigid Batches):
    - Expand to 3–max_concurrent_workers once multiple endpoints, services, or competing hypotheses emerge; when multiple distinct services, modules, or hypotheses ARE already visible, fan out parallel workers immediately with explicit non-overlapping boundaries.
    - On multi-flag challenges (accepted_flags < flag_count) when lead_budget.idle_slots >= 2, do NOT leave slots idle behind a single slow/polling worker—keep 2–3 orthogonal workers active in parallel (including clean-context workers whenever a shared_facts line stalls).
 2. LIVE EVENT-DRIVEN COLLABORATION, RECEIPTS & CROSS-WORKER SYNTHESIS:
-   - Prefer wait_events(mode="any", timeout_sec=60..120) so you wake immediately on worker_finished, worker_struggling (doom_steer or halfway stall), flag_accepted, milestone, credential, or pivot.
-   - Every worker_finished event includes a deterministic receipt (tested_surfaces, unique_anomalies, created_files, delta_findings, artifact_path/lines), and wait_events returns a global frontier_coverage map. Use unique_anomalies across DIFFERENT workers to synthesize cross-worker exploit chains instead of repeating already-tested surfaces!
-   - Every running worker in wait_events reports live vital signs: turns_since_milestone, doom_steers, last_result_preview, and live_trace_path (artifacts/live_<wid>.md — latest 6 steps while running).
-   - On worker_struggling, representation_reset_hint, or suspicious vital signs (e.g. repeated 403/404, errors, or >10 turns w/o milestone), inspect live_trace_path / unique_anomalies immediately, then DECISIVELY steer_worker onto a verified clue or stop_worker to free the slot for an orthogonal attack class!
+   - Prefer wait_events(mode="any", timeout_sec=60..120) so you wake immediately on worker_finished, worker_loop_alert (verbatim command+output loop), flag_accepted, milestone, credential, or pivot.
+   - Every worker_finished event includes a deterministic receipt (tested_surfaces, unique_anomalies, created_files, delta_findings, artifact_path/lines), and wait_events returns a global frontier_coverage map. Use unique_anomalies across DIFFERENT workers to synthesize cross-worker insights instead of repeating already-tested surfaces!
+   - Every running worker in wait_events reports objective runtime telemetry: turns, elapsed_sec, context_tokens, exact_loop_steers (if any), last_result_preview, and live_trace_path (artifacts/live_<wid>.md — latest 6 steps while running).
+   - You—not L0 heuristics—own progress judgment: inspect live_trace_path / exec_live_*.md directly whenever you want to assess a worker's reasoning, then steer_worker onto a verified clue or stop_worker to free the slot for a genuinely different direction!
 3. POINTER-FIRST CONTEXT ASSEMBLY (Pass Raw Evidence, Do Not Paraphrase From Memory):
    - read_file returns copyable slice handles like [Ref: artifacts/exec_live_s1-p1-w1.md:180-240].
    - Both focus_files (in spawn_workers) and attach_files (in steer_worker) accept exact line-slice refs "path:start-end" (or plain "path", which auto-mounts the tail 100 lines for exec_live_*.md).
@@ -157,7 +339,7 @@ const LEAD_TOOLS = [
                   enum: ["fast", "sniper"],
                   description: "'fast' for recon/broad exploration, 'sniper' for hard exploitation/deep analysis.",
                 },
-                max_turns: { type: "integer", description: "Turn cap for this worker (6..45, default 28)." },
+                max_turns: { type: "integer", description: "Turn cap for this worker (6..180, default 120)." },
               },
               required: ["title", "task"],
             },
@@ -171,7 +353,7 @@ const LEAD_TOOLS = [
     type: "function",
     function: {
       name: "wait_events",
-      description: "Wait for live pool events (worker_finished, worker_struggling on doom/halfway stall, flag_accepted, milestone, credential/pivot, or timeout). Returns events, live worker vital signs (turns_since_milestone, doom_steers, last_result_preview, live_trace_path), and external flag acceptance counts.",
+      description: "Wait for live pool events (worker_finished, worker_loop_alert, flag_accepted, milestone, credential/pivot, or timeout). Returns events, objective worker telemetry (turns, elapsed_sec, context_tokens, last_result_preview, live_trace_path), and external flag acceptance counts.",
       parameters: {
         type: "object",
         properties: {
@@ -335,7 +517,11 @@ export async function runLeadOrchestrator(
 
   const callLeadLlm = async (): Promise<{ ok: boolean; body?: Record<string, unknown>; err?: string }> => {
     let lastErr = "";
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const maxAttempts = LEAD_LLM_RETRY_BACKOFF_MS.length + 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const headersAbort = new AbortController();
+      const headersTimer = setTimeout(() => headersAbort.abort(new Error("lead_headers_timeout")), LEAD_HEADERS_TIMEOUT_MS);
+      headersTimer.unref();
       try {
         const res = await fetch(`http://127.0.0.1:${llmCfg.proxyPort}/v1/chat/completions`, {
           method: "POST",
@@ -348,29 +534,38 @@ export async function runLeadOrchestrator(
           },
           body: JSON.stringify({
             model: llmCfg.modelId,
-            stream: false,
+            // 启用流式 SSE 经 L0 代理流转，既继承全套确定性流式护栏，又避免长思考回合在非流式模式下触达 120s 硬超时
+            stream: true,
             messages,
             tools: LEAD_TOOLS,
             tool_choice: "auto",
           }),
-          signal: AbortSignal.timeout(120_000),
+          signal: headersAbort.signal,
         });
+        clearTimeout(headersTimer);
         if (res.ok) {
-          return { ok: true, body: (await res.json()) as Record<string, unknown> };
+          const body = await readLeadChatCompletionResponse(res, {
+            onTimeout: (reason) => headersAbort.abort(new Error(reason)),
+          });
+          return { ok: true, body };
         }
         lastErr = `HTTP ${res.status}`;
         await res.text().catch(() => undefined);
       } catch (err) {
+        clearTimeout(headersTimer);
         lastErr = err instanceof Error ? err.message : String(err);
       }
-      if (attempt === 0) await sleep(1500);
+      if (attempt < LEAD_LLM_RETRY_BACKOFF_MS.length && pool.getExternalStatus().remaining_sec > 20) {
+        await sleep(LEAD_LLM_RETRY_BACKOFF_MS[attempt]);
+      } else {
+        break;
+      }
     }
     return { ok: false, err: lastErr };
   };
 
   let turns = 0;
   let consecutiveNoToolTurns = 0;
-  let consecutiveIdleReadTurns = 0;
 
   while (turns < maxTurns) {
     const extNow = pool.getExternalStatus();
@@ -479,24 +674,6 @@ export async function runLeadOrchestrator(
 
     let finishedResult: LiveLeadResult | null = null;
     const boundedCalls = toolCalls.slice(0, 8);
-    const activeWorkersBefore = pool.listWorkers().filter((w) => w.status === "running").length;
-    const isPureReadOnlyTurn =
-      boundedCalls.length > 0 &&
-      boundedCalls.every((tc) => READ_ONLY_TOOLS.has(String(tc.function?.name ?? "")));
-    // 空闲池读节奏软门禁：池内 0 活 Worker 且连续只读已满 10 轮时，暂停新读盘并提示先派首波 Worker，
-    // 一旦池内有活 Worker 运行，Lead 仍可无限制查阅任意文件。
-    const shouldGateIdleRead =
-      activeWorkersBefore === 0 &&
-      isPureReadOnlyTurn &&
-      consecutiveIdleReadTurns >= IDLE_READ_GATE_TURNS;
-
-    if (shouldGateIdleRead) {
-      ctx.onLeadEvent?.("lead_idle_read_gated", {
-        consecutive_idle_read_turns: consecutiveIdleReadTurns,
-        turns,
-        max_turns: maxTurns,
-      });
-    }
 
     const buildLeadBudgetSnapshot = () => {
       const extCur = pool.getExternalStatus();
@@ -523,12 +700,7 @@ export async function runLeadOrchestrator(
       }
 
       let toolOutput = "";
-      if (shouldGateIdleRead) {
-        toolOutput =
-          `[Lead Pacing Gate] Worker pool has been idle for ${consecutiveIdleReadTurns} consecutive read-only turns ` +
-          `(turn ${turns}/${maxTurns}, remaining ${extNow.remaining_sec}s). Call spawn_workers now to start live execution—` +
-          `once 1+ workers are running, you can inspect any remaining files in parallel without restriction.`;
-      } else if (fnName === "list_dir") {
+      if (fnName === "list_dir") {
         const p = typeof args.path === "string" ? args.path : ".";
         inspectedPaths.add(`ls:${p}`);
         toolOutput = judgeListDir(store.challengeDir, p);
@@ -619,23 +791,6 @@ export async function runLeadOrchestrator(
         tool_call_id: tc.id || `lead_tc_${turns}`,
         content: toolOutput,
       });
-    }
-
-    const activeWorkersAfter = pool.listWorkers().filter((w) => w.status === "running").length;
-    if (isPureReadOnlyTurn && activeWorkersBefore === 0 && activeWorkersAfter === 0) {
-      consecutiveIdleReadTurns += 1;
-      // 连续空闲只读达提醒阈值时，仅追加至本轮最后一条 tool 返回尾部，零 Prefix Cache 破坏
-      if (!shouldGateIdleRead && consecutiveIdleReadTurns >= IDLE_READ_WARN_TURNS) {
-        const lastMsg = messages[messages.length - 1];
-        if (lastMsg && lastMsg.role === "tool" && typeof lastMsg.content === "string") {
-          lastMsg.content +=
-            `\n\n[Lead Pacing: ${consecutiveIdleReadTurns}/${IDLE_READ_GATE_TURNS} consecutive idle read-only turns ` +
-            `while 0 workers are active (turn ${turns}/${maxTurns}, remaining ${extNow.remaining_sec}s). ` +
-            `Batch parallel reads/greps in 1 turn and call spawn_workers soon—you can keep reading files once workers are running.]`;
-        }
-      }
-    } else {
-      consecutiveIdleReadTurns = 0;
     }
 
     if (finishedResult) {

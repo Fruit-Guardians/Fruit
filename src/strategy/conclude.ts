@@ -152,6 +152,11 @@ export function ingestConcludeReport(
   return { factsWritten, downgradedCount, credsWritten };
 }
 
+/** 常规温热总结等待窗口（深度思考长上下文会话在 60s 下易超时退化到冷 fallback，放宽至 120s 保护 KV-Cache） */
+export const WARM_CONCLUDE_TIMEOUT_MS = 120_000;
+/** Lead 主动止损分支的紧预算温热总结窗口，避免死分支长时间卡住并发槽收尾 */
+export const WARM_CONCLUDE_STOP_TIMEOUT_MS = 15_000;
+
 /**
  * Phase B — 零税温热 KV-Cache 总结（Warm Conclude）：
  * 在原 Pi RPC 会话上以完全相同的 `tools` 与 `thinking` 参数发送 1 条纯文本 JSON 提纯指令，
@@ -169,8 +174,8 @@ export async function runWarmConclude(
     await worker.waitForIdleAfterAbort(2_500);
     if (!worker.isRunning()) return null;
   }
-  // Lead 主动止损的分支采用紧预算（12s），避免死分支的温热总结长时间阻塞并发槽释放
-  const effectiveTimeoutMs = timeoutMs ?? (reason.startsWith("lead_stop:") ? 12_000 : 60_000);
+  const effectiveTimeoutMs =
+    timeoutMs ?? (reason.startsWith("lead_stop:") ? WARM_CONCLUDE_STOP_TIMEOUT_MS : WARM_CONCLUDE_TIMEOUT_MS);
   const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, effectiveTimeoutMs);
   const report = parseConcludeJson(reply);
   if (!report) return null;

@@ -2,175 +2,120 @@ import crypto from "node:crypto";
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
-const WAF_BLOCK_RE =
-  /\b(?:403\s+forbidden|406\s+not\s+acceptable|mod_security|modsecurity|coraza|naxsi|access\s+denied|request\s+blocked|cloudflare|connection\s+reset\s+by\s+peer)\b/i;
-const LOCAL_DEBUG_EXEMPT_RE =
-  /\b(?:gdb|gcc|g\+\+|clang|make|python3?\s+.*(?:exploit|pwn|solve|test)|checksec|rizin|r2|objdump|readelf)\b/i;
-const ERROR_SIG_RE = /\b(?:traceback|syntaxerror|nameerror|typeerror|connection refused|timed out|command not found|no such file|permission denied)\b/i;
-
-function normalizeSignature(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim().slice(0, 140);
+/** 对完整规范化命令计算 SHA-256 摘要，消除长路径前缀截断碰撞 */
+function hashCommand(raw: string): string {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  return crypto.createHash("sha256").update(normalized).digest("hex");
 }
 
+/** 剥离动态 [Budget: ...] 尾部后对完整输出计算 SHA-256 摘要 */
 function hashOutput(text: string): string {
-  // Strip dynamic pacing/budget footer so identical tool outputs hash identically
-  const stripped = text.replace(/\n*\[Budget:[\s\S]*$/m, "").trim().slice(0, 2048);
-  return crypto.createHash("sha256").update(stripped).digest("hex").slice(0, 16);
+  const stripped = text.replace(/\n*\[Budget:[\s\S]*$/m, "").trim();
+  return crypto.createHash("sha256").update(stripped).digest("hex");
 }
 
 export type DoomLoopAction =
   | { action: "none" }
-  | { action: "steer"; reason: "waf_streak" | "repeated_cmd" | "repeated_err" | "stalled_turns"; notice: string }
-  | { action: "abort"; reason: "waf_streak" | "repeated_cmd" | "repeated_err" | "stalled_turns" };
+  | { action: "steer"; reason: "exact_loop"; notice: string }
+  | { action: "abort"; reason: "exact_loop" };
 
 /**
- * 进展感知型死循环熔断状态机（执行链第 3 环）：
- * - 只要出现真实新进展（新建/修改脚本，或非重复命令产生从未见过的非报错/非 WAF 输出，且连续 6 轮有效进展后衰减 `steerCount`），
- *   即清零无进展计数，避免多步复杂利用被误杀；
- * - 精准拦截 4 类死循环：连续 3 次完全相同命令、连续 3 次同类错误、连续 3 次 WAF 拦截，或连续 `maxNoProgressTurns` 轮零新输出；
- * - 两段式干预：第 1 次注入换路提示（`steer`）；第 2 次通知 L0 执行 `abort`（保持 Pi 进程存活以执行温热 Conclude，而非粗暴杀进程）。
+ * 纯物理逐字死循环熔断器（执行链第 3 环）：
+ * - 零机械认知裁决：不再用正则猜测 403/报错/是否有「进展」，绝不干扰多步调试、源码分析或差分测试；
+ * - 仅捕获客观可证的逐字死循环：连续 `repeatThreshold`（默认 4）次执行「完全相同的命令且产生完全相同的输出」；
+ * - 任何命令变化、输出变化、`write`/`edit` 或 `[FLAG ACCEPTED]` 均立即清零计数，连续 4 轮正常活动后重置 `steerCount`；
+ * - 前 `maxSteersBeforeAbort`（默认 2）次仅在会话内注入非破坏性 `steer` 提醒，仅在第 3 次持续无视提醒陷入真死循环时通知 L0 执行 `abort`（保持 Pi 存活跑温热 Conclude）。
  */
 export class DoomLoopTracker {
-  private readonly maxNoProgressTurns: number;
-  private readonly isBinaryDomain: boolean;
+  private readonly repeatThreshold: number;
+  private readonly maxSteersBeforeAbort: number;
 
-  private recentCommands: string[] = [];
-  private recentErrors: string[] = [];
-  private seenOutputHashes = new Set<string>();
-  private wafStreak = 0;
-  private turnsSinceProgress = 0;
-  private consecutiveProgressTurns = 0;
+  private pendingCmdHash: string | null = null;
+  private lastPairSig: string | null = null;
+  private consecutiveExactRepeats = 0;
+  private turnRecordedExactLoopStep = false;
+  private cleanTurns = 0;
   private steerCount = 0;
-  private turnHadNovelProgress = false;
-  private lastCommandWasDuplicate = false;
 
-  constructor(maxNoProgressTurns = 8, isBinaryDomain = false) {
-    this.maxNoProgressTurns = maxNoProgressTurns;
-    this.isBinaryDomain = isBinaryDomain;
+  constructor(repeatThreshold = 4, maxSteersBeforeAbort = 2) {
+    this.repeatThreshold = Math.max(2, repeatThreshold);
+    this.maxSteersBeforeAbort = Math.max(1, maxSteersBeforeAbort);
   }
 
   recordToolCall(toolName: string, rawInput: string): void {
     if (toolName === "write" || toolName === "edit") {
-      this.turnHadNovelProgress = true;
-      this.lastCommandWasDuplicate = false;
+      this.pendingCmdHash = null;
+      this.lastPairSig = null;
+      this.consecutiveExactRepeats = 0;
       return;
     }
-    if (toolName !== "bash" && toolName !== "pty") return;
-    if (!rawInput) return;
-    const sig = normalizeSignature(rawInput);
-    const prev = this.recentCommands.at(-1);
-    this.lastCommandWasDuplicate = prev === sig;
-    if (this.isBinaryDomain && !this.lastCommandWasDuplicate && LOCAL_DEBUG_EXEMPT_RE.test(rawInput)) {
-      this.turnHadNovelProgress = true;
+    if ((toolName !== "bash" && toolName !== "pty") || !rawInput.trim()) {
+      this.pendingCmdHash = null;
+      return;
     }
-    this.recentCommands.push(sig);
-    if (this.recentCommands.length > 6) this.recentCommands.shift();
+    this.pendingCmdHash = `${toolName}:${hashCommand(rawInput)}`;
   }
 
-  recordToolResult(text: string, isError = false): void {
+  recordToolResult(text: string): void {
     if (text.includes("[FLAG ACCEPTED]")) {
-      this.wafStreak = 0;
-      this.turnsSinceProgress = 0;
+      this.pendingCmdHash = null;
+      this.lastPairSig = null;
+      this.consecutiveExactRepeats = 0;
       this.steerCount = 0;
-      this.recentCommands = [];
-      this.recentErrors = [];
-      this.turnHadNovelProgress = true;
+      this.cleanTurns = 0;
       return;
     }
+    if (!this.pendingCmdHash) return;
 
-    if (WAF_BLOCK_RE.test(text)) {
-      this.wafStreak += 1;
-      return;
-    }
-    this.wafStreak = Math.max(0, this.wafStreak - 1);
+    const pairSig = `${this.pendingCmdHash}=>${hashOutput(text)}`;
+    this.pendingCmdHash = null;
 
-    const errMatch = ERROR_SIG_RE.exec(text);
-    if (isError || errMatch) {
-      const errSig = errMatch ? errMatch[0].toLowerCase() : normalizeSignature(text).slice(0, 60);
-      this.recentErrors.push(errSig);
-      if (this.recentErrors.length > 6) this.recentErrors.shift();
-      return;
-    }
-    this.recentErrors = [];
-
-    if (!this.lastCommandWasDuplicate && text.trim().length > 0) {
-      const h = hashOutput(text);
-      if (!this.seenOutputHashes.has(h)) {
-        this.seenOutputHashes.add(h);
-        if (this.seenOutputHashes.size > 200) {
-          const first = this.seenOutputHashes.values().next().value;
-          if (first) this.seenOutputHashes.delete(first);
-        }
-        this.turnHadNovelProgress = true;
-      }
+    if (pairSig === this.lastPairSig) {
+      this.consecutiveExactRepeats += 1;
+      this.turnRecordedExactLoopStep = true;
+    } else {
+      this.lastPairSig = pairSig;
+      this.consecutiveExactRepeats = 1;
+      this.turnRecordedExactLoopStep = false;
     }
   }
 
   onTurnEnd(): DoomLoopAction {
-    if (this.turnHadNovelProgress) {
-      this.turnsSinceProgress = 0;
-      this.consecutiveProgressTurns += 1;
-      if (this.consecutiveProgressTurns >= 6 && this.steerCount > 0) {
+    if (!this.turnRecordedExactLoopStep) {
+      this.cleanTurns += 1;
+      if (this.cleanTurns >= 4 && this.steerCount > 0) {
         this.steerCount = 0;
       }
     } else {
-      this.turnsSinceProgress += 1;
-      this.consecutiveProgressTurns = 0;
+      this.cleanTurns = 0;
     }
-    this.turnHadNovelProgress = false;
+    this.turnRecordedExactLoopStep = false;
 
-    const last3Cmd = this.recentCommands.slice(-3);
-    const repeatedCmd = last3Cmd.length === 3 && last3Cmd[0] === last3Cmd[1] && last3Cmd[1] === last3Cmd[2];
-
-    const last3Err = this.recentErrors.slice(-3);
-    const repeatedErr = last3Err.length === 3 && last3Err[0] === last3Err[1] && last3Err[1] === last3Err[2];
-
-    const wafTriggered = this.wafStreak >= 3;
-    const stallTriggered = this.turnsSinceProgress >= this.maxNoProgressTurns;
-
-    if (!repeatedCmd && !repeatedErr && !wafTriggered && !stallTriggered) {
+    if (this.consecutiveExactRepeats < this.repeatThreshold) {
       return { action: "none" };
     }
 
-    const reason: "waf_streak" | "repeated_cmd" | "repeated_err" | "stalled_turns" = wafTriggered
-      ? "waf_streak"
-      : repeatedCmd
-        ? "repeated_cmd"
-        : repeatedErr
-          ? "repeated_err"
-          : "stalled_turns";
-
     this.steerCount += 1;
-    this.recentCommands = [];
-    this.recentErrors = [];
-    this.turnsSinceProgress = 0;
+    this.consecutiveExactRepeats = 0;
+    this.lastPairSig = null;
 
-    if (this.steerCount === 1) {
-      if (wafTriggered) {
-        this.wafStreak = 0;
-        return {
-          action: "steer",
-          reason,
-          notice:
-            "[DOOM-LOOP / WAF BREAKER] 3 consecutive WAF blocks detected. STOP resending the same payload structure. Pivot immediately through the evasion ladder: (1) switch Content-Type/parameter location (JSON/XML/Multipart/HPP), (2) chunked/malformed boundaries, (3) syntax/encoding mutation, or (4) test an alternate unprotected endpoint.",
-        };
-      }
+    if (this.steerCount <= this.maxSteersBeforeAbort) {
       return {
         action: "steer",
-        reason,
+        reason: "exact_loop",
         notice:
-          "[DOOM-LOOP BREAKER] Repeated identical commands/errors or zero novel output detected. Stop retrying the exact same path; pivot to a genuinely different attack surface or hypothesis.",
+          `[EXACT-LOOP BREAKER] The exact same command produced the exact same output ${this.repeatThreshold} consecutive times. ` +
+          "Change your command, arguments, or approach instead of repeating it verbatim.",
       };
     }
 
-    return { action: "abort", reason };
+    return { action: "abort", reason: "exact_loop" };
   }
 }
 
 export default function doomLoopBreaker(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
-  const maxTurns = cfg?.maxNoProgressTurns ?? (cfg?.domain === "binary_pwn" ? 12 : 8);
-  const tracker = new DoomLoopTracker(maxTurns, cfg?.domain === "binary_pwn");
+  const tracker = new DoomLoopTracker(4, 2);
   let pendingSteerNotice: string | null = null;
 
   pi.on("tool_call", (event) => {
@@ -185,7 +130,7 @@ export default function doomLoopBreaker(pi: ExtensionAPI): void {
 
   pi.on("tool_result", (event) => {
     const text = extractTextContent(event.content);
-    tracker.recordToolResult(text, Boolean(event.isError));
+    tracker.recordToolResult(text);
 
     if (pendingSteerNotice) {
       const notice = pendingSteerNotice;
@@ -212,7 +157,7 @@ export default function doomLoopBreaker(pi: ExtensionAPI): void {
       return;
     }
 
-    // 第 2 次触发：通知 L0 中止当前卡死回合，同时保持 Pi 会话存活以便紧接着吃满 KV-Cache 跑温热 Conclude
+    // 多次无视提醒仍陷入逐字死循环：通知 L0 中止当前回合，保持 Pi 存活以便跑温热 Conclude
     if (cfg) {
       void callInternal(cfg, "/internal/asset", "POST", {
         kind: "doom_loop_stop",

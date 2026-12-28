@@ -2,13 +2,11 @@ import path from "node:path";
 import {
   classifySlotError,
   createAttemptBudget,
-  evaluateWaveDecision,
   runConcludeWithFallback,
   runWorkerWithAnnouncedContinue as execWorkerWithAnnouncedContinue,
 } from "./attempt_control.js";
 import { createWorkerIpcCallbacks } from "./challenge_ipc.js";
 import { createDelegateHandler } from "./delegation.js";
-import { exportWorkerTraceArtifact } from "./evidence_index.js";
 import {
   AttemptLease,
   mapExitReasonToTerminationReason,
@@ -20,7 +18,6 @@ import {
 } from "./lifecycle.js";
 import type { LocalLlmProxy } from "./llm_proxy.js";
 import {
-  computeChallengeProgress,
   computeFailureTags,
   formatAttemptCompletionLine,
   inferDomain,
@@ -47,7 +44,7 @@ import {
 import { sleep } from "./utils.js";
 import type { KernelWatchdog } from "./watchdog.js";
 import { executeLeadSessionOnPool, type LiveWorkerPool } from "./worker_pool.js";
-import { buildStage1InitialPrompt, buildWaveExplorerPrompt } from "./wave_context.js";
+import { runLegacyWavesLoop } from "./wave_runner.js";
 
 export interface SchedulerOptions {
   client: TSecClient;
@@ -495,6 +492,13 @@ export class DualTrackScheduler {
       const abortAllChallengeWorkers = () => lease.abortAllWorkers();
       let lastRunHitContextReset = false;
       let activeLivePool: LiveWorkerPool | null = null;
+      let activeCollabHooks: {
+        onExternalEvent: (
+          kind: "flag_accepted" | "all_flags_captured" | "milestone" | "credential" | "pivot" | "worker_loop_alert",
+          summary: string,
+          workerId?: string,
+        ) => void;
+      } | null = null;
       const submittingFlags = new Set<string>();
 
     // 派生并注册单个 Pi Worker：组装隔离工作区、跨槽禁区、L0 代理回调与停滞监控
@@ -503,6 +507,14 @@ export class DualTrackScheduler {
       workerOpts?: {
         isSubagent?: boolean;
         isolatePeerWorkers?: boolean;
+        workerDir?: string;
+        sessionDir?: string;
+        forkFromSessionPath?: string;
+        resumeSessionPath?: string;
+        collabRole?: "lead" | "member";
+        collabMode?: "team" | "clean";
+        onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        onToolActivity?: (toolName: string, action: string) => void;
         maxTurns?: number;
         stallTurnLimit?: number;
         role?: "executor" | "subagent" | "sniper";
@@ -514,7 +526,7 @@ export class DualTrackScheduler {
       const laneLabel = shortWorkerLabel(workerId);
       const laneTier: "fast" | "sniper" | undefined =
         workerOpts?.role === "sniper" ? "sniper" : workerOpts?.laneIndex !== undefined ? "fast" : undefined;
-      const workerDir = store.ensureWorkerDir(workerId);
+      const workerDir = workerOpts?.workerDir ?? store.ensureWorkerDir(workerId);
       let turnsSinceMilestone = 0;
       let stallAbortFired = false;
       const forbiddenHosts = Array.from(new Set([...store.getAssets().forbidden_hosts, ...this.getSiblingTargetIps(ch.unique_code)]));
@@ -541,6 +553,11 @@ export class DualTrackScheduler {
             : this.opts.profile.maxTurnsWeb,
         isSubagent,
         isolatePeerWorkers: Boolean(workerOpts?.isolatePeerWorkers),
+        sessionDir: workerOpts?.sessionDir,
+        forkFromSessionPath: workerOpts?.forkFromSessionPath,
+        resumeSessionPath: workerOpts?.resumeSessionPath,
+        collabRole: workerOpts?.collabRole,
+        collabMode: workerOpts?.collabMode,
         maxTurns: workerOpts?.maxTurns,
         piBinary: this.opts.piBinary,
         onEvent: !isSubagent
@@ -557,6 +574,7 @@ export class DualTrackScheduler {
                   contextTokens: this.opts.proxy.getWorkerContextTokens(workerId),
                 });
                 activeLivePool?.updateWorkerActivity(workerId, action);
+                workerOpts?.onToolActivity?.(toolName, action);
               } else if (rec.type === "message_end") {
                 const msg = rec.message as { role?: string; toolName?: string; isError?: boolean; content?: Array<{ type?: string; text?: string }> } | undefined;
                 if (activeLivePool && msg?.role === "toolResult" && Array.isArray(msg.content)) {
@@ -566,8 +584,8 @@ export class DualTrackScheduler {
               } else if (rec.type === "turn_end") {
                 slotTurnCount += 1;
                 turnsSinceMilestone += 1;
-                activeLivePool?.updateWorkerActivity(workerId, undefined, worker.getTurnCount());
                 const ctxTok = this.opts.proxy.getWorkerContextTokens(workerId);
+                activeLivePool?.updateWorkerActivity(workerId, undefined, worker.getTurnCount(), ctxTok);
                 peakCtxTokens = Math.max(peakCtxTokens, ctxTok);
                 this.opts.ui?.updateSlot(slotId, { turnCount: slotTurnCount, contextTokens: ctxTok });
                 syncSlotGraphStats();
@@ -636,22 +654,24 @@ export class DualTrackScheduler {
         recordEvent: (level, scope, msg, kind, data) => {
           this.recordEvent(level, scope, msg, kind, data);
           if (kind === "guard" && data?.guard === "doom_steer") {
-            activeLivePool?.recordDoomSteer(workerId, String(data.detail ?? "doom_steer"));
+            const detail = String(data.detail ?? "exact_loop");
+            activeLivePool?.recordDoomSteer(workerId, detail);
+            activeCollabHooks?.onExternalEvent("worker_loop_alert", `${workerId} hit verbatim loop (${detail})`, workerId);
           }
         },
         onFlagsUpdated: (collected) => {
           this.opts.ui?.updateSlot(slotId, { flagsCollected: collected });
-          activeLivePool?.notifyExternalEvent(
-            collected >= ch.flag_count ? "all_flags_captured" : "flag_accepted",
-            `Platform accepted flag (${collected}/${ch.flag_count}) via ${workerId}`,
-            workerId,
-          );
+          const evKind = collected >= ch.flag_count ? "all_flags_captured" : "flag_accepted";
+          const evSummary = `Platform accepted flag (${collected}/${ch.flag_count}) via ${workerId}`;
+          activeLivePool?.notifyExternalEvent(evKind, evSummary, workerId);
+          activeCollabHooks?.onExternalEvent(evKind, evSummary, workerId);
         },
         onGraphChanged: syncSlotGraphStats,
         onMilestoneResetStall: (mKind) => {
           turnsSinceMilestone = 0;
-          activeLivePool?.recordMilestone(workerId, mKind);
-          activeLivePool?.notifyExternalEvent("milestone", `Milestone (${mKind ?? "generic"}) observed on ${workerId}`, workerId);
+          const mSum = `Milestone (${mKind ?? "generic"}) observed on ${workerId}`;
+          activeLivePool?.notifyExternalEvent("milestone", mSum, workerId);
+          activeCollabHooks?.onExternalEvent("milestone", mSum, workerId);
         },
         extendMultiFlagDeadline, grantSingleFlagMilestoneBonus, abortAllChallengeWorkers,
       });
@@ -672,10 +692,12 @@ export class DualTrackScheduler {
           const kind = String(payload.kind ?? "");
           if (res.accepted && (kind === "credential" || kind === "pivot")) {
             activeLivePool?.notifyExternalEvent(kind, `Verified ${kind} observed on ${workerId}`, workerId);
+            activeCollabHooks?.onExternalEvent(kind, `Verified ${kind} observed on ${workerId}`, workerId);
           }
           return res;
         },
-        onDelegate: !isSubagent ? handleDelegate : undefined,
+        onDelegate: !isSubagent && workerOpts?.collabRole !== "member" ? handleDelegate : undefined,
+        onCollab: workerOpts?.onCollab,
         onContextThreshold: !isSubagent
           ? (wid, ctxTokens) => {
               this.log("RESET", ch.unique_code, `CTX-RESET (${Math.round(ctxTokens / 1000)}k) aborting ${wid} for warm Conclude`, {
@@ -683,7 +705,10 @@ export class DualTrackScheduler {
                 data: { guard: "ctx_reset", worker: wid, ctx_tokens: ctxTokens, limit: this.opts.profile.contextResetTokens, pass: task.pass },
               });
               contextResetCount += 1;
-              lastRunHitContextReset = true;
+              // 仅非 member 主控（Lead / Deep / Wave）触发 650k 时才标记主会话接力，防止队友超限误触发 Lead 重置
+              if (workerOpts?.collabRole !== "member") {
+                lastRunHitContextReset = true;
+              }
               void worker.abort();
             }
           : undefined,
@@ -738,199 +763,69 @@ export class DualTrackScheduler {
         log: (level, scope, msg, structured) => this.log(level, scope, msg, structured),
       });
 
-    let recentWaveArtifacts: string[] = [];
-    let previousPlanSummary = "";
+    // --- 编排模式分流：team（Collab V2 默认）/ lead（纯只读活池）/ deep（单主控）/ waves（传统波次） ---
+    const workerCallbacks = {
+      spawnWorker: spawnAndRegisterWorker, runWorker: runWorkerWithAnnouncedContinue,
+      concludeWorker: concludeWithFallback, cleanupWorker,
+      onWorkerErrorTag: () => { failureTags.add("LOOP_STUCK"); },
+    };
+    const onUiPhase = (phase: string, lastAction: string) => this.opts.ui?.updateSlot(slotId, { phase, lastAction });
+    const logFn = (level: LogLevel, scope: string, msg: string) => this.log(level, scope, msg);
+    const recFn = (level: LogLevel, scope: string, msg: string, kind: RunEventKind, data?: Record<string, unknown>) =>
+      this.recordEvent(level, scope, msg, kind, data);
+    const pass2ForceSniper = task.pass === 2 && this.opts.proxy.getSniperModelCount() >= 1;
+    const consumeContextResetFlag = () => { const hit = lastRunHitContextReset; lastRunHitContextReset = false; return hit; };
 
-    // --- 编排模式分流：orchestration="lead" 进入持续在线 Lead 活协作池，彻底解除固定波次批处理限制 ---
-    if (this.opts.profile.orchestration === "lead" && this.opts.strategy?.runLeadSession) {
+    if (this.opts.profile.orchestration === "team" && this.opts.strategy?.runTeamSession) {
+      const maxActiveWorkers = this.opts.profile.maxLiveWorkers ?? Math.max(4, this.opts.profile.pass2Workers + 1);
+      const teamRes = await this.opts.strategy.runTeamSession({
+        challenge: ch, challengeDir, store, preflight, slotId, pass: task.pass,
+        maxActiveWorkers, maxWarmWorkers: Math.max(8, maxActiveWorkers + 3), pass2ForceSniper,
+        getDeadlineMs: () => budget.getDeadlineMs(), consumeContextResetFlag,
+        getWorkerContextTokens: (wid) => this.opts.proxy.getWorkerContextTokens(wid),
+        spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, { ...wOpts, stallTurnLimit: undefined }),
+        concludeWorker: concludeWithFallback, cleanupWorker,
+        onWorkerErrorTag: workerCallbacks.onWorkerErrorTag,
+        onUiPhase, log: logFn, recordEvent: recFn,
+        bindRuntimeHooks: (hooks) => { activeCollabHooks = hooks; },
+      });
+      ({ exitReason, shouldParkForPass2, hotForked } = teamRes);
+      resets = Math.max(0, teamRes.spawns + teamRes.forks);
+    } else if (this.opts.profile.orchestration === "lead" && this.opts.strategy?.runLeadSession) {
       const leadRes = await executeLeadSessionOnPool({
         poolOptions: {
-          challenge: ch, challengeDir, store, preflight, slotId, pass: task.pass,
+          challenge: ch, challengeDir, store, preflight, slotId, pass: task.pass, pass2ForceSniper,
           maxActiveWorkers: this.opts.profile.maxLiveWorkers ?? Math.max(4, this.opts.profile.pass2Workers + 1),
-          defaultStallTurns: this.opts.profile.waveStallTurns ?? 24,
           getDeadlineMs: () => budget.getDeadlineMs(),
-          pass2ForceSniper: task.pass === 2 && this.opts.proxy.getSniperModelCount() >= 1,
           callbacks: {
-            spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, wOpts),
-            runWorker: (w, initialPrompt) => runWorkerWithAnnouncedContinue(w, initialPrompt),
-            concludeWorker: (w, wid, reason) => concludeWithFallback(w, wid, reason),
-            cleanupWorker: (w) => cleanupWorker(w),
-            onWorkerErrorTag: () => failureTags.add("LOOP_STUCK"),
+            ...workerCallbacks,
+            spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, { ...wOpts, stallTurnLimit: undefined }),
           },
         },
-        hasUnstartedChallenges,
-        runLeadSession: this.opts.strategy.runLeadSession,
-        setActivePool: (p) => { activeLivePool = p; },
-        onUiPhase: (phase, lastAction) => this.opts.ui?.updateSlot(slotId, { phase, lastAction }),
-        log: (level, scope, msg) => this.log(level, scope, msg),
-        recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
+        hasUnstartedChallenges, runLeadSession: this.opts.strategy.runLeadSession,
+        setActivePool: (p) => { activeLivePool = p; }, onUiPhase, log: logFn, recordEvent: recFn,
       });
-      exitReason = leadRes.exitReason;
-      shouldParkForPass2 = leadRes.shouldParkForPass2;
-      hotForked = leadRes.hotForked;
+      ({ exitReason, shouldParkForPass2, hotForked } = leadRes);
       resets = Math.max(0, leadRes.spawns - 1);
+    } else if (this.opts.profile.orchestration === "deep" && this.opts.strategy?.runDeepSession) {
+      const deepRes = await this.opts.strategy.runDeepSession({
+        challenge: ch, challengeDir, store, preflight, slotId, pass: task.pass, pass2ForceSniper,
+        getDeadlineMs: () => budget.getDeadlineMs(), consumeContextResetFlag,
+        ...workerCallbacks,
+        spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, { ...wOpts, stallTurnLimit: undefined }),
+        onUiPhase, log: logFn, recordEvent: recFn,
+      });
+      ({ exitReason, shouldParkForPass2, hotForked } = deepRes);
+      resets = Math.max(0, deepRes.segments - 1);
     } else {
-      // --- 传统 Waves 路径（保留用于 A/B 对照实验与向后兼容） ---
-      if (task.pass === 1) {
-        const w1 = await spawnAndRegisterWorker(`s${slotId}-p1-w1`, { stallTurnLimit: this.opts.profile.stage1StallTurns ?? 22, maxTurns: 45 });
-        try {
-          const initialPrompt = buildStage1InitialPrompt({ challenge: ch, store, workerId: w1.workerId, briefing: preflight.briefing });
-          await runWorkerWithAnnouncedContinue(w1, initialPrompt).catch(async () => {
-            if (store.acceptedFlagCount() < ch.flag_count) failureTags.add("LOOP_STUCK");
-            if (w1.isRunning()) await w1.abort();
-          });
-          if (store.acceptedFlagCount() < ch.flag_count) {
-            this.opts.ui?.updateSlot(slotId, { phase: "Conclude", lastAction: "warm summary" });
-            await concludeWithFallback(w1, w1.workerId, "phase_a_complete");
-          }
-          const phaseAArt = exportWorkerTraceArtifact({ challengeDir, artifactsDir: store.artifactsDir, tracePath: store.tracePath, workerId: w1.workerId, label: "phase_a" });
-          if (phaseAArt) recentWaveArtifacts = [phaseAArt];
-        } finally {
-          await cleanupWorker(w1);
-        }
-      }
-
-      // --- Phase C：判断 Agent 驱动的自主进展评估、上下文组装与正交编排 ---
-      let maxWaves = isMultiFlag ? 6 : task.pass === 2 ? 5 : 3;
-      let extraWavesGranted = 0;
-      let wave = 0;
-      let staleWaves = 0;
-      let prevFallbackGoal = computeChallengeProgress(store).goalScore;
-
-      while (
-        store.acceptedFlagCount() < ch.flag_count &&
-        (wave < maxWaves || (wave === maxWaves && extraWavesGranted < 2 && budget.getDeadlineMs() - Date.now() > 90_000)) &&
-        staleWaves < 2 &&
-        budget.getDeadlineMs() - Date.now() > 25_000 &&
-        this.opts.strategy?.reason
-      ) {
-        this.opts.ui?.updateSlot(slotId, { phase: "Reason", lastAction: "inspect files & judge" });
-        const decision = await this.opts.strategy.reason(ch, store, hasUnstartedChallenges, {
-          pass: task.pass,
-          wave,
-          stagnantWaves: staleWaves,
-          remainingSec: Math.max(0, Math.round((budget.getDeadlineMs() - Date.now()) / 1000)),
-          recentArtifacts: recentWaveArtifacts,
-          previousPlanSummary: previousPlanSummary || undefined,
-        });
-        const gate = evaluateWaveDecision({
-          decision,
-          pass: task.pass,
-          wave,
-          maxWaves,
-          extraWavesGranted,
-          staleWaves,
-          lastRunHitContextReset,
-          acceptedFlags: store.acceptedFlagCount(),
-          expectedFlags: ch.flag_count,
-          remainingMs: budget.getDeadlineMs() - Date.now(),
-        });
-        const effectiveVerdict = gate.effectiveVerdict;
-        this.recordEvent("INFO", ch.unique_code, `reasoner wave=${wave + 1} action=${decision.action} verdict=${effectiveVerdict ?? "legacy"}`, "reasoner", {
-          pass: task.pass, wave: wave + 1, action: decision.action, investment: decision.investment ?? null,
-          progress_verdict: effectiveVerdict ?? null, files_inspected: decision.files_inspected?.length ?? 0,
-          intents: decision.intents.length, mark_dead: (decision.consolidate?.markDead ?? []).length,
-          reopened: (decision.reopenedDeadEnds ?? []).length, stale_waves: staleWaves,
-          ...(gate.claimConflict ? { claim_conflict: true } : {}),
-        });
-        staleWaves = gate.nextStaleWaves;
-        maxWaves = gate.nextMaxWaves;
-        extraWavesGranted = gate.nextExtraWavesGranted;
-        if (gate.grantBreakthroughBonus) grantSingleFlagMilestoneBonus("judge_breakthrough");
-        if (gate.logMessage) this.log(gate.logLevel ?? "INFO", ch.unique_code, gate.logMessage);
-        if (gate.shouldParkForPass2) shouldParkForPass2 = true;
-        if (gate.shouldBreak) {
-          if (gate.exitReason) exitReason = gate.exitReason;
-          break;
-        }
-        const isContextResetContinuation = wave === 0 && lastRunHitContextReset;
-
-        lastRunHitContextReset = false;
-        wave += 1;
-        resets += 1;
-        previousPlanSummary = `Wave ${wave}: action=${decision.action}, investment=${decision.investment ?? "auto"}, intents=[${decision.intents.map((i) => i.title).join(" | ")}]`;
-
-        // 弹性宽度 K：显式尊重 investment="expand"，仅在 focus 或未指定 investment 且 action="continue" 时强制 K=1
-        const maxK = Math.max(1, task.pass === 2 ? this.opts.profile.pass2Workers : this.opts.profile.hotForkWorkers);
-        const isFocusedSingle =
-          decision.investment === "focus" ||
-          (!decision.investment && decision.action === "continue") ||
-          isContextResetContinuation;
-        const frontierWidth = Math.max(decision.intents.length, store.openIntentCount());
-        const k = isFocusedSingle ? 1 : frontierWidth > 0 ? Math.max(1, Math.min(maxK, frontierWidth)) : maxK;
-        if (k > 1 || (isMultiFlag && decision.action === "hot_fork")) hotForked = true;
-        this.opts.ui?.updateSlot(slotId, {
-          phase: `Wave ${wave} (K=${k})`,
-          lastAction: k > 1 ? "orthogonal race" : "focused strike",
-        });
-
-        const useCrossFamilySniper = this.opts.proxy.getSniperModelCount() >= 2;
-        const pass2FullSniper = task.pass === 2 && this.opts.proxy.getSniperModelCount() >= 1;
-        const waveArtifacts: string[] = [];
-
-        const runExplorer = async (idx: number): Promise<void> => {
-          const baseWid = wave === 1 ? `s${slotId}-p${task.pass}-ex${idx + 1}` : `s${slotId}-p${task.pass}-w${wave}-ex${idx + 1}`;
-          for (let laneRun = 0; laneRun < 2; laneRun++) {
-            if (store.acceptedFlagCount() >= ch.flag_count) return;
-            if (laneRun > 0 && budget.getDeadlineMs() - Date.now() <= 45_000) return;
-            const wid = laneRun === 0 ? baseWid : `${baseWid}-s${laneRun + 1}`;
-            const intent = store.claimNextOpenIntent(wid);
-            if (laneRun > 0 && !intent) return;
-            if (laneRun > 0 && intent) this.log("INFO", ch.unique_code, `[SWARM] ${baseWid} work-stealing open intent [${intent.id}]: ${intent.title}`);
-            const wantsSniper = pass2FullSniper || Boolean(intent?.detail?.includes("[tier=sniper]")) || (k >= 2 && (idx === k - 1 || useCrossFamilySniper));
-            const { prompt: explorerPrompt, isCleanMode } = buildWaveExplorerPrompt({
-              challenge: ch, challengeDir, store, wid, idx, k, wave, wantsSniper, isWorkSteal: laneRun > 0, intent,
-            });
-            const w = await spawnAndRegisterWorker(wid, {
-              role: wantsSniper ? "sniper" : "executor", laneIndex: idx, isolatePeerWorkers: isCleanMode,
-              stallTurnLimit: this.opts.profile.waveStallTurns ?? 24, maxTurns: 36,
-            });
-            try {
-              await runWorkerWithAnnouncedContinue(w, explorerPrompt).catch(async () => {
-                if (store.acceptedFlagCount() < ch.flag_count) failureTags.add("LOOP_STUCK");
-                if (w.isRunning()) await w.abort();
-              });
-              if (store.acceptedFlagCount() < ch.flag_count) await concludeWithFallback(w, wid, `wave_${wave}_explorer_${idx + 1}_r${laneRun + 1}_done`);
-              const artPath = exportWorkerTraceArtifact({ challengeDir, artifactsDir: store.artifactsDir, tracePath: store.tracePath, workerId: wid, label: `wave_${wave}` });
-              if (artPath) waveArtifacts.push(artPath);
-              if (intent) store.finishIntent(intent.id, "done", `Completed by ${wid}`);
-            } finally {
-              await cleanupWorker(w);
-            }
-          }
-        };
-
-        await Promise.all(Array.from({ length: k }, (_, i) => runExplorer(i)));
-        recentWaveArtifacts = waveArtifacts;
-
-        // 兜底兼容：仅当未提供 progress_verdict（如旧版单测 Mock Reasoner）时，才按纯客观资产增量统计停滞
-        if (!effectiveVerdict) {
-          const nextGoal = computeChallengeProgress(store).goalScore;
-          if (nextGoal > prevFallbackGoal) {
-            staleWaves = 0;
-            prevFallbackGoal = nextGoal;
-            if (wave >= maxWaves && extraWavesGranted < 2 && store.acceptedFlagCount() < ch.flag_count && budget.getDeadlineMs() - Date.now() > 90_000) {
-              extraWavesGranted += 1;
-              maxWaves += 1;
-            }
-          } else {
-            staleWaves += 1;
-            if (staleWaves >= 2) {
-              this.log("INFO", ch.unique_code, `[CONVERGED] ${staleWaves} consecutive waves with zero objective progress -> concluding`);
-            }
-          }
-        }
-      }
-
-      // 兜底泊车：仅当外部验收确认拿齐所有 Flag 才算解决；Pass 1 未解统一泊入 Pass 2
-      if (store.acceptedFlagCount() >= ch.flag_count) {
-        exitReason = "solved";
-      } else if (exitReason === "completed") {
-        exitReason = staleWaves >= 2 ? "converged" : budget.getDeadlineMs() - Date.now() <= 25_000 ? "timeout" : wave >= maxWaves ? "max_waves" : "stopped";
-      }
-      if (task.pass === 1 && store.acceptedFlagCount() < ch.flag_count) {
-        shouldParkForPass2 = true;
-      }
+      const waveRes = await runLegacyWavesLoop({
+        challenge: ch, challengeDir, store, preflight, profile: this.opts.profile, strategy: this.opts.strategy,
+        slotId, pass: task.pass, isMultiFlag, hasUnstartedChallenges,
+        sniperModelCount: this.opts.proxy.getSniperModelCount(),
+        getDeadlineMs: () => budget.getDeadlineMs(), consumeContextResetFlag, grantSingleFlagMilestoneBonus,
+        ...workerCallbacks, onUiPhase, log: logFn, recordEvent: recFn,
+      });
+      ({ exitReason, shouldParkForPass2, hotForked, resets } = waveRes);
     }
     } finally {
       this.opts.proxy.unregisterChallengeLog(ch.unique_code);

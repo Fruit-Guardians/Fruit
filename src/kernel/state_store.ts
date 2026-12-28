@@ -577,6 +577,11 @@ export class ChallengeStateStore {
     return this.assets.flags.some((f) => f.flag_value === flagValue);
   }
 
+  /** 查询 Flag 的历史验收终态（区分 accepted/duplicate 与 rejected，防止已拒收诱饵被误报成已接受） */
+  getFlagStatus(flagValue: string): FlagAsset["status"] | undefined {
+    return this.assets.flags.find((f) => f.flag_value === flagValue)?.status;
+  }
+
   acceptedFlagCount(): number {
     return this.assets.flags.filter((f) => f.status === "accepted").length;
   }

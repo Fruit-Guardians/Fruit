@@ -1,0 +1,362 @@
+/**
+ * Collab V2 全能型 Pi Lead 协作编排器（`--orchestration team`，默认模式）：
+ * - Lead 本身是一个长寿命全能力 `PiRpcWorker`（直持 bash/read/write/pty/codemode/submit_flag + 650k/1M 上下文 + `team-collab.ts`）；
+ * - 简单/单链深度任务可直接亲手推进（零传话税）；多面/多假设任务随时 `team_spawn` 或 `team_fork(source="self")` 原地分叉热队友，
+ *   通过 `mailbox.jsonl` 双向通信与热 `idle` 态原地复用，兼顾深度、吞吐与 KV-Cache 效率；
+ * - 若 Lead 停下时后台仍有 `running` 队友，自动等待下一批事件并原地唤醒同一热 Lead 会话继续决策；
+ * - Pass 2 执行纯净视角重置（仅挂载客观环境、已验基建与已收 Flag 账本，不灌入 Pass 1 未验证叙事）。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { CollabRuntime } from "../kernel/collab_runtime.js";
+import { buildChallengeFileIndex, exportWorkerTraceArtifact } from "../kernel/evidence_index.js";
+import { listSharedPtySessions } from "../kernel/pty_tool.js";
+import type { ChallengeStateStore } from "../kernel/state_store.js";
+import { isAnnouncedNextStep } from "../kernel/stream_guards.js";
+import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult } from "../kernel/types.js";
+
+const MAX_LEAD_SEGMENTS = 3;
+const LEAD_MAX_TURNS = 240;
+const MAX_AUTO_WAKE_CYCLES = 8;
+const MIN_REMAINING_START_MS = 30_000;
+const MIN_REMAINING_RELAY_MS = 60_000;
+
+export interface TeamLeadPromptOptions {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  workerDir: string;
+  pass: 1 | 2;
+  segment: number;
+  maxActiveWorkers: number;
+  maxWarmWorkers: number;
+  isContextResetRelay: boolean;
+  previousArtifactPath?: string;
+}
+
+/**
+ * 组装全能型 Pi Lead 的初始提示词：
+ * - Pass 1 首段：客观预检 + 工作区文件索引 + Collab V2 全能团队协作契约；
+ * - Pass 2 首段：纯净视角重置，刻意剥离 Pass 1 主观假设与死胡同叙事，仅提供客观已验账本、当前 Epoch 基建与可选 `artifacts/` 指针；
+ * - 650k 上下文接力段：挂载精炼已确认事实快照与上一段轨迹指针实现无损续航。
+ */
+export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
+  prompt: string;
+  isolatePeerWorkers: boolean;
+} {
+  const {
+    challenge: ch,
+    challengeDir,
+    store,
+    preflight,
+    workerDir,
+    pass,
+    segment,
+    maxActiveWorkers,
+    maxWarmWorkers,
+    isContextResetRelay,
+    previousArtifactPath,
+  } = opts;
+  const acceptedCount = store.acceptedFlagCount();
+  const isCleanReset = pass >= 2 && segment === 0;
+  const fileIndex = buildChallengeFileIndex(challengeDir);
+
+  const lines: string[] = [
+    `Challenge: ${ch.unique_code} — ${ch.name} (${acceptedCount}/${ch.flag_count} flags accepted)`,
+    `Role: Full-Capability Team Lead (Pass ${pass}, Segment ${segment + 1}/${MAX_LEAD_SEGMENTS})`,
+    `Read-only shared files: ${store.roDir}`,
+    `Your isolated writable workspace: ${workerDir}`,
+    `Active targets: ${store.getActiveTargets().join(", ") || "(see preflight briefing)"}`,
+    `Team Pool Capacity: max_running=${maxActiveWorkers} | max_warm(running+idle)=${maxWarmWorkers}`,
+    "",
+    "## Preflight Briefing",
+    preflight.briefing,
+  ];
+
+  const acceptedFlags = store
+    .getAssets()
+    .flags.filter((f) => f.status === "accepted")
+    .map((f) => f.flag_value);
+  if (acceptedFlags.length > 0) {
+    lines.push(
+      "",
+      `## Already Accepted Flags (${acceptedFlags.length}/${ch.flag_count})`,
+      ...acceptedFlags.map((f) => `- ${f}`),
+    );
+  }
+
+  const assets = store.getAssets();
+  const curEpoch = assets.instance_epoch;
+  const validCreds = assets.credentials.filter((c) => c.epoch === curEpoch).slice(-6);
+  const activePivots = (assets.pivots ?? []).filter((p) => p.epoch === curEpoch).slice(-6);
+  const sharedPtys = listSharedPtySessions(ch.unique_code).slice(0, 6);
+  if (validCreds.length > 0 || activePivots.length > 0 || sharedPtys.length > 0) {
+    lines.push("", "## Verified Objective Infrastructure (Current Epoch)");
+    for (const c of validCreds) {
+      lines.push(`- Cred [${c.kind}]: principal=${c.principal} secret=${c.secret.slice(0, 80)} scope=${c.scope}`);
+    }
+    for (const p of activePivots) {
+      lines.push(`- Pivot ${p.host} (${p.access}${p.via ? `, via=${p.via}` : ""}${p.pty_session ? `, pty=${p.pty_session}` : ""})`);
+    }
+    if (sharedPtys.length > 0) {
+      lines.push(`- Live shared PTY sessions (pty scope='shared'): ${sharedPtys.map((s) => s.name).join(", ")}`);
+    }
+  }
+
+  if (isContextResetRelay) {
+    lines.push(
+      "",
+      "## Context Window Relay Snapshot",
+      "Your previous Lead segment reached the context ceiling and handed off cleanly.",
+      ...(previousArtifactPath ? [`Previous segment raw trace pointer: ${previousArtifactPath}`] : []),
+      "",
+      store.renderCompactSnapshot(4500),
+      "",
+      "Continue directly from verified facts and artifacts above without repeating completed baseline steps.",
+    );
+  } else if (isCleanReset) {
+    lines.push(
+      "",
+      "## Clean Fresh-Perspective Reset (Pass 2)",
+      "Pass 1 did not capture all required flags. Prior unverified hypotheses and narratives are intentionally omitted so you are not anchored to a dead end.",
+      `Analyze the target and ${store.roDir} independently from first principles. Optional raw logs from earlier attempts exist under ${store.artifactsDir} ONLY if you choose to cross-check them.`,
+    );
+  }
+
+  lines.push(
+    "",
+    fileIndex,
+    "",
+    "## Team Lead Operating Model (Collab V2)",
+    "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `submit_flag`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`).",
+    "- **Work directly when a task is single-threaded and fast**: do initial recon, inspect key source files, or verify a direct lead yourself with zero telephone-game overhead.",
+    "- **Fork yourself (`team_fork(source='self', ...)`) when branching**: after gathering shared baseline context, fork yourself onto competing hypotheses or parallel modules so teammates inherit your exact context prefix (95%+ KV-Cache hit on Turn 1).",
+    "- **Spawn fresh teammates (`team_spawn`) when you need orthogonal exploration**: use `mode='team'` (default) for collaborative teammates that can coordinate directly and share `team_tasks`; use `mode='clean'` for an isolated fresh-eyes worker quarantined from prior assumptions (talks only to Lead).",
+    "- **Persistent warm reuse**: when a teammate finishes a turn, it enters `idle` (zero cost, warm context preserved) and delivers its full natural-language report directly into your inbox. Use `team_message` to ask follow-up questions or assign the next step to the SAME warm teammate, or `team_close` to retire it.",
+    "- **Passive inbox delivery**: while you execute your own tools, unread teammate reports/messages arrive automatically at the tail of your tool results as `<team_inbox>`. Use `team_wait` when you want to wait for active teammates to report back.",
+    "- **Shared DAG task board (`team_tasks`)**: track multi-part work and `blocked_by` dependencies; mark independent batch tasks `claimable=true` only when teammates should self-claim the next unblocked item automatically.",
+    "- **External acceptance authority**: verify and submit every candidate flag via `submit_flag` immediately.",
+  );
+
+  return { prompt: lines.join("\n"), isolatePeerWorkers: isCleanReset };
+}
+
+/**
+ * 执行 Collab V2 团队协作会话（`--orchestration team`）。
+ */
+export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<TeamSessionResult> {
+  const { challenge: ch, challengeDir, store, preflight, slotId, pass } = ctx;
+  const runtime = new CollabRuntime({
+    challenge: ch,
+    challengeDir,
+    store,
+    preflight,
+    slotId,
+    pass,
+    maxActiveWorkers: ctx.maxActiveWorkers,
+    maxWarmWorkers: ctx.maxWarmWorkers,
+    pass2ForceSniper: ctx.pass2ForceSniper,
+    getDeadlineMs: ctx.getDeadlineMs,
+    getWorkerContextTokens: ctx.getWorkerContextTokens,
+    spawnWorker: (wid, wOpts) => ctx.spawnWorker(wid, wOpts),
+    concludeWorker: (w, wid, reason) => ctx.concludeWorker(w, wid, reason),
+    cleanupWorker: (w) => ctx.cleanupWorker(w),
+    onWorkerErrorTag: ctx.onWorkerErrorTag,
+    onCollabEventLog: (action, data) => {
+      ctx.recordEvent("INFO", ch.unique_code, `team:${action}`, "team", { pass, action, ...data });
+    },
+  });
+
+  ctx.bindRuntimeHooks?.({
+    onExternalEvent: (kind, summary, workerId) => runtime.notifyExternalEvent(kind, summary, workerId),
+  });
+
+  let exitReason = "completed";
+  let lastArtifactPath: string | undefined;
+  let lastSegmentHitCtxReset = false;
+
+  try {
+    for (let seg = 0; seg < MAX_LEAD_SEGMENTS; seg++) {
+      if (store.acceptedFlagCount() >= ch.flag_count) {
+        exitReason = "solved";
+        break;
+      }
+      if (ctx.getDeadlineMs() - Date.now() <= MIN_REMAINING_START_MS) {
+        exitReason = "timeout";
+        break;
+      }
+
+      ctx.consumeContextResetFlag();
+      const leadId = seg === 0 ? `s${slotId}-p${pass}-lead` : `s${slotId}-p${pass}-lead-${seg + 1}`;
+      const leadDir = store.ensureWorkerDir(leadId);
+      const leadSessionDir = path.join(leadDir, ".pi-sessions");
+      fs.mkdirSync(leadSessionDir, { recursive: true });
+
+      const { prompt, isolatePeerWorkers } = buildTeamLeadInitialPrompt({
+        challenge: ch,
+        challengeDir,
+        store,
+        preflight,
+        workerDir: leadDir,
+        pass,
+        segment: seg,
+        maxActiveWorkers: runtime.maxActiveWorkers,
+        maxWarmWorkers: runtime.maxWarmWorkers,
+        isContextResetRelay: seg > 0 && lastSegmentHitCtxReset,
+        previousArtifactPath: lastArtifactPath,
+      });
+
+      ctx.onUiPhase(pass === 2 ? "Team (P2)" : "Team (P1)", seg === 0 ? "full-cap lead" : `ctx-reset relay #${seg + 1}`);
+      ctx.log("INFO", ch.unique_code, `[TEAM] starting full-capability Lead ${leadId}`);
+
+      const leadRole: "executor" | "sniper" = pass === 2 && ctx.pass2ForceSniper ? "sniper" : "executor";
+      const leadWorker = await ctx.spawnWorker(leadId, {
+        role: leadRole,
+        maxTurns: LEAD_MAX_TURNS,
+        isolatePeerWorkers,
+        sessionDir: leadSessionDir,
+        collabRole: "lead",
+        collabMode: "team",
+        onCollab: (subPath, body) => runtime.handleInternalRequest("lead", subPath, body),
+      });
+      runtime.attachLeadWorker(leadWorker);
+
+      try {
+        let nextMessage: string | null = prompt;
+        let autoWakeCount = 0;
+        let announcedContinues = 0;
+
+        while (nextMessage !== null) {
+          const remMs = Math.max(15_000, ctx.getDeadlineMs() - Date.now() - 8_000);
+          if (remMs <= 15_000 || store.acceptedFlagCount() >= ch.flag_count) break;
+
+          const msgToSend = nextMessage;
+          nextMessage = null;
+
+          try {
+            await leadWorker.promptAndWait(msgToSend, Math.min(900_000, remMs));
+          } catch (err) {
+            if (store.acceptedFlagCount() < ch.flag_count) ctx.onWorkerErrorTag();
+            if (leadWorker.isRunning()) await leadWorker.abort().catch(() => undefined);
+            ctx.log("WARN", ch.unique_code, `[TEAM] Lead ${leadId} turn interrupted: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`);
+            break;
+          }
+
+          if (store.acceptedFlagCount() >= ch.flag_count) {
+            exitReason = "solved";
+            break;
+          }
+          if (leadWorker.wasAbortRequested() || !leadWorker.isRunning()) break;
+
+          // 1. 口头预告下一步却未调工具时，在原热会话自动续推
+          if (
+            !leadWorker.didLastMessageCallTools() &&
+            announcedContinues < 3 &&
+            isAnnouncedNextStep(leadWorker.getLastMessageText()) &&
+            ctx.getDeadlineMs() - Date.now() > 45_000
+          ) {
+            announcedContinues += 1;
+            nextMessage = "Proceed immediately with the concrete next action using your tools.";
+            continue;
+          }
+
+          // 2. 自动续接：Lead 停下但后台仍有 running 队友时，等待下一批队友事件/汇报并唤醒同一热 Lead 会话
+          if (
+            runtime.hasRunningMembers() &&
+            autoWakeCount < MAX_AUTO_WAKE_CYCLES &&
+            ctx.getDeadlineMs() - Date.now() > 35_000
+          ) {
+            autoWakeCount += 1;
+            const waited = await runtime.waitEvents({ mode: "any", timeout_sec: 120 });
+            if (store.acceptedFlagCount() >= ch.flag_count) {
+              exitReason = "solved";
+              break;
+            }
+            nextMessage = [
+              `[TEAM AUTO-WAKE #${autoWakeCount} | woke_by=${waited.woke_by}]`,
+              JSON.stringify(
+                {
+                  events: waited.events,
+                  unread_messages: waited.unread_messages,
+                  members: waited.members,
+                  tasks: waited.tasks,
+                  external_acceptance: waited.external_acceptance,
+                },
+                null,
+                2,
+              ).slice(0, 12_000),
+              "",
+              "Review the teammate updates above and decide your next move (execute directly, team_message an idle teammate, team_fork, team_spawn, team_close, or finish if all avenues are exhausted).",
+            ].join("\n");
+            continue;
+          }
+        }
+
+        const hitCtxReset = ctx.consumeContextResetFlag();
+        if (store.acceptedFlagCount() >= ch.flag_count) {
+          exitReason = "solved";
+          break;
+        }
+
+        ctx.onUiPhase("Conclude", `team lead seg ${seg + 1} summary`);
+        await ctx.concludeWorker(leadWorker, leadId, hitCtxReset ? `team_lead_seg${seg + 1}_ctx_reset` : `team_lead_seg${seg + 1}_complete`);
+        lastArtifactPath =
+          exportWorkerTraceArtifact({
+            challengeDir,
+            artifactsDir: store.artifactsDir,
+            tracePath: store.tracePath,
+            workerId: leadId,
+            label: `team_lead_p${pass}_s${seg + 1}`,
+          }) ?? lastArtifactPath;
+
+        const remainingAfter = ctx.getDeadlineMs() - Date.now();
+        if (hitCtxReset && seg + 1 < MAX_LEAD_SEGMENTS && remainingAfter > MIN_REMAINING_RELAY_MS) {
+          lastSegmentHitCtxReset = true;
+          ctx.log("RESET", ch.unique_code, `[TEAM] Lead ${leadId} hit context ceiling -> relaying into segment ${seg + 2}`);
+          continue;
+        }
+
+        exitReason = remainingAfter <= MIN_REMAINING_RELAY_MS ? "timeout" : "completed";
+        break;
+      } finally {
+        await ctx.cleanupWorker(leadWorker);
+      }
+    }
+  } finally {
+    await runtime.shutdownAll();
+    ctx.bindRuntimeHooks?.(null);
+  }
+
+  if (store.acceptedFlagCount() >= ch.flag_count) {
+    exitReason = "solved";
+  }
+  const shouldParkForPass2 = pass === 1 && store.acceptedFlagCount() < ch.flag_count;
+  const stats = runtime.getStats();
+
+  ctx.recordEvent(
+    "INFO",
+    ch.unique_code,
+    `team pass=${pass} spawns=${stats.spawns} forks=${stats.forks} msgs=${stats.messages} flags=${store.acceptedFlagCount()}/${ch.flag_count} exit=${exitReason}`,
+    "team",
+    {
+      pass,
+      spawns: stats.spawns,
+      forks: stats.forks,
+      messages: stats.messages,
+      accepted_flags: store.acceptedFlagCount(),
+      flag_count: ch.flag_count,
+      exit_reason: exitReason,
+      park_for_pass2: shouldParkForPass2,
+    },
+  );
+
+  return {
+    exitReason,
+    shouldParkForPass2,
+    spawns: stats.spawns,
+    forks: stats.forks,
+    messages: stats.messages,
+    hotForked: stats.spawns > 0 || stats.forks > 0,
+  };
+}

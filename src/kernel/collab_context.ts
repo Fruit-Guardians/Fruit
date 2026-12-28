@@ -1,0 +1,336 @@
+/**
+ * Collab V2 上下文组装与原生 `--fork` 会话裁剪器（从 collab_runtime.ts 拆出保持单职责精简）：
+ * - `prepareCleanForkSnapshot`：确定性裁剪源 Pi 会话末尾未闭环的在途 `assistant(toolCall)`，
+ *   防止分叉 `"self"`（Lead 自身）或运行中队友时触发下游 400 协议错误；
+ * - `buildTeammateInitialPrompt` / `buildForkBranchPrompt`：组装新派生与分叉队友的初始任务上下文。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import type { CollabMessageRecord, CollabMode, CollabTaskRecord } from "./collab_mailbox.js";
+import { judgeReadFileRef } from "./evidence_index.js";
+import type { PiRpcWorker } from "./pi_runner.js";
+import { listSharedPtySessions } from "./pty_tool.js";
+import type { ChallengeStateStore } from "./state_store.js";
+import type { Challenge, PreflightResult } from "./types.js";
+
+export type CollabMemberStatus = "running" | "idle" | "closed" | "error";
+
+export interface CollabMemberSnapshot {
+  worker_id: string;
+  title: string;
+  mode: CollabMode;
+  status: CollabMemberStatus;
+  tier: "fast" | "sniper";
+  turns: number;
+  elapsed_sec: number;
+  context_tokens: number;
+  parent_worker_id?: string;
+  current_task_id?: string;
+  last_report_preview?: string;
+  last_action?: string;
+  live_trace_path?: string;
+  artifact_path?: string;
+  artifact_lines?: number;
+  session_file?: string;
+}
+
+export type CollabEventKind =
+  | "worker_idle"
+  | "worker_message"
+  | "worker_closed"
+  | "worker_error"
+  | "worker_loop_alert"
+  | "task_unblocked"
+  | "flag_accepted"
+  | "milestone"
+  | "credential"
+  | "pivot"
+  | "all_flags_captured";
+
+export interface CollabEventRecord {
+  seq: number;
+  ts: number;
+  kind: CollabEventKind;
+  worker_id?: string;
+  summary: string;
+  final_report?: string;
+  message?: CollabMessageRecord;
+  task_id?: string;
+  artifact_path?: string;
+}
+
+export interface CollabRuntimeOptions {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  slotId: number;
+  pass: 1 | 2;
+  maxActiveWorkers: number;
+  maxWarmWorkers?: number;
+  maxTotalSpawns?: number;
+  pass2ForceSniper?: boolean;
+  getDeadlineMs: () => number;
+  getWorkerContextTokens: (workerId: string) => number;
+  spawnWorker: (
+    workerId: string,
+    opts: {
+      role: "executor" | "sniper";
+      laneIndex: number;
+      isolatePeerWorkers: boolean;
+      workerDir: string;
+      maxTurns: number;
+      sessionDir: string;
+      forkFromSessionPath?: string;
+      resumeSessionPath?: string;
+      collabRole: "member";
+      collabMode: CollabMode;
+      onCollab: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      onToolActivity: (toolName: string, action: string) => void;
+    },
+  ) => Promise<PiRpcWorker>;
+  concludeWorker: (worker: PiRpcWorker, wid: string, reason: string) => Promise<void>;
+  cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
+  onWorkerErrorTag?: () => void;
+  onCollabEventLog?: (action: string, data: Record<string, unknown>) => void;
+}
+
+export interface CollabSpawnSpec {
+  title: string;
+  task: string;
+  mode?: CollabMode;
+  tier?: "fast" | "sniper";
+  boundaries?: string;
+  focus_files?: string[];
+  task_id?: string;
+  max_turns?: number;
+}
+
+export interface CollabForkSpec {
+  source: string; // "self" | "lead" | "<worker_id>"
+  title: string;
+  task: string;
+  mode?: CollabMode;
+  tier?: "fast" | "sniper";
+  boundaries?: string;
+  task_id?: string;
+  max_turns?: number;
+}
+
+/**
+ * 为 Pi 原生 `--fork` 生成干净的回合边界快照：
+ * 当源进程（如正在执行 `team_fork(source="self")` 的 Lead，或运行中的 Teammate）尚存在未收到 `toolResult` 的
+ * 在途 `assistant(toolCall)` 时，确定性裁掉该未闭环尾部，避免分叉进程首轮请求触发上游 400 协议错误；
+ * 同时完整保留 `type === "session"` 头与所有已闭环历史消息，最大化 KV-Cache 前缀命中。
+ */
+export function prepareCleanForkSnapshot(
+  sourceSessionFile: string,
+  destSnapshotPath: string,
+): { ok: true; path: string; entriesKept: number; entriesTrimmed: number } | { ok: false; error: string } {
+  if (!sourceSessionFile || !fs.existsSync(sourceSessionFile)) {
+    return { ok: false, error: `Source session file not found: ${sourceSessionFile || "(empty)"}` };
+  }
+  let rawLines: string[];
+  try {
+    rawLines = fs
+      .readFileSync(sourceSessionFile, "utf-8")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+  } catch (err) {
+    return { ok: false, error: `Failed to read source session: ${err instanceof Error ? err.message : String(err)}` };
+  }
+
+  interface ParsedEntry {
+    raw: string;
+    obj: Record<string, unknown>;
+  }
+  const parsed: ParsedEntry[] = [];
+  for (const line of rawLines) {
+    try {
+      const obj = JSON.parse(line) as Record<string, unknown>;
+      parsed.push({ raw: line, obj });
+    } catch {
+      // Skip malformed trailing partial line if source was mid-flush
+    }
+  }
+  if (parsed.length === 0 || parsed[0].obj.type !== "session") {
+    return { ok: false, error: "Source session file missing valid session header." };
+  }
+
+  // 从尾部回溯验证：若最后的 assistant 消息声明了 toolCall/tool_use，检查其全部 callId 是否都已有匹配的 toolResult
+  let endIdx = parsed.length;
+  while (endIdx > 1) {
+    let lastMsgIdx = endIdx - 1;
+    while (lastMsgIdx > 0 && parsed[lastMsgIdx].obj.type !== "message") {
+      lastMsgIdx -= 1;
+    }
+    if (lastMsgIdx <= 0) break;
+
+    const matchedToolCallIds = new Set<string>();
+    let scan = lastMsgIdx;
+    while (scan > 0) {
+      const e = parsed[scan].obj;
+      if (e.type !== "message") {
+        scan -= 1;
+        continue;
+      }
+      const msg = (e.message ?? {}) as Record<string, unknown>;
+      if (msg.role === "toolResult") {
+        const cid = String(msg.toolCallId ?? msg.tool_call_id ?? "");
+        if (cid) matchedToolCallIds.add(cid);
+        scan -= 1;
+        continue;
+      }
+      break;
+    }
+
+    if (scan <= 0) break;
+    const anchorMsg = (parsed[scan].obj.message ?? {}) as Record<string, unknown>;
+    if (anchorMsg.role !== "assistant") break;
+
+    const content = Array.isArray(anchorMsg.content) ? (anchorMsg.content as Array<Record<string, unknown>>) : [];
+    const requiredIds = content
+      .filter((b) => b && (b.type === "toolCall" || b.type === "tool_use"))
+      .map((b) => String(b.id ?? ""))
+      .filter(Boolean);
+
+    const allMatched = requiredIds.every((id) => matchedToolCallIds.has(id));
+    if (allMatched) break;
+
+    // 存在未闭环的在途 toolCall：回退裁掉该条 assistant 及其后的半截记录
+    endIdx = scan;
+  }
+
+  fs.mkdirSync(path.dirname(destSnapshotPath), { recursive: true });
+  const kept = parsed.slice(0, endIdx);
+  fs.writeFileSync(destSnapshotPath, `${kept.map((p) => p.raw).join("\n")}\n`, { mode: 0o600 });
+  return {
+    ok: true,
+    path: destSnapshotPath,
+    entriesKept: kept.length,
+    entriesTrimmed: parsed.length - kept.length,
+  };
+}
+
+/** 构造新派生 Teammate 的初始提示词（明确告知成员身份、协作模式、团队花名册与结项直报机制） */
+export function buildTeammateInitialPrompt(opts: {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  workerId: string;
+  workerDir: string;
+  spec: CollabSpawnSpec;
+  mode: CollabMode;
+  tier: "fast" | "sniper";
+  roster: Array<{ memberId: string; title: string; mode: CollabMode }>;
+  tasks: CollabTaskRecord[];
+}): string {
+  const { challenge, challengeDir, store, preflight, workerId, workerDir, spec, mode, tier, roster, tasks } = opts;
+  const isClean = mode === "clean";
+  const lines: string[] = [
+    `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
+    `Your Teammate ID: ${workerId} | Collaboration Mode: ${mode} | Tier: ${tier}`,
+    `Read-only shared files: ${store.roDir}`,
+    `Your isolated writable workspace: ${workerDir}`,
+    "",
+    "## Preflight Briefing",
+    preflight.briefing,
+    "",
+    `## Assigned Mission: ${spec.title}`,
+    spec.task,
+  ];
+
+  if (spec.task_id) lines.push(`Assigned Task ID: ${spec.task_id}`);
+  if (spec.boundaries?.trim()) {
+    lines.push("", `## Scope Boundaries (DO NOT duplicate or touch)\n${spec.boundaries.trim()}`);
+  }
+
+  if (spec.focus_files?.length) {
+    const excerpts: string[] = [];
+    for (const rel of spec.focus_files.slice(0, 6)) {
+      if (isClean && (/^(?:\.\/)?workers(?:\/|$)/.test(rel) || /^(?:\.\/)?\.pinwhy(?:\/|$)/.test(rel))) continue;
+      const content = judgeReadFileRef(challengeDir, rel, 100);
+      if (!content.startsWith("Error:")) excerpts.push(content);
+    }
+    if (excerpts.length > 0) {
+      lines.push("", "## Lead-Provided Focus Excerpts", ...excerpts);
+    }
+  }
+
+  // 客观基建（当前 Epoch 已验凭据、立足点与共享 PTY）与主观推理彻底解耦
+  const assets = store.getAssets();
+  const curEpoch = assets.instance_epoch;
+  const validCreds = assets.credentials.filter((c) => c.epoch === curEpoch).slice(-4);
+  const activePivots = (assets.pivots ?? []).filter((p) => p.epoch === curEpoch).slice(-4);
+  const sharedPtys = listSharedPtySessions(challenge.unique_code).slice(0, 4);
+  if (validCreds.length > 0 || activePivots.length > 0 || sharedPtys.length > 0) {
+    lines.push("", "## Verified Objective Infrastructure (Current Epoch)");
+    for (const c of validCreds) {
+      lines.push(`- Cred [${c.kind}]: principal=${c.principal} secret=${c.secret.slice(0, 80)} scope=${c.scope}`);
+    }
+    for (const p of activePivots) {
+      lines.push(`- Pivot ${p.host} (${p.access}${p.via ? `, via=${p.via}` : ""}${p.pty_session ? `, pty=${p.pty_session}` : ""})`);
+    }
+    if (sharedPtys.length > 0) {
+      lines.push(`- Live shared PTY sessions (pty scope='shared'): ${sharedPtys.map((s) => s.name).join(", ")}`);
+    }
+  }
+
+  if (!isClean) {
+    if (roster.length > 0) {
+      lines.push("", "## Active Team Roster", ...roster.map((r) => `- ${r.memberId}: ${r.title} (${r.mode})`));
+    }
+    if (tasks.length > 0) {
+      lines.push(
+        "",
+        "## Shared Task Board",
+        ...tasks.slice(0, 12).map((t) => `- [${t.id}] (${t.status}${t.owner ? `, owner=${t.owner}` : ""}${t.claimable ? ", claimable" : ""}) ${t.title}`),
+      );
+    }
+    lines.push(
+      "",
+      "## Team Collaboration Protocol",
+      "- You are a persistent teammate coordinated by Lead. When you finish your current turn, your final response is delivered directly to Lead and your session stays warm (idle) so Lead can follow up with you immediately.",
+      "- Write a clear, evidence-backed final report (verified findings, ruled-out paths, exact file paths/scripts created, and any open blocker or question).",
+      "- While working, you may call `send_message(to='lead' | '<peer_id>' | 'all', kind, content, attachments?)` asynchronously to share major breakthroughs or ask a teammate directly without stopping your work.",
+      "- If you need Lead to answer a blocking question before continuing, call `send_message(to='lead', kind='question', ...)` and finish your turn—you will wake up automatically in this same warm context when Lead replies.",
+      "- Use `submit_flag` immediately whenever you obtain a candidate flag.",
+    );
+  } else {
+    lines.push(
+      "",
+      "## Clean-Room Independent Protocol",
+      "- You are running in CLEAN mode: peer worker directories, peer chatter, and .pinwhy/ hypotheses are isolated to prevent confirmation bias.",
+      "- Investigate from first principles and raw observations. You may message ONLY `lead` via `send_message(to='lead', ...)`.",
+      "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Verify any candidate flag with `submit_flag`.",
+    );
+  }
+
+  return lines.join("\n");
+}
+
+/** 构造原生 `--fork` 分叉分支的首条引导指令（紧接在继承的完整前缀之后，首轮吃满 KV-Cache） */
+export function buildForkBranchPrompt(opts: {
+  workerId: string;
+  sourceId: string;
+  mode: CollabMode;
+  workerDir: string;
+  title: string;
+  task: string;
+  boundaries?: string;
+  taskId?: string;
+}): string {
+  return [
+    `[CONTEXT FORK] You are teammate '${opts.workerId}' (mode=${opts.mode}), forked directly from '${opts.sourceId}' with full prior context preserved.`,
+    `Your new isolated writable workspace is: ${opts.workerDir}`,
+    ...(opts.boundaries?.trim() ? [`Scope boundaries (DO NOT overlap): ${opts.boundaries.trim()}`] : []),
+    ...(opts.taskId ? [`Assigned Task ID: ${opts.taskId}`] : []),
+    "",
+    `## Forked Branch Mission: ${opts.title}`,
+    opts.task,
+    "",
+    "Do NOT repeat work already completed in the inherited context above. As a teammate you have `send_message` (and `team_tasks` in team mode), NOT `team_spawn`/`team_fork`. Execute your assigned branch and deliver a concise verified report when done.",
+  ].join("\n");
+}

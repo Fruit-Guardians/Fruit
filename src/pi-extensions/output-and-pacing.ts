@@ -4,10 +4,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { PacingAndSyncResponse } from "../kernel/types.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
-const MAX_BYTES = 4096;
-const MAX_LINES = 120;
-const HEAD_LINES = 40;
-const TAIL_LINES = 60;
+/** L1 工具输出整形阈值：适配长上下文推理窗口，保留中等体量源码/日志完整信息，同时对超大输出做无损归档与整形 */
+export const OUTPUT_MAX_BYTES = 16_384;
+export const OUTPUT_MAX_LINES = 300;
+const HEAD_LINES = 80;
+const TAIL_LINES = 140;
+const LONG_LINE_SLICE_CHARS = 6_000;
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
@@ -149,8 +151,8 @@ function extractHtmlSemanticSkeleton(text: string, archivedPath: string | null):
 /**
  * 确定性工具输出整形器（Output Governor）：
  * - 对 bash/pty 输出剥离 ANSI 转义序列并折叠 `\r` 进度条刷屏；
- * - 超过 4KB 或 120 行时：若为 HTML 则提取高信号语义骨架（HTTP 头/标题/注释/表单/脚本/链接/正文）；
- *   非 HTML 则采用「头 40 行 + 尾 60 行」截断，并附带完整归档文件路径供按需 `grep/read`。
+ * - 超过 16KB 或 300 行时：若为 HTML 则提取高信号语义骨架（HTTP 头/标题/注释/表单/脚本/链接/正文）；
+ *   非 HTML 则采用「头 80 行 + 尾 140 行」截断（超长单行文本按字符头尾切片防翻倍），并附带完整归档文件路径供按需 `grep/read`。
  */
 export function shapeToolOutput(
   toolName: string,
@@ -161,13 +163,26 @@ export function shapeToolOutput(
     toolName === "bash" || toolName === "pty" ? normalizeTerminalOutput(rawText) : rawText;
 
   const lines = cleaned.split("\n");
-  const exceeds = Buffer.byteLength(cleaned, "utf-8") > MAX_BYTES || lines.length > MAX_LINES;
+  const exceeds = Buffer.byteLength(cleaned, "utf-8") > OUTPUT_MAX_BYTES || lines.length > OUTPUT_MAX_LINES;
   if (!exceeds) {
     return { text: cleaned, shaped: cleaned !== rawText };
   }
 
   if (HTML_DETECT_RE.test(cleaned)) {
     return { text: extractHtmlSemanticSkeleton(cleaned, archivedPath), shaped: true };
+  }
+
+  // 当总行数不足 HEAD+TAIL 但字节数超限时（如压缩 JS / 单行大 JSON），改用字符头尾切片避免内容重复翻倍
+  if (lines.length <= HEAD_LINES + TAIL_LINES) {
+    const headStr = cleaned.slice(0, LONG_LINE_SLICE_CHARS);
+    const tailStr = cleaned.slice(-LONG_LINE_SLICE_CHARS);
+    const omittedChars = Math.max(0, cleaned.length - LONG_LINE_SLICE_CHARS * 2);
+    const truncated = [
+      headStr,
+      `\n... [output-governor truncated ${omittedChars} chars in long-line output; full output archived at ${archivedPath ?? "(not archived)"} — use grep/read to inspect] ...\n`,
+      tailStr,
+    ].join("\n");
+    return { text: truncated, shaped: true };
   }
 
   const head = lines.slice(0, HEAD_LINES).join("\n");
@@ -216,7 +231,7 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
     }
 
     const rawLines = rawText.split("\n");
-    const exceeds = Buffer.byteLength(rawText, "utf-8") > MAX_BYTES || rawLines.length > MAX_LINES;
+    const exceeds = Buffer.byteLength(rawText, "utf-8") > OUTPUT_MAX_BYTES || rawLines.length > OUTPUT_MAX_LINES;
     if (exceeds && !savedPath) {
       fs.writeFileSync(artifactFile, rawText, "utf-8");
       savedPath = artifactFile;
@@ -236,10 +251,6 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
         footerLines.push("[SYSTEM] All required flags have been captured. Stop immediately.");
       } else if (pacing.shouldConclude) {
         footerLines.push("[SYSTEM] Context/time threshold reached; finish current action cleanly.");
-      } else if (!cfg.isSubagent && stepCounter === 16 && pacing.flagsCollected === 0) {
-        footerLines.push(
-          '[Hint] 16 tool steps with 0 flags — if stuck on one hypothesis, call delegate(role="advisor") or pivot to a different attack class.',
-        );
       }
     }
 

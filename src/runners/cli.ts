@@ -112,7 +112,7 @@ Options:
   --run-id <id>             Custom run directory name under runs/
   --runs-dir <path>         Explicit absolute/relative output directory
   --max-concurrency <N>     Override profile maxConcurrency slots
-  --orchestration <mode>    Orchestration mode: lead (live studio pool, default) | waves (batch)
+  --orchestration <mode>    Orchestration mode: team (Collab V2 full-cap Lead, default) | lead | deep | waves
   --max-live-workers <N>    Max concurrent workers per challenge in lead mode
   --base-url <url>          Override BENCHMARK_BASE_URL
   --token <token>           Override BENCHMARK_TOKEN
@@ -643,7 +643,7 @@ async function main(): Promise<void> {
     if (Number.isFinite(n) && n >= 1) profile.maxConcurrency = Math.floor(n);
   }
   const rawOrch = (args.orchestration || process.env.FRUIT_ORCHESTRATION || "").trim().toLowerCase();
-  if (rawOrch === "lead" || rawOrch === "waves") {
+  if (rawOrch === "team" || rawOrch === "lead" || rawOrch === "deep" || rawOrch === "waves") {
     profile.orchestration = rawOrch;
   }
   const rawLiveWorkers = args["max-live-workers"] || process.env.FRUIT_MAX_LIVE_WORKERS;

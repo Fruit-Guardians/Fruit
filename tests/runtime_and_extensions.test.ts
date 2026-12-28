@@ -166,49 +166,54 @@ test("output-and-pacing shapes verbose HTML while preserving raw HTTP headers an
   assert.equal(shaped.text.includes(".a{color:red;}"), false);
 });
 
-test("DoomLoopTracker allows long novel exploration, resets steerCount after recovery, and catches 3x identical cmd or WAF streak", () => {
-  const tracker = new DoomLoopTracker(8, false);
+test("DoomLoopTracker ignores regex/semantic output patterns and only breaks consecutive verbatim identical (command, output) loops", () => {
+  const tracker = new DoomLoopTracker(4, 2);
+
+  // 1. Long iterative exploration, repeated 403/block responses, or repeated tracebacks with varying commands/outputs NEVER trigger
   for (let i = 1; i <= 15; i++) {
     tracker.recordToolCall("bash", `curl -s http://target/page?id=${i}`);
-    tracker.recordToolResult(`HTTP 200 OK unique response #${i}\n\n[Budget: 5m left]`, false);
+    tracker.recordToolResult("HTTP/1.1 403 Forbidden - Access denied\n\n[Budget: 5m left]");
+    assert.equal(tracker.onTurnEnd().action, "none");
+  }
+  for (let i = 1; i <= 6; i++) {
+    tracker.recordToolCall("bash", "python3 solve.py");
+    tracker.recordToolResult(`Traceback (most recent call last): iteration ${i}`);
     assert.equal(tracker.onTurnEnd().action, "none");
   }
 
-  // 3 identical commands trigger steer
-  for (let i = 0; i < 3; i++) {
+  // 2. 4 consecutive verbatim identical (command, output) executions trigger exact_loop steer (ignoring [Budget] footer drift)
+  for (let i = 0; i < 4; i++) {
     tracker.recordToolCall("bash", "curl -s http://target/same");
-    tracker.recordToolResult("same output", false);
+    tracker.recordToolResult(`same output\n\n[Budget: ${10 - i}m left]`);
     const act = tracker.onTurnEnd();
-    if (i < 2) assert.equal(act.action, "none");
+    if (i < 3) assert.equal(act.action, "none");
     else {
       assert.equal(act.action, "steer");
-      assert.equal(act.reason, "repeated_cmd");
+      assert.equal(act.reason, "exact_loop");
     }
   }
 
-  // 6 novel progress turns recover steerCount back to 0 so the next issue steers instead of hard-aborting
-  for (let i = 1; i <= 6; i++) {
+  // 3. 4 clean turns recover steerCount back to 0 so the next loop steers instead of aborting
+  for (let i = 1; i <= 4; i++) {
     tracker.recordToolCall("bash", `curl -s http://target/recover?step=${i}`);
-    tracker.recordToolResult(`novel recovered output #${i}`, false);
+    tracker.recordToolResult(`novel recovered output #${i}`);
     assert.equal(tracker.onTurnEnd().action, "none");
   }
 
-  // First WAF streak after recovery steers; immediate second streak aborts
-  for (let i = 0; i < 3; i++) {
-    tracker.recordToolCall("bash", `curl -s http://target/sqli?p=${i}`);
-    tracker.recordToolResult("HTTP/1.1 403 Forbidden - ModSecurity blocked", false);
-    const act = tracker.onTurnEnd();
-    if (i < 2) assert.equal(act.action, "none");
-    else assert.equal(act.action, "steer");
-  }
-  for (let i = 0; i < 3; i++) {
-    tracker.recordToolCall("bash", `curl -s http://target/sqli2?p=${i}`);
-    tracker.recordToolResult("HTTP/1.1 403 Forbidden - ModSecurity blocked", false);
-    const act = tracker.onTurnEnd();
-    if (i < 2) assert.equal(act.action, "none");
-    else {
-      assert.equal(act.action, "abort");
-      assert.equal(act.reason, "waf_streak");
+  // 4. Ignoring 2 steers on true verbatim identical (command, output) loops triggers abort on the 3rd streak
+  for (let streak = 1; streak <= 3; streak++) {
+    for (let i = 0; i < 4; i++) {
+      tracker.recordToolCall("bash", "curl -s http://target/stuck-exact");
+      tracker.recordToolResult("identical frozen response");
+      const act = tracker.onTurnEnd();
+      if (i < 3) assert.equal(act.action, "none");
+      else if (streak <= 2) {
+        assert.equal(act.action, "steer");
+        assert.equal(act.reason, "exact_loop");
+      } else {
+        assert.equal(act.action, "abort");
+        assert.equal(act.reason, "exact_loop");
+      }
     }
   }
 });

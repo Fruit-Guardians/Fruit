@@ -12,6 +12,29 @@ import { stripSensitiveEnv } from "./utils.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
 
+export type PiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+const VALID_THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/**
+ * 解析 Pi Worker 的推理深度参数（`--thinking`）：
+ * 优先显式入参，其次读取 `FRUIT_THINKING_LEVEL` 环境变量；
+ * 未配置时 DeepSeek 推理模型默认启用 `"high"`（取代 Pi 内置默认的 `"medium"`），
+ * 并在整个会话含温热 Conclude 阶段保持一致以保护 KV-Cache 前缀命中。
+ */
+export function resolveThinkingLevel(
+  modelId: string,
+  explicit?: PiThinkingLevel,
+  envValue: string | undefined = process.env.FRUIT_THINKING_LEVEL,
+): PiThinkingLevel | undefined {
+  if (explicit && VALID_THINKING_LEVELS.has(explicit)) return explicit;
+  const normalizedEnv = (envValue ?? "").trim().toLowerCase();
+  if (normalizedEnv && VALID_THINKING_LEVELS.has(normalizedEnv)) {
+    return normalizedEnv as PiThinkingLevel;
+  }
+  return modelId.toLowerCase().includes("deepseek") ? "high" : undefined;
+}
+
 export interface PiWorkerSpawnOptions {
   workerId: string;
   challengeCode: string;
@@ -39,6 +62,18 @@ export interface PiWorkerSpawnOptions {
   enableCodemode?: boolean;
   laneIndex?: number;
   maxTurns?: number;
+  /** 可选覆盖 Pi CLI `--thinking` 推理深度档位（默认由 FRUIT_THINKING_LEVEL / DeepSeek->"high" 决定） */
+  thinkingLevel?: PiThinkingLevel;
+  /** 启用会话持久化目录（传入 Pi `--session-dir`，不传 `--no-session`，支持原生 `--fork` 与恢复） */
+  sessionDir?: string;
+  /** 从已有会话 JSONL 文件原地分叉（传入 Pi `--fork`，与 `sessionDir` 搭配，绝不叠加 `--no-session`） */
+  forkFromSessionPath?: string;
+  /** 从已有会话 JSONL 文件恢复（传入 Pi `--session`，用于 LRU 淘汰后的透明热恢复） */
+  resumeSessionPath?: string;
+  /** Collab V2 协作角色（lead 加载 team-collab；member 加载 team-member 且物理禁用 delegate） */
+  collabRole?: "lead" | "member";
+  /** Collab V2 成员协作模式（team 互通 + 任务板；clean 物理隔离仅限 lead） */
+  collabMode?: "team" | "clean";
   piBinary?: string;
   onEvent?: (event: Record<string, unknown>) => void;
   onExit?: (code: number | null, signal: NodeJS.Signals | null, intentional: boolean) => void;
@@ -174,8 +209,12 @@ export function resolveWorkerRuntimeSpec(opts: {
   isSubagent?: boolean;
   enableCodemode?: boolean;
   mode?: "benchmark" | "mission";
+  collabRole?: "lead" | "member";
+  collabMode?: "team" | "clean";
 }): WorkerRuntimeSpec {
   const mode = opts.mode ?? "benchmark";
+  const isCollabMember = opts.collabRole === "member";
+  const isCollabLead = opts.collabRole === "lead";
   const codemodePath =
     !opts.isSubagent && opts.enableCodemode ? resolveCodemodeExtensionPath() : null;
 
@@ -195,23 +234,31 @@ export function resolveWorkerRuntimeSpec(opts: {
       : path.join(extDir, `flag-sniffer${extSuffix}`);
   const objectiveTool = mode === "mission" ? "record_finding" : "submit_flag";
 
+  // 严格维持 5 环扩展顺序不变量；Collab V2 队友物理不加载 delegate（锁死 Depth=1），仅按角色挂载协作扩展
+  const allowDelegate = !opts.isSubagent && !isCollabMember;
   const extensionPaths = [
     ptyToolPath,
     objectiveExt,
     path.join(extDir, `output-and-pacing${extSuffix}`),
     path.join(extDir, `doom-loop-breaker${extSuffix}`),
     path.join(extDir, `env-and-scope-guard${extSuffix}`),
-    ...(!opts.isSubagent ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
+    ...(allowDelegate ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
+    ...(isCollabLead ? [path.join(extDir, `team-collab${extSuffix}`)] : []),
+    ...(isCollabMember ? [path.join(extDir, `team-member${extSuffix}`)] : []),
     ...(codemodePath ? [codemodePath] : []),
   ];
 
-  const toolsList = opts.isSubagent
-    ? `read,write,edit,bash,grep,find,ls,pty,${objectiveTool}`
-    : codemodePath
-      ? `read,write,edit,bash,grep,find,ls,pty,${objectiveTool},delegate,codemode`
-      : `read,write,edit,bash,grep,find,ls,pty,${objectiveTool},delegate`;
+  const baseTools = ["read", "write", "edit", "bash", "grep", "find", "ls", "pty", objectiveTool];
+  if (allowDelegate) baseTools.push("delegate");
+  if (isCollabLead) {
+    baseTools.push("team_spawn", "team_fork", "team_message", "team_wait", "team_close", "team_tasks");
+  } else if (isCollabMember) {
+    baseTools.push("send_message");
+    if (opts.collabMode !== "clean") baseTools.push("team_tasks");
+  }
+  if (codemodePath) baseTools.push("codemode");
 
-  return { extensionPaths, toolsList };
+  return { extensionPaths, toolsList: baseTools.join(",") };
 }
 
 /**
@@ -246,6 +293,7 @@ export class PiRpcWorker {
   private shutdownPromise: Promise<void> | null = null;
   private lastHeartbeat = Date.now();
   private turnCount = 0;
+  private sessionFile?: string;
 
   constructor(options: PiWorkerSpawnOptions) {
     this.options = options;
@@ -281,6 +329,14 @@ export class PiRpcWorker {
 
   getTurnCount(): number {
     return this.turnCount;
+  }
+
+  getSessionFile(): string | undefined {
+    return this.sessionFile;
+  }
+
+  getWorkerDir(): string {
+    return this.options.workerDir;
   }
 
   didLastMessageCallTools(): boolean {
@@ -341,6 +397,8 @@ export class PiRpcWorker {
       flagPattern: this.options.flagPattern,
       isSubagent: this.options.isSubagent,
       isolatePeerWorkers: this.options.isolatePeerWorkers,
+      ...(this.options.collabRole ? { collabRole: this.options.collabRole } : {}),
+      ...(this.options.collabMode ? { collabMode: this.options.collabMode } : {}),
       maxTurns: this.options.maxTurns,
     };
     fs.writeFileSync(this.workerConfigPath, JSON.stringify(workerCfg, null, 2), { mode: 0o600 });
@@ -349,12 +407,36 @@ export class PiRpcWorker {
       isSubagent: this.options.isSubagent,
       enableCodemode: this.options.enableCodemode,
       mode: this.options.mode,
+      collabRole: this.options.collabRole,
+      collabMode: this.options.collabMode,
     });
+
+    const thinkingLevel = resolveThinkingLevel(this.options.modelId, this.options.thinkingLevel);
+    // Pi 1.11.0 契约：启用 --session-dir / --fork / --session 时绝不可叠加 --no-session
+    const sessionArgs: string[] = [];
+    if (this.options.forkFromSessionPath) {
+      if (this.options.sessionDir) {
+        fs.mkdirSync(this.options.sessionDir, { recursive: true });
+        sessionArgs.push("--session-dir", this.options.sessionDir);
+      }
+      sessionArgs.push("--fork", this.options.forkFromSessionPath);
+    } else if (this.options.resumeSessionPath) {
+      if (this.options.sessionDir) {
+        fs.mkdirSync(this.options.sessionDir, { recursive: true });
+        sessionArgs.push("--session-dir", this.options.sessionDir);
+      }
+      sessionArgs.push("--session", this.options.resumeSessionPath);
+    } else if (this.options.sessionDir) {
+      fs.mkdirSync(this.options.sessionDir, { recursive: true });
+      sessionArgs.push("--session-dir", this.options.sessionDir);
+    } else {
+      sessionArgs.push("--no-session");
+    }
 
     const args = [
       "--mode",
       "rpc",
-      "--no-session",
+      ...sessionArgs,
       "--no-extensions",
       "--no-mcp",
       "--no-skills",
@@ -369,6 +451,7 @@ export class PiRpcWorker {
       "deepseek",
       "--model",
       this.options.modelId,
+      ...(thinkingLevel ? ["--thinking", thinkingLevel] : []),
       "--tools",
       toolsList,
       "--system-prompt",
@@ -436,10 +519,13 @@ export class PiRpcWorker {
       this.options.onExit?.(code, signal, this.intentionalShutdown);
     });
 
-    // 启动后立即通过 get_state 握手，确认 Pi RPC 通道就绪；
+    // 启动后立即通过 get_state 握手，确认 Pi RPC 通道就绪并采集 sessionFile 供 --fork 使用；
     // 若子进程已 spawn 但握手超时/失败，立即自清理子进程与单 Worker PTY，杜绝部分初始化残留。
     try {
-      await this.sendCommand({ type: "get_state" }, 20_000);
+      const state = await this.sendCommand({ type: "get_state" }, 20_000);
+      if (typeof state.sessionFile === "string" && state.sessionFile) {
+        this.sessionFile = state.sessionFile;
+      }
     } catch (err) {
       await this.shutdown(2_000).catch(() => undefined);
       throw err;
@@ -587,6 +673,8 @@ export class PiRpcWorker {
 
   async promptAndWait(message: string, timeoutMs = 600_000): Promise<string> {
     this.abortRequested = false;
+    const prevAssistantText = this.lastAssistantText;
+    this.lastAssistantText = "";
     let cleanupWaiter: (() => void) | undefined;
     const settledPromise = new Promise<void>((resolve, reject) => {
       const onResolve = () => {
@@ -623,7 +711,7 @@ export class PiRpcWorker {
 
     if (resp.disposition === "handled") {
       cleanupWaiter?.();
-      return this.lastAssistantText;
+      return this.lastAssistantText || prevAssistantText;
     }
 
     await settledPromise;

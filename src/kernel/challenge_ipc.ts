@@ -7,8 +7,20 @@ import type { PiRpcWorker } from "./pi_runner.js";
 import type { RunEventKind } from "./report.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { TSecClient } from "./tsec_client.js";
-import type { Challenge, ChallengeDomain } from "./types.js";
+import type { Challenge, ChallengeDomain, FlagAsset } from "./types.js";
 import { shortWorkerLabel, type LogLevel } from "./ui.js";
+
+/** 按 `submittingFlags` 集合绑定在途提测 Promise，使并发重复提交等待真实终态后再回传（绝不把并发诱饵误判成已接受） */
+const inFlightFlagVerdicts = new WeakMap<Set<string>, Map<string, Promise<FlagAsset["status"]>>>();
+
+function getInFlightMap(set: Set<string>): Map<string, Promise<FlagAsset["status"]>> {
+  let map = inFlightFlagVerdicts.get(set);
+  if (!map) {
+    map = new Map();
+    inFlightFlagVerdicts.set(set, map);
+  }
+  return map;
+}
 
 export interface WorkerIpcContext {
   worker: PiRpcWorker;
@@ -40,24 +52,62 @@ export interface WorkerIpcContext {
  * - `onAsset` 处理死循环中断、高信号里程碑、HTTP 观测、内网主机（含单旗被动嗅探过滤）及 PoC 归档。
  */
 export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
-  onFlag: (flag: string, source: string) => Promise<{ accepted: boolean; duplicate?: boolean; completed?: boolean }>;
+  onFlag: (
+    flag: string,
+    source: string,
+  ) => Promise<{ accepted: boolean; duplicate?: boolean; previouslyRejected?: boolean; completed?: boolean }>;
   onAsset: (payload: Record<string, unknown>) => Promise<{ accepted: boolean; reason?: string }>;
 } {
   const { challenge: ch, store, worker, workerId } = ctx;
+  const inFlightMap = getInFlightMap(ctx.submittingFlags);
 
   const onFlag = async (flag: string, source: string) => {
-    if (store.hasSeenFlag(flag) || ctx.submittingFlags.has(flag)) {
+    const prevStatus = store.getFlagStatus(flag);
+    if (prevStatus === "accepted" || prevStatus === "duplicate") {
       return { accepted: false, duplicate: true, completed: store.acceptedFlagCount() >= ch.flag_count };
     }
+    if (prevStatus === "rejected") {
+      // 曾被平台明确拒收的诱饵/错误串仍做本地去重免重复打平台，但严禁伪装成 duplicate("already accepted") 误导 Agent/Lead 提前放弃
+      return {
+        accepted: false,
+        duplicate: false,
+        previouslyRejected: true,
+        completed: store.acceptedFlagCount() >= ch.flag_count,
+      };
+    }
+
+    const pending = inFlightMap.get(flag);
+    if (pending || ctx.submittingFlags.has(flag)) {
+      if (pending) {
+        const resolvedStatus = await pending.catch(() => "rejected" as const);
+        const completedNow = store.acceptedFlagCount() >= ch.flag_count;
+        if (resolvedStatus === "accepted" || resolvedStatus === "duplicate") {
+          return { accepted: false, duplicate: true, completed: completedNow };
+        }
+        return { accepted: false, duplicate: false, previouslyRejected: true, completed: completedNow };
+      }
+      return { accepted: false, duplicate: true, completed: store.acceptedFlagCount() >= ch.flag_count };
+    }
+
     ctx.submittingFlags.add(flag);
+    let resolveInFlight!: (status: FlagAsset["status"]) => void;
+    const verdictPromise = new Promise<FlagAsset["status"]>((resolve) => {
+      resolveInFlight = resolve;
+    });
+    inFlightMap.set(flag, verdictPromise);
+
     let sub;
+    let status: FlagAsset["status"] = "rejected";
     try {
       sub = await ctx.client.submitFlag(ch.unique_code, flag);
+      status = sub.correct ? (sub.duplicate ? "duplicate" : "accepted") : "rejected";
+      store.recordFlag(flag, status, source, workerId);
     } finally {
       ctx.submittingFlags.delete(flag);
+      inFlightMap.delete(flag);
+      resolveInFlight(status);
     }
-    const status = sub.correct ? (sub.duplicate ? "duplicate" : "accepted") : "rejected";
-    store.recordFlag(flag, status, source, workerId);
+
     ctx.recordEvent?.("INFO", ch.unique_code, `flag ${status} (${source})`, "flag", {
       status,
       source,

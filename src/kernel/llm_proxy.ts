@@ -30,9 +30,14 @@ export interface RegisteredWorkerContext {
   deadlineMs: number;
   getDeadlineMs?: () => number;
   contextResetTokens: number;
-  onFlag: (flag: string, source: string) => Promise<{ accepted: boolean; duplicate?: boolean; completed?: boolean }>;
+  onFlag: (
+    flag: string,
+    source: string,
+  ) => Promise<{ accepted: boolean; duplicate?: boolean; previouslyRejected?: boolean; completed?: boolean }>;
   onAsset: (payload: Record<string, unknown>) => Promise<{ accepted: boolean; reason?: string }>;
   onDelegate?: (req: DelegateRequest) => Promise<DelegateResponse>;
+  /** Collab V2 内部协作路由回调（处理 /internal/collab/* 请求） */
+  onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onContextThreshold?: (workerId: string, contextTokens: number) => void;
   getTeamSync: () => string[];
   getFlagStatus: () => { collected: number; total: number; completed: boolean };
@@ -239,7 +244,7 @@ export class LocalLlmProxy {
     const envWatermark = Number(process.env.FRUIT_MASK_WATERMARK_TOKENS ?? "");
     this.observationMaskWatermarkTokens =
       options.observationMaskWatermarkTokens ??
-      (Number.isFinite(envWatermark) && envWatermark > 0 ? envWatermark : 120_000);
+      (Number.isFinite(envWatermark) && envWatermark > 0 ? envWatermark : 200_000);
     const envHeadersTimeout = Number(process.env.FRUIT_LLM_HEADERS_TIMEOUT_MS ?? "");
     this.upstreamHeadersTimeoutMs =
       options.upstreamHeadersTimeoutMs ??
@@ -420,6 +425,23 @@ export class LocalLlmProxy {
       };
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (urlPath.startsWith("/internal/collab/")) {
+      if (!worker.onCollab) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "collab_not_enabled" }));
+        return;
+      }
+      const subPath = urlPath.slice("/internal/collab/".length).split("?")[0];
+      const body =
+        req.method === "POST"
+          ? (JSON.parse(((await readRequestBody(req)).toString("utf-8") || "{")) as Record<string, unknown>)
+          : {};
+      const result = await worker.onCollab(subPath, body);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(result));
       return;
     }
 

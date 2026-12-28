@@ -1,0 +1,206 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
+
+const ModeSchema = Type.Union([Type.Literal("team"), Type.Literal("clean")]);
+const TierSchema = Type.Union([Type.Literal("fast"), Type.Literal("sniper")]);
+const MsgKindSchema = Type.Union([
+  Type.Literal("directive"),
+  Type.Literal("update"),
+  Type.Literal("finding"),
+  Type.Literal("question"),
+  Type.Literal("handoff"),
+]);
+
+const SpawnItemSchema = Type.Object({
+  title: Type.String({ description: "Short mission title (<=80 chars)." }),
+  task: Type.String({ description: "Clear, concrete objective for this persistent teammate." }),
+  mode: Type.Optional(
+    ModeSchema,
+  ),
+  tier: Type.Optional(TierSchema),
+  boundaries: Type.Optional(Type.String({ description: "Explicit scope boundaries (what NOT to overlap)." })),
+  focus_files: Type.Optional(
+    Type.Array(Type.String({ description: "Safe workspace file refs or line slices 'path:start-end'." })),
+  ),
+  task_id: Type.Optional(Type.String({ description: "Optional shared task ID assigned to this teammate." })),
+  max_turns: Type.Optional(Type.Number({ description: "Turn cap (8..200, default 150)." })),
+});
+
+const TeamSpawnParams = Type.Object({
+  workers: Type.Array(SpawnItemSchema, {
+    minItems: 1,
+    maxItems: 6,
+    description: "One or more persistent teammates to spawn concurrently.",
+  }),
+});
+
+const TeamForkParams = Type.Object({
+  source: Type.String({
+    description:
+      "Source session to fork context from: 'self' (fork Lead's own live context for 95%+ KV-Cache hit) or an existing teammate ID like 'w1'.",
+  }),
+  title: Type.String({ description: "Short mission title for the forked branch." }),
+  task: Type.String({ description: "Specific branch mission to explore from the inherited context." }),
+  mode: Type.Optional(ModeSchema),
+  tier: Type.Optional(TierSchema),
+  boundaries: Type.Optional(Type.String({ description: "Explicit scope boundaries to prevent overlap." })),
+  task_id: Type.Optional(Type.String({ description: "Optional shared task ID." })),
+  max_turns: Type.Optional(Type.Number({ description: "Turn cap (8..200, default 150)." })),
+});
+
+const TeamMessageParams = Type.Object({
+  to: Type.String({ description: "Target teammate ID (e.g. 'w1') or 'all' (team-mode members only)." }),
+  content: Type.String({ description: "Clear message, follow-up directive, answer, or verified intelligence." }),
+  kind: Type.Optional(MsgKindSchema),
+  attachments: Type.Optional(
+    Type.Array(Type.String({ description: "Optional verbatim file/slice refs 'path:start-end' to attach." })),
+  ),
+  urgent: Type.Optional(
+    Type.Boolean({
+      description:
+        "If true and target is running, immediately interrupts between tools via steer. If false (default), queues cleanly for next tool_result tail (or immediately wakes an idle teammate).",
+    }),
+  ),
+  task_id: Type.Optional(Type.String({ description: "Optional related task ID." })),
+});
+
+const TeamWaitParams = Type.Object({
+  mode: Type.Optional(
+    Type.Union([Type.Literal("any"), Type.Literal("all")], {
+      description: "'any' (default) wakes on the next event/report; 'all' waits until all running teammates settle into idle.",
+    }),
+  ),
+  timeout_sec: Type.Optional(Type.Number({ description: "Max wait seconds (5..240, default 90)." })),
+  worker_ids: Type.Optional(Type.Array(Type.String({ description: "Optional subset of worker IDs to wait for." }))),
+});
+
+const TeamCloseParams = Type.Object({
+  worker_id: Type.String({ description: "Teammate ID to close and archive (e.g. 'w1')." }),
+  reason: Type.Optional(Type.String({ description: "Short reason for closing." })),
+});
+
+const TeamTasksParams = Type.Object({
+  action: Type.Union([Type.Literal("list"), Type.Literal("create"), Type.Literal("update")]),
+  title: Type.Optional(Type.String({ description: "Task title (required for action='create')." })),
+  description: Type.Optional(Type.String({ description: "Detailed task description." })),
+  owner: Type.Optional(Type.String({ description: "Assigned member ID (e.g. 'w1' or 'lead')." })),
+  blocked_by: Type.Optional(Type.Array(Type.String({ description: "Prerequisite task IDs that must finish first." }))),
+  claimable: Type.Optional(
+    Type.Boolean({
+      description: "If true, team-mode workers may self-claim this task once unblocked (default false — Lead assigns).",
+    }),
+  ),
+  task_id: Type.Optional(Type.String({ description: "Target task ID (required for action='update')." })),
+  status: Type.Optional(
+    Type.Union([Type.Literal("open"), Type.Literal("in_progress"), Type.Literal("done"), Type.Literal("abandoned")]),
+  ),
+  result_summary: Type.Optional(Type.String({ description: "Verified outcome summary." })),
+  evidence_paths: Type.Optional(Type.Array(Type.String({ description: "Supporting artifact/file paths." }))),
+});
+
+function formatJsonResult(data: unknown): string {
+  const s = JSON.stringify(data ?? { ok: false, error: "collab_ipc_failed" }, null, 2);
+  return s.length > 14_000 ? `${s.slice(0, 14_000)}\n... [truncated]` : s;
+}
+
+/**
+ * Collab V2 Team Lead 扩展（仅加载于全能型 Pi Lead）：
+ * - 注册 6 个团队协作原语：`team_spawn` / `team_fork` / `team_message` / `team_wait` / `team_close` / `team_tasks`；
+ * - 被动收信机制：在 Lead 自身执行 `bash`/`read`/`write` 等非 `team_wait` 工具返回尾部，
+ *   自动排空未读信箱并追加紧凑 `<team_inbox>` 块（位于 `<untrusted_tool_output>` 之外），零轮询开销且严格保护 KV-Cache。
+ */
+export default function registerTeamCollab(pi: ExtensionAPI): void {
+  const cfg = loadWorkerConfig();
+  if (!cfg || cfg.collabRole !== "lead") return;
+
+  pi.registerTool({
+    name: "team_spawn",
+    label: "Spawn Team Workers",
+    description:
+      "Spawn 1+ persistent background teammates. Teammates stay warm in 'idle' after completing a turn (zero cost) and deliver their full natural-language report directly to your inbox. Use mode='team' (default, peer messaging + shared task board) or mode='clean' (isolated fresh-eyes worker that only talks to Lead).",
+    parameters: TeamSpawnParams,
+    async execute(_id, rawParams) {
+      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/spawn", "POST", rawParams, 60_000);
+      return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "team_fork",
+    label: "Fork Warm Context",
+    description:
+      "Fork a new teammate directly from 'self' (Lead's own live context) or an existing teammate (e.g. 'w1') using native session forking. The forked teammate inherits the complete prior conversation prefix (95%+ KV-Cache hit on Turn 1) in a fresh writable workspace—ideal for branching parallel hypotheses without telephone-game loss.",
+    parameters: TeamForkParams,
+    async execute(_id, rawParams) {
+      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/fork", "POST", rawParams, 60_000);
+      return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "team_message",
+    label: "Message Teammate",
+    description:
+      "Send a directive, follow-up task, answer, or intelligence to a teammate ('w1') or 'all'. If the target is 'idle', immediately wakes it with its full warm context preserved. If 'running', queues cleanly for its next tool_result tail (set urgent=true to steer immediately between tools).",
+    parameters: TeamMessageParams,
+    async execute(_id, rawParams) {
+      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/message", "POST", rawParams, 30_000);
+      return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "team_wait",
+    label: "Wait Team Events",
+    description:
+      "Wait for background teammates to go idle (with their full final reports), send messages, unblock tasks, or capture flags. Returns events, unread mailbox messages, objective member telemetry (status/turns/elapsed_sec/context_tokens/last_action), and the shared task board.",
+    parameters: TeamWaitParams,
+    async execute(_id, rawParams) {
+      const p = (rawParams ?? {}) as { timeout_sec?: number };
+      const reqTimeoutMs = Math.min(260_000, Math.max(30_000, ((p.timeout_sec ?? 90) + 15) * 1000));
+      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/wait", "POST", rawParams, reqTimeoutMs);
+      return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "team_close",
+    label: "Close Teammate",
+    description: "Gracefully close and archive a teammate when its line of work is finished or no longer needed.",
+    parameters: TeamCloseParams,
+    async execute(_id, rawParams) {
+      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/close", "POST", rawParams, 30_000);
+      return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
+    },
+  });
+
+  pi.registerTool({
+    name: "team_tasks",
+    label: "Shared Task Board",
+    description:
+      "Manage the shared DAG task board (backed by Pinwhy): list all tasks & team roster, create tasks with optional blocked_by dependencies and claimable=true for parallelizable batches, or update task status/summary.",
+    parameters: TeamTasksParams,
+    async execute(_id, rawParams) {
+      const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/tasks", "POST", rawParams, 15_000);
+      return { content: [{ type: "text", text: formatJsonResult(resp) }], details: resp ?? {} };
+    },
+  });
+
+  // 被动收信：Lead 执行自身工具时，若后台队友发来消息或进入 idle，立即在 tool_result 尾部无损投递 <team_inbox>
+  pi.on("tool_result", async (event) => {
+    if (event.toolName === "team_wait") return;
+    const inbox = await callInternal<{ ok?: boolean; count?: number; formatted?: string }>(
+      cfg,
+      "/internal/collab/inbox",
+      "GET",
+      undefined,
+      5_000,
+    );
+    if (!inbox?.ok || !inbox.count || !inbox.formatted) return;
+    const text = extractTextContent(event.content);
+    return {
+      content: [{ type: "text" as const, text: `${text}\n\n${inbox.formatted}` }],
+    };
+  });
+}

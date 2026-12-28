@@ -178,8 +178,8 @@ export interface ProfileConfig {
   multiFlagMaxTimeoutSec: number;
   hotForkWorkers: number;
   pass2Workers: number;
-  /** 编排模式：lead（持续在线 Lead 活协作池）或 waves（传统双阶段波次接力，保留用于对照实验） */
-  orchestration?: "lead" | "waves";
+  /** 编排模式：team（Collab V2 全能型 Pi Lead + 热池/分叉/双向信箱，默认）、lead（纯只读 Lead）、deep（单主控连续上下文）或 waves（传统波次） */
+  orchestration?: "team" | "lead" | "deep" | "waves";
   /** Lead 活协作模式下单题允许同时运行的执行 Worker 硬上限（默认 5） */
   maxLiveWorkers?: number;
   contextResetTokens: number;
@@ -216,6 +216,10 @@ export interface WorkerConfigFile {
   isSubagent?: boolean;
   /** clean 独立上下文模式下物理隔离其他 Worker 的私人目录与 .pinwhy/ 主观图谱 */
   isolatePeerWorkers?: boolean;
+  /** Collab V2 团队协作角色（lead 加载 team-collab 扩展，member 加载 team-member 扩展） */
+  collabRole?: "lead" | "member";
+  /** Collab V2 成员协作模式（team 允许点对点互通与共享任务板，clean 物理锁死仅与 lead 单线互通） */
+  collabMode?: "team" | "clean";
   maxTurns?: number;
 }
 
@@ -424,19 +428,19 @@ export interface LiveWorkerStatusSnapshot {
   tier: "fast" | "sniper";
   context_mode: DelegateContextMode;
   turns: number;
-  /** 距离上一次里程碑/有效突破已经空跑的轮次，帮助 Lead 识别卡死分支 */
-  turns_since_milestone?: number;
-  /** 本 Worker 已触发的 doom_steer 次数（>0 说明正在重复撞墙） */
-  doom_steers?: number;
+  /** 本 Worker 当前真实 Prompt 上下文消耗（Token 客观计数） */
+  context_tokens?: number;
+  /** 仅在触发物理逐字死循环提醒（exact_loop）时出现（>0） */
+  exact_loop_steers?: number;
   elapsed_sec: number;
   last_action?: string;
-  /** 最近 3 条真实工具动作摘要，供 Lead 在 wait_events 时识别空转或进展以便果断 steer/stop */
+  /** 最近 3 条真实工具动作摘要 */
   recent_actions?: string[];
-  /** 最后一次工具调用的真实输出微摘要（<=140字），让 Lead 无需猜就能看清活 Worker 是否卡死 */
+  /** 最后一次工具调用的真实输出微摘要（<=140字） */
   last_result_preview?: string;
   /** 运行中 Worker 的实时最近 6 步轨迹文件（可用 read_file 直接透视） */
   live_trace_path?: string;
-  /** 已结束 Worker 的单行回执精华（替代冗长历史动作，抑制 Shared Echo 与 O(N^2) 膨胀） */
+  /** 已结束 Worker 的单行回执精华 */
   receipt_highlight?: string;
   artifact_path?: string;
   artifact_lines?: number;
@@ -448,7 +452,7 @@ export interface LivePoolEvent {
   ts: number;
   kind:
     | "worker_finished"
-    | "worker_struggling"
+    | "worker_loop_alert"
     | "flag_accepted"
     | "milestone"
     | "credential"
@@ -479,7 +483,6 @@ export interface LivePoolHandle {
     workers: LiveWorkerStatusSnapshot[];
     external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
     frontier_coverage?: FrontierCoverageSummary;
-    representation_reset_hint?: string;
   }>;
   steerWorker: (opts: {
     worker_id: string;
@@ -525,6 +528,103 @@ export interface LiveLeadResult {
   turns: number;
 }
 
+export interface DeepSessionContext {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  slotId: number;
+  pass: 1 | 2;
+  pass2ForceSniper: boolean;
+  getDeadlineMs: () => number;
+  consumeContextResetFlag: () => boolean;
+  spawnWorker: (
+    workerId: string,
+    opts?: {
+      role?: "executor" | "sniper";
+      maxTurns?: number;
+      isolatePeerWorkers?: boolean;
+    },
+  ) => Promise<PiRpcWorker>;
+  runWorker: (worker: PiRpcWorker, initialPrompt: string) => Promise<void>;
+  concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string) => Promise<void>;
+  cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
+  onWorkerErrorTag: () => void;
+  onUiPhase: (phase: string, lastAction: string) => void;
+  log: (level: "INFO" | "WARN" | "RESET" | "ERROR", scope: string, message: string) => void;
+  recordEvent: (
+    level: "INFO" | "WARN" | "RESET" | "ERROR",
+    scope: string,
+    message: string,
+    kind: "deep" | "guard" | "conclude",
+    data?: Record<string, unknown>,
+  ) => void;
+}
+
+export interface DeepSessionResult {
+  exitReason: string;
+  shouldParkForPass2: boolean;
+  segments: number;
+  hotForked: boolean;
+}
+
+export interface TeamSessionContext {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  slotId: number;
+  pass: 1 | 2;
+  maxActiveWorkers: number;
+  maxWarmWorkers: number;
+  pass2ForceSniper: boolean;
+  getDeadlineMs: () => number;
+  consumeContextResetFlag: () => boolean;
+  getWorkerContextTokens: (workerId: string) => number;
+  spawnWorker: (
+    workerId: string,
+    opts?: {
+      role?: "executor" | "sniper";
+      laneIndex?: number;
+      maxTurns?: number;
+      isolatePeerWorkers?: boolean;
+      workerDir?: string;
+      sessionDir?: string;
+      forkFromSessionPath?: string;
+      resumeSessionPath?: string;
+      collabRole?: "lead" | "member";
+      collabMode?: "team" | "clean";
+      onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      onToolActivity?: (toolName: string, action: string) => void;
+    },
+  ) => Promise<PiRpcWorker>;
+  concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string) => Promise<void>;
+  cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
+  onWorkerErrorTag: () => void;
+  onUiPhase: (phase: string, lastAction: string) => void;
+  log: (level: "INFO" | "WARN" | "RESET" | "ERROR", scope: string, message: string) => void;
+  recordEvent: (
+    level: "INFO" | "WARN" | "RESET" | "ERROR",
+    scope: string,
+    message: string,
+    kind: "team" | "guard" | "conclude",
+    data?: Record<string, unknown>,
+  ) => void;
+  /** 将 CollabRuntime 绑定给当前挑战的外部验收/循环告警回调，使外部事件能即时唤醒 team_wait */
+  bindRuntimeHooks?: (hooks: {
+    onExternalEvent: (kind: "flag_accepted" | "all_flags_captured" | "milestone" | "credential" | "pivot" | "worker_loop_alert", summary: string, workerId?: string) => void;
+  } | null) => void;
+}
+
+export interface TeamSessionResult {
+  exitReason: string;
+  shouldParkForPass2: boolean;
+  spawns: number;
+  forks: number;
+  messages: number;
+  hotForked: boolean;
+}
+
 export interface StrategyHooks {
   buildSystemPrompt?: (domain: ChallengeDomain) => string;
   preflight?: (ch: Challenge, started: StartResult, store: ChallengeStateStore) => Promise<PreflightResult>;
@@ -538,6 +638,10 @@ export interface StrategyHooks {
   ) => Promise<ReasonDecision>;
   /** 持续在线 Lead 活协作入口（由 Lead 自主驱动 spawn / wait / steer / stop / read_file） */
   runLeadSession?: (ctx: LiveLeadContext) => Promise<LiveLeadResult>;
+  /** 长程单主控连续上下文入口（直接持全套执行工具 + 650k 连续上下文 + 原生 delegate 按需并行） */
+  runDeepSession?: (ctx: DeepSessionContext) => Promise<DeepSessionResult>;
+  /** Collab V2 团队协作入口（全能型 Pi Lead + 三态热保活池 + 原生 --fork + 策略分层双向信箱 + 共享 DAG 任务板） */
+  runTeamSession?: (ctx: TeamSessionContext) => Promise<TeamSessionResult>;
 }
 
 export type FailureTag =

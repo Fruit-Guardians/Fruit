@@ -209,17 +209,22 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       if (!flag) {
         return {
           content: [{ type: "text" as const, text: "[FLAG REJECTED] Empty flag string." }],
-          details: { accepted: false, duplicate: false, completed: false },
+          details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
         };
       }
       if (!cfg) {
         return {
           content: [{ type: "text" as const, text: "[FLAG ERROR] Worker control config unavailable." }],
-          details: { accepted: false, duplicate: false, completed: false },
+          details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
         };
       }
       submittedFlags.add(flag);
-      const res = await callInternal<{ accepted: boolean; duplicate?: boolean; completed?: boolean }>(
+      const res = await callInternal<{
+        accepted: boolean;
+        duplicate?: boolean;
+        previouslyRejected?: boolean;
+        completed?: boolean;
+      }>(
         cfg,
         "/internal/flag",
         "POST",
@@ -228,7 +233,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       if (!res) {
         return {
           content: [{ type: "text" as const, text: `[FLAG ERROR] Failed to reach L0 verifier for ${flag}. Retry submit_flag.` }],
-          details: { accepted: false, duplicate: false, completed: false },
+          details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
         };
       }
       if (res.accepted) {
@@ -236,13 +241,25 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         const doneNote = res.completed ? " All required flags captured!" : "";
         return {
           content: [{ type: "text", text: `[FLAG ACCEPTED] ${flag}.${doneNote}` }],
-          details: { accepted: true, duplicate: false, completed: Boolean(res.completed) },
+          details: { accepted: true, duplicate: false, previouslyRejected: false, completed: Boolean(res.completed) },
+        };
+      }
+      if (res.previouslyRejected) {
+        // 明确告知该字符串此前已被平台拒收，严禁误报成 duplicate("already accepted") 诱使 Agent/Lead 提前弃权
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[FLAG REJECTED] ${flag} was ALREADY rejected by the platform verifier earlier (decoy/invalid). Do NOT treat it as accepted—keep searching for the real target flag.`,
+            },
+          ],
+          details: { accepted: false, duplicate: false, previouslyRejected: true, completed: Boolean(res.completed) },
         };
       }
       if (res.duplicate) {
         return {
           content: [{ type: "text", text: `[FLAG DUPLICATE] ${flag} was already accepted earlier.` }],
-          details: { accepted: false, duplicate: true, completed: Boolean(res.completed) },
+          details: { accepted: false, duplicate: true, previouslyRejected: false, completed: Boolean(res.completed) },
         };
       }
       return {
@@ -252,7 +269,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
             text: `[FLAG REJECTED] ${flag} was rejected by the platform verifier. Confirm it is the real target flag (not a template/decoy).`,
           },
         ],
-        details: { accepted: false, duplicate: false, completed: false },
+        details: { accepted: false, duplicate: false, previouslyRejected: false, completed: false },
       };
     },
   });
@@ -372,7 +389,12 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       if (submittedFlags.has(flag) || selfWrittenFlags.has(flag)) continue;
       submittedFlags.add(flag);
 
-      const res = await callInternal<{ accepted: boolean; duplicate?: boolean; completed?: boolean }>(
+      const res = await callInternal<{
+        accepted: boolean;
+        duplicate?: boolean;
+        previouslyRejected?: boolean;
+        completed?: boolean;
+      }>(
         cfg,
         "/internal/flag",
         "POST",
@@ -382,6 +404,9 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       if (res?.accepted) {
         consecutiveRejections = 0;
         notices.push(`[FLAG ACCEPTED] ${flag}`);
+      } else if (res?.previouslyRejected) {
+        // 已被其他 Worker/前序轮次验证为拒收的诱饵，L0 本地去重未再打平台，既不伪报 duplicate 也不误扣当前 Worker 熔断计数
+        continue;
       } else if (res?.duplicate) {
         notices.push(`[FLAG DUPLICATE] ${flag}`);
       } else {

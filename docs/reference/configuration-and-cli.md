@@ -8,7 +8,7 @@
 
 | 命令 | 支持参数 | 用途 |
 | :--- | :--- | :--- |
-| `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <lead\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--base-url <url>` `--token <tok>` `--plain` | 运行评测批次（默认 `balanced` + `lead` 模式） |
+| `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <team\|lead\|deep\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--base-url <url>` `--token <tok>` `--plain` | 运行评测批次（默认 `balanced` + `team` Collab V2 全能型 Lead 模式；可选 `lead` / `deep` / `waves`） |
 | `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域） |
 | `npm run ask -- [opts]` | `--question "<text>"` `--model <id>` `--profile <name>`，或通过 stdin 传入 JSON `{ question, history?, contextSummary?, model? }` | 零工具纯只读分析通道（供 CLI 与 Studio Chat 调用） |
 | `npm run doctor` | `[--base-url <url>] [--token <tok>] [--plain]` | 6 项起跑前体检（Node 22、Pi/codemode、tmux/微传感器、LLM 连通性、平台与孤儿预警） |
@@ -25,15 +25,15 @@
 | 字段 | `eco` | `balanced`（默认） | `max` | `debug` |
 | :--- | :---: | :---: | :---: | :---: |
 | `model` / `plannerModel` | `deepseek-flash` / `deepseek-flash` | `deepseek-flash` / `deepseek-flash` | `deepseek-flash` / `deepseek-v4-pro` | `deepseek-flash` / `deepseek-flash` |
-| `orchestration` / `maxLiveWorkers` | `lead` / `3` | `lead` / `5` | `lead` / `6` | `lead` / `4` |
+| `orchestration` / `maxLiveWorkers` | `team` / `3` | `team` / `5` | `team` / `6` | `team` / `4` |
 | `maxConcurrency` | `3` | `3` | `3` | `2` |
 | `hotForkWorkers` / `pass2Workers`（Waves） | `1` / `1` | `2` / `3` | `3` / `4` | `2` / `3` |
 | `singleFlagWebTimeoutSec` / `Binary` | `1200` / `1800` | `1800` / `2400` | `1800` / `2400` | `180` / `240` |
 | `singleFlagProgressBonusSec` | `300` | `600` | `600` | `180` |
 | `multiFlagInitial` / `Bonus` / `MaxTimeoutSec` | `1800` / `600` / `3600` | `2400` / `720` / `4200` | `2400` / `720` / `4200` | `300` / `120` / `600` |
-| `maxTurnsWeb` / `maxTurnsBinary` | `8` / `12` | `8` / `12` | `8` / `12` | `8` / `12` |
-| `stage1StallTurns` / `waveStallTurns` | `22` / `24` | `22` / `24` | `22` / `24` | `22` / `24` |
-| `contextResetTokens` / `enableCodemode` | `500000` / `true` | `500000` / `true` | `500000` / `true` | `500000` / `true` |
+| `maxTurnsWeb` / `maxTurnsBinary` | `12` / `18` | `14` / `20` | `16` / `24` | `10` / `14` |
+| `stage1StallTurns` / `waveStallTurns` | `45` / `60` | `60` / `80` | `80` / `100` | `24` / `28` |
+| `contextResetTokens` / `enableCodemode` | `650000` / `true` | `650000` / `true` | `650000` / `true` | `650000` / `true` |
 | `totalBudgetSec` / `endgameNoNewSec` / `endgameGraceSec` | `28200` / `600` / `300` | `28200` / `600` / `300` | `28200` / `600` / `300` | `3600` / `120` / `60` |
 | `allowHint` | `"false"` | `"false"` | `"false"` | `"false"` |
 
@@ -54,11 +54,12 @@
 | `FRUIT_ADVISOR_MODEL` | 单独覆盖 `advisor` 子智能体模型 |
 | `FRUIT_SNIPER_MODEL` / `FRUIT_SNIPER_MODELS` | Sniper 模型或逗号分隔的跨家族轮转模型池 |
 | `FRUIT_FALLBACK_BASE_URL` / `FRUIT_FALLBACK_API_KEY` / `FRUIT_FALLBACK_MODEL` | 首字节前无损 Failover 备用上游（遇 `401/402/429/5xx` 或 Header 超时切换） |
-| `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式、活 Worker 上限与并发槽数 |
+| `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式（`team\|lead\|deep\|waves`）、活 Worker 上限与并发槽数 |
+| `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；DeepSeek 默认 `high`） |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
 | `FRUIT_MAX_TOKENS` | 单轮输出 token 上限（默认 DeepSeek `16384`，其他 `8192`） |
 | `FRUIT_CONTEXT_WINDOW` | Pi `models.json` 声明的模型上下文窗口（默认 DeepSeek `1000000`，其他 `262144`；自动不低于 `1.2 × FRUIT_CONTEXT_RESET_TOKENS`） |
-| `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（默认 `500000`，下限 `16000`）与粘性观测掩码水位线（默认 `120000`） |
+| `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（默认 `650000`，下限 `16000`）与粘性观测掩码水位线（默认 `200000`） |
 | `FRUIT_LLM_HEADERS_TIMEOUT_MS` / `FRUIT_LLM_STREAM_IDLE_TIMEOUT_MS` | 首响头超时（默认 `120000ms`）与 Keepalive 感知流静默超时（默认 `90000ms`） |
 | `FRUIT_TOTAL_BUDGET_SEC` / `ALLOW_HINT` | 总限时覆盖（下限 `600s`，按比例缩放收尾安全垫）与终局 Hint 开关（`false` \| `endgame_ev`） |
 | `NO_COLOR` / `CI` / `FRUIT_DEBUG` | 禁用 ANSI、自动退化纯文本日志、开启调试日志 |
@@ -83,7 +84,8 @@ runs/<run-id>/
 ├── events.jsonl               # 全批次结构化事件流
 └── <challenge-code>/
     ├── assets.json            # 硬资产单一事实源（targets/epoch, services, endpoints, creds, pivots, milestones, flags）
-    ├── .pinwhy/events.jsonl   # Pinwhy 事件溯源图谱
+    ├── mailbox.jsonl          # Collab V2 持久化跨 Agent 双向信箱审计流
+    ├── .pinwhy/events.jsonl   # Pinwhy 事件溯源图谱与共享 DAG 任务板（intent 节点）
     ├── .control/<wid>.json    # 0700 隔离凭据（Layer 1 全面封锁）
     ├── ro/                    # 只读附件（Preflight 下载或 mission --repo 拷贝）
     ├── workers/<wid>/         # Worker 独占可写目录（含隔离 .pi-agent/models.json）
@@ -92,6 +94,6 @@ runs/<run-id>/
     └── llm_proxy.jsonl        # 全量 L0 LLM 遥测（role, pass, model, prompt/cached/comp tokens, finish_reason, guards）
 ```
 
-- **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`flag`、`guard`、`delegate`。
+- **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`team`、`deep`、`flag`、`guard`、`delegate`。
 - **三时间记账口径**：`elapsed_sec`（Active 跨 Pass 累计占槽）、`wall_span_sec`（首尾自然跨度）、`queue_sec`（`max(0, wall_span_sec - elapsed_sec)` 轮间排队）。
 - **Mission 模式附加产物**：`mission_report.md`、`mission_result.json`。

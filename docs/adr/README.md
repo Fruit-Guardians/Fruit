@@ -13,6 +13,7 @@
 | [0005](0005-three-layer-scope-policy-and-clean-room.md) | 双重密钥洁净室、三层 Fail-Closed 安全边界与 5 环扩展顺序 | Accepted | `src/kernel/scope_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/` |
 | [0006](0006-studio-physical-isolation.md) | Fruit Studio 物理隔离架构（L1 只读数据面 + L2 受管启动器） | Accepted | `studio/server/index.ts`, `studio/server/security.ts`, `studio/server/launcher.ts`, `studio/server/workspace_db.ts` |
 | [0007](0007-local-llm-proxy-stream-guards-and-accounting.md) | L0 本地 LLM 代理、确定性流式护栏与同源三时间记账 | Accepted | `src/kernel/llm_proxy.ts`, `src/kernel/sse_bridge.ts`, `src/kernel/stream_guards.ts`, `src/kernel/diagnostics.ts` |
+| [0008](0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md) | Collab V2：全能型 Pi Lead、三态热保活池、原生 `--fork` 与策略分层双向信箱 | Accepted | `src/kernel/collab_mailbox.ts`, `src/kernel/collab_runtime.ts`, `src/pi-extensions/team-collab.ts`, `src/pi-extensions/team-member.ts`, `src/strategy/team.ts` |
 
 ---
 
@@ -22,6 +23,7 @@
 
 | 改动区域 | 必须检查同步的文档 | 何时必须新增 / 修订 ADR |
 | :--- | :--- | :--- |
+| `src/strategy/team.ts`、`src/kernel/collab_runtime.ts`、`src/kernel/collab_mailbox.ts`、`src/pi-extensions/team-*.ts` | [Agent Collaboration](../learn/agent-collaboration.md)、[Learn](../learn/architecture.md) | 变更团队协作拓扑、热池状态机、`--fork` 策略、信箱投递或共享任务板契约 |
 | `src/strategy/lead.ts`、`src/kernel/worker_pool.ts`、`src/kernel/delegation.ts` | [Learn](../learn/architecture.md) | 变更 Agent 角色边界、通信通道、早醒策略或并发隔离模型 |
 | `src/kernel/llm_proxy.ts`、`sse_bridge.ts`、`stream_guards.ts`、`pi_runner.ts` | [Learn](../learn/architecture.md)、[Reference](../reference/configuration-and-cli.md) | 变更压缩水位线/策略、扩展加载顺序、Failover 或流控契约 |
 | `src/kernel/state_store.ts`、`evidence_gate.ts`、`scope_policy.ts` | [Learn](../learn/architecture.md) | 变更图谱存储契约、证据门禁或三层安全策略 |

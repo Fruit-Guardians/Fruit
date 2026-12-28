@@ -169,6 +169,7 @@ export function computeFailureTags(
     tags.add("WAF_BLOCK");
   }
   if (
+    doomReasons.has("exact_loop") ||
     doomReasons.has("repeated_cmd") ||
     doomReasons.has("repeated_err") ||
     doomReasons.has("stalled_turns")

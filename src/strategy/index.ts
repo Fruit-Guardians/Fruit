@@ -6,14 +6,18 @@
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { Challenge, StartResult, StrategyHooks } from "../kernel/types.js";
 import { runFallbackConclude, runWarmConclude } from "./conclude.js";
+import { buildDeepInitialPrompt, runDeepOrchestrator } from "./deep.js";
 import { runLeadOrchestrator } from "./lead.js";
 import { buildStaticSystemPrompt } from "./pacing.js";
 import { runPreflight } from "./preflight/index.js";
 import { runReasoner } from "./reasoner.js";
+import { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "./team.js";
 
 export { buildStaticSystemPrompt, loadDomainSop } from "./pacing.js";
 export { runFallbackConclude, runWarmConclude } from "./conclude.js";
+export { buildDeepInitialPrompt, runDeepOrchestrator } from "./deep.js";
 export { runLeadOrchestrator } from "./lead.js";
+export { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "./team.js";
 export { runPreflight, safeExtractArchive } from "./preflight/index.js";
 export { formatDomainToolsForBriefing, probeToolCapabilities } from "./preflight/capabilities.js";
 export { runReasoner } from "./reasoner.js";
@@ -55,5 +59,7 @@ export function createDefaultStrategyHooks(options: {
         proxyPort: options.proxyPort(),
         modelId: options.modelId,
       }),
+    runDeepSession: async (ctx) => runDeepOrchestrator(ctx),
+    runTeamSession: async (ctx) => runTeamOrchestrator(ctx),
   };
 }

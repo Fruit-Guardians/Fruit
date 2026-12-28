@@ -70,6 +70,14 @@ export interface RunDiagnostics {
     claimConflicts: number;
     statuses: Record<string, number>;
   };
+  team?: {
+    sessions: number;
+    spawns: number;
+    forks: number;
+    messages: number;
+    idleReports: number;
+    resumes: number;
+  };
   guards: {
     counts: Record<string, number>;
     flagAccepted: number;
@@ -218,6 +226,12 @@ export function buildRunDiagnostics(
   let leadEarlyStops = 0;
   let leadFilesInspected = 0;
   let leadClaimConflicts = 0;
+  let teamSessions = 0;
+  let teamSpawns = 0;
+  let teamForks = 0;
+  let teamMessages = 0;
+  let teamIdleReports = 0;
+  let teamResumes = 0;
   let flagAccepted = 0;
   let flagRejected = 0;
   let flagDuplicate = 0;
@@ -295,6 +309,14 @@ export function buildRunDiagnostics(
           leadFilesInspected += Number(d.files_inspected ?? 0) || 0;
           if (d.claim_conflict) leadClaimConflicts += 1;
         }
+      } else if (ev.kind === "team") {
+        const act = String(d.action ?? "");
+        if (act === "team_spawn") teamSpawns += 1;
+        else if (act === "team_fork") teamForks += 1;
+        else if (act === "team_message") teamMessages += 1;
+        else if (act === "worker_idle") teamIdleReports += 1;
+        else if (act === "worker_resume") teamResumes += 1;
+        else if (d.exit_reason !== undefined) teamSessions += 1;
       } else if (ev.kind === "flag") {
         const st = String(d.status ?? "");
         if (st === "accepted") flagAccepted += 1;
@@ -373,7 +395,7 @@ export function buildRunDiagnostics(
   }
   if ((warmOutcomes.timeout ?? 0) > 0) {
     const codes = (nonOkCodes.timeout ?? []).join(", ");
-    alerts.push(`⚠️ [warmConclude] 温热总结超时 ${warmOutcomes.timeout} 次（60s 窗口可能偏短${codes ? `，题号: ${codes}` : ""}）`);
+    alerts.push(`⚠️ [warmConclude] 温热总结超时 ${warmOutcomes.timeout} 次（120s 窗口仍不足或上游卡顿${codes ? `，题号: ${codes}` : ""}）`);
   }
   if ((warmOutcomes.tool_drift ?? 0) > 0) {
     const codes = (nonOkCodes.tool_drift ?? []).join(", ");
@@ -441,6 +463,18 @@ export function buildRunDiagnostics(
       claimConflicts: leadClaimConflicts,
       statuses: leadStatuses,
     },
+    ...(teamSessions > 0 || teamSpawns > 0 || teamForks > 0 || teamMessages > 0
+      ? {
+          team: {
+            sessions: teamSessions,
+            spawns: teamSpawns,
+            forks: teamForks,
+            messages: teamMessages,
+            idleReports: teamIdleReports,
+            resumes: teamResumes,
+          },
+        }
+      : {}),
     guards: { counts: guardCounts, flagAccepted, flagRejected, flagDuplicate, flagCircuitOpen },
     delegates,
     alerts,
@@ -452,7 +486,7 @@ function formatKvPairs(map: Record<string, number>): string {
   return entries.length > 0 ? entries.map(([k, v]) => `\`${k}\`: ${v}`).join(" · ") : "none";
 }
 
-export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSummaryMeta): string[] {
+export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSummaryMeta = {}): string[] {
   const out: string[] = ["", "## Harness Diagnostics（参数与瓶颈体检）", ""];
 
   if (diag.alerts.length > 0) {
@@ -519,6 +553,11 @@ export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSumm
   if (diag.reasoner.calls > 0) {
     out.push(
       `- **Reasoner**: ${diag.reasoner.calls} calls (${formatKvPairs(diag.reasoner.actions)}) · markDead=${diag.reasoner.markDead} · reopened=${diag.reasoner.reopened}`,
+    );
+  }
+  if (diag.team && (diag.team.sessions > 0 || diag.team.spawns > 0 || diag.team.forks > 0)) {
+    out.push(
+      `- **Team Collaboration (Collab V2)**: ${diag.team.sessions} session(s) · spawns=${diag.team.spawns} · forks=${diag.team.forks} · msgs=${diag.team.messages} · idleReports=${diag.team.idleReports}${diag.team.resumes > 0 ? ` · resumes=${diag.team.resumes}` : ""}`,
     );
   }
   if (diag.lead.sessions > 0) {
