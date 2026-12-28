@@ -12,6 +12,7 @@
 | [003](003-epoch-ip-drift-and-cold-graph-overheating.md) | 跨 Epoch IP 改写前缀误伤 & Cold-Graph 根节点误加热冷节点 | `state_store.ts`, `snapshot_renderer.ts` | `tests/state_and_graph.test.ts` |
 | [004](004-premature-conclude-and-false-doom-loops.md) | 模型口头预告下一步导致早停 & Doom-Loop 计数器不衰减 | `scheduler.ts`, `stream_guards.ts`, `doom-loop-breaker.ts` | `tests/scheduler_and_strategy.test.ts`, `tests/runtime_and_extensions.test.ts` |
 | [005](005-control-plane-semantics-and-accounting-drift.md) | 控制面状态语义混淆、跨轮丢时、证据门禁旁路与源头可观测性补齐 | `scheduler.ts`, `challenge_ipc.ts`, `state_store.ts`, `report.ts`, `diagnostics.ts`, `reasoner.ts`, `llm_proxy.ts` | `tests/harness_invariants.test.ts`, `tests/diagnostics_telemetry.test.ts` |
+| [006](006-report-health.md) | 空失败标签掩盖运行异常 | `diagnostics.ts`, `runtime_health.ts`, `report.ts` | `tests/runtime_health.test.ts` |
 
 ## 复盘模板（单篇控制在 40 行以内）
 

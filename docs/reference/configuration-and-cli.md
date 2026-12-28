@@ -97,3 +97,13 @@ runs/<run-id>/
 - **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`team`、`deep`、`flag`、`guard`、`delegate`。
 - **三时间记账口径**：`elapsed_sec`（Active 跨 Pass 累计占槽）、`wall_span_sec`（首尾自然跨度）、`queue_sec`（`max(0, wall_span_sec - elapsed_sec)` 轮间排队）。
 - **Mission 模式附加产物**：`mission_report.md`、`mission_result.json`。
+
+### 终态战报：运行健康度
+
+终态（含中断）和离线重建在 `summary.md`、`live_status.json → diagnostics.runtimeHealth` 增加同源计数。运行中不扫描大 Trace。验收结果、失败标签与运行异常是三个独立维度，未通过验收不再自动推断为 `LOOP_STUCK`。
+
+- `retryStarts` 只数客户端 `auto_retry_start`，含 `addressUnavailable` 和 `incompleteStreams` 子类，不能与代理请求相加。
+- `sendResults` 只数返回投递列表的消息调用，`emptyDeliveries` 为空列表次数；非空也不代表接收者已读。
+- `idleReports` 按信箱完整身份关联不晚于报告的最近一次未消费结算；`stoppedIdle` / `abortedIdle` / `unknownIdle` 区分自然停止、中断、其他或缺证。此为日志关联而非任务完成判定。
+- `closeSummaries` / `closeFailures` 仅覆盖成员关闭触发的温热总结与非成功结果；`warmParseErrors` 覆盖所有温热总结，可能重叠。
+- `traces`、`missingTraces`、`missingMailboxes` 和 `skippedRecords` 标明 Trace、预期信箱覆盖与跳过的异常记录；数据不全时计数只代表已观测部分。旧版缺少关联身份的报告归入未知。

@@ -25,3 +25,6 @@
 ## 后果与演进边界（Consequences）
 - **收益**：单进程零依赖收口路由、容灾、缓存计量、Hosted `.tsecbench.gw` 降级与流式护栏；在线与离线成绩单时间统计 100% 一致。
 - **已知代价与边界**：任何新增模型提供商的特殊字段或工具调用格式，均需在 `sse_bridge.ts`/`stream_guards.ts` 补充对应契约测试。
+
+### 补充：终态运行健康度
+代理 HTTP 状态不能代表客户端全链路状态。仅终态或离线报告按需关联已有 Trace、信箱和控制面事件，不另建状态库，不参与执行或影响外部验收。字段契约见[配置参考](../reference/configuration-and-cli.md#终态战报运行健康度)，事故见 [PM-006](../postmortems/006-report-health.md)。

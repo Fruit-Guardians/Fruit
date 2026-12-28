@@ -114,7 +114,7 @@ export function writeRunSummary(
           .sort((a, b) => b[1] - a[1])
           .map(([k, v]) => `\`${k}\`: ${v}`)
           .join(", ")
-      : "None";
+      : "无已记录标签（不代表运行无异常）";
 
   const diagnostics = buildRunDiagnostics(runsDir, summaries, meta);
 
@@ -125,7 +125,7 @@ export function writeRunSummary(
     `- **Score**: ${capturedFlags}/${totalFlags} Flags (**${scorePct}%**) — ${solvedCount}/${summaries.length} challenges solved`,
     `- **Timing**: Active ${formatDuration(totalActiveSec)} (Avg ${avgSec}s/challenge)${meta.wallElapsedSec !== undefined ? ` | Wall ${formatDuration(meta.wallElapsedSec)}` : ""}`,
     `- **Prompt Cache Hit Rate**: ${cacheRate}% (${totalCached.toLocaleString()} / ${totalPrompt.toLocaleString()} prompt tokens; ${totalCompletion.toLocaleString()} completion)`,
-    `- **Failure Breakdown**: ${tagBreakdown}`,
+    `- **Failure Tags**: ${tagBreakdown}`,
     "",
     `| Code | Domain | Flags | Time (s) | Resets | Hot-Fork | Tokens | Failure Tags |`,
     `| :--- | :--- | :--- | ---: | ---: | :---: | ---: | :--- |`,
@@ -138,7 +138,7 @@ export function writeRunSummary(
     );
   }
 
-  if (summaries.length > 0 || Object.keys(diagnostics.llmByRole).length > 0) {
+  if (summaries.length > 0 || diagnostics.runtimeHealth || Object.keys(diagnostics.llmByRole).length > 0) {
     lines.push(...formatRunDiagnosticsMarkdown(diagnostics, meta));
   }
 
@@ -414,9 +414,7 @@ export function reconstructSummariesFromRunDir(runDir: string): ChallengeRunSumm
           // Ignore
         }
       }
-      if (failureTags.length === 0) {
-        failureTags.push("LOOP_STUCK");
-      }
+      // 未通过验收不等于死循环；缺少证据时保留空标签。
     }
 
     const code = assets.unique_code || dir.name;

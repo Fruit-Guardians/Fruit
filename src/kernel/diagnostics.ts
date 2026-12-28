@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { newRuntimeHealth, readRuntimeHealth, healthMarkdown, type RuntimeHealth } from "./runtime_health.js";
 import type { RunEventRecord, RunSummaryMeta } from "./report.js";
 import type { ChallengeRunSummary, LlmUsageRecord } from "./types.js";
 import { formatDuration, formatTokens } from "./ui.js";
@@ -26,6 +27,7 @@ export interface RoleLlmStats {
 }
 
 export interface RunDiagnostics {
+  runtimeHealth?: RuntimeHealth;
   context: {
     peakTokensP50: number | null;
     peakTokensP95: number | null;
@@ -236,6 +238,8 @@ export function buildRunDiagnostics(
   let flagRejected = 0;
   let flagDuplicate = 0;
 
+  const health = newRuntimeHealth();
+  const expectedMail = new Set<string>();
   const eventsPath = path.join(absDir, "events.jsonl");
   if (fs.existsSync(eventsPath)) {
     let lines: string[] = [];
@@ -252,7 +256,7 @@ export function buildRunDiagnostics(
       } catch {
         continue;
       }
-      if (!ev.kind || !ev.data) continue;
+      if (!ev?.kind || !ev.data) continue;
       const d = ev.data;
       if (ev.kind === "attempt_end") {
         attempts += 1;
@@ -282,6 +286,11 @@ export function buildRunDiagnostics(
         if (mode === "fallback") {
           fallbackOutcomes[outcome] = (fallbackOutcomes[outcome] ?? 0) + 1;
         } else {
+          if (outcome === "parse_error") health.warmParseErrors++;
+          if (typeof d.trigger === "string" && d.trigger.startsWith("team_close:")) {
+            health.closeSummaries++;
+            if (outcome !== "ok") health.closeFailures++;
+          }
           warmOutcomes[outcome] = (warmOutcomes[outcome] ?? 0) + 1;
           if (outcome !== "ok") {
             nonOkCodes[outcome] ??= [];
@@ -311,6 +320,7 @@ export function buildRunDiagnostics(
         }
       } else if (ev.kind === "team") {
         const act = String(d.action ?? "");
+        if (act === "team_message" || act === "worker_idle") expectedMail.add(ev.scope);
         if (act === "team_spawn") teamSpawns += 1;
         else if (act === "team_fork") teamForks += 1;
         else if (act === "team_message") teamMessages += 1;
@@ -338,6 +348,25 @@ export function buildRunDiagnostics(
         delegateAccum.set(role, cur);
       }
     }
+  }
+
+  // 终态才读 Trace，避免每次实时刷新重复扫描。只使用运行目录的真实子目录，不信任日志里的路径。
+  const terminal = meta.status !== "running";
+  if (terminal) {
+    const pending = new Set([...codeSet, ...expectedMail]);
+    try {
+      for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(absDir, entry.name);
+        if (!pending.has(entry.name) && !fs.existsSync(path.join(dir, "trace.jsonl"))) continue;
+        readRuntimeHealth(dir, health, expectedMail.has(entry.name));
+        pending.delete(entry.name);
+      }
+    } catch {
+      // 不可读的目录按缺失统计，不能影响成绩单写入。
+    }
+    health.missingTraces += pending.size;
+    for (const code of pending) if (expectedMail.has(code)) health.missingMailboxes++;
   }
 
   const solvedTimes = summaries
@@ -430,6 +459,7 @@ export function buildRunDiagnostics(
   }
 
   return {
+    ...(terminal ? { runtimeHealth: health } : {}),
     context: { peakTokensP50, peakTokensP95, peakTokensMax, resetLimit, ctxResetCount },
     llmByRole,
     streamGuards,
@@ -489,6 +519,7 @@ function formatKvPairs(map: Record<string, number>): string {
 export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSummaryMeta = {}): string[] {
   const out: string[] = ["", "## Harness Diagnostics（参数与瓶颈体检）", ""];
 
+  if (diag.runtimeHealth) out.push(...healthMarkdown(diag.runtimeHealth));
   if (diag.alerts.length > 0) {
     out.push("### 调参告警", ...diag.alerts.map((a) => `- ${a}`), "");
   }
