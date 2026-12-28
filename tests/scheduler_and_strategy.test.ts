@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import test from "node:test";
 import { generateEvolutionBrief } from "../scripts/evolve_from_trace.js";
+import { classifySlotError } from "../src/kernel/attempt_control.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
@@ -873,6 +874,109 @@ test("Single-flag Pass 1 honors Reasoner action='continue' (focus K=1) even with
     assert.equal(summaries.length, 1);
     assert.equal(summaries[0].accepted_flags, 1);
     assert.equal(summaries[0].hot_forked, false, "action='continue' + investment='focus' MUST run K=1 without hot-fork");
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("classifySlotError distinguishes platform backpressure (503/resource_unavailable) from transient slot errors and task completion", () => {
+  const err503 = classifySlotError(
+    'startChallenge(pace-24) failed: HTTP 503 {"code":"resource_unavailable","message":"resource not ready or request timeout, please retry later"}',
+  );
+  assert.equal(err503.isTaskFinishedErr, false);
+  assert.equal(err503.isRetryableSlotErr, true);
+  assert.equal(err503.isPlatformBackpressureErr, true);
+
+  const err409 = classifySlotError("startChallenge(pace-24) failed: HTTP 409 max active containers reached");
+  assert.equal(err409.isTaskFinishedErr, false);
+  assert.equal(err409.isRetryableSlotErr, true);
+  assert.equal(err409.isPlatformBackpressureErr, false);
+
+  const errFinished = classifySlotError("HTTP 400 task already finished");
+  assert.equal(errFinished.isTaskFinishedErr, true);
+  assert.equal(errFinished.isRetryableSlotErr, false);
+  assert.equal(errFinished.isPlatformBackpressureErr, false);
+});
+
+test("DualTrackScheduler backs off across slots on platform 503 resource_unavailable, recovers queued challenges, and tags exhausted failures as PLATFORM_ERROR", async () => {
+  const runsDir = makeTempDir("fruit-503-backoff-");
+  const flagWeb = "flag{e2e_plain_ok_42}";
+  const flagBin = "flag{bin_pwn_ok}";
+
+  const mockTsec = new MockTSecServer("backoff-token");
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages.map((m) => JSON.stringify(m.content)).join("\n");
+      const flag = joined.includes("bin-01") ? flagBin : flagWeb;
+      if (joined.includes("RECOVERED_OK")) {
+        return { content: "Done.", promptTokens: 400, cachedTokens: 200, completionTokens: 10 };
+      }
+      return {
+        toolCalls: [{ id: "tc_ok", name: "bash", arguments: { command: `echo "RECOVERED_OK ${flag}"` } }],
+        promptTokens: 400,
+        cachedTokens: 0,
+        completionTokens: 20,
+      };
+    },
+  });
+
+  const benchUrl = await mockTsec.start();
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: benchUrl, token: "backoff-token", hosted: false });
+  const origEnsureStarted = client.ensureStarted.bind(client);
+  const startCalls: Array<{ code: string; ts: number }> = [];
+  const outageUntilMs = Date.now() + 90;
+  client.ensureStarted = async (ch) => {
+    startCalls.push({ code: ch.unique_code, ts: Date.now() });
+    if (ch.unique_code === "java-01" || Date.now() < outageUntilMs) {
+      throw new Error(
+        `startChallenge(${ch.unique_code}) failed: HTTP 503 {"code":"resource_unavailable","message":"resource not ready or request timeout, please retry later"}`,
+      );
+    }
+    return origEnsureStarted(ch);
+  };
+
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    await proxy.start();
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      runsDir,
+      onlyCodes: ["web-01", "bin-01", "java-01"],
+      slotRetryDelayMs: 10,
+      platformBackoffBaseMs: 40,
+      platformBackoffMaxMs: 80,
+      maxPlatformRetries: 3,
+      profile: makeTestProfile({ maxConcurrency: 2, singleFlagWebTimeoutSec: 90 }),
+      strategy: {
+        preflight: async (_ch, started) => ({
+          domain: "web",
+          briefing: `Target: ${started.container_addr.join(", ")}`,
+          downloadedFiles: [],
+        }),
+      },
+    });
+
+    const summaries = await scheduler.runAll();
+    const byCode = new Map(summaries.map((s) => [s.unique_code, s]));
+
+    assert.equal(byCode.get("web-01")?.accepted_flags, 1, "web-01 MUST recover after temporary 503 outage");
+    assert.equal(byCode.get("bin-01")?.accepted_flags, 1, "bin-01 MUST recover after temporary 503 outage");
+    assert.equal(byCode.get("java-01")?.accepted_flags, 0);
+    assert.deepEqual(
+      byCode.get("java-01")?.failure_tags,
+      ["PLATFORM_ERROR"],
+      "Exhausted 503 start failures MUST be tagged PLATFORM_ERROR instead of PTY_DROP",
+    );
+    const deadAttempts = startCalls.filter((c) => c.code === "java-01").length;
+    assert.equal(deadAttempts, 4, "java-01 should attempt initial start + maxPlatformRetries(3) retries");
   } finally {
     await proxy.stop();
     await mockLlm.stop();

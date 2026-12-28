@@ -70,6 +70,7 @@ export function mergeFailedAttemptsSummary(opts: {
   failedAttempts: number;
   firstStartMs: number;
   nowMs: number;
+  failureTag?: FailureTag;
 }): ChallengeRunSummary {
   const base: ChallengeRunSummary = opts.prev ?? {
     unique_code: opts.challenge.unique_code,
@@ -83,7 +84,7 @@ export function mergeFailedAttemptsSummary(opts: {
     completion_tokens: 0,
     resets: 0,
     hot_forked: false,
-    failure_tags: ["PTY_DROP"],
+    failure_tags: [opts.failureTag ?? "PTY_DROP"],
   };
   const totalActiveSec = base.elapsed_sec + opts.failedElapsedSec;
   const wallSpanSec = Math.max(totalActiveSec, Math.round(Math.max(0, opts.nowMs - opts.firstStartMs) / 1000));

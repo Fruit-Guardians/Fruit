@@ -57,6 +57,12 @@ export interface SchedulerOptions {
   strategy?: StrategyHooks;
   piBinary?: string;
   slotRetryDelayMs?: number;
+  /** 平台 502/503/504/429 背压时的跨槽共享指数退避基数（默认 15000ms） */
+  platformBackoffBaseMs?: number;
+  /** 平台背压退避单次上限（默认 120000ms） */
+  platformBackoffMaxMs?: number;
+  /** 单题因平台 503 等背压可重排队的最大次数（默认 6 次，覆盖数分钟平台抖动） */
+  maxPlatformRetries?: number;
   ui?: TerminalUI;
   onChallengeComplete?: (summary: ChallengeRunSummary, allSoFar: ChallengeRunSummary[]) => void;
 }
@@ -94,6 +100,9 @@ export class DualTrackScheduler {
   private readonly runningChallenges = new Set<string>();
 
   private activeTargetIpsByChallenge = new Map<string, Set<string>>();
+  /** 跨槽共享的平台背压冷却窗口（遇 503/resource_unavailable 时阻断所有空闲槽位继续轰炸平台） */
+  private platformCooldownUntilMs = 0;
+  private consecutivePlatformBackpressure = 0;
 
   constructor(opts: SchedulerOptions) {
     this.opts = opts;
@@ -176,7 +185,25 @@ export class DualTrackScheduler {
     this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
 
     const maxSlots = Math.max(1, this.opts.profile.maxConcurrency);
+    const platformBackoffBaseMs = Math.max(10, this.opts.platformBackoffBaseMs ?? 15_000);
+    const platformBackoffMaxMs = Math.max(platformBackoffBaseMs, this.opts.platformBackoffMaxMs ?? 120_000);
+    const maxPlatformRetries = Math.max(1, this.opts.maxPlatformRetries ?? 6);
+    this.platformCooldownUntilMs = 0;
+    this.consecutivePlatformBackpressure = 0;
     let platformTaskFinished = false;
+
+    // 跨槽共享冷却门禁：平台触发 503/过载后，所有空闲槽位统一等待冷却结束再领题，避免并发雪崩烧空队列
+    const waitPlatformCooldown = async (): Promise<boolean> => {
+      while (Date.now() < this.platformCooldownUntilMs) {
+        if (platformTaskFinished) return false;
+        const remGlobalMs = (this.remainingGlobalSec() - this.opts.profile.endgameNoNewSec) * 1000;
+        if (remGlobalMs <= 0) return false;
+        const waitMs = Math.min(this.platformCooldownUntilMs - Date.now(), remGlobalMs, 5_000);
+        if (waitMs <= 0) break;
+        await sleep(waitMs);
+      }
+      return !platformTaskFinished && this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec;
+    };
 
     const nextTask = (): QueuedTask | null => {
       if (platformTaskFinished) return null;
@@ -190,6 +217,7 @@ export class DualTrackScheduler {
 
     const slotLoop = async (slotId: number): Promise<void> => {
       while (true) {
+        if (!(await waitPlatformCooldown())) return;
         const task = nextTask();
         if (!task) return;
         const hasUnstarted = primaryQueue.length > 0;
@@ -285,7 +313,7 @@ export class DualTrackScheduler {
             expected: task.challenge.flag_count,
           });
 
-          const { isTaskFinishedErr, isRetryableSlotErr } = classifySlotError(msg);
+          const { isTaskFinishedErr, isRetryableSlotErr, isPlatformBackpressureErr } = classifySlotError(msg);
           if (isTaskFinishedErr) {
             platformTaskFinished = true;
             primaryQueue.length = 0;
@@ -302,11 +330,34 @@ export class DualTrackScheduler {
               this.log("WARN", `slot-${slotId}`, `Reclaimed orphan container(s): ${reclaimed.join(", ")}`);
             }
             const retries = (task.retries ?? 0) + 1;
-            if (retries <= 2) {
+            const retryLimit = isPlatformBackpressureErr ? maxPlatformRetries : 2;
+            const hasGlobalBudget = this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec;
+            if (retries <= retryLimit && hasGlobalBudget) {
               requeued = true;
-              this.log("WARN", `slot-${slotId}`, `Re-queueing ${code} (retry ${retries}/2)`);
-              primaryQueue.unshift({ ...task, retries });
-              await sleep(this.opts.slotRetryDelayMs ?? 2000);
+              const targetQueue = task.pass === 1 ? primaryQueue : delayedPass2Queue;
+              if (isPlatformBackpressureErr) {
+                // 仅当当前尚未处于有效冷却窗口时推进退避阶梯，防止多槽并发同波 503 重复跳级
+                const nowMs = Date.now();
+                let delayMs = Math.max(0, this.platformCooldownUntilMs - nowMs);
+                if (nowMs >= this.platformCooldownUntilMs) {
+                  this.consecutivePlatformBackpressure += 1;
+                  const exp = Math.min(this.consecutivePlatformBackpressure - 1, 4);
+                  delayMs = Math.min(platformBackoffMaxMs, platformBackoffBaseMs * 2 ** exp);
+                  this.platformCooldownUntilMs = nowMs + delayMs;
+                }
+                targetQueue.push({ ...task, retries });
+                this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
+                this.log(
+                  "WARN",
+                  `slot-${slotId}`,
+                  `Platform backpressure -> cooling down ${Math.max(1, Math.round(delayMs / 1000))}s, re-queueing ${code} to tail (retry ${retries}/${retryLimit})`,
+                );
+              } else {
+                this.log("WARN", `slot-${slotId}`, `Re-queueing ${code} (retry ${retries}/${retryLimit})`);
+                targetQueue.unshift({ ...task, retries });
+                this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
+                await sleep(this.opts.slotRetryDelayMs ?? 2000);
+              }
             }
           }
 
@@ -316,6 +367,8 @@ export class DualTrackScheduler {
             const failAttempts = pendingFailedAttemptsByCode.get(code) ?? 0;
             pendingFailedSecByCode.delete(code);
             pendingFailedAttemptsByCode.delete(code);
+            const failureTag =
+              isPlatformBackpressureErr || releaseStatus === "not_started" ? "PLATFORM_ERROR" : "PTY_DROP";
             const mergedFailed = mergeFailedAttemptsSummary({
               prev: summariesByCode.get(code),
               challenge: task.challenge,
@@ -323,6 +376,7 @@ export class DualTrackScheduler {
               failedAttempts: failAttempts,
               firstStartMs: firstStartMsByCode.get(code) ?? attemptStartMs,
               nowMs: Date.now(),
+              failureTag,
             });
             summariesByCode.set(code, mergedFailed);
             this.opts.ui?.recordCompleted(mergedFailed);
@@ -437,6 +491,9 @@ export class DualTrackScheduler {
       });
       lease.markContainerAttempted();
       const started = await this.opts.client.ensureStarted(ch);
+      // 任意题目容器成功启动即说明平台调度已恢复，立即清零共享背压计数与冷却窗口
+      this.consecutivePlatformBackpressure = 0;
+      this.platformCooldownUntilMs = 0;
       this.opts.watchdog.trackContainer(ch.unique_code);
       lease.markContainerTracked();
       store.registerContainerEpoch(started.container_addr, Boolean(started.reused));

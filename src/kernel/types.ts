@@ -658,6 +658,7 @@ export type FailureTag =
   | "RECON_MISS"
   | "TOOL_GAP"
   | "PTY_DROP"
+  | "PLATFORM_ERROR"
   | "CTX_LOSS"
   | "LOOP_STUCK"
   | "WAF_BLOCK";

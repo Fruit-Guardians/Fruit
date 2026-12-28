@@ -177,13 +177,27 @@ export function createAttemptBudget(opts: {
   };
 }
 
-/** 判定槽位异常属于平台任务已终结还是可重试的瞬态槽位/网络故障 */
-export function classifySlotError(msg: string): { isTaskFinishedErr: boolean; isRetryableSlotErr: boolean } {
+/**
+ * 判定槽位异常属于平台任务已终结、平台级背压/不可用（503/resource_unavailable 等），还是普通可重试瞬态故障：
+ * - `isPlatformBackpressureErr` 必须与普通单题瞬态故障区分，供调度器触发跨槽共享指数退避冷却，
+ *   防止平台短暂过载在几十秒内连续烧毁整条队列。
+ */
+export function classifySlotError(msg: string): {
+  isTaskFinishedErr: boolean;
+  isRetryableSlotErr: boolean;
+  isPlatformBackpressureErr: boolean;
+} {
   const isTaskFinishedErr = /already finished|task[^\n]*finished/i.test(msg);
+  const isPlatformBackpressureErr =
+    !isTaskFinishedErr &&
+    /(?:\b(?:429|502|503|504)\b|resource_unavailable|resource not ready|please retry later|service unavailable|too many requests)/i.test(
+      msg,
+    );
   const isRetryableSlotErr =
     !isTaskFinishedErr &&
-    /(?:409|502|503|504|max active|abort|fetch failed|econnreset|etimedout|econnrefused|socket)/i.test(msg);
-  return { isTaskFinishedErr, isRetryableSlotErr };
+    (isPlatformBackpressureErr ||
+      /(?:409|max active|abort|fetch failed|econnreset|etimedout|econnrefused|socket)/i.test(msg));
+  return { isTaskFinishedErr, isRetryableSlotErr, isPlatformBackpressureErr };
 }
 
 export interface WaveGateEval {
