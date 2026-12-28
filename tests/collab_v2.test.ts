@@ -34,6 +34,7 @@ import type { Challenge } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
 import outputAndPacing, { resolveNextArtifactStepOffset } from "../src/pi-extensions/output-and-pacing.js";
 import { createDefaultStrategyHooks, runTeamOrchestrator } from "../src/strategy/index.js";
+import { buildTeamLeadSystemPrompt } from "../src/strategy/pacing.js";
 import { runWarmConclude } from "../src/strategy/conclude.js";
 import { makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
@@ -347,6 +348,11 @@ test("C2-5: REAL Pi 1.11.0 RPC E2E — Full-Capability Lead forks ITSELF mid-tur
   // Verify extension/tool whitelist isolation before launch
   const leadSpec = resolveWorkerRuntimeSpec({ isSubagent: false, enableCodemode: true, collabRole: "lead", collabMode: "team" });
   assert.ok(leadSpec.toolsList.includes("team_fork") && leadSpec.toolsList.includes("team_spawn"));
+  assert.equal(leadSpec.toolsList.includes("delegate"), false, "Team Lead must not load redundant legacy delegate tool");
+  const leadSys = buildTeamLeadSystemPrompt("web");
+  assert.match(leadSys, /team_fork\(source='self'/);
+  assert.match(leadSys, /team_spawn\(mode='clean'\)/);
+  assert.doesNotMatch(leadSys, /\bdelegate \(Single/);
   const memberSpec = resolveWorkerRuntimeSpec({ isSubagent: false, enableCodemode: true, collabRole: "member", collabMode: "team" });
   assert.ok(memberSpec.toolsList.includes("send_message") && memberSpec.toolsList.includes("team_tasks"));
   assert.equal(memberSpec.toolsList.includes("delegate"), false, "Teammate must physically lock Depth=1 (no delegate)");
@@ -905,6 +911,9 @@ test("C2-9: Review P1-4 — Lead auto-wakes to consume final worker_idle report 
 
   let leadOnCollab: ((subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>) | undefined;
   const leadPrompts: string[] = [];
+  let observedLeadTimeoutMs = 0;
+  let observedLeadBudgetSuffix = "";
+  let observedLeadSystemPrompt = "";
 
   try {
     const res = await runTeamOrchestrator({
@@ -917,12 +926,14 @@ test("C2-9: Review P1-4 — Lead auto-wakes to consume final worker_idle report 
       maxActiveWorkers: 2,
       maxWarmWorkers: 2,
       pass2ForceSniper: false,
-      getDeadlineMs: () => Date.now() + 300_000,
+      getDeadlineMs: () => Date.now() + 2_100_000,
       consumeContextResetFlag: () => false,
       getWorkerContextTokens: () => 5_000,
       spawnWorker: async (wid, opts) => {
         if (opts.collabRole === "lead") {
           leadOnCollab = opts.onCollab;
+          observedLeadBudgetSuffix = opts.getBudgetSuffix?.() ?? "";
+          observedLeadSystemPrompt = opts.systemPromptOverride ?? "";
           let running = true;
           return {
             workerId: wid,
@@ -933,7 +944,8 @@ test("C2-9: Review P1-4 — Lead auto-wakes to consume final worker_idle report 
             getLastAssistantText: () => "Done for now.",
             getTurnCount: () => leadPrompts.length,
             getSessionFile: () => path.join(opts.sessionDir ?? chDir, "lead.jsonl"),
-            promptAndWait: async (msg: string) => {
+            promptAndWait: async (msg: string, timeoutMs?: number) => {
+              if (observedLeadTimeoutMs === 0) observedLeadTimeoutMs = timeoutMs ?? 0;
               leadPrompts.push(msg);
               if (leadPrompts.length === 1) {
                 // Lead spawns w1, and w1 finishes into idle BEFORE Lead finishes Turn 1!
@@ -975,6 +987,9 @@ test("C2-9: Review P1-4 — Lead auto-wakes to consume final worker_idle report 
     assert.equal(res.exitReason, "completed");
     assert.equal(leadPrompts.length, 2, "Lead MUST receive auto-wake Turn 2 to consume unread worker_idle report");
     assert.match(leadPrompts[1], /CRITICAL_FINAL_WORKER_REPORT/);
+    assert.ok(observedLeadTimeoutMs > 1_800_000, `Lead promptAndWait must use full remMs instead of 900s cap (got ${observedLeadTimeoutMs})`);
+    assert.match(observedLeadBudgetSuffix, /^Team: 0 active, 0 idle \(cap 2\)$/);
+    assert.match(observedLeadSystemPrompt, /team_fork\(source='self'/);
   } finally {
     fs.rmSync(chDir, { recursive: true, force: true });
   }

@@ -47,6 +47,8 @@ export interface RegisteredWorkerContext {
   onContextThreshold?: (workerId: string, contextTokens: number) => void;
   getTeamSync: () => string[];
   getFlagStatus: () => { collected: number; total: number; completed: boolean };
+  /** 可选客观运行态后缀（例如 Team Lead 的 `Team: 0 active, 1 idle (cap 5)`），仅追加在 [Budget] 尾部、零缓存破坏 */
+  getBudgetSuffix?: () => string;
 }
 
 export interface LlmProxyOptions {
@@ -419,9 +421,10 @@ export class LocalLlmProxy {
       const ctxK = Math.round(ctxTokens / 1000);
       const resetK = Math.round(worker.contextResetTokens / 1000);
       const flagStatus = worker.getFlagStatus();
+      const budgetSuffix = worker.getBudgetSuffix?.()?.trim();
 
       const payload: PacingAndSyncResponse = {
-        budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | Flags: ${flagStatus.collected}/${flagStatus.total}]`,
+        budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | Flags: ${flagStatus.collected}/${flagStatus.total}${budgetSuffix ? ` | ${budgetSuffix}` : ""}]`,
         teamSyncLines: worker.getTeamSync(),
         contextTokens: ctxTokens,
         shouldConclude: ctxTokens >= worker.contextResetTokens || remainingSec <= 15,

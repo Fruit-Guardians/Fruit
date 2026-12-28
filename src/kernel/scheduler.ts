@@ -520,6 +520,7 @@ export class DualTrackScheduler {
         role?: "executor" | "subagent" | "sniper";
         laneIndex?: number;
         systemPromptOverride?: string;
+        getBudgetSuffix?: () => string;
       },
     ): Promise<PiRpcWorker> => {
       const isSubagent = Boolean(workerOpts?.isSubagent);
@@ -627,8 +628,9 @@ export class DualTrackScheduler {
         },
       });
 
-      const handleDelegate = !isSubagent
-        ? createDelegateHandler({
+      const handleDelegate =
+        !isSubagent && workerOpts?.collabRole !== "lead" && workerOpts?.collabRole !== "member"
+          ? createDelegateHandler({
             workerId, challenge: ch, store, profile: this.opts.profile, systemPrompt,
             proxyPort: this.opts.proxy.getPort(), getDeadlineMs: () => budget.getDeadlineMs(),
             disableParallelFanout: this.opts.profile.orchestration === "lead",
@@ -718,6 +720,7 @@ export class DualTrackScheduler {
           total: ch.flag_count,
           completed: store.acceptedFlagCount() >= ch.flag_count,
         }),
+        getBudgetSuffix: workerOpts?.getBudgetSuffix,
       });
 
       // 只要向 L0 代理注册即立刻纳入租约与看门狗管理，防止 spawn 成功但 get_state 握手失败时遗留子进程或代理注册

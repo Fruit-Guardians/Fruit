@@ -597,6 +597,8 @@ export interface TeamSessionContext {
       resumeSessionPath?: string;
       collabRole?: "lead" | "member";
       collabMode?: "team" | "clean";
+      systemPromptOverride?: string;
+      getBudgetSuffix?: () => string;
       onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity?: (toolName: string, action: string) => void;
     },

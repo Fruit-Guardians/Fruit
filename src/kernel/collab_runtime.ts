@@ -318,7 +318,8 @@ export class CollabRuntime {
         currentPrompt = undefined;
         try {
           const remMs = Math.max(15_000, this.opts.getDeadlineMs() - Date.now() - 8_000);
-          const reply = await w.promptAndWait(msgToSend, Math.min(900_000, remMs));
+          // 遵循真实题目剩余预算，不再施加 900s(15m) 假上限提前腰斩长程深度会话
+          const reply = await w.promptAndWait(msgToSend, remMs);
           member.turns = Math.max(member.turns, w.getTurnCount());
           this.touchMember(member);
           this.refreshArtifacts(member);

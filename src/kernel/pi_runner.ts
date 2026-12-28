@@ -234,8 +234,9 @@ export function resolveWorkerRuntimeSpec(opts: {
       : path.join(extDir, `flag-sniffer${extSuffix}`);
   const objectiveTool = mode === "mission" ? "record_finding" : "submit_flag";
 
-  // 严格维持 5 环扩展顺序不变量；Collab V2 队友物理不加载 delegate（锁死 Depth=1），仅按角色挂载协作扩展
-  const allowDelegate = !opts.isSubagent && !isCollabMember;
+  // 严格维持 5 环扩展顺序不变量；Collab V2 队友物理不加载 delegate（锁死 Depth=1），
+  // Team Lead 亦不重复加载旧 delegate，让协作工具面唯一收敛到 team_spawn/team_fork/team_message/team_wait/team_close/team_tasks
+  const allowDelegate = !opts.isSubagent && !isCollabMember && !isCollabLead;
   const extensionPaths = [
     ptyToolPath,
     objectiveExt,

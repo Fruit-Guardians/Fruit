@@ -70,7 +70,7 @@ flowchart TB
 | `src/pi-extensions/team-member.ts` | Extension | 仅挂载于 Teammate 进程：注册 `send_message`（与 `mode="team"` 专属 `team_tasks`），并在 `tool_result` 尾部被动投递未读 `<team_inbox>` |
 | `src/strategy/team.ts` | Strategy | `runTeamOrchestrator`：构造全能型 Pi Lead 的初始任务上下文、Pass 2 纯净重置交接、650k 窗口续航，以及「Lead 停下但后台队友仍在跑」时的自动事件唤醒循环 |
 
-> **关键约束**：`src/pi-extensions/team-collab.ts` 仅挂载在 Lead；`team-member.ts` 仅挂载在 Teammate，且 Teammate 绝不加载 `team_spawn` / `team_fork` / `subagent-delegate`，物理保证**层级深度锁死为 Depth=1**，杜绝递归套娃派生。
+> **关键约束**：`src/pi-extensions/team-collab.ts` 仅挂载在 Lead（使用专属静态 `TEAM_LEAD_SYSTEM_PROMPT`，不重复加载旧 `delegate` 避免工具面冲突，并在 `[Budget]` 尾部附带纯客观 `Team: X active, Y idle` 保持团队池可见）；`team-member.ts` 仅挂载在 Teammate，且 Teammate 绝不加载 `team_spawn` / `team_fork` / `subagent-delegate`，物理保证**层级深度锁死为 Depth=1**。Lead 与 Teammate 回合超时直接绑定真实剩余题目预算，不施加固定 15 分钟单回合截断。
 
 ---
 

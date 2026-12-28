@@ -14,6 +14,7 @@ import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import { isAnnouncedNextStep } from "../kernel/stream_guards.js";
 import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult } from "../kernel/types.js";
+import { buildTeamLeadSystemPrompt } from "./pacing.js";
 
 const MAX_LEAD_SEGMENTS = 3;
 const LEAD_MAX_TURNS = 240;
@@ -218,6 +219,11 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         sessionDir: leadSessionDir,
         collabRole: "lead",
         collabMode: "team",
+        systemPromptOverride: buildTeamLeadSystemPrompt(preflight.domain),
+        getBudgetSuffix: () => {
+          const s = runtime.getStats();
+          return `Team: ${s.active} active, ${Math.max(0, s.warm - s.active)} idle (cap ${runtime.maxActiveWorkers})`;
+        },
         onCollab: (subPath, body) => runtime.handleInternalRequest("lead", subPath, body),
       });
       runtime.attachLeadWorker(leadWorker);
@@ -235,11 +241,17 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           nextMessage = null;
 
           try {
-            await leadWorker.promptAndWait(msgToSend, Math.min(900_000, remMs));
+            // 直接沿用题目真实剩余预算 remMs（不再用 900_000ms 15 分钟假封顶腰斩长会话）
+            await leadWorker.promptAndWait(msgToSend, remMs);
           } catch (err) {
-            if (store.acceptedFlagCount() < ch.flag_count) ctx.onWorkerErrorTag();
+            const isBudgetExpiry = ctx.getDeadlineMs() - Date.now() <= 20_000;
+            if (!isBudgetExpiry && store.acceptedFlagCount() < ch.flag_count) ctx.onWorkerErrorTag();
             if (leadWorker.isRunning()) await leadWorker.abort().catch(() => undefined);
-            ctx.log("WARN", ch.unique_code, `[TEAM] Lead ${leadId} turn interrupted: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`);
+            ctx.log(
+              isBudgetExpiry ? "INFO" : "WARN",
+              ch.unique_code,
+              `[TEAM] Lead ${leadId} ${isBudgetExpiry ? "reached challenge time budget" : `turn interrupted: ${err instanceof Error ? err.message.slice(0, 140) : String(err)}`}`,
+            );
             break;
           }
 
