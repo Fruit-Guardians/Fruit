@@ -12,7 +12,6 @@ import {
   FolderKanban,
   Folders,
   GitCompareArrows,
-  Home,
   LayoutDashboard,
   MessageSquare,
   PanelLeft,
@@ -25,7 +24,7 @@ import {
   ListChecks,
   Bot,
   AlertTriangle,
-  SquarePen,
+  Plus,
   Leaf,
 } from "lucide-react";
 import { ThemeToggle } from "@/components/application/theme/theme-toggle";
@@ -54,12 +53,16 @@ import type {
   TargetDetail,
   SystemConfigData,
 } from "../shared/types";
-import { setStudioAuthToken, studioApi, StudioApiError, fmtDuration, formatMissionOutcome } from "./api";
+import { setStudioAuthToken, studioApi, StudioApiError } from "./api";
+import { reviewCounts, states, taskState } from "./missionStatus";
 import { benchPages, pages, tabs, useWorkspaceRoute, type Route, type Page, type Tab } from "./workspace";
 import type { Question } from "./components/ChatWorkspaceView";
 import { LauncherDrawer } from "./components/LauncherDrawer";
+import type { LauncherEnvHints } from "../shared/types";
+import { emptyMission } from "./missionForm";
+const MissionForm = lazy(() => import("./components/MissionForm").then((m) => ({ default: m.MissionForm })));
 import { TargetWorkbench, buildTargetMarkdown } from "./components/TargetWorkbench";
-import { WorkspaceHomeView } from "./components/WorkspaceHomeView";
+import { TasksHubView } from "./components/TasksHubView";
 import { stash, recall } from "./restore";
 
 // 首屏只需打开工作台。图表、图谱、Markdown 和开发者视图按访问路径加载。
@@ -71,9 +74,7 @@ const ChatWorkspaceView = lazy(() =>
   import("./components/ChatWorkspaceView").then((m) => ({ default: m.ChatWorkspaceView })),
 );
 const ReportView = lazy(() => import("./components/DocumentView").then((m) => ({ default: m.ReportView })));
-const TasksHubView = lazy(() =>
-  import("./components/TasksHubView").then((m) => ({ default: m.TasksHubView })),
-);
+const TaskSummary = lazy(() => import("./components/TaskSummary").then((m) => ({ default: m.TaskSummary })));
 const ManagementView = lazy(() =>
   import("./components/ManagementView").then((m) => ({ default: m.ManagementView })),
 );
@@ -82,6 +83,9 @@ const RunTableView = lazy(() =>
 );
 const OverviewHomeView = lazy(() =>
   import("./components/OverviewHomeView").then((m) => ({ default: m.OverviewHomeView })),
+);
+const MissionActivityView = lazy(() =>
+  import("./components/MissionActivity").then((m) => ({ default: m.MissionActivityView })),
 );
 const RunDiffPanel = lazy(() =>
   import("./components/DiffTriageViews").then((m) => ({ default: m.RunDiffPanel })),
@@ -122,10 +126,10 @@ function ReadingSkeleton() {
 }
 
 const icons = {
-  home: Home,
   projects: Folders,
   chat: MessageSquare,
   tasks: FolderKanban,
+  create: Plus,
   findings: ShieldCheck,
   assets: Database,
   reports: FileText,
@@ -140,7 +144,7 @@ const icons = {
   audit: Activity,
   settings: Settings,
 };
-const mainPages: Page[] = ["home", "projects", "chat", "tasks", "findings", "assets", "reports"];
+const mainPages: Page[] = ["tasks", "projects", "findings", "assets", "reports", "chat"];
 const management: Page[] = ["models", "agents", "skills", "audit", "settings"];
 
 export function App() {
@@ -150,15 +154,22 @@ export function App() {
   const [search, setSearch] = useState(false);
   const [launcher, setLauncher] = useState<{
     mode: "mission" | "bench";
+    process?: string;
     tab?: "new" | "jobs";
   } | null>(null);
   const [jobs, setJobs] = useState(0);
+  const [missionFields, setMissionFields] = useState(emptyMission);
+  const [bootingMission, setBootingMission] = useState<{ runId: string; jobId: string } | null>(null);
+  const [envHints, setEnvHints] = useState<LauncherEnvHints | null>(null);
   const [error, setError] = useState("");
   const [auth, setAuth] = useState(false);
   const [token, setToken] = useState("");
   const [version, refresh] = useState(0);
   const [sessionVersion, refreshSessions] = useState(0);
   const [runVersion, refreshRun] = useState(0);
+  const [connection, setConnection] = useState("连接中");
+  const [dashboardVersion, refreshDashboard] = useState(0);
+  const [checkFailed, setCheckFailed] = useState(false);
   const [health, setHealth] = useState<StudioHealth>();
   const [dashboard, setDashboard] = useState<DashboardData>();
   const [benchDashboard, setBenchDashboard] = useState<DashboardData>();
@@ -171,7 +182,7 @@ export function App() {
   const fromProject = projects.find((p) => p.id === route.project);
   const favorites = projects.filter((p) => p.starred && !p.archived);
   const returnToProject: Route = { nav: "projects", project: route.project, section: route.section };
-  const [draft, setDraft] = useState<Question & { send: boolean }>();
+  const [draft, setDraft] = useState<Question>();
   const [detail, setDetail] = useState<TargetDetail>();
   const [batch, setBatch] = useState<RunDetail>();
   const [assets, setAssets] = useState<GlobalAssetsData | null>(null);
@@ -194,7 +205,8 @@ export function App() {
   const current = detail?.runId === runId && detail?.summary.unique_code === target ? detail : undefined;
   const currentBatch = batch?.runId === runId ? batch : undefined;
   const findings = dashboard?.missionFindings ?? [];
-  const pending = findings.filter((f) => !reviews[f.id] || reviews[f.id].status === "pending").length;
+  const pendingByRun = useMemo(() => reviewCounts(findings, reviews), [findings, reviews]);
+  const pending = Array.from(pendingByRun.values()).reduce((sum, n) => sum + n, 0);
   const badge = {
     projects: projects.filter((p) => !p.archived).length,
     findings: pending,
@@ -284,11 +296,10 @@ export function App() {
   useEffect(() => {
     if (auth) return;
     let active = true;
-    Promise.all([studioApi.getHealth(), studioApi.getDashboard(), studioApi.listFindingReviews()])
-      .then(([h, d, r]) => {
+    Promise.all([studioApi.getHealth(), studioApi.listFindingReviews()])
+      .then(([h, r]) => {
         if (!active) return;
         setHealth(h);
-        setDashboard(d);
         setReviews(Object.fromEntries(r.reviews.map((item) => [item.findingId, item])));
       })
       .catch((e) => {
@@ -301,8 +312,60 @@ export function App() {
   useEffect(() => {
     if (auth) return;
     let active = true;
+    void studioApi
+      .getDashboard()
+      .then((d) => {
+        if (active) setDashboard(d);
+      })
+      .catch((e) => {
+        if (active) fail(e);
+      });
+    return () => {
+      active = false;
+    };
+  }, [auth, version, dashboardVersion]);
+  // 任务列表只检查状态文件的变更标记。无变化不重建全量面板，隐藏页面暂停检查。
+  useEffect(() => {
+    if (auth || target || !["tasks", "reports"].includes(nav)) return;
+    let active = true,
+      checking = false;
+    let previous: string | undefined;
+    const check = async () => {
+      if (!active || document.hidden || checking) return;
+      checking = true;
+      try {
+        const { revision } = await studioApi.taskRevision();
+        if (active) setCheckFailed(false);
+        if (active && previous !== revision && (previous !== undefined || dashboard))
+          refreshDashboard((n) => n + 1);
+        previous = revision;
+      } catch (e) {
+        if (active) {
+          setCheckFailed(true);
+          if (e instanceof StudioApiError && e.status === 401) fail(e);
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    void check();
+    const timer = window.setInterval(check, 8000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [auth, nav, target, jobs]);
+  useEffect(() => {
+    if (auth) return;
+    let active = true;
+    const isBootingTarget = Boolean(bootingMission && runId === bootingMission.runId);
     const guard = (e: unknown) => {
-      if (active) fail(e);
+      // 刚通过「新建任务」启动的子进程尚在创建 runs/<runId> 目录时，静默重试而不闪红错
+      if (active && !(isBootingTarget && e instanceof StudioApiError && e.status === 404)) {
+        fail(e);
+      }
     };
     if (runId && (target || nav === "targets" || nav === "bench" || nav === "agents"))
       void studioApi
@@ -312,9 +375,16 @@ export function App() {
             setBatch(d);
             // 运行详情仅保留当前批次，避免历史列表逐次积累所有事件和目标。
             const { targets, recentEvents, activeLanes, ...overview } = d;
-            setDashboard(
-              (prev) => prev && { ...prev, runs: prev.runs.map((r) => (r.runId === runId ? overview : r)) },
-            );
+            setDashboard((prev) => {
+              if (!prev) return prev;
+              const exists = prev.runs.some((r) => r.runId === runId);
+              return {
+                ...prev,
+                runs: exists
+                  ? prev.runs.map((r) => (r.runId === runId ? overview : r))
+                  : [overview, ...prev.runs],
+              };
+            });
           }
         })
         .catch(guard);
@@ -322,7 +392,12 @@ export function App() {
       void studioApi
         .getTarget(runId, target)
         .then((d) => {
-          if (active) setDetail(d);
+          if (!active) return;
+          setDetail(d);
+          if (isBootingTarget) {
+            setBootingMission(null);
+            refreshDashboard((n) => n + 1);
+          }
         })
         .catch(guard);
     if (runId && nav === "assets")
@@ -357,10 +432,55 @@ export function App() {
       active = false;
     };
   }, [runId, target, nav, version, auth, runVersion]);
+  // 新建任务落盘前短间隔静默轮询（最多 ~18s），目录就绪立刻平滑展示任务活动页，进程提前失败则止损提示
+  useEffect(() => {
+    if (!bootingMission || auth) return;
+    if (current?.runId === bootingMission.runId) {
+      setBootingMission(null);
+      return;
+    }
+    let active = true;
+    let ticks = 0;
+    const timer = window.setInterval(async () => {
+      if (!active) return;
+      ticks += 1;
+      refreshRun((n) => n + 1);
+      if (ticks % 2 === 0) {
+        try {
+          const job = await studioApi.getLauncherJob(bootingMission.jobId);
+          if (active && job.status === "failed") {
+            const tail = job.logs.slice(-3).map((l) => l.text).join(" ");
+            setBootingMission(null);
+            setError(`任务启动失败：${tail || "请查看进程记录"}`);
+            setLauncher({ mode: "mission", tab: "jobs", process: bootingMission.jobId });
+            return;
+          }
+        } catch {
+          // Ignore transient poll error
+        }
+      }
+      if (ticks >= 25 && active) {
+        setBootingMission(null);
+      }
+    }, 700);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [bootingMission, auth, current?.runId]);
+
   useEffect(() => {
     setEvents([]);
     if (!runId || auth || (!target && !bench)) return;
+    let connected = false;
+    setConnection("连接中");
     const es = new EventSource(studioApi.streamUrl(runId));
+    es.onopen = () => {
+      setConnection("已连接");
+      if (connected) refreshRun((n) => n + 1);
+      connected = true;
+    };
+    es.onerror = () => setConnection("重连中");
     es.addEventListener("run_event", (e) => {
       try {
         const event = JSON.parse((e as MessageEvent).data);
@@ -372,6 +492,19 @@ export function App() {
     es.addEventListener("refresh", () => refreshRun((n) => n + 1));
     return () => es.close();
   }, [runId, auth, target, bench]);
+
+  // 结果落盘后才有最终发现集。仅在当前任务的计数或终态变更时同步，不随每条事件全盘扫描。
+  const finalCount = current?.missionResult?.verifiedFindings.length;
+  useEffect(() => {
+    if (
+      !auth &&
+      isMission &&
+      runId &&
+      finalCount !== undefined &&
+      findings.filter((f) => f.runId === runId).length !== finalCount
+    )
+      refreshDashboard((n) => n + 1);
+  }, [auth, isMission, runId, finalCount]);
 
   const navButton = (page: Page) => {
     const Icon = icons[page];
@@ -444,15 +577,27 @@ export function App() {
         setDraft({
           text: `请整理「${f.title}」的现有证据、可信度和仍待核实的部分。`,
           workspace: false,
-          send: false,
         });
-        openTarget(f.runId, f.targetCode, "discussion");
+        if (project)
+          navigate({
+            nav: "tasks",
+            run: f.runId,
+            target: f.targetCode,
+            tab: "discussion",
+            project: project.id,
+            section: "findings",
+          });
+        else openTarget(f.runId, f.targetCode, "discussion");
       }}
     />
   );
 
   function targetPage(d: TargetDetail) {
     const t = d.summary;
+    const status = run && isMission ? states[taskState(run)] : null;
+    const availableTabs = (Object.keys(tabs) as Tab[]).filter(
+      (k) => isMission || (k !== "findings" && k !== "evidence" && k !== "activity"),
+    );
     const neighbors = currentBatch?.targets ?? [];
     const index = neighbors.findIndex((item) => item.unique_code === target);
     const changeTab = (next: Tab) => {
@@ -461,7 +606,7 @@ export function App() {
       const recent = sessions.find((s) => s.runId === runId && s.targetCode === target);
       const previous =
         next === "discussion" ? recall<string | null | undefined>(slot, recent?.id) : undefined;
-      navigate({ ...route, tab: next, session: previous ?? undefined });
+      navigate({ ...route, tab: next, session: previous ?? undefined, pending: undefined });
     };
     return (
       <Tabs
@@ -478,7 +623,7 @@ export function App() {
                   route.project
                     ? returnToProject
                     : isMission
-                      ? { nav: "tasks" }
+                      ? { nav: nav === "reports" ? "reports" : "tasks" }
                       : { nav: "targets", run: runId },
                 )
               }
@@ -488,12 +633,8 @@ export function App() {
             <h1 className="min-w-0 truncate text-lg font-semibold" title={t.name}>
               {t.name || t.unique_code}
             </h1>
-            <Chip color={isMission ? formatMissionOutcome(t.mission_outcome).chip : "soft"} variant="caption">
-              {isMission
-                ? run?.status === "running"
-                  ? "进行中"
-                  : formatMissionOutcome(t.mission_outcome).label
-                : `${t.accepted_flags}/${t.flag_count}`}
+            <Chip color={status?.chip ?? "soft"} variant="caption">
+              {status?.label ?? `${t.accepted_flags}/${t.flag_count}`}
             </Chip>
             {index >= 0 && neighbors.length > 1 && (
               <div className="ml-auto flex gap-3">
@@ -514,21 +655,45 @@ export function App() {
               </div>
             )}
           </div>
-          <div className="mt-3 overflow-x-auto">
+          <div className="my-3 md:hidden">
+            <Select
+              aria-label="切换任务视图"
+              variant="compact"
+              size="sm"
+              className="w-full"
+              selectedKey={tab}
+              onSelectionChange={(key) => {
+                if (key) changeTab(key as Tab);
+              }}
+            >
+              {availableTabs.map((k) => (
+                <SelectItem key={k} id={k} textValue={tabs[k]}>
+                  {tabs[k]}
+                </SelectItem>
+              ))}
+            </Select>
+          </div>
+          <div className="mt-3 hidden overflow-x-auto md:block">
             <TabList aria-label="任务视图" className="min-w-max">
-              {(Object.keys(tabs) as Tab[])
-                .filter((k) => isMission || k !== "findings")
-                .map((k) => (
-                  <BoardTab key={k} id={k} count={k === "findings" ? t.verified_findings : undefined}>
-                    {tabs[k]}
-                  </BoardTab>
-                ))}
+              {availableTabs.map((k) => (
+                <BoardTab key={k} id={k} count={k === "findings" ? t.verified_findings : undefined}>
+                  {tabs[k]}
+                </BoardTab>
+              ))}
             </TabList>
           </div>
         </section>
         <TabPanel id={tab} className="flex min-h-0 flex-1 flex-col">
           <Suspense fallback={<ReadingSkeleton />}>
-            {tab === "discussion" ? (
+            {tab === "activity" ? (
+              <MissionActivityView
+                key={`${d.runId}-${t.unique_code}`}
+                detail={d}
+                run={run}
+                connection={connection}
+                open={changeTab}
+              />
+            ) : tab === "discussion" ? (
               chat()
             ) : tab === "report" ? (
               isMission && !run?.hasReport ? (
@@ -543,53 +708,16 @@ export function App() {
               )
             ) : tab === "findings" ? (
               board()
-            ) : tab === "overview" ? (
-              <div className="flex-1 overflow-auto p-5 md:p-8">
-                <div className="mx-auto max-w-4xl space-y-5">
-                  <section className="panel-box space-y-4 p-6">
-                    <h2 className="font-semibold">任务目标</h2>
-                    <p className="whitespace-pre-wrap break-words text-sm leading-7">
-                      {d.missionResult?.goal || t.name}
-                    </p>
-                    <div className="flex flex-wrap gap-4 text-sm text-text-secondary">
-                      <span>{t.unique_code}</span>
-                      <span>耗时 {fmtDuration(t.elapsed_sec)}</span>
-                      <span>已验证 {t.verified_findings ?? 0} 项</span>
-                      <span>待核实 {t.unverified_leads ?? 0} 项</span>
-                    </div>
-                    <div className="flex flex-wrap gap-3">
-                      <Button
-                        size="small"
-                        leadingIcon={MessageSquare}
-                        onClick={() => changeTab("discussion")}
-                      >
-                        讨论这项任务
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        size="small"
-                        leadingIcon={FileText}
-                        onClick={() => changeTab("report")}
-                      >
-                        阅读报告
-                      </Button>
-                    </div>
-                  </section>
-                  {d.missionResult?.verifiedFindings.map((f) => (
-                    <article className="panel-box space-y-2 p-5" key={f.id}>
-                      <h3 className="font-medium">{f.title}</h3>
-                      <p className="text-sm text-text-secondary">{f.summary}</p>
-                      {f.evidencePath && <p className="break-all text-xs">证据 · {f.evidencePath}</p>}
-                    </article>
-                  ))}
-                  {d.missionResult?.unverifiedLeads.map((l, i) => (
-                    <article className="panel-box p-5 text-sm" key={i}>
-                      待核实 · {l.title}
-                      <p className="mt-2 text-text-secondary">{l.detail}</p>
-                    </article>
-                  ))}
-                </div>
-              </div>
+            ) : tab === "overview" || tab === "evidence" ? (
+              <TaskSummary
+                key={`${d.runId}-${t.unique_code}-${tab}`}
+                detail={d}
+                run={run}
+                open={changeTab}
+                evidence={tab === "evidence"}
+                reviews={reviews}
+                findings={findings.filter((f) => f.runId === d.runId && f.targetCode === t.unique_code)}
+              />
             ) : (
               <TargetWorkbench
                 key={d.runId + t.unique_code}
@@ -605,7 +733,27 @@ export function App() {
   }
 
   function body(d: DashboardData) {
-    if (target) return current ? targetPage(current) : !error && <ReadingSkeleton />;
+    if (target) {
+      if (current) return targetPage(current);
+      if (bootingMission && bootingMission.runId === runId) {
+        return (
+          <div className="m-auto flex max-w-md flex-col items-center gap-3 p-8 text-center">
+            <h2 className="text-title-2-semibold">任务已启动，正在初始化工作区…</h2>
+            <p className="text-sm text-text-secondary">
+              任务编号 <code className="font-mono-tabular">{bootingMission.runId}</code> 正在准备只读范围与 Agent 会话，就绪后自动进入实时视图。
+            </p>
+            <Button
+              variant="secondary"
+              size="small"
+              onClick={() => setLauncher({ mode: "mission", tab: "jobs", process: bootingMission.jobId })}
+            >
+              查看启动日志
+            </Button>
+          </div>
+        );
+      }
+      return !error && <ReadingSkeleton />;
+    }
     switch (nav) {
       case "projects":
         return (
@@ -622,25 +770,30 @@ export function App() {
             reviewBoard={(p) => board(false, p)}
           />
         );
-      case "home":
-        return (
-          <WorkspaceHomeView
-            missions={missions}
-            sessions={sessions}
-            pending={pending}
-            onNew={() => setLauncher({ mode: "mission", tab: "new" })}
-            onSession={showSession}
-            onTask={openRun}
-            onStart={(text, workspace) => {
-              setDraft({ text, workspace, send: true });
-              navigate({ nav: "chat" });
-            }}
-            onPending={() => navigate({ nav: "findings", pending: "1" })}
-            onReports={() => navigate({ nav: "reports" })}
-          />
-        );
       case "chat":
         return chat();
+      case "create":
+        return (
+          <MissionForm
+            fields={missionFields}
+            update={setMissionFields}
+            env={envHints}
+            blocked={jobs > 0}
+            onJobs={() => setLauncher({ mode: "mission", tab: "jobs" })}
+            onClose={() => navigate({ nav: "tasks" })}
+            onStarted={(job) => {
+              setMissionFields(emptyMission);
+              if (job.runId) {
+                setBootingMission({ runId: job.runId, jobId: job.id });
+                navigate({ nav: "tasks", run: job.runId, target: job.runId, tab: "activity" }, true);
+                refreshDashboard((n) => n + 1);
+              } else {
+                navigate({ nav: "tasks" }, true);
+                setLauncher({ mode: "mission", tab: "jobs", process: job.id });
+              }
+            }}
+          />
+        );
       case "tasks":
       case "reports":
         return nav === "reports" && runId ? (
@@ -650,11 +803,28 @@ export function App() {
             key={nav}
             runs={missions}
             reports={nav === "reports"}
-            onNew={() => setLauncher({ mode: "mission", tab: "new" })}
+            projects={projects}
+            pending={pendingByRun}
+            checkFailed={checkFailed}
+            onActivity={(r) => {
+              if (r.targetCode) openTarget(r.runId, r.targetCode, "activity");
+            }}
+            onReview={(r) =>
+              r.targetCode
+                ? navigate({
+                    nav: "tasks",
+                    target: r.targetCode,
+                    run: r.runId,
+                    tab: "findings",
+                    pending: "1",
+                  })
+                : openRun(r)
+            }
+            onNew={() => navigate({ nav: "create" })}
             onOpen={openRun}
             onReport={(r) =>
               r.targetCode
-                ? openTarget(r.runId, r.targetCode, "report")
+                ? navigate({ nav, run: r.runId, target: r.targetCode, tab: "report" })
                 : navigate({ nav: "reports", run: r.runId })
             }
             onBench={() => navigate({ nav: "compare" })}
@@ -760,15 +930,15 @@ export function App() {
           <aside className="fixed inset-y-2 left-2 z-30 flex w-[260px] max-w-[88vw] shrink-0 flex-col rounded-3xl border border-separator-border bg-background-primary-default p-3 shadow-sidebar min-[900px]:static min-[900px]:z-10 min-[900px]:m-2.5">
             <button
               className="flex items-center gap-2 px-2 py-3 text-lg font-semibold tracking-tight"
-              onClick={() => navigate({ nav: "home" })}
+              onClick={() => navigate({ nav: "tasks" })}
             >
               <span className="grid size-8 place-items-center rounded-2lg bg-button-primary text-white">
                 <Leaf size={19} />
               </span>
               Fruit Studio
             </button>
-            <Button className="my-3" leadingIcon={SquarePen} onClick={() => navigate({ nav: "chat" })}>
-              新建对话
+            <Button className="my-3" leadingIcon={Plus} onClick={() => navigate({ nav: "create" })}>
+              新建任务
             </Button>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <nav>{mainPages.map(navButton)}</nav>
@@ -788,12 +958,18 @@ export function App() {
                   ))}
                 </div>
               )}
-              {nav !== "chat" && tab !== "discussion" && sessions.length > 0 && (
-                <div className="mt-6">
-                  <h2 className="mb-1 px-3 text-xs text-text-tertiary">最近对话</h2>
-                  {sessions.slice(0, 5).map((s) => (
-                    <button className="studio-nav" key={s.id} onClick={() => showSession(s)}>
-                      <span className="truncate">{s.title}</span>
+              {missions.length > 0 && (
+                <div className="mt-5">
+                  <h2 className="mb-1 px-3 text-xs text-text-tertiary">最近任务</h2>
+                  {missions.slice(0, 5).map((r) => (
+                    <button
+                      className="studio-nav"
+                      key={r.runId}
+                      title={r.title || r.runId}
+                      onClick={() => openRun(r)}
+                    >
+                      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-current opacity-50" />
+                      <span className="truncate">{r.title || r.runId}</span>
                     </button>
                   ))}
                 </div>
@@ -957,7 +1133,7 @@ export function App() {
               />
               <Button type="submit">验证并进入工作台</Button>
             </form>
-          ) : dashboard ? (
+          ) : dashboard && health ? (
             <Suspense fallback={<ReadingSkeleton />}>{body(dashboard)}</Suspense>
           ) : (
             !error && <ReadingSkeleton />
@@ -977,7 +1153,13 @@ export function App() {
               }
             }}
             runs={benchmarks}
-            onRunningCountChange={setJobs}
+            selectedProcess={launcher?.process}
+            onStatus={(count, env) => {
+              setJobs(count);
+              setEnvHints((old) =>
+                old?.llmModel === env.llmModel && old?.hasLlmKey === env.hasLlmKey ? old : env,
+              );
+            }}
             onOpenRun={(id) => {
               setLauncher(null);
               refresh((n) => n + 1);

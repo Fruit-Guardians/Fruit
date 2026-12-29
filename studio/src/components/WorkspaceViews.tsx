@@ -85,7 +85,9 @@ export function FindingsBoardView({
   const slot = `findings:${projectId??selectedRunId}:${pendingOnly}:`;
   const scroll=useScrollMemory(slot,findings.length>0);
   const [kind, setKind] = useTabState<"all" | GlobalFindingItem["kind"]>(slot+'kind','all');
-  const [reviewFilter, setReviewFilter] = useTabState<"all" | FindingReviewStatus>(slot+'status',pendingOnly?'pending':'all');
+  const [savedReviewFilter, saveReviewFilter] = useTabState<"all" | FindingReviewStatus>(slot+'status','all');
+  const [pendingFilter, setPendingFilter] = useState<"all" | FindingReviewStatus>('pending');
+  const [reviewFilter,setReviewFilter] = pendingOnly ? [pendingFilter,setPendingFilter] as const : [savedReviewFilter,saveReviewFilter] as const;
   const [query, setQuery] = useTabState(slot+'query','');
 
   const [reviewingFinding, setReviewingFinding] = useState<GlobalFindingItem | null>(null);

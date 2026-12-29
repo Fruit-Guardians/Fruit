@@ -11,7 +11,6 @@ import {
   FolderPlus,
   Link2,
   MessageSquare,
-  NotebookPen,
   Pencil,
   Plus,
   Star,
@@ -36,6 +35,7 @@ import {
 } from "@/components/base/segmented-control/segmented-control";
 import { SkeletonText } from "@/components/base/skeleton/skeleton";
 import { Tabs, TabList, Tab, TabPanel } from "@/components/base/tabs/tabs";
+import { Select, SelectItem } from "@/components/base/select/select";
 import { toast } from "@/components/base/toast/toast";
 import {
   sections,
@@ -45,7 +45,8 @@ import {
   type ProjectChange,
 } from "../../shared/projects";
 import type { FindingReviewRecord, GlobalFindingItem, RunOverview } from "../../shared/types";
-import { fmtDateTime, fmtRelative, formatMissionOutcome, studioApi } from "../api";
+import { fmtDateTime, fmtRelative, studioApi } from "../api";
+import { states, taskState } from "../missionStatus";
 import { useScrollMemory, useTabState } from "../restore";
 import type { Route } from "../workspace";
 import { ProjectEditor, ProjectIcon, type Editor } from "./ProjectEditor";
@@ -352,11 +353,13 @@ export function ProjectsView({
             <span className="text-xs">{fmtDateTime(r.updatedAt)}</span>
           </span>
           <span className="shrink-0 text-xs">
-            {report
-              ? "阅读报告"
-              : r.status === "running"
-                ? "进行中"
-                : formatMissionOutcome(r.missionOutcome).label}
+            {report ? (
+              "阅读报告"
+            ) : (
+              <Chip color={states[taskState(r)].chip} variant="caption">
+                {states[taskState(r)].label}
+              </Chip>
+            )}
           </span>
           <ChevronRight size={14} />
         </button>
@@ -406,7 +409,7 @@ export function ProjectsView({
       </div>
     );
     const addTask = (
-      <Button variant="secondary" size="small" leadingIcon={Link2} onClick={() => edit({ type: "mission" })}>
+      <Button size="small" leadingIcon={Link2} onClick={() => edit({ type: "mission" })}>
         关联任务
       </Button>
     );
@@ -416,8 +419,13 @@ export function ProjectsView({
       </Button>
     );
     const addChat = (
-      <Button size="small" leadingIcon={Plus} onClick={() => edit({ type: "conversation" })}>
-        新建对话
+      <Button
+        variant="secondary"
+        size="small"
+        leadingIcon={Plus}
+        onClick={() => edit({ type: "conversation" })}
+      >
+        新建项目对话
       </Button>
     );
     if (section === "tasks")
@@ -543,37 +551,27 @@ export function ProjectsView({
           ))}
         </>
       );
-    const recent = [
-      ...linkedChats.map((s) => ({
-        id: s.id,
-        title: s.title,
-        time: s.updatedAt,
-        open: () => openChat(s.id),
-        kind: "对话",
-      })),
-      ...rows.map((r) => ({
-        id: r.runId,
-        title: r.title || r.runId,
-        time: Date.parse(r.updatedAt),
-        open: () => go({ nav: "tasks", run: r.runId, target: r.targetCode, project: p.id, section }),
-        kind: "任务",
-      })),
-      ...d.documents.map((n) => ({
-        id: n.id,
-        title: n.title,
-        time: n.updatedAt,
-        open: () => visit("documents", n.id),
-        kind: "资料",
-      })),
-    ]
-      .sort((a, b) => b.time - a.time)
-      .slice(0, 6);
     return (
       <div className="space-y-5">
+        <section className="panel-box p-5">
+          {heading("最近任务", addTask)}
+          {rows.length
+            ? rows.slice(0, 5).map((r) => taskRow(r))
+            : empty("关联已有任务后，相关发现和报告会一并显示。")}
+          {rows.length > 5 && (
+            <button className="studio-link mt-3" onClick={() => visit("tasks")}>
+              全部 {rows.length} 项任务
+              <ChevronRight size={14} />
+            </button>
+          )}
+        </section>
         <div className="grid gap-4 lg:grid-cols-[1.25fr_1fr]">
           <section className="panel-box p-5">
-            {heading("需要关注", addTask)}
-            <button className="project-row" onClick={() => visit("findings")}>
+            {heading("结果与复核")}
+            <button
+              className="project-row"
+              onClick={() => go({ nav: "projects", project: p.id, section: "findings", pending: "1" })}
+            >
               <CheckCircle2 size={17} />
               <span className="flex-1">待人工复核</span>
               <strong>{pending}</strong>
@@ -597,21 +595,6 @@ export function ProjectsView({
             )}
           </section>
         </div>
-        <section className="panel-box p-5">
-          {heading("最近工作", addChat)}
-          {recent.length
-            ? recent.map((r) => (
-                <button key={r.kind + r.id} className="project-row" onClick={r.open}>
-                  <Chip variant="caption" color="soft">
-                    {r.kind}
-                  </Chip>
-                  <span className="min-w-0 flex-1 truncate text-text-primary">{r.title}</span>
-                  <span className="text-xs">{fmtRelative(r.time)}</span>
-                  <ArrowUpRight size={14} />
-                </button>
-              ))
-            : empty("从关联任务、新建对话或添加资料开始。")}
-        </section>
       </div>
     );
   }
@@ -729,7 +712,26 @@ export function ProjectsView({
                 </>
               )}
             </div>
-            <div className="overflow-x-auto">
+            <div className="pb-3 sm:hidden">
+              <Select
+                aria-label="切换项目视图"
+                variant="compact"
+                size="sm"
+                className="w-full"
+                selectedKey={section}
+                onSelectionChange={(key) => {
+                  if (key) visit(key as ProjectSection);
+                }}
+              >
+                {(Object.keys(sections) as ProjectSection[]).map((k) => (
+                  <SelectItem key={k} id={k} textValue={sections[k]}>
+                    {sections[k]}
+                    {k in counts ? ` · ${counts[k as keyof typeof counts]}` : ""}
+                  </SelectItem>
+                ))}
+              </Select>
+            </div>
+            <div className="hidden overflow-x-auto sm:block">
               <TabList aria-label="项目视图" className="min-w-max">
                 {(Object.keys(sections) as ProjectSection[]).map((k) => (
                   <Tab id={k} key={k} count={k in counts ? counts[k as keyof typeof counts] : undefined}>

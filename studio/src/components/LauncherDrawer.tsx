@@ -3,12 +3,7 @@ import { Check, Copy, ExternalLink, Play, Square, Stethoscope, Trash2 } from "lu
 import { Chip } from "@/components/base/badges/chip";
 import { StatusDot } from "@/components/base/badges/status-dot";
 import { Button } from "@/components/base/buttons/button";
-import {
-  Drawer,
-  DrawerBody,
-  DrawerFooter,
-  DrawerHeader,
-} from "@/components/base/drawer/drawer";
+import { Drawer, DrawerBody, DrawerFooter, DrawerHeader } from "@/components/base/drawer/drawer";
 import {
   SegmentedControl,
   SegmentedControlItem,
@@ -28,7 +23,8 @@ interface LauncherDrawerProps {
   onOpenChange: (open: boolean) => void;
   runs: RunOverview[];
   onOpenRun: (runId: string) => void;
-  onRunningCountChange?: (count: number) => void;
+  onStatus: (count: number, env: LauncherEnvHints) => void;
+  selectedProcess?: string;
   developer: boolean;
   initialTab?: "new" | "jobs";
 }
@@ -43,12 +39,12 @@ export function LauncherDrawer({
   onOpenChange,
   runs,
   onOpenRun,
-  onRunningCountChange,
+  onStatus,
+  selectedProcess,
   developer,
   initialTab = "new",
 }: LauncherDrawerProps) {
   const [tab, setTab] = useState<"new" | "jobs">("new");
-  const action: LauncherAction = developer ? "run" : "mission";
   const [profile, setProfile] = useState<"eco" | "balanced" | "max" | "debug">("balanced");
   const [runId, setRunId] = useState("");
   const [resumeRunId, setResumeRunId] = useState("");
@@ -56,14 +52,6 @@ export function LauncherDrawer({
   const [maxConcurrency, setMaxConcurrency] = useState("2");
   const [baseUrl, setBaseUrl] = useState("");
   const [token, setToken] = useState("");
-  const [missionTarget, setMissionTarget] = useState("");
-  const [missionRepo, setMissionRepo] = useState("");
-  const [missionGoal, setMissionGoal] = useState("");
-  const [missionDomain, setMissionDomain] = useState<
-    "web" | "binary_pwn" | "java_audit" | "intranet_pivot" | "cloud_k8s" | "waf_evasion"
-  >("web");
-  const [missionDenyHosts, setMissionDenyHosts] = useState("");
-  const [missionBudgetSec, setMissionBudgetSec] = useState("900");
 
   const [envHints, setEnvHints] = useState<LauncherEnvHints | null>(null);
   const [jobs, setJobs] = useState<LauncherJobSummary[]>([]);
@@ -76,18 +64,19 @@ export function LauncherDrawer({
 
   useEffect(() => {
     if (isOpen) {
-      setTab(initialTab);
+      setTab(developer ? initialTab : "jobs");
+      if (selectedProcess) setSelectedJobId(selectedProcess);
       setError(null);
     }
-  }, [isOpen, developer, initialTab]);
+  }, [isOpen, developer, initialTab, selectedProcess]);
 
   const pollJobs = async () => {
     try {
       const res = await studioApi.getLauncherJobs();
       setJobs(res.jobs);
       setEnvHints(res.envHints);
-      onRunningCountChange?.(res.jobs.filter((j) => j.status === "running").length);
-      if (!selectedJobId && res.jobs[0]) setSelectedJobId(res.jobs[0].id);
+      onStatus(res.jobs.filter((j) => j.status === "running").length, res.envHints);
+      if (res.jobs[0]) setSelectedJobId((id) => id ?? res.jobs[0].id);
     } catch {
       // Ignore transient poll errors
     }
@@ -119,43 +108,25 @@ export function LauncherDrawer({
     }
   }, [jobDetail?.logs.length, jobDetail?.status]);
 
-  const handleLaunch = async (overrideAction?: LauncherAction) => {
-    const act = overrideAction ?? action;
+  const handleLaunch = async (act: Exclude<LauncherAction, "mission">) => {
     setSubmitting(true);
     setError(null);
     try {
       const parsedConc = Number(maxConcurrency);
-      const parsedBudget = Number(missionBudgetSec);
       const job = await studioApi.startLauncherJob({
         action: act,
-        ...(act === "mission"
+        ...(act === "run"
           ? {
               profile,
-              runId: runId.trim() || undefined,
-              target: missionTarget.trim() || undefined,
-              repo: missionRepo.trim() || undefined,
-              goal: missionGoal.trim() || undefined,
-              domain: missionDomain,
-              denyHosts: missionDenyHosts.trim() || undefined,
-              budgetSec:
-                Number.isInteger(parsedBudget) && parsedBudget >= 60 && parsedBudget <= 14400
-                  ? parsedBudget
-                  : undefined,
+              runId: !resumeRunId && runId.trim() ? runId.trim() : undefined,
+              resumeRunId: resumeRunId || undefined,
+              only: only.trim() || undefined,
+              maxConcurrency:
+                Number.isInteger(parsedConc) && parsedConc >= 1 && parsedConc <= 8 ? parsedConc : undefined,
+              baseUrl: baseUrl.trim() || undefined,
+              token: token.trim() || undefined,
             }
-          : act === "run"
-            ? {
-                profile,
-                runId: !resumeRunId && runId.trim() ? runId.trim() : undefined,
-                resumeRunId: resumeRunId || undefined,
-                only: only.trim() || undefined,
-                maxConcurrency:
-                  Number.isInteger(parsedConc) && parsedConc >= 1 && parsedConc <= 8
-                    ? parsedConc
-                    : undefined,
-                baseUrl: baseUrl.trim() || undefined,
-                token: token.trim() || undefined,
-              }
-            : {}),
+          : {}),
       });
       setToken(""); // 启动后立即清空内存中的表单令牌
       setSelectedJobId(job.id);
@@ -189,45 +160,53 @@ export function LauncherDrawer({
       onOpenChange={onOpenChange}
       placement="end"
       size="lg"
-      aria-label={developer ? "评测与运维" : "新建任务"}
+      aria-label={developer ? "评测与运维" : "进程记录"}
     >
       <DrawerHeader
-        title={developer ? "评测与运维" : "新建任务"}
-        description={developer ? "环境检查、批量评测与进程记录" : "仅限已获授权的范围。关闭面板不会停止正在运行的任务。"}
+        title={developer ? "评测与运维" : "进程记录"}
+        description={
+          developer
+            ? "环境检查、批量评测与进程记录"
+            : "显示本次 Studio 服务启动后的记录。关闭面板不会停止正在运行的任务。"
+        }
       />
 
-      <div className="flex items-center justify-between gap-2 border-b border-separator-border px-4 pb-3">
-        <SegmentedControl
-          aria-label="启动器标签"
-          selectedKeys={[tab]}
-          onSelectionChange={(keys) => {
-            const k = Array.from(keys)[0];
-            if (k === "new" || k === "jobs") setTab(k);
-          }}
-        >
-          <SegmentedControlItem id="new" className="py-0.5 text-body-2-medium">
-            {developer ? "评测与运维" : "任务信息"}
-          </SegmentedControlItem>
-          <SegmentedControlItem id="jobs" className="py-0.5 text-body-2-medium">
-            任务进程 ({jobs.length})
-          </SegmentedControlItem>
-        </SegmentedControl>
+      {developer && (
+        <div className="flex items-center justify-between gap-2 border-b border-separator-border px-4 pb-3">
+          <SegmentedControl
+            aria-label="启动器标签"
+            selectedKeys={[tab]}
+            onSelectionChange={(keys) => {
+              const k = Array.from(keys)[0];
+              if (k === "new" || k === "jobs") setTab(k);
+            }}
+          >
+            <SegmentedControlItem id="new" className="py-0.5 text-body-2-medium">
+              评测与运维
+            </SegmentedControlItem>
+            <SegmentedControlItem id="jobs" className="py-0.5 text-body-2-medium">
+              任务进程 ({jobs.length})
+            </SegmentedControlItem>
+          </SegmentedControl>
 
-        {envHints && (
-          <div className="flex items-center gap-1.5 text-caption-1-medium">
-            <Chip variant="caption" color={envHints.hasLlmKey ? "lime" : "rose"} className="py-0.5">
-              LLM {envHints.hasLlmKey ? "就绪" : "缺密钥"}
-            </Chip>
-            {developer && <Chip
-              variant="caption"
-              color={envHints.hasBenchmarkToken ? "lime" : "yellow"}
-              className="py-0.5"
-            >
-              评测凭据{envHints.hasBenchmarkToken ? "已配置" : "未配置"}
-            </Chip>}
-          </div>
-        )}
-      </div>
+          {envHints && (
+            <div className="flex items-center gap-1.5 text-caption-1-medium">
+              <Chip variant="caption" color={envHints.hasLlmKey ? "lime" : "rose"} className="py-0.5">
+                模型密钥{envHints.hasLlmKey ? "已配置" : "未配置"}
+              </Chip>
+              {developer && (
+                <Chip
+                  variant="caption"
+                  color={envHints.hasBenchmarkToken ? "lime" : "yellow"}
+                  className="py-0.5"
+                >
+                  评测凭据{envHints.hasBenchmarkToken ? "已配置" : "未配置"}
+                </Chip>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <DrawerBody className="space-y-4">
         {error && (
@@ -236,156 +215,58 @@ export function LauncherDrawer({
           </div>
         )}
 
-        {tab === "new" ? (
+        {developer && tab === "new" ? (
           <div className="space-y-4">
             {/* 快捷运维按钮：doctor 体检 & clean-orphans 清理 */}
             {developer && (
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleLaunch("doctor")}
-                className="flex cursor-pointer items-center justify-between rounded-xl border border-border-table bg-background-secondary-default px-3.5 py-2.5 text-left transition-colors hover:bg-background-primary-hover"
-              >
-                <div className="flex items-center gap-2.5">
-                  <Stethoscope className="size-4 text-accent-500" />
-                  <div>
-                    <div className="text-body-2-semibold text-text-primary">起跑前 6 项体检</div>
-                    <div className="font-mono-tabular text-caption-1-regular text-text-tertiary">
-                      fruit doctor --plain
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleLaunch("doctor")}
+                  className="flex cursor-pointer items-center justify-between rounded-xl border border-border-table bg-background-secondary-default px-3.5 py-2.5 text-left transition-colors hover:bg-background-primary-hover"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Stethoscope className="size-4 text-accent-500" />
+                    <div>
+                      <div className="text-body-2-semibold text-text-primary">起跑前 6 项体检</div>
+                      <div className="font-mono-tabular text-caption-1-regular text-text-tertiary">
+                        fruit doctor --plain
+                      </div>
                     </div>
                   </div>
-                </div>
-                <Play className="size-3.5 text-text-tertiary" />
-              </button>
+                  <Play className="size-3.5 text-text-tertiary" />
+                </button>
 
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleLaunch("clean")}
-                className="flex cursor-pointer items-center justify-between rounded-xl border border-border-table bg-background-secondary-default px-3.5 py-2.5 text-left transition-colors hover:bg-background-primary-hover"
-              >
-                <div className="flex items-center gap-2.5">
-                  <Trash2 className="size-4 text-status-yellow-text" />
-                  <div>
-                    <div className="text-body-2-semibold text-text-primary">清理平台孤儿容器</div>
-                    <div className="font-mono-tabular text-caption-1-regular text-text-tertiary">
-                      fruit clean --plain
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleLaunch("clean")}
+                  className="flex cursor-pointer items-center justify-between rounded-xl border border-border-table bg-background-secondary-default px-3.5 py-2.5 text-left transition-colors hover:bg-background-primary-hover"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Trash2 className="size-4 text-status-yellow-text" />
+                    <div>
+                      <div className="text-body-2-semibold text-text-primary">清理平台孤儿容器</div>
+                      <div className="font-mono-tabular text-caption-1-regular text-text-tertiary">
+                        fruit clean --plain
+                      </div>
                     </div>
                   </div>
-                </div>
-                <Play className="size-3.5 text-text-tertiary" />
-              </button>
-            </div>
-
+                  <Play className="size-3.5 text-text-tertiary" />
+                </button>
+              </div>
             )}
             {/* 自主安全评估 / 批量评测表单 */}
             <div className="space-y-3 rounded-2xl border border-border-table bg-background-primary-default p-4 shadow-card">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-medium">{developer ? "批量评测" : "评估任务"}</span>
+                <span className="text-sm font-medium">批量评测</span>
                 <Chip variant="caption" color="soft" className="font-mono-tabular py-0.5">
                   {envHints?.llmModel ?? "读取 .env 默认模型"}
                 </Chip>
               </div>
 
-              {action === "mission" ? (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="sm:col-span-2">
-                    <label className="mb-1 block text-caption-1-medium text-text-tertiary">
-                      任务目标（必填）
-                    </label>
-                    <input
-                      value={missionGoal}
-                      onChange={(e) => setMissionGoal(e.target.value)}
-                      placeholder="说明任务目标、限制与预期交付内容"
-                      className="h-8 w-full rounded-lg border border-border-button-default bg-background-primary-default px-2.5 text-xs text-text-primary outline-none focus:border-accent-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-caption-1-medium text-text-tertiary">
-                      授权目标（网址或主机与端口）
-                    </label>
-                    <input
-                      value={missionTarget}
-                      onChange={(e) => setMissionTarget(e.target.value)}
-                      placeholder="http://127.0.0.1:8080"
-                      className="h-8 w-full rounded-lg border border-border-button-default bg-background-primary-default px-2.5 font-mono-tabular text-xs text-text-primary outline-none focus:border-accent-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-caption-1-medium text-text-tertiary">
-                      本地只读代码仓（可选）
-                    </label>
-                    <input
-                      value={missionRepo}
-                      onChange={(e) => setMissionRepo(e.target.value)}
-                      placeholder="/path/to/repo"
-                      className="h-8 w-full rounded-lg border border-border-button-default bg-background-primary-default px-2.5 font-mono-tabular text-xs text-text-primary outline-none focus:border-accent-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-caption-1-medium text-text-tertiary">
-                      评估领域
-                    </label>
-                    <Select
-                      aria-label="选择评估领域"
-                      size="sm"
-                      variant="compact"
-                      selectedKey={missionDomain}
-                      onSelectionChange={(k) => k && setMissionDomain(String(k) as typeof missionDomain)}
-                    >
-                      <SelectItem id="web" textValue="web">web（Web 渗透）</SelectItem>
-                      <SelectItem id="java_audit" textValue="java_audit">java_audit（代码审计）</SelectItem>
-                      <SelectItem id="binary_pwn" textValue="binary_pwn">binary_pwn（二进制）</SelectItem>
-                      <SelectItem id="intranet_pivot" textValue="intranet_pivot">intranet_pivot（内网横向）</SelectItem>
-                      <SelectItem id="cloud_k8s" textValue="cloud_k8s">cloud_k8s（云原生）</SelectItem>
-                      <SelectItem id="waf_evasion" textValue="waf_evasion">waf_evasion（WAF 绕过）</SelectItem>
-                    </Select>
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-caption-1-medium text-text-tertiary">
-                      时间上限（秒，60–14400）
-                    </label>
-                    <input
-                      type="number"
-                      min={60}
-                      max={14400}
-                      value={missionBudgetSec}
-                      onChange={(e) => setMissionBudgetSec(e.target.value)}
-                      className="h-8 w-full rounded-lg border border-border-button-default bg-background-primary-default px-2.5 font-mono-tabular text-xs text-text-primary outline-none focus:border-accent-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-caption-1-medium text-text-tertiary">
-                      禁止访问的主机（可选）
-                    </label>
-                    <input
-                      value={missionDenyHosts}
-                      onChange={(e) => setMissionDenyHosts(e.target.value)}
-                      placeholder="prod.internal,10.0.0.2"
-                      className="h-8 w-full rounded-lg border border-border-button-default bg-background-primary-default px-2.5 font-mono-tabular text-xs text-text-primary outline-none focus:border-accent-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="mb-1 block text-caption-1-medium text-text-tertiary">
-                      自定义任务编号（可选）
-                    </label>
-                    <input
-                      value={runId}
-                      onChange={(e) => setRunId(e.target.value)}
-                      placeholder="如 audit-auth-service"
-                      className="h-8 w-full rounded-lg border border-border-button-default bg-background-primary-default px-2.5 font-mono-tabular text-xs text-text-primary outline-none focus:border-accent-500"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-caption-1-medium text-text-tertiary">
                     运行档位 (--profile)
@@ -501,8 +382,7 @@ export function LauncherDrawer({
                     className="h-8 w-full rounded-lg border border-border-button-default bg-background-primary-default px-2.5 font-mono-tabular text-xs text-text-primary outline-none focus:border-accent-500"
                   />
                 </div>
-                </div>
-              )}
+              </div>
 
               <div className="flex items-center justify-between border-t border-separator-border pt-3">
                 <span className="text-caption-1-regular text-text-tertiary">
@@ -513,18 +393,9 @@ export function LauncherDrawer({
                   size="small"
                   leadingIcon={Play}
                   disabled={submitting || runningCount > 0}
-                  onClick={() => {
-                    const mode: LauncherAction = action === "run" ? "run" : "mission";
-                    void handleLaunch(mode);
-                  }}
+                  onClick={() => void handleLaunch("run")}
                 >
-                  {runningCount > 0
-                    ? "已有任务运行中"
-                    : submitting
-                      ? "启动中..."
-                      : action === "run"
-                        ? "启动批量评测"
-                        : "启动自主评估"}
+                  {runningCount > 0 ? "已有任务运行中" : submitting ? "启动中…" : "启动批量评测"}
                 </Button>
               </div>
             </div>
@@ -553,11 +424,7 @@ export function LauncherDrawer({
                         <div className="flex min-w-0 items-center gap-2">
                           <StatusDot
                             color={
-                              j.status === "running"
-                                ? "green"
-                                : j.status === "exited"
-                                  ? "indigo"
-                                  : "yellow"
+                              j.status === "running" ? "green" : j.status === "exited" ? "indigo" : "yellow"
                             }
                             halo={j.status === "running"}
                           />
@@ -583,7 +450,7 @@ export function LauncherDrawer({
                                 onOpenChange(false);
                               }}
                             >
-                              查看批次
+                              {j.action === "mission" ? "查看任务" : "查看批次"}
                             </Button>
                           )}
                           {j.status === "running" && (
@@ -616,9 +483,7 @@ export function LauncherDrawer({
                         size="xs"
                         leadingIcon={copiedLogs ? Check : Copy}
                         onClick={() => {
-                          void navigator.clipboard.writeText(
-                            jobDetail.logs.map((l) => l.text).join("\n"),
-                          );
+                          void navigator.clipboard.writeText(jobDetail.logs.map((l) => l.text).join("\n"));
                           setCopiedLogs(true);
                           setTimeout(() => setCopiedLogs(false), 1400);
                         }}

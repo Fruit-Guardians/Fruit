@@ -45,7 +45,7 @@ export function ChatWorkspaceView({
   id?: string;
   select: (id?: string, replace?: boolean) => void;
   onTarget: (runId: string, code: string) => void;
-  initial?: Question & { send: boolean };
+  initial?: Question;
   consume: () => void;
   refresh: () => void;
   version: number;
@@ -122,8 +122,7 @@ export function ChatWorkspaceView({
     if (initial && !started.current) {
       started.current = true;
       consume();
-      if (initial.send) void send();
-      else stash(draftKey, initial.text);
+      stash(draftKey, initial.text);
     }
     return () => {
       stale = true;
@@ -178,7 +177,6 @@ export function ChatWorkspaceView({
     try {
       const reply = await result;
       if (recall(draftKey, "").trim() === text) stash(draftKey, undefined);
-      if (initial?.send && recall("home:draft", "").trim() === text) stash("home:draft", undefined);
       refresh();
       if (!active.current) {
         toast.success("回答已保存在对话记录中");

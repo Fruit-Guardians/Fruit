@@ -20,6 +20,15 @@ const actions: Record<string, string> = {
   "finding.review": "复核发现",
   "launcher.start": "启动进程",
   "launcher.stop": "停止进程",
+  "project.create": "创建项目",
+  "project.edit": "编辑项目",
+  "project.archive": "调整归档状态",
+  "project.link": "关联记录",
+  "project.unlink": "解除关联",
+  "project.star": "调整项目收藏",
+  "project.conversation": "创建项目对话",
+  "project.document": "保存资料",
+  "project.removeDocument": "删除资料",
 };
 
 export function ManagementView({

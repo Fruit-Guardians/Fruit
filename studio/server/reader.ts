@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import {hasMissionStart, readMissionActivity} from './mission_events.js';
 import type {
   ActiveLaneItem,
   ArtifactEntry,
@@ -80,8 +81,8 @@ function readTailUtf8(filePath: string, maxBytes: number): { text: string; trunc
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(maxBytes);
-    fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
-    const str = buf.toString("utf-8");
+    const length=fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
+    const str = buf.toString("utf-8",0,length);
     const nl = str.indexOf("\n");
     return { text: nl >= 0 ? str.slice(nl + 1) : str, truncated: true };
   } finally {
@@ -116,6 +117,8 @@ interface RawLiveStatus {
   model?: string;
   wall_elapsed_sec?: number;
   mission_outcome?: string;
+  termination_reason?: string;
+  release_status?: string;
   verified_findings?: number;
   unverified_leads?: number;
   summaries?: Array<Partial<TargetSummary>>;
@@ -140,11 +143,12 @@ interface RawMissionResult {
     target?: string;
     summary?: string;
     evidencePath?: string;
+    evidence_artifact?: string;
     reproducer?: string;
     source?: string;
     ts?: number;
   }>;
-  unverifiedLeads?: Array<{ title?: string; detail?: string } | string>;
+  unverifiedLeads?: Array<{ title?: string; detail?: string; summary?: string } | string>;
 }
 
 function inferDomainFromCode(code: string, assets?: Partial<TargetAssets> | null): string {
@@ -221,8 +225,8 @@ function buildTargetSummary(
   const missionRes = readJsonSafe<RawMissionResult>(path.join(targetDir, "mission_result.json"));
   const hasPinwhy = fs.existsSync(path.join(targetDir, ".pinwhy", "events.jsonl"));
 
-  const isMission =
-    runMode === "mission" || liveEntry?.mode === "mission" || missionRes !== null;
+  const isMission = runMode === 'mission' || liveEntry?.mode === 'mission' || missionRes !== null ||
+    (!runMode && !liveEntry && hasMissionStart(path.join(runDir,'events.jsonl'),code));
 
   // 防御性清洗：历史遗留哨兵值（如 Number.MAX_SAFE_INTEGER）绝不允许污染 Studio 统计
   const rawAssetFlagCount =
@@ -275,6 +279,7 @@ function buildTargetSummary(
     domain: String(liveEntry?.domain ?? missionRes?.domain ?? inferDomainFromCode(code, assets)),
     ...(isMission ? { mode: "mission" as const } : { mode: "benchmark" as const }),
     ...(missionOutcome ? { mission_outcome: missionOutcome } : {}),
+    ...(isMission ? {termination_reason:missionRes?.terminationReason,release_status:missionRes?.releaseStatus}:{}),
     ...(verifiedFindingsCount !== undefined ? { verified_findings: verifiedFindingsCount } : {}),
     ...(unverifiedLeadsCount !== undefined ? { unverified_leads: unverifiedLeadsCount } : {}),
     flag_count: flagCount,
@@ -422,6 +427,11 @@ export function buildRunOverview(runsDir: string, runId: string): {
     }
   }
 
+  const eventPath = path.join(runDir,'events.jsonl');
+  const eventStat = isMissionRun ? fs.lstatSync(eventPath,{throwIfNoEntry:false}) : undefined;
+  const activityAt=eventStat?.isFile()?eventStat.mtimeMs:undefined;
+  const awaitingResult=isMissionRun && !live?.status && !targets[0]?.mission_outcome && !!activityAt;
+  if (awaitingResult && activityAt) updatedAt=new Date(activityAt).toISOString();
   const rawStatus = live?.status;
   const status: RunOverview["status"] =
     rawStatus === "running" || rawStatus === "completed" || rawStatus === "interrupted"
@@ -431,6 +441,7 @@ export function buildRunOverview(runsDir: string, runId: string): {
   const overview: RunOverview = {
     runId,
     title: isMissionRun ? targets[0]?.name : undefined,
+    ...(isMissionRun ? {activityAt,awaitingResult}:{}),
     targetCode: isMissionRun && targets.length === 1 ? targets[0].unique_code : undefined,
     // 只把实际存在的原生报告计入工作空间，评测成绩单仍按需生成。
     hasReport: isMissionRun && Boolean(missionReportPath(runDir, targets)),
@@ -440,6 +451,8 @@ export function buildRunOverview(runsDir: string, runId: string): {
       : {}),
     ...(isMissionRun
       ? {
+          terminationReason:live?.termination_reason ?? targets[0]?.termination_reason,
+          releaseStatus:live?.release_status ?? targets[0]?.release_status,
           verifiedFindings: live?.verified_findings ?? missionVerifiedFindings,
           unverifiedLeads: live?.unverified_leads ?? missionUnverifiedLeads,
         }
@@ -448,7 +461,7 @@ export function buildRunOverview(runsDir: string, runId: string): {
     profile: live?.profile,
     model: live?.model,
     updatedAt,
-    wallElapsedSec: live?.wall_elapsed_sec,
+    wallElapsedSec: live?.wall_elapsed_sec ?? (isMissionRun && targets.length===1 ? targets[0].elapsed_sec : undefined),
     targetsTotal: targets.length,
     targetsSolved,
     targetsPartial,
@@ -1432,6 +1445,7 @@ export function getTargetDetail(runsDir: string, runId: string, code: string): T
   const trajectory = reconstructTrajectory(path.join(targetDir, "trace.jsonl"));
   const artifacts = listTargetArtifacts(targetDir, assets.pocs);
   const runEvents = readRunEvents(runDir, 400).filter((e) => e.scope === code);
+  const activity=summary.mode==='mission'?readMissionActivity(path.join(runDir,'events.jsonl'),code):undefined;
 
   // Mission 单一事实源：读取 Engine 原生生成的 report.md 与 mission_result.json（如存在）
   let nativeReport: string | undefined;
@@ -1465,7 +1479,7 @@ export function getTargetDetail(runsDir: string, runId: string, code: string): T
         severity: f.severity ?? "medium",
         target: f.target,
         summary: String(f.summary ?? ""),
-        evidencePath: f.evidencePath,
+        evidencePath: f.evidencePath ?? f.evidence_artifact,
         reproducer: f.reproducer,
         source: f.source,
         ts: f.ts,
@@ -1474,7 +1488,7 @@ export function getTargetDetail(runsDir: string, runId: string, code: string): T
     const unverifiedLeads = (rawMission.unverifiedLeads ?? []).map((lead) =>
       typeof lead === "string"
         ? { title: lead }
-        : { title: String(lead?.title ?? "Unverified Lead"), detail: lead?.detail },
+        : { title: String(lead?.title ?? "Unverified Lead"), detail: lead?.detail ?? lead?.summary },
     );
     missionResult = {
       missionId: String(rawMission.missionId ?? code),
@@ -1501,6 +1515,7 @@ export function getTargetDetail(runsDir: string, runId: string, code: string): T
     trajectory,
     artifacts,
     runEvents,
+    activity,
     ...(nativeReport ? { nativeReport } : {}),
     ...(missionResult ? { missionResult } : {}),
   };

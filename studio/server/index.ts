@@ -31,6 +31,7 @@ import {
 } from "./security.js";
 import { WorkspaceDb } from "./workspace_db.js";
 import { ProjectConflict } from './projects.js';
+import { taskRevision } from './mission_events.js';
 import type { ProjectInfo,ProjectChange } from '../shared/projects.js';
 import type { FindingReviewStatus, LauncherRunRequest } from "../shared/types.js";
 
@@ -119,7 +120,7 @@ function handleRunSse(req: http.IncomingMessage, res: http.ServerResponse, runId
 
   const eventsFile = path.join(runDir, "events.jsonl");
   let lastEventsSize = fs.existsSync(eventsFile) ? fs.statSync(eventsFile).size : 0;
-  let debounceTimer: NodeJS.Timeout | null = null;
+  let debounceTimer: NodeJS.Timeout | undefined;
 
   const pushRefresh = () => {
     try {
@@ -130,9 +131,9 @@ function handleRunSse(req: http.IncomingMessage, res: http.ServerResponse, runId
           try {
             const len = Math.min(curSize - lastEventsSize, 64 * 1024);
             const buf = Buffer.allocUnsafe(len);
-            fs.readSync(fd, buf, 0, len, lastEventsSize);
+            const bytesRead=fs.readSync(fd, buf, 0, len, lastEventsSize);
             lastEventsSize = curSize;
-            for (const line of buf.toString("utf-8").split("\n")) {
+            for (const line of buf.toString("utf-8",0,bytesRead).split("\n")) {
               if (!line.trim()) continue;
               res.write(`event: run_event\ndata: ${line}\n\n`);
             }
@@ -150,8 +151,10 @@ function handleRunSse(req: http.IncomingMessage, res: http.ServerResponse, runId
   let watcher: fs.FSWatcher | null = null;
   try {
     watcher = fs.watch(runDir, { recursive: true }, () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(pushRefresh, 450);
+      // 连续写日志时仍按固定窗口通知，避免不断延后刷新。
+      if(debounceTimer)return;
+      debounceTimer=setTimeout(()=>{debounceTimer=undefined;pushRefresh();},1000);
+      debounceTimer.unref();
     });
   } catch {
     // Fallback to periodic poll if recursive watch unsupported
@@ -164,7 +167,7 @@ function handleRunSse(req: http.IncomingMessage, res: http.ServerResponse, runId
   pollTimer.unref();
 
   req.on("close", () => {
-    if (debounceTimer) clearTimeout(debounceTimer);
+    clearTimeout(debounceTimer);
     clearInterval(pollTimer);
     watcher?.close();
   });
@@ -276,6 +279,51 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, job);
+      return;
+    }
+
+    if (pathname === "/api/launcher/upload" && req.method === "POST") {
+      // 将任务附件安全落盘至 .studio/uploads/<draftId>/（物理隔离在 runs/ 之外），供 Mission 只读挂载
+      const body = await readJsonBody<{
+        draftId?: string;
+        fileName?: string;
+        contentBase64?: string;
+      }>(req, 12 * 1024 * 1024);
+      const rawName = path.basename(String(body.fileName ?? "").trim()).replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, "_");
+      if (!rawName || rawName === "." || rawName === "..") {
+        sendJson(res, 400, { error: "无效的文件名" });
+        return;
+      }
+      const b64 = String(body.contentBase64 ?? "");
+      if (!b64) {
+        sendJson(res, 400, { error: "文件内容为空" });
+        return;
+      }
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length > 8 * 1024 * 1024) {
+        sendJson(res, 413, { error: "单个附件不能超过 8 MB" });
+        return;
+      }
+      const draftId =
+        typeof body.draftId === "string" && /^[a-zA-Z0-9_-]{4,48}$/.test(body.draftId)
+          ? body.draftId
+          : `draft-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const uploadsRoot = path.resolve(FRUIT_ROOT, ".studio", "uploads");
+      const draftDir = path.resolve(uploadsRoot, draftId);
+      if (!draftDir.startsWith(uploadsRoot + path.sep)) {
+        sendJson(res, 400, { error: "无效的附件批次标识" });
+        return;
+      }
+      fs.mkdirSync(draftDir, { recursive: true });
+      const destPath = path.join(draftDir, rawName);
+      fs.writeFileSync(destPath, buf);
+      sendJson(res, 201, {
+        draftId,
+        draftDir,
+        name: rawName,
+        path: destPath,
+        size: buf.length,
+      });
       return;
     }
 
@@ -444,6 +492,10 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if(pathname==='/api/task-revision' && req.method==='GET'){
+      sendJson(res,200,{revision:taskRevision(RUNS_DIR)});
+      return;
+    }
     if (pathname === "/api/dashboard") {
       const runFilter = url.searchParams.get("runId") || undefined;
       sendJson(res, 200, buildDashboardData(RUNS_DIR, runFilter, url.searchParams.get('mode') === 'benchmark'));

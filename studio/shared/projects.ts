@@ -40,11 +40,11 @@ export type ProjectChange =
   | { kind: "removeDocument"; id: string };
 export const sections = {
   overview: "概览",
-  chats: "对话",
   tasks: "任务",
   findings: "发现",
-  documents: "资料",
   reports: "报告",
+  documents: "资料",
+  chats: "对话",
   activity: "活动",
 };
 export type ProjectSection = keyof typeof sections;

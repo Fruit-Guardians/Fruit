@@ -15,7 +15,6 @@ export function QuestionBox({
   send,
   disabled,
   linked,
-  home,
 }: {
   text: string;
   setText: (s: string) => void;
@@ -24,7 +23,6 @@ export function QuestionBox({
   send: () => void;
   disabled?: boolean;
   linked?: boolean;
-  home?: boolean;
 }) {
   return (
     <form
@@ -35,11 +33,11 @@ export function QuestionBox({
       }}
     >
       <textarea
-        aria-label={home ? "向 Fruit 提问" : "对话输入"}
+        aria-label="对话输入"
         className="block max-h-56 w-full resize-none bg-transparent px-2 pt-1 text-body-regular leading-relaxed text-text-primary outline-none placeholder:text-text-tertiary [field-sizing:content]"
-        style={{ minHeight: home ? 96 : 58 }}
-        placeholder={home ? "向 Fruit 提问，或讨论已有工作…" : linked ? "围绕当前任务提问…" : "输入消息…"}
-        rows={home ? 3 : 2}
+        style={{ minHeight: 58 }}
+        placeholder={linked ? "围绕当前任务提问…" : "输入消息…"}
+        rows={2}
         maxLength={8000}
         value={text}
         disabled={disabled}

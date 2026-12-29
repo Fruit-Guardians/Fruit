@@ -226,7 +226,10 @@ export function ProjectEditor({
     p ? { name: p.name, color: p.color, icon: p.icon, description: p.description } : initial,
   );
   const draft = `project-doc:${p?.id}:${doc?.id ?? "new"}`;
-  const [note, setNote] = useState(() => recall(draft, { title: doc?.title ?? "", body: doc?.body ?? "" }));
+  const [note, setNote] = useState(() =>
+    recall(draft, { title: doc?.title ?? "", body: doc?.body ?? "", base: doc?.updatedAt }),
+  );
+  const stale = note.base !== doc?.updatedAt;
   useEffect(() => {
     if (type !== "document") return;
     const changed = note.title !== (doc?.title ?? "") || note.body !== (doc?.body ?? "");
@@ -245,7 +248,13 @@ export function ProjectEditor({
       else if (type === "edit") await change({ kind: "edit", info });
       else if (type === "conversation") await change({ kind: "conversation", title: subject });
       else if (type === "document") {
-        await change({ kind: "document", id: doc?.id, ...note });
+        // 草稿跨刷新恢复时也要核对原文版本，过期内容只能另存，不覆盖其他页面的编辑。
+        await change({
+          kind: "document",
+          id: stale ? undefined : doc?.id,
+          title: note.title,
+          body: note.body,
+        });
         stash(draft, undefined);
       } else if (linkId) await change({ kind: "link", type, id: linkId });
       close();
@@ -274,6 +283,11 @@ export function ProjectEditor({
   else if (type === "document")
     body = (
       <>
+        {stale && (
+          <p role="alert" className="text-status-rose-text">
+            原资料已更新，保存时会将本地草稿另存为新资料。
+          </p>
+        )}
         <Input
           autoFocus
           label="资料标题"
@@ -315,7 +329,7 @@ export function ProjectEditor({
                     return;
                   }
                   if (note.body && !confirm("用导入的文字替换当前编辑内容？")) return;
-                  setNote({ title: note.title || file.name.slice(0, 120), body });
+                  setNote({ ...note, title: note.title || file.name.slice(0, 120), body });
                   setError("");
                 } catch {
                   setError("无法读取此文件。");

@@ -19,6 +19,8 @@ export interface TargetSummary {
   domain: string;
   mode?: "benchmark" | "mission";
   mission_outcome?: string;
+  termination_reason?: string;
+  release_status?: string;
   verified_findings?: number;
   unverified_leads?: number;
   flag_count: number;
@@ -39,12 +41,16 @@ export interface TargetSummary {
 }
 
 export interface RunOverview {
+  activityAt?: number;
+  awaitingResult?: boolean;
   runId: string;
   title?: string;
   targetCode?: string;
   hasReport?: boolean;
   mode?: "benchmark" | "mission";
   missionOutcome?: string;
+  terminationReason?: string;
+  releaseStatus?: string;
   verifiedFindings?: number;
   unverifiedLeads?: number;
   status: "running" | "completed" | "interrupted" | "unknown";
@@ -198,14 +204,25 @@ export interface LauncherRunRequest {
   /** 仅注入子进程内存环境变量，绝不落盘、绝不记录日志、绝不回显给前端 */
   token?: string;
   /** 实战自主评估任务参数（action === "mission" 时使用） */
+  description?: string;
   target?: string;
   repo?: string;
+  /** 由 /api/launcher/upload 落盘到 .studio/uploads/<draftId> 的附件目录（绝不写入 runs/） */
+  attachmentsDir?: string;
   goal?: string;
   domain?: "web" | "binary_pwn" | "java_audit" | "intranet_pivot" | "cloud_k8s" | "waf_evasion";
   allowHosts?: string;
   denyHosts?: string;
   budgetSec?: number;
   maxWaves?: number;
+}
+
+export interface UploadedAttachment {
+  draftId: string;
+  draftDir: string;
+  name: string;
+  path: string;
+  size: number;
 }
 
 export interface LauncherJobSummary {
@@ -616,6 +633,22 @@ export interface MissionResultSummary {
   unverifiedLeads: Array<{ title: string; detail?: string }>;
 }
 
+export type MissionEventType = 'start'|'end'|'cleanup'|'guard'|'summary'|'fallback'|'reset'|'worker'|'error'|'warning'|'finding'|'info';
+export interface MissionEvent {
+  ts:number;
+  type:MissionEventType;
+  severity:'info'|'warning'|'error';
+  offset:number;
+  stop?:string;
+  release?:string;
+  elapsed?:number;
+}
+export interface MissionActivity {
+  events:MissionEvent[];
+  truncated:boolean;
+  invalid:number;
+}
+
 export interface TargetDetail {
   runId: string;
   summary: TargetSummary;
@@ -636,6 +669,7 @@ export interface TargetDetail {
   };
   artifacts: ArtifactEntry[];
   runEvents: RunEventItem[];
+  activity?:MissionActivity;
   /** Mission 模式下由 Engine 原生生成的 report.md（单一事实源） */
   nativeReport?: string;
   /** Mission 模式下由 Engine 落盘的结构化评估结果 */

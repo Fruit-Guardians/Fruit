@@ -105,4 +105,5 @@ test("项目深链在报告和会话间保留来源，未知分区不进入资�
   assert.equal(report.tab, "report");
   assert.equal(report.project, "abc");
   assert.equal(readRoute("?nav=chat&project=abc&section=chats&session=s").session, "s");
+  assert.equal(readRoute("?nav=projects&project=p&section=findings&pending=1").pending, "1");
 });

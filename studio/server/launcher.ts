@@ -78,6 +78,36 @@ function redactLine(line: string, dynamicSecrets: string[]): string {
   return out;
 }
 
+function normalizeHostCsv(raw: string): string {
+  return raw
+    .split(/[,\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(",");
+}
+
+function extractUrlsFromText(text: string): string[] {
+  const matches = text.match(/https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+/gi) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[,.;:!?)\]}'"]+$/g, "").trim();
+    if (!cleaned) continue;
+    try {
+      const u = new URL(cleaned);
+      if (u.username || u.password) continue;
+      const s = u.toString();
+      if (!seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    } catch {
+      // Ignore invalid URL token
+    }
+  }
+  return out;
+}
+
 export class SubprocessLauncher {
   private readonly fruitRoot: string;
   private readonly jobs = new Map<string, ManagedJob>();
@@ -156,49 +186,83 @@ export class SubprocessLauncher {
     }
 
     const cliArgs: string[] = [];
+    let assignedRunId = req.resumeRunId?.trim() || req.runId?.trim() || undefined;
     if (action === "doctor") {
       cliArgs.push("doctor", "--plain");
     } else if (action === "clean") {
       cliArgs.push("clean", "--plain");
     } else if (action === "mission") {
-      const goal = (req.goal ?? "").trim();
-      const target = (req.target ?? "").trim();
-      const repo = (req.repo ?? "").trim();
-      if (!goal || goal.length > 500) {
-        throw new Error("Mission 模式必须填写评估目标 (--goal, 1-500 字符)");
+      const desc = (req.description ?? "").trim();
+      const rawGoal = (req.goal ?? "").trim();
+      const combinedGoal = desc && rawGoal ? `${desc}\n\n任务目标：${rawGoal}` : rawGoal || desc;
+      if (!combinedGoal || combinedGoal.length > 2000) {
+        throw new Error("请填写测试对象描述或任务目标（1–2000 字符）");
       }
+
+      const explicitTarget = normalizeHostCsv(req.target ?? "");
+      const autoTargets = explicitTarget ? [] : extractUrlsFromText(combinedGoal);
+      const target = explicitTarget || autoTargets.join(",");
+
+      let repo = (req.repo ?? "").trim();
+      const uploadsRoot = path.resolve(this.fruitRoot, ".studio", "uploads");
+      let attachmentsDir = "";
+      if (req.attachmentsDir?.trim()) {
+        const resolvedAtt = path.resolve(req.attachmentsDir.trim());
+        if (
+          resolvedAtt !== uploadsRoot &&
+          resolvedAtt.startsWith(uploadsRoot + path.sep) &&
+          fs.existsSync(resolvedAtt)
+        ) {
+          attachmentsDir = resolvedAtt;
+        } else {
+          throw new Error("无效的附件目录路径");
+        }
+      }
+      if (!repo && attachmentsDir) {
+        repo = attachmentsDir;
+      }
+
       if (!target && !repo) {
-        throw new Error("Mission 模式必须提供至少一个显式授权 --target 或本地 --repo");
+        throw new Error("请提供至少一个授权网络地址（可在描述中直接写 https://...）、上传附件或本地代码目录");
       }
-      cliArgs.push("mission", "--plain", "--goal", goal);
+
+      // 预分配紧凑 runId（<= 48 字符，确保 missionId === runId），方便前端立即跳转实时任务页
+      if (assignedRunId) {
+        if (!SAFE_ID_RE.test(assignedRunId)) throw new Error("Invalid runId (仅允许字母/数字/._-)");
+      } else {
+        const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+        assignedRunId = `mission-${stamp}-${crypto.randomBytes(2).toString("hex")}`;
+      }
+
+      const effectiveGoal =
+        attachmentsDir && repo !== attachmentsDir
+          ? `${combinedGoal}\n\n【上传附件目录】${attachmentsDir}`
+          : combinedGoal;
+      cliArgs.push("mission", "--plain", "--goal", effectiveGoal.slice(0, 2000), "--run-id", assignedRunId);
       if (target) {
-        if (!SAFE_HOST_LIST_RE.test(target)) throw new Error("Invalid --target format");
+        if (!SAFE_HOST_LIST_RE.test(target)) throw new Error("授权目标格式无效，请勿包含凭据或特殊字符");
         cliArgs.push("--target", target);
       }
       if (repo) {
         if (repo.includes("\0") || repo.length > 400) throw new Error("Invalid --repo path");
         cliArgs.push("--repo", repo);
       }
-      if (req.domain) {
-        if (!VALID_DOMAINS.has(req.domain)) throw new Error(`Invalid domain: ${req.domain}`);
-        cliArgs.push("--domain", req.domain);
-      }
+      const inferredDomain = req.domain ?? (target ? "web" : "java_audit");
+      if (!VALID_DOMAINS.has(inferredDomain)) throw new Error(`Invalid domain: ${inferredDomain}`);
+      cliArgs.push("--domain", inferredDomain);
       if (req.profile) {
         if (!VALID_PROFILES.has(req.profile)) throw new Error(`Invalid profile: ${req.profile}`);
         cliArgs.push("--profile", req.profile);
       }
-      if (req.runId?.trim()) {
-        const rid = req.runId.trim();
-        if (!SAFE_ID_RE.test(rid)) throw new Error("Invalid runId (仅允许字母/数字/._-)");
-        cliArgs.push("--run-id", rid);
+      const allowHosts = normalizeHostCsv(req.allowHosts ?? "");
+      if (allowHosts) {
+        if (!SAFE_HOST_LIST_RE.test(allowHosts)) throw new Error("Invalid --allow-host");
+        cliArgs.push("--allow-host", allowHosts);
       }
-      if (req.allowHosts?.trim()) {
-        if (!SAFE_HOST_LIST_RE.test(req.allowHosts.trim())) throw new Error("Invalid --allow-host");
-        cliArgs.push("--allow-host", req.allowHosts.trim());
-      }
-      if (req.denyHosts?.trim()) {
-        if (!SAFE_HOST_LIST_RE.test(req.denyHosts.trim())) throw new Error("Invalid --deny-host");
-        cliArgs.push("--deny-host", req.denyHosts.trim());
+      const denyHosts = normalizeHostCsv(req.denyHosts ?? "");
+      if (denyHosts) {
+        if (!SAFE_HOST_LIST_RE.test(denyHosts)) throw new Error("Invalid --deny-host");
+        cliArgs.push("--deny-host", denyHosts);
       }
       if (req.budgetSec !== undefined && req.budgetSec !== null) {
         const b = Number(req.budgetSec);
@@ -283,7 +347,7 @@ export class SubprocessLauncher {
         action,
         status: "running",
         pid: proc.pid,
-        runId: req.resumeRunId?.trim() || req.runId?.trim() || undefined,
+        runId: assignedRunId,
         profile: req.profile,
         commandPreview: previewCmd,
         startedAt: Date.now(),

@@ -3,13 +3,13 @@ import { sections, type ProjectSection } from "../shared/projects";
 import type { TargetTab } from "./components/TargetWorkbench";
 
 export const pages = {
-  home: "首页",
+  tasks: "任务中心",
+  create: "新建任务",
   projects: "项目",
-  chat: "对话",
-  tasks: "任务",
   findings: "发现与证据",
   assets: "资产",
   reports: "报告",
+  chat: "对话",
   models: "模型与档位",
   agents: "Agent 记录",
   skills: "Skills",
@@ -24,14 +24,19 @@ export const pages = {
 export type Page = keyof typeof pages;
 export const tabs = {
   overview: "总览",
-  discussion: "会话",
-  findings: "发现",
-  report: "报告",
+  activity: "运行动态",
   trajectory: "执行记录",
-  pinwhy: "知识图谱",
+  findings: "发现",
+  evidence: "证据",
   assets: "资产",
+  pinwhy: "知识图谱",
+  report: "报告",
   telemetry: "用量与性能",
-} satisfies Record<TargetTab | "overview" | "discussion" | "findings" | "report", string>;
+  discussion: "讨论",
+} satisfies Record<
+  TargetTab | "overview" | "discussion" | "findings" | "evidence" | "report" | "activity",
+  string
+>;
 export type Tab = keyof typeof tabs;
 export type Route = {
   nav: Page;
@@ -49,11 +54,13 @@ export const benchPages: Page[] = ["bench", "targets", "compare", "triage", "rec
 // 历史链接使用 run + target。全局页面忽略旧版自动写入的批次，防止普通对话继承批次。
 export function readRoute(search: string): Route {
   const sp = new URLSearchParams(search);
+  // 新建页从不通过 URL 读取目标、说明或授权信息。
+  if (sp.get("nav") === "create") return { nav: "create" };
   const get = (key: string) => sp.get(key) || undefined;
   const target = get("run") ? get("target") : undefined;
   const requested = get("nav");
   const nav =
-    requested && Object.hasOwn(pages, requested) ? (requested as Page) : target ? "targets" : "home";
+    requested && Object.hasOwn(pages, requested) ? (requested as Page) : target ? "targets" : "tasks";
   const tab = get("tab");
   const project = get("project");
   const section = get("section");
@@ -69,7 +76,10 @@ export function readRoute(search: string): Route {
         : undefined,
     tab: target && tab && Object.hasOwn(tabs, tab) ? (tab as Tab) : undefined,
     session: nav === "chat" || tab === "discussion" ? get("session") : undefined,
-    pending: nav === "findings" ? get("pending") : undefined,
+    pending:
+      nav === "findings" || tab === "findings" || (nav === "projects" && section === "findings")
+        ? get("pending")
+        : undefined,
   };
 }
 
@@ -86,7 +96,8 @@ export function useWorkspaceRoute() {
   }, []);
   const go = (next: Route, replace = false) => {
     const params = new URLSearchParams();
-    for (const [k, v] of Object.entries(next)) if (v && !(k === "nav" && v === "home")) params.set(k, v);
+    for (const [k, v] of Object.entries(next))
+      if (v && !(k === "nav" && v === "tasks" && !next.target)) params.set(k, v);
     const url = location.pathname + (params.size ? `?${params}` : "");
     if (url !== location.pathname + location.search) {
       if (replace) history.replaceState(null, "", url);

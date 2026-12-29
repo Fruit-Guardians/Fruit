@@ -22,6 +22,7 @@ import type {
   StudioHealth,
   SystemConfigData,
   TargetDetail,
+  UploadedAttachment,
 } from "../shared/types";
 
 const STUDIO_TOKEN_STORAGE_KEY = "fruit_studio_auth_token";
@@ -108,6 +109,7 @@ export const studioApi = {
       runId ? `/api/assets?runId=${encodeURIComponent(runId)}` : "/api/assets",
     ),
   getSystemConfig: () => fetchJson<SystemConfigData>("/api/system"),
+  taskRevision:()=>fetchJson<{revision:string}>('/api/task-revision'),
   listRuns: () => fetchJson<{ runsDir: string; runs: RunOverview[] }>("/api/runs"),
   getRun: (runId: string) => fetchJson<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),
   getRunDiff: (base: string, head: string) =>
@@ -120,6 +122,12 @@ export const studioApi = {
     fetchJson<{ jobs: LauncherJobSummary[]; envHints: LauncherEnvHints }>("/api/launcher/jobs"),
   getLauncherJob: (id: string) =>
     fetchJson<LauncherJobDetail>(`/api/launcher/jobs/${encodeURIComponent(id)}`),
+  uploadMissionFile: (payload: { draftId?: string; fileName: string; contentBase64: string }) =>
+    fetchJson<UploadedAttachment>("/api/launcher/upload", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   startLauncherJob: (req: LauncherRunRequest) =>
     fetchJson<LauncherJobSummary>("/api/launcher/run", {
       method: "POST",
