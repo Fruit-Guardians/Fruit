@@ -52,6 +52,8 @@ export interface PiWorkerSpawnOptions {
   allowedHosts?: string[];
   /** 可选 Layer 2 环境约束（缺省全开；绝不影响 Layer 1 运行时底线） */
   environmentConstraints?: EnvironmentConstraints;
+  /** 可选离线出网守卫代理端口（由 L0 注入至 Worker 的 bash/pty 子进程环境变量） */
+  offlineProxyPort?: number;
   /** 运行模式：benchmark（默认，加载 flag-sniffer + submit_flag）或 mission（加载 finding-recorder + record_finding，无 Flag 语义） */
   mode?: "benchmark" | "mission";
   domain: ChallengeDomain;
@@ -399,6 +401,7 @@ export class PiRpcWorker {
       forbiddenHosts: this.options.forbiddenHosts,
       ...(this.options.allowedHosts?.length ? { allowedHosts: this.options.allowedHosts } : {}),
       ...(this.options.environmentConstraints ? { environmentConstraints: this.options.environmentConstraints } : {}),
+      ...(this.options.offlineProxyPort ? { offlineProxyPort: this.options.offlineProxyPort } : {}),
       domain: this.options.domain,
       maxNoProgressTurns: this.options.maxNoProgressTurns,
       flagPattern: this.options.flagPattern,

@@ -4,19 +4,30 @@
  * `.control/` 符号链接与路径穿越拦截、以及 `scope_policy.ts` / `evidence_gate.ts` 职责拆分后的行为一致性。
  */
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import { isFrameworkMetaNoise, sanitizeBoardWrite } from "../src/kernel/evidence_gate.js";
+import { buildWorkerCommandEnv, OfflineEgressProxy } from "../src/kernel/offline_guard.js";
 import {
   checkCommandScope,
   isControlDirectoryPath,
   isForbiddenTarget,
+  isInternalOrPrivateHost,
 } from "../src/kernel/scope_policy.js";
 import {
   checkCommandScope as checkCommandScopeViaFacade,
   sanitizeBoardWrite as sanitizeBoardWriteViaFacade,
 } from "../src/kernel/verifier_gate.js";
+import { parseCliArgs } from "../src/runners/cli.js";
+import { buildStaticSystemPrompt, buildTeamLeadSystemPrompt } from "../src/strategy/pacing.js";
 import { makeTempDir } from "./helpers.js";
 
 test("Phase 2 Layer 1: runtime_baseline cannot be disabled even when all Layer 2 env constraints are off", () => {
@@ -141,4 +152,214 @@ test("Phase 2 facade & evidence_gate: verifier_gate re-exports remain 100% compa
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("Offline mode static guard blocks public internet egress while preserving private targets and HTTP test payloads", () => {
+  const offlineCtx = {
+    proxyPort: 43210,
+    environmentConstraints: {
+      blockPlatformApis: true,
+      blockInfraPorts: true,
+      blockPrivateGateways: true,
+      blockPublicInternet: true,
+    },
+  };
+
+  // Host classifier sanity
+  assert.equal(isInternalOrPrivateHost("10.0.164.145"), true);
+  assert.equal(isInternalOrPrivateHost("172.18.0.8"), true);
+  assert.equal(isInternalOrPrivateHost("192.168.1.50"), true);
+  assert.equal(isInternalOrPrivateHost("127.0.0.1"), true);
+  assert.equal(isInternalOrPrivateHost("mysql"), true);
+  assert.equal(isInternalOrPrivateHost("app.internal"), true);
+  assert.equal(isInternalOrPrivateHost("api.github.com"), false);
+  assert.equal(isInternalOrPrivateHost("8.8.8.8"), false);
+
+  // Must BLOCK public internet egress, online package installs, DNS/raw socket tools, and proxy env unsetting
+  for (const cmd of [
+    "curl -s https://api.github.com/repos/pluck-cms/pluck",
+    "curl -sL -m 20 'https://raw.githubusercontent.com/user/repo/main/app.py'",
+    "curl -L api.github.com/repos/foo/bar",
+    "curl -s https://cveawg.mitre.org/api/cve/CVE-2024-1234",
+    "wget http://web.archive.org/cdx/search/cdx",
+    "git clone https://github.com/vulhub/vulhub",
+    "git clone git@github.com:vulhub/vulhub.git",
+    "python3 -c 'import urllib.request; print(urllib.request.urlopen(\"https://api.github.com\").read())'",
+    "pip install requests",
+    "python3 -m pip install pyjwt",
+    "npm install axios",
+    "brew install ffuf",
+    "dig github.com",
+    "nslookup google.com",
+    "nc 8.8.8.8 53",
+    "ssh root@1.1.1.1",
+    "unset HTTP_PROXY && python3 fetch.py",
+    "env -u HTTPS_PROXY curl http://10.0.164.145/",
+    "HTTP_PROXY='' python3 fetch.py",
+  ]) {
+    const v = checkCommandScope(cmd, offlineCtx);
+    assert.equal(v.forbidden, true, `Offline mode MUST block: ${cmd}`);
+    assert.equal(v.layer, "env_constraint");
+  }
+
+  // Must ALLOW private lab targets, loopback tunnels, local reads, and legitimate web test payloads
+  for (const cmd of [
+    "curl -s http://10.0.164.145:8080/login",
+    "curl -s http://172.18.0.8/config/connect.php",
+    "curl --socks5-hostname 127.0.0.1:10808 http://172.18.0.8/",
+    'curl -H "Host: admin.company.com" http://10.0.164.145/',
+    'curl -H "Origin: https://evil.com" -H "Referer: https://evil.com/p" http://10.0.164.145/api',
+    'curl -H "X-Forwarded-For: 8.8.8.8" http://10.0.164.145/',
+    'curl -d "email=admin@company.com&redirect=https://evil.com" http://10.0.164.145/login',
+    `curl -d '<svg xmlns="http://www.w3.org/2000/svg"/>' http://10.0.164.145/upload`,
+    'curl "http://10.0.164.145/fetch?url=https://example.com"',
+    "curl -s -L -o index.html -c cj.txt http://10.0.164.145/",
+    'grep -rn "https://github.com" ./src/',
+    "pip install --no-index ./local_pkg.whl",
+    "git status && git diff HEAD",
+    "nmap -Pn -p- 10.0.164.145",
+    'python3 - <<\'EOF\'\nimport requests\nrequests.post("http://10.0.164.145/api", headers={"Origin": "https://evil.com"})\nEOF',
+    // Shell variable host / path concatenation false-positive regression
+    "curl -s http://$HOST/admin",
+    "curl -s http://10.0.162.154$p",
+    // Inline XML / XSD / Spring / SOAP namespace URIs in offline payloads
+    `curl -s -X POST http://10.0.162.154/api -d '<web-app xmlns="http://xmlns.jcp.org/xml/ns/javaee"><tag xmlns:s="http://www.springframework.org/schema/beans"/></web-app>'`,
+    `curl -s -X POST http://10.0.162.154/soap -d '<Envelope xmlns="http://schemas.xmlsoap.org/soap/envelope/" xmlns:j="http://java.sun.com/xml/ns/javaee"/>'`,
+    // Code member access (self.ua) must not trigger .ua ccTLD heuristic
+    `python3 -c 'import urllib.request; self_req = type("X", (), {"ua": "curl/8.0"})(); print(self.ua if False else self_req.ua)' && curl -s http://10.0.162.154/`,
+    // IPv4-mapped IPv6 loopback/private literals
+    "curl -s http://[::ffff:7f00:1]:8080/health",
+    "curl -s http://[::ffff:127.0.0.1]:8080/health",
+  ]) {
+    const v = checkCommandScope(cmd, offlineCtx);
+    assert.equal(v.forbidden, false, `Offline mode MUST NOT false-positive on: ${cmd} (got: ${v.reason})`);
+  }
+
+  // Authority without shell variable MUST still be statically blocked even if path has $VAR
+  const pubWithVarPath = checkCommandScope("curl -s https://api.github.com/$REPO", offlineCtx);
+  assert.equal(pubWithVarPath.forbidden, true, "Public host with $VAR path MUST still be blocked");
+  assert.equal(pubWithVarPath.layer, "env_constraint");
+
+  // IPv4-mapped IPv6 helper boundary checks
+  assert.equal(isInternalOrPrivateHost("::ffff:7f00:1"), true);
+  assert.equal(isInternalOrPrivateHost("::ffff:127.0.0.1"), true);
+  assert.equal(isInternalOrPrivateHost("::ffff:10.0.162.154"), true);
+  assert.equal(isInternalOrPrivateHost("::ffff:0a00:a29a"), true);
+  assert.equal(isInternalOrPrivateHost("::ffff:8.8.8.8"), false);
+  assert.equal(isInternalOrPrivateHost("::ffff:0808:0808"), false);
+});
+
+test("OfflineEgressProxy blocks public HTTP/CONNECT and L0 LLM proxy SSRF while forwarding allowed private targets", async () => {
+  const blocked: Array<{ host: string; method: string }> = [];
+  const localTarget = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("PRIVATE_TARGET_OK");
+  });
+  await new Promise<void>((resolve) => localTarget.listen(0, "127.0.0.1", () => resolve()));
+  const targetPort = (localTarget.address() as AddressInfo).port;
+
+  const fakeLlmPort = 43219;
+  const offlineGuard = new OfflineEgressProxy({
+    llmProxyPort: fakeLlmPort,
+    benchmarkHost: "tsecbench.zc.tencent.com",
+    onBlock: (info) => blocked.push({ host: info.host, method: info.method }),
+  });
+  const guardPort = await offlineGuard.start();
+
+  const rawHttpProxyReq = (method: string, target: string): Promise<{ statusCode: number; body: string }> =>
+    new Promise((resolve, reject) => {
+      const sock = net.connect(guardPort, "127.0.0.1", () => {
+        sock.write(`${method} ${target} HTTP/1.1\r\nHost: ${target}\r\nConnection: close\r\n\r\n`);
+      });
+      let data = "";
+      sock.on("data", (chunk) => {
+        data += chunk.toString("utf-8");
+      });
+      sock.on("end", () => {
+        const m = /^HTTP\/1\.1\s+(\d+)/.exec(data);
+        resolve({ statusCode: m ? Number(m[1]) : 0, body: data });
+      });
+      sock.on("error", reject);
+    });
+
+  try {
+    // 1. Public HTTP request blocked with 403
+    const pubHttp = await rawHttpProxyReq("GET", "http://api.github.com/repos/foo/bar");
+    assert.equal(pubHttp.statusCode, 403);
+    assert.match(pubHttp.body, /OfflineGuard/);
+
+    // 2. Public HTTPS CONNECT tunnel blocked with 403
+    const pubConnect = await rawHttpProxyReq("CONNECT", "api.github.com:443");
+    assert.equal(pubConnect.statusCode, 403);
+
+    // 3. Public IP CONNECT blocked with 403
+    const pubIp = await rawHttpProxyReq("CONNECT", "8.8.8.8:443");
+    assert.equal(pubIp.statusCode, 403);
+
+    // 4. SSRF attempt back to L0 LLM proxy port blocked with 403
+    const llmSsrf = await rawHttpProxyReq("CONNECT", `127.0.0.1:${fakeLlmPort}`);
+    assert.equal(llmSsrf.statusCode, 403);
+
+    // 5. Allowed local target succeeds through proxy
+    const okPrivate = await rawHttpProxyReq("GET", `http://127.0.0.1:${targetPort}/hello`);
+    assert.equal(okPrivate.statusCode, 200);
+    assert.match(okPrivate.body, /PRIVATE_TARGET_OK/);
+
+    // 6. Real python3 subprocess using buildWorkerCommandEnv: script-hidden public request is blocked, local target succeeds
+    const workerEnv = buildWorkerCommandEnv(
+      { ...process.env, BENCHMARK_TOKEN: "secret-should-strip", HTTP_PROXY: "http://198.18.0.1:7890" },
+      {
+        allowedTargets: [`127.0.0.1:${targetPort}`, "10.0.164.145:80"],
+        offlineProxyPort: guardPort,
+      },
+    );
+    assert.equal(workerEnv.BENCHMARK_TOKEN, undefined);
+    assert.equal(workerEnv.HTTP_PROXY, `http://127.0.0.1:${guardPort}`);
+    assert.equal(workerEnv.HTTPS_PROXY, `http://127.0.0.1:${guardPort}`);
+    assert.match(workerEnv.NO_PROXY ?? "", /10\.0\.164\.145/);
+
+    const { stdout } = await execFileAsync(
+      "python3",
+      [
+        "-c",
+        `import urllib.request, urllib.error
+ok = urllib.request.urlopen("http://127.0.0.1:${targetPort}/hello", timeout=5).read().decode()
+try:
+    urllib.request.urlopen("http://api.github.com/", timeout=5)
+    pub_http = "UNEXPECTED_OK"
+except urllib.error.HTTPError as e:
+    pub_http = f"BLOCKED_{e.code}"
+try:
+    urllib.request.urlopen("https://api.github.com/", timeout=5)
+    pub_https = "UNEXPECTED_OK"
+except Exception as e:
+    pub_https = "BLOCKED_HTTPS" if "403" in str(e) or "Forbidden" in str(e) else f"ERR:{e}"
+print(ok + "|" + pub_http + "|" + pub_https)`,
+      ],
+      { env: workerEnv, encoding: "utf-8", timeout: 10_000 },
+    );
+    const pyOut = stdout.trim();
+    assert.equal(pyOut, "PRIVATE_TARGET_OK|BLOCKED_403|BLOCKED_HTTPS");
+    assert.ok(blocked.some((b) => b.host === "api.github.com" && b.method === "CONNECT"));
+    assert.ok(blocked.some((b) => b.host === "api.github.com" && b.method === "GET"));
+  } finally {
+    await offlineGuard.stop();
+    await new Promise<void>((resolve) => localTarget.close(() => resolve()));
+  }
+});
+
+test("CLI --offline / --no-internet boolean flags and static offline system prompt work as expected", () => {
+  const parsed = parseCliArgs(["--offline", "run", "--profile", "balanced"]);
+  assert.equal(parsed.command, "run");
+  assert.equal(parsed.flags.offline, "true");
+  assert.equal(parsed.flags.profile, "balanced");
+
+  const parsedAlias = parseCliArgs(["--no-internet", "mission", "--goal", "audit"]);
+  assert.equal(parsedAlias.command, "mission");
+  assert.equal(parsedAlias.flags["no-internet"], "true");
+
+  assert.match(buildStaticSystemPrompt("web", { offline: true }), /OFFLINE SANDBOX MODE/);
+  assert.doesNotMatch(buildStaticSystemPrompt("web"), /OFFLINE SANDBOX MODE/);
+  assert.match(buildTeamLeadSystemPrompt("web", { offline: true }), /OFFLINE SANDBOX MODE/);
+  assert.doesNotMatch(buildTeamLeadSystemPrompt("web"), /OFFLINE SANDBOX MODE/);
 });

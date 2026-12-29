@@ -34,9 +34,11 @@ export interface SseForwardResult {
   ttftMs: number;
   usage: CapturedUsage | null;
   rawUsage: Record<string, unknown> | null;
-  /** 上游原始或护栏触发的终止原因（如 stop / length / tool_calls / guard_abort） */
+  /** 上游原始或护栏触发的终止原因（如 stop / length / tool_calls / guard_abort / empty_upstream_stream / incomplete_stream） */
   finishReason: string | null;
   preFirstByteIdleTimeout: boolean;
+  /** 上游返回 200 SSE 但未输出任何有效分片/usage/finish_reason 即提前断开（且尚未向客户端写出响应头），可由 L0 无损重试 */
+  preFirstByteEmptyStream: boolean;
   guards: string[];
 }
 
@@ -417,6 +419,30 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
       rawUsage: capturedRawUsage,
       finishReason: "stream_idle_timeout",
       preFirstByteIdleTimeout: true,
+      preFirstByteEmptyStream: false,
+      guards: Array.from(triggeredGuards),
+    };
+  }
+
+  // 上游 200 SSE 未写出任何响应头与有效内容就提前断流：不向客户端吐 0 字节 200，交由 L0 在首字节前窗口无损重试/切换
+  if (
+    !wroteHead &&
+    !abortedByGuard &&
+    !streamIdleTimedOut &&
+    !capturedFinishReason &&
+    !capturedUsage &&
+    !emittedDone &&
+    !res.destroyed &&
+    !res.writableEnded
+  ) {
+    triggeredGuards.add("empty_upstream_stream");
+    return {
+      ttftMs,
+      usage: capturedUsage,
+      rawUsage: capturedRawUsage,
+      finishReason: "empty_upstream_stream",
+      preFirstByteIdleTimeout: false,
+      preFirstByteEmptyStream: true,
       guards: Array.from(triggeredGuards),
     };
   }
@@ -428,6 +454,11 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
   } else if (!abortedByGuard && !emittedDone && bufferedToolCalls.size > 0 && !toolCallsFlushed) {
     flushBufferedToolCalls();
   }
+  // 流中已写出部分响应头/分片但上游异常断开未发送 finish_reason：补齐护栏与终止原因，确保 llm_proxy.jsonl 如实留痕
+  if (wroteHead && !abortedByGuard && !streamIdleTimedOut && !capturedFinishReason) {
+    triggeredGuards.add("incomplete_stream");
+    capturedFinishReason = "incomplete_stream";
+  }
   if (!res.writableEnded) res.end();
 
   return {
@@ -436,6 +467,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
     rawUsage: capturedRawUsage,
     finishReason: capturedFinishReason,
     preFirstByteIdleTimeout: false,
+    preFirstByteEmptyStream: false,
     guards: Array.from(triggeredGuards),
   };
 }

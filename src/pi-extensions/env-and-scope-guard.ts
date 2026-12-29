@@ -6,7 +6,7 @@ import {
   type BashSpawnHook,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { stripSensitiveEnv } from "../kernel/utils.js";
+import { buildWorkerCommandEnv } from "../kernel/offline_guard.js";
 import {
   checkCommandScope,
   hasPeerIsolatedCommandReference,
@@ -30,10 +30,10 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
   pi.on("session_before_compact", () => ({ cancel: true }));
   pi.on("cache_warming_decision", () => ({ action: "stop" as const }));
 
-  // Override `bash` tool with clean-room BashSpawnHook (reusing canonical stripSensitiveEnv)
+  // Override `bash` tool with clean-room BashSpawnHook (物理剥离密钥 + 离线模式自动注入 L0 出网守卫代理)
   const cleanRoomHook: BashSpawnHook = (ctx) => ({
     ...ctx,
-    env: stripSensitiveEnv(ctx.env),
+    env: buildWorkerCommandEnv(ctx.env, cfg),
   });
 
   const cwd = cfg?.workerDir ?? process.cwd();

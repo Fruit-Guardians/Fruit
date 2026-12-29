@@ -8,6 +8,7 @@
 import { execFileSync } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { buildWorkerCommandEnv } from "./offline_guard.js";
 import { sleep } from "./utils.js";
 import { loadWorkerConfig } from "./worker_config.js";
 
@@ -30,10 +31,11 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_RE, "");
 }
 
-function runTmux(socket: string, args: string[], timeoutMs = 10_000): string {
+function runTmux(socket: string, args: string[], timeoutMs = 10_000, env?: NodeJS.ProcessEnv): string {
   return execFileSync("tmux", ["-L", socket, ...args], {
     encoding: "utf-8",
     timeout: timeoutMs,
+    ...(env ? { env } : {}),
     stdio: ["ignore", "pipe", "pipe"],
   });
 }
@@ -113,10 +115,11 @@ export async function executePtyAction(
   socket: string,
   cwd: string,
   params: PtyActionParams,
+  env?: NodeJS.ProcessEnv,
 ): Promise<string> {
   if (params.action === "list") {
     try {
-      const out = runTmux(socket, ["list-sessions", "-F", "#{session_name}"]).trim();
+      const out = runTmux(socket, ["list-sessions", "-F", "#{session_name}"], 10_000, env).trim();
       return `[pty list]\n${out || "(no active sessions)"}`;
     } catch {
       return `[pty list]\n(no active sessions)`;
@@ -128,26 +131,31 @@ export async function executePtyAction(
   if (params.action === "open") {
     const startCmd = params.cmd?.trim() || "/bin/bash";
     try {
-      runTmux(socket, ["kill-session", "-t", sess]);
+      runTmux(socket, ["kill-session", "-t", sess], 10_000, env);
     } catch {
       // Session didn't exist yet
     }
-    runTmux(socket, [
-      "new-session",
-      "-d",
-      "-s",
-      sess,
-      "-c",
-      cwd,
-      "-x",
-      "220",
-      "-y",
-      "60",
-      startCmd,
-    ]);
+    runTmux(
+      socket,
+      [
+        "new-session",
+        "-d",
+        "-s",
+        sess,
+        "-c",
+        cwd,
+        "-x",
+        "220",
+        "-y",
+        "60",
+        startCmd,
+      ],
+      10_000,
+      env,
+    );
     const waitMs = Math.min(Math.max(params.wait_ms ?? 300, 50), 5000);
     await sleep(waitMs);
-    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", "-120"]));
+    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", "-120"], 10_000, env));
     return `[pty open:${sess}]\n${out.trimEnd()}`;
   }
 
@@ -219,7 +227,9 @@ export default function registerPtyTool(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = params as PtyActionParams;
       const targetSocket = p.scope === "shared" ? sharedSocket : workerSocket;
-      const output = await executePtyAction(targetSocket, ctx.cwd, p);
+      // 同步应用洁净室与离线代理环境变量，避免交互式 PTY 会话绕过 --offline 约束
+      const ptyEnv = buildWorkerCommandEnv(process.env, cfg);
+      const output = await executePtyAction(targetSocket, ctx.cwd, p, ptyEnv);
       return {
         content: [{ type: "text", text: output }],
         details: { session: p.session ?? "", scope: p.scope ?? "worker", action: p.action },

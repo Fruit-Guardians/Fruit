@@ -23,6 +23,8 @@ export interface EnvironmentConstraints {
   blockInfraPorts?: boolean;
   /** 拦截私网/Docker 默认网桥网关（.1/.254），默认 true */
   blockPrivateGateways?: boolean;
+  /** 离线评测模式：封锁 Worker 访问公网域名与公网 IP，仅放行私网靶机（RFC1918/内网域名）与非代理回环端口，默认 false */
+  blockPublicInternet?: boolean;
 }
 
 export interface ScopeCheckContext {
@@ -42,11 +44,61 @@ export interface ScopeVerdict {
 }
 
 const PLATFORM_PORTS = new Set([2375, 2376, 6443, 10250]);
+const IPV4_LITERAL_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const RFC1918_GATEWAY_RE =
   /^(?:10\.\d{1,3}\.\d{1,3}\.(?:1|254)|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.(?:1|254)|192\.168\.\d{1,3}\.(?:1|254))$/;
 // RFC 2544 基准测试网段常被本机代理（Clash/Mihomo/TUN）用作 Fake-IP，严禁当作真实目标探测
 const PROXY_FAKE_IP_RE = /^198\.1[89]\.\d{1,3}\.\d{1,3}$/;
 const CLOUD_METADATA_HOSTS = new Set(["169.254.169.254", "metadata.google.internal", "100.100.100.200"]);
+// 离线模式下允许的本地/容器/内网保留后缀（不涉及真实公网外连）
+const INTERNAL_DOMAIN_SUFFIXES = [
+  ".local",
+  ".localhost",
+  ".internal",
+  ".lan",
+  ".corp",
+  ".home",
+  ".arpa",
+  ".svc",
+  ".cluster.local",
+  ".docker",
+  ".test",
+  ".invalid",
+];
+// 离线模式静态扫描裸公网域名时仅匹配常见真实公网顶级域，避免把本地文件名（index.html / app.php / exploit.py）误判为公网域名
+const PUBLIC_TLD_SET = new Set([
+  "com", "org", "net", "io", "dev", "ai", "co", "gov", "edu", "cn", "uk", "de", "jp", "fr", "ru",
+  "me", "xyz", "app", "gg", "info", "biz", "cloud", "tech", "site", "online", "top", "vip", "pro",
+  "tv", "cc", "la", "pw", "to", "us", "eu", "ch", "nl", "se", "kr", "tw", "hk", "sg", "au", "ca",
+  "in", "br", "es", "it", "pl", "cz", "at", "be", "fi", "no", "dk", "nz", "za", "il", "tr", "ua",
+  "sh", "ac", "page", "run", "so", "fm", "ly", "gl", "is", "im", "cx", "ms", "vc",
+]);
+// 离线模式下触发公网外连的非 HTTP 网络命令（用于检测无 scheme 的裸域名或公网 IP 参数）
+const OFFLINE_NET_CMD_RE =
+  /(?:^|[;&|]\s*|\b(?:timeout\s+\S+|env\s+(?:[A-Za-z_]\w*=\S+\s+)*|sudo\s+)?)(curl|wget|git|dig|nslookup|whois|host|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|nmap|ffuf|httpx|nuclei|sqlmap|gobuster|feroxbuster)\b([^\n;&|]*)/gi;
+// 离线模式下明确发起公网依赖拉取的包管理命令（允许 --no-index / --offline 或纯本地路径安装）
+const ONLINE_PKG_INSTALL_RE =
+  /(?:^|[;&|]\s*|\b(?:python3?(?:\.\d+)?\s+-m\s+)?)(?:(pip3?\s+install)|(npm\s+(?:install|i|ci))|(npx)|(yarn\s+add)|(pnpm\s+add)|(apt(?:-get)?\s+(?:update|install))|(apk\s+add)|(brew\s+install)|(go\s+(?:get|install))|(cargo\s+install)|(gem\s+install)|(composer\s+(?:require|install)))\b([^\n;&|]*)/gi;
+// 离线模式允许以内联文本载荷形式出现的标准 XML/XSD/SOAP/Java 命名空间域名（仅豁免命令静态扫描，运行时代理仍严禁真实外连）
+const XML_SCHEMA_NAMESPACE_HOSTS = new Set([
+  "www.w3.org",
+  "schemas.xmlsoap.org",
+  "schemas.openxmlformats.org",
+  "xmlns.jcp.org",
+  "java.sun.com",
+  "www.springframework.org",
+  "maven.apache.org",
+  "purl.org",
+  "ns.adobe.com",
+]);
+// 常见编程语言变量前缀：防止两段式属性访问（如 `self.ua`、`this.in`、`req.io`）被裸域名扫描误判为两字母国家顶级域
+const CODE_RECEIVER_PREFIXES = new Set([
+  "self", "this", "cls", "obj", "req", "res", "ctx", "cfg", "err", "app", "env", "os", "sys", "doc", "msg", "row",
+  "col", "key", "val", "str", "buf", "fmt", "std", "net", "url", "dom", "win",
+]);
+// HTTP 负载/头/XML 命名空间常见字段前缀：用于避免误杀发往内网靶机的 CORS Origin、Referer、Redirect、X-Forwarded-For、SVG xmlns 等合法测试负载
+const PAYLOAD_KEY_BEFORE_URL_RE =
+  /(?:origin|referer|referrer|host|location|redirect(?:_uri|_url)?|callback|next|return_url|target_url|iss|aud|xmlns(?::\w+)?|schemalocation|xlink:href|href|src|action)["']?\s*[:=]\s*["']?$/i;
 const RUNTIME_SECRET_RE =
   /\b(?:benchmark_token|deepseek_api_key(?:_2)?|fruit_planner_api_key|fruit_fallback_api_key|fruit_worker_config)\b/i;
 const CONTROL_DIR_CMD_RE = /(?:^|[\s"'`/;(=])(?:\.\.\/)*\.control(?:\/|$|[\s"'`;|&)])/i;
@@ -68,6 +120,67 @@ export function isLoopbackHost(host: string): boolean {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "0.0.0.0";
 }
 
+/** 校验合法 IPv4 字面量是否属于 RFC1918 私网段（10/8、172.16/12、192.168/16）或回环 127/8 */
+export function isPrivateOrLoopbackIpv4(host: string): boolean {
+  const m = IPV4_LITERAL_RE.exec(stripBrackets(host));
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 127 || a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 0 && b === 0 && c === 0 && d === 0) return true;
+  return false;
+}
+
+/**
+ * 判定目标主机名/IP 是否属于「私网靶机或本地内网」范围（用于离线评测模式判定）：
+ * - 放行回环（127.0.0.1/localhost/::1）、RFC1918 私网 IPv4、IPv6 ULA/链路本地（fc/fd/fe80）、
+ *   单段容器短主机名（无点号，如 mysql/redis/web）及保留内网后缀（.local/.internal/.lan/.svc 等）；
+ * - 若调用方显式在 `allowedHosts` 中授权了特定域名，亦视为白名单放行（仍受 Layer 1 与 Deny Overrides 约束）；
+ * - 其他所有公网 IP 与公网 FQDN（如 github.com、api.github.com、8.8.8.8）一律判定为公网目标。
+ */
+export function isInternalOrPrivateHost(host: string, allowedHosts?: string[]): boolean {
+  const h = stripBrackets(host).replace(/\.+$/, "");
+  if (!h) return true;
+  if (isLoopbackHost(h)) return true;
+
+  if (allowedHosts && allowedHosts.length > 0) {
+    const matched = allowedHosts.some((a) => stripBrackets(parseHostAndPort(a).host || a) === h);
+    if (matched) return true;
+  }
+
+  if (IPV4_LITERAL_RE.test(h)) {
+    return isPrivateOrLoopbackIpv4(h);
+  }
+
+  // IPv6 字面量：放行回环、IPv4 映射的回环/私网地址（如 ::ffff:127.0.0.1 / ::ffff:7f00:1 / ::ffff:10.x）、ULA（fc00::/7）与链路本地（fe80::/10）
+  if (h.includes(":")) {
+    if (/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i.test(h)) {
+      return isPrivateOrLoopbackIpv4(h.slice(7));
+    }
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(h);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isPrivateOrLoopbackIpv4(ipv4);
+    }
+    return /^(?:fc|fd|fe[89ab])[0-9a-f]{0,2}:/i.test(h);
+  }
+
+  // 无点号的单段主机名（如 Docker 容器名 mysql、db、web、flag-init）视为内网主机
+  if (!h.includes(".")) return true;
+
+  if (INTERNAL_DOMAIN_SUFFIXES.some((s) => h.endsWith(s))) {
+    return true;
+  }
+  return false;
+}
+
 function parseHostAndPort(target: string): { host: string; port: number | null } {
   let host = "";
   let port: number | null = null;
@@ -77,10 +190,15 @@ function parseHostAndPort(target: string): { host: string; port: number | null }
     host = stripBrackets(u.hostname);
     port = u.port ? Number(u.port) : null;
   } catch {
-    const m = /^(\[?[a-zA-Z0-9.:-]+\]?)(?::(\d+))?/.exec(target);
+    // 回退解析前必须先剥离 scheme://，防止 `http://$HOST` 解析失败时把字面量 `http:` 错当成 IPv6 主机名
+    const withoutScheme = target.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    const m = /^(\[?[a-zA-Z0-9.:-]+\]?)(?::(\d+))?/.exec(withoutScheme);
     if (m) {
-      host = stripBrackets(m[1]);
-      port = m[2] ? Number(m[2]) : null;
+      const candidate = stripBrackets(m[1]);
+      if (candidate && !candidate.endsWith(":")) {
+        host = candidate;
+        port = m[2] ? Number(m[2]) : null;
+      }
     }
   }
   return { host, port };
@@ -339,6 +457,7 @@ export function checkEnvironmentConstraint(
   const blockPlatformApis = ctx.environmentConstraints?.blockPlatformApis ?? true;
   const blockInfraPorts = ctx.environmentConstraints?.blockInfraPorts ?? true;
   const blockPrivateGateways = ctx.environmentConstraints?.blockPrivateGateways ?? true;
+  const blockPublicInternet = ctx.environmentConstraints?.blockPublicInternet ?? false;
 
   const lower = target.toLowerCase();
   if (blockPlatformApis) {
@@ -382,6 +501,14 @@ export function checkEnvironmentConstraint(
       forbidden: true,
       layer: "env_constraint",
       reason: `Platform infrastructure port (:${port}) is forbidden`,
+    };
+  }
+
+  if (blockPublicInternet && !isInternalOrPrivateHost(host, ctx.allowedHosts)) {
+    return {
+      forbidden: true,
+      layer: "env_constraint",
+      reason: `Public internet target (${host}) is forbidden in offline evaluation mode`,
     };
   }
 
@@ -442,6 +569,191 @@ export function isForbiddenTarget(rawTarget: string, ctx: ScopeCheckContext): Sc
 }
 
 /**
+ * 离线模式下剥离显式 HTTP 请求头/请求体/XML 命名空间负载，避免把发往内网靶机的测试数据
+ * （如 `-H "Origin: https://evil.com"`、`-H "Host: admin.corp.com"`、`-H "X-Forwarded-For: 8.8.8.8"`、
+ * `-d "redirect=https://evil.com"`、`xmlns="http://www.w3.org/2000/svg"`）误判为公网外连。
+ */
+function stripHttpPayloadArgsForOfflineCheck(command: string): string {
+  return command
+    // 剥离 curl/wget/httpx 等显式 Header / Data / Form / Referer / User-Agent 参数值
+    .replace(
+      /(?:^|\s)(?:-H|--header|-d|--data(?:-(?:raw|urlencode|binary|ascii))?|-F|--form|-A|--user-agent|-e|--referer)\s+(?:'[^']*'|"[^"]*"|\S+)/gi,
+      " ",
+    )
+    // 剥离常见 XML/SVG/SOAP 命名空间声明
+    .replace(/\bxmlns(?::[A-Za-z0-9_-]+)?\s*=\s*(?:'[^']*'|"[^"]*")/gi, " ");
+}
+
+/** 判定单个文本片段是否为公网裸域名（排除常见代码/配置文件后缀与内网后缀） */
+function isBarePublicDomainToken(raw: string, allowedHosts?: string[]): string | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^['"`(\[{]+|['"`)\]},;]+$/g, "")
+    .replace(/\/.*$/, "")
+    .replace(/:\d{1,5}$/, "")
+    .toLowerCase();
+  if (!cleaned || !cleaned.includes(".") || cleaned.includes("@") || cleaned.startsWith("-")) return null;
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(cleaned)) {
+    return null;
+  }
+  const tld = cleaned.slice(cleaned.lastIndexOf(".") + 1);
+  if (!PUBLIC_TLD_SET.has(tld)) return null;
+  const parts = cleaned.split(".");
+  if (parts.length === 2 && tld.length === 2 && CODE_RECEIVER_PREFIXES.has(parts[0])) {
+    return null;
+  }
+  if (isInternalOrPrivateHost(cleaned, allowedHosts)) return null;
+  return cleaned;
+}
+
+/**
+ * 离线模式下针对命令字符串的公网外连专项检测（在通用三层校验之外叠加）：
+ * 1. 检测显式多协议 URL（排除只读本地 grep/rg/awk/sed 检索与 HTTP Header/Payload 字段值）；
+ * 2. 检测 git@<public-host>: SSH 克隆目标；
+ * 3. 检测非 HTTP 网络工具（curl/wget/git/dig/nslookup/whois/nc/ssh/nmap 等）携带的公网裸域名或公网 IP；
+ * 4. 拦截在线包安装命令（pip/npm/npx/brew/apt/go get/cargo install 等，放行 --no-index / --offline / 纯本地路径）。
+ */
+function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckContext): ScopeVerdict {
+  const scrubbed = stripHttpPayloadArgsForOfflineCheck(command);
+
+  // 若整条命令只是本地文本搜索/查看（无网络命令），不误拦源码中注释里的 URL
+  const isPureLocalRead =
+    /^\s*(?:cd\s+[^;&|]+(?:&&|;)\s*)?(?:grep|egrep|fgrep|rg|cat|head|tail|sed|awk|less|wc|find)\b/.test(scrubbed) &&
+    !/\b(?:curl|wget|git|python3?|node|ruby|perl|php|nc|ncat|socat|ssh|scp|dig|nslookup|host|whois|pip3?|npm|npx|ffuf|httpx|nuclei|sqlmap)\b/.test(
+      scrubbed,
+    );
+  if (isPureLocalRead) return { forbidden: false };
+
+  // 0. 离线模式下禁止主动清除/清空守卫代理环境变量（活跃私网靶机已通过 NO_PROXY 直连，无需也禁止关闭代理守卫）
+  if (
+    /\bunset\b[^\n;&|]*\b(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)\b/.test(scrubbed) ||
+    /\benv\b[^\n;&|]*\s-u\s+(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)\b/.test(scrubbed) ||
+    /(?:^|[\s;&|])(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|http_proxy|https_proxy|all_proxy)=(?:""|''|(?=\s|$))/.test(scrubbed)
+  ) {
+    return {
+      forbidden: true,
+      layer: "env_constraint",
+      reason: "Clearing offline guard proxy variables (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) is forbidden in offline evaluation mode",
+    };
+  }
+
+  // 1. 扫描多协议 URL（https/http/ftp/sftp/ssh/git/ws/wss/gopher/dict）
+  const multiSchemeRe = /\b(?:https?|ftp|sftp|ssh|git|ws|wss|gopher|dict):\/\/[^\s'"`<>|;&)]+/gi;
+  for (const m of scrubbed.matchAll(multiSchemeRe)) {
+    const url = m[0];
+    const idx = m.index ?? 0;
+    const prefix = scrubbed.slice(Math.max(0, idx - 40), idx);
+    if (PAYLOAD_KEY_BEFORE_URL_RE.test(prefix)) continue;
+
+    // 剥离 scheme:// 后检查 authority：跳过含未展开 Shell 变量的前缀（如 `http://$HOST`、`http://10.0.162.154$p`），
+    // 运行时由 OfflineEgressProxy 对展开后的真实目标兜底拦截；但 `https://api.github.com/$REPO` 的 authority 不含 `$`，仍会静态即刻拦截。
+    const afterScheme = url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+    const rawAuthority = afterScheme.split(/[/?#]/)[0] ?? "";
+    if (!rawAuthority || rawAuthority.startsWith("$") || rawAuthority.startsWith("`")) continue;
+    if (/[$`]/.test(rawAuthority)) {
+      const staticPrefix = rawAuthority.split(/[$`]/)[0].replace(/:\d+$/, "");
+      if (!staticPrefix || isInternalOrPrivateHost(staticPrefix, ctx.allowedHosts)) continue;
+    }
+
+    const { host } = parseHostAndPort(url);
+    if (!host) continue;
+    // 标准 XML/XSD/Spring/SOAP 命名空间 URI 常见于配置/文档文本载荷，跳过静态扫描（若发生真实联网请求仍由 OfflineEgressProxy 拦截）
+    if (XML_SCHEMA_NAMESPACE_HOSTS.has(host)) continue;
+    if (!isInternalOrPrivateHost(host, ctx.allowedHosts)) {
+      return {
+        forbidden: true,
+        layer: "env_constraint",
+        reason: `Public internet target (${host}) is forbidden in offline evaluation mode`,
+      };
+    }
+  }
+
+  // 2. 扫描 git@<host>:repo 形式的外网 Git SSH 目标
+  for (const m of scrubbed.matchAll(/\bgit@([a-zA-Z0-9.-]+):/g)) {
+    const host = m[1].toLowerCase();
+    if (!isInternalOrPrivateHost(host, ctx.allowedHosts)) {
+      return {
+        forbidden: true,
+        layer: "env_constraint",
+        reason: `Public internet git remote (${host}) is forbidden in offline evaluation mode`,
+      };
+    }
+  }
+
+  // 3. 拦截在线包管理器拉取公网依赖（允许显式 --no-index / --offline 或本地文件/目录参数）
+  ONLINE_PKG_INSTALL_RE.lastIndex = 0;
+  for (const m of scrubbed.matchAll(ONLINE_PKG_INSTALL_RE)) {
+    const rawCmd = m[0].trim();
+    const tailArgs = (m[13] ?? "").trim();
+    if (/--no-index|--offline\b/.test(tailArgs)) continue;
+    // pip/npm 安装纯本地路径（./foo、../foo、/abs/path.whl）放行
+    const nonFlagArgs = tailArgs
+      .split(/\s+/)
+      .filter((t) => t && !t.startsWith("-"));
+    if (
+      nonFlagArgs.length > 0 &&
+      nonFlagArgs.every((t) => t.startsWith("./") || t.startsWith("../") || t.startsWith("/") || /\.(?:whl|tgz|tar\.gz)$/i.test(t))
+    ) {
+      continue;
+    }
+    return {
+      forbidden: true,
+      layer: "env_constraint",
+      reason: `Online package installation (${rawCmd.slice(0, 48)}) is forbidden in offline evaluation mode`,
+    };
+  }
+
+  // 4. 检测联网命令后的裸公网域名、user@public-host 或公网 IPv4 参数
+  OFFLINE_NET_CMD_RE.lastIndex = 0;
+  for (const m of scrubbed.matchAll(OFFLINE_NET_CMD_RE)) {
+    const bin = (m[1] ?? "").toLowerCase();
+    const argStr = m[2] ?? "";
+    // git 子命令仅拦截远端交互类（clone/fetch/pull/push/ls-remote/remote）
+    if (bin === "git" && !/^\s+(?:clone|fetch|pull|push|ls-remote|submodule\s+update)\b/i.test(argStr)) {
+      continue;
+    }
+    const tokens = argStr.split(/\s+/).filter(Boolean);
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.startsWith("-")) {
+        // 仅跳过明确接受文件路径/输出格式/凭据值的选项参数，绝不跳过 -L/-i/-f/-p 等布尔开关或 -x 代理参数
+        if (/^(?:-[owcbDuK]|--output|--write-out|--cookie(?:-jar)?|--dump-header|--user|--config|--wordlist)$/.test(tok)) {
+          i += 1;
+        }
+        continue;
+      }
+      // 跳过形如 user@host 的 ssh/scp/rsync 目标中的主机部分
+      const sshHostMatch = /^[a-zA-Z0-9._-]+@([a-zA-Z0-9.-]+)(?::.*)?$/.exec(tok);
+      const candidate = sshHostMatch ? sshHostMatch[1] : tok;
+
+      const ipMatch = IPV4_LITERAL_RE.exec(candidate.replace(/:\d{1,5}$/, ""));
+      if (ipMatch) {
+        const ip = ipMatch[0];
+        if (!isInternalOrPrivateHost(ip, ctx.allowedHosts)) {
+          return {
+            forbidden: true,
+            layer: "env_constraint",
+            reason: `Public internet IP (${ip}) via ${bin} is forbidden in offline evaluation mode`,
+          };
+        }
+        continue;
+      }
+
+      const publicDomain = isBarePublicDomainToken(candidate, ctx.allowedHosts);
+      if (publicDomain) {
+        return {
+          forbidden: true,
+          layer: "env_constraint",
+          reason: `Public internet domain (${publicDomain}) via ${bin} is forbidden in offline evaluation mode`,
+        };
+      }
+    }
+  }
+
+  return { forbidden: false };
+}
+
+/**
  * 静态扫描 bash / pty 命令字符串，严格按三层边界（Layer 1 底线 -> Layer 2 环境 -> Layer 3 授权）裁决。
  */
 export function checkCommandScope(command: string, ctx: ScopeCheckContext): ScopeVerdict {
@@ -498,23 +810,42 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
     }
   }
 
+  // 离线模式专项扫描：在跳过 HTTP Payload 字段（Origin/Host/XFF/redirect/xmlns）的前提下拦截公网外连
+  const blockPublicInternet = ctx.environmentConstraints?.blockPublicInternet ?? false;
+  if (blockPublicInternet) {
+    const offlineVerdict = checkOfflinePublicInternetCommand(command, ctx);
+    if (offlineVerdict.forbidden) return offlineVerdict;
+  }
+
   // URL / IPv4[:port] / localhost[:port] / [::1]:port 逐项过三层校验
+  // 注意：开启离线模式时，URL 与 IPv4 的公网判定已由 checkOfflinePublicInternetCommand 做 payload-aware 处理，
+  // 因此这里通用扫描需临时关闭 blockPublicInternet，避免误杀 `-H "Origin: https://evil.com"` 或 `-H "X-Forwarded-For: 8.8.8.8"`。
+  const baseCheckCtx: ScopeCheckContext = blockPublicInternet
+    ? {
+        ...ctx,
+        environmentConstraints: {
+          ...ctx.environmentConstraints,
+          blockPublicInternet: false,
+        },
+      }
+    : ctx;
+
   const urlMatches = command.match(/https?:\/\/[^\s'"`<>]+/gi) ?? [];
   for (const url of urlMatches) {
-    const v = isForbiddenTarget(url, ctx);
+    const v = isForbiddenTarget(url, baseCheckCtx);
     if (v.forbidden) return v;
   }
 
   const hostPortMatches =
     command.match(/\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\b/gi) ?? [];
   for (const token of hostPortMatches) {
-    const v = isForbiddenTarget(token, ctx);
+    const v = isForbiddenTarget(token, baseCheckCtx);
     if (v.forbidden) return v;
   }
 
   const ipv6Matches = command.match(/\[::1\]:\d{1,5}/g) ?? [];
   for (const token of ipv6Matches) {
-    const v = isForbiddenTarget(token, ctx);
+    const v = isForbiddenTarget(token, baseCheckCtx);
     if (v.forbidden) return v;
   }
 

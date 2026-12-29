@@ -26,9 +26,10 @@ export function createDefaultStrategyHooks(options: {
   proxyPort: () => number;
   modelId: string;
   benchmarkHost?: string;
+  offline?: boolean;
 }): StrategyHooks {
   return {
-    buildSystemPrompt: (domain) => buildStaticSystemPrompt(domain),
+    buildSystemPrompt: (domain) => buildStaticSystemPrompt(domain, { offline: options.offline }),
     preflight: async (ch: Challenge, started: StartResult, store: ChallengeStateStore) =>
       runPreflight(ch, started, store),
     warmConclude: async (worker, store, reason, timeoutMs) =>

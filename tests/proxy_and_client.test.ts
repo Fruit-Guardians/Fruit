@@ -6,6 +6,7 @@ import test from "node:test";
 import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { loadProfile } from "../src/runners/cli.js";
 import { rewriteHostedUrl, TSecClient } from "../src/kernel/tsec_client.js";
+import { formatLeadBudgetSuffix } from "../src/strategy/team.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
@@ -453,4 +454,286 @@ test("Sticky watermark observation masking compacts old tool outputs while keepi
     await mockLlm.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("LocalLlmProxy retries empty pre-first-byte SSE streams and logs mid-stream incomplete_stream drops", async () => {
+  const dir = makeTempDir("fruit-sse-drop-");
+  const proxyLogPath = path.join(dir, "llm_proxy.jsonl");
+  let mode: "empty_then_ok" | "mid_drop" = "empty_then_ok";
+  let reqCount = 0;
+
+  const flakyUpstream = http.createServer((_req, res) => {
+    reqCount++;
+    if (mode === "empty_then_ok" && reqCount === 1) {
+      // Simulate upstream returning HTTP 200 text/event-stream and immediately closing with 0 bytes
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end();
+      return;
+    }
+    if (mode === "empty_then_ok") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({
+          id: "c-ok",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: { role: "assistant", content: "recovered-ok" }, finish_reason: null }],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: "c-ok",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 120, completion_tokens: 12 },
+        })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+      return;
+    }
+    // Mid-stream drop: emit one content chunk then EOF without finish_reason or [DONE]
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(
+      `data: ${JSON.stringify({
+        id: "c-drop",
+        object: "chat.completion.chunk",
+        choices: [{ index: 0, delta: { role: "assistant", content: "partial" }, finish_reason: null }],
+      })}\n\n`,
+    );
+    res.end();
+  });
+  await new Promise<void>((r) => flakyUpstream.listen(0, "127.0.0.1", () => r()));
+  const upstreamPort = (flakyUpstream.address() as { port: number }).port;
+
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${upstreamPort}/v1`,
+    apiKeys: ["k1"],
+    retryBackoffMs: [5, 10],
+    hosted: false,
+  });
+  const port = await proxy.start();
+
+  try {
+    proxy.registerWorker({
+      workerId: "w-sse",
+      workerToken: "tok-sse",
+      challengeCode: "ch-sse",
+      challengeDir: dir,
+      proxyLogPath,
+      deadlineMs: Date.now() + 60_000,
+      contextResetTokens: 200_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    // 1. Pre-first-byte empty SSE stream must transparently retry and succeed
+    const r1 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w-sse", "x-fruit-role": "executor" },
+      body: JSON.stringify({ model: "fast", stream: true, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(r1.status, 200);
+    const body1 = await r1.text();
+    assert.match(body1, /recovered-ok/);
+    assert.equal(reqCount, 2, "Proxy must retry empty 200 SSE stream before sending bytes to client");
+    assert.ok(proxy.getHealth().retries >= 1);
+
+    // 2. Mid-stream EOF without finish_reason must be recorded in llm_proxy.jsonl
+    mode = "mid_drop";
+    const r2 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w-sse", "x-fruit-role": "executor" },
+      body: JSON.stringify({ model: "fast", stream: true, messages: [{ role: "user", content: "hi2" }] }),
+    });
+    assert.equal(r2.status, 200);
+    await r2.text();
+
+    const records = fs
+      .readFileSync(proxyLogPath, "utf-8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { finish_reason?: string; guards?: string[] });
+    const dropRec = records.find((r) => r.finish_reason === "incomplete_stream");
+    assert.ok(dropRec, "Mid-stream drop without finish_reason MUST be logged to llm_proxy.jsonl");
+    assert.ok(dropRec.guards?.includes("incomplete_stream"));
+  } finally {
+    proxy.unregisterWorker("tok-sse");
+    await proxy.stop();
+    flakyUpstream.closeAllConnections?.();
+    await new Promise<void>((r) => flakyUpstream.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("TSecClient.closeWithRetry recovers from transient 503, request timeout, and timeout-after-close-took-effect", async () => {
+  let closeMode: "503_once" | "timeout_then_ok" | "timeout_already_stopped" = "503_once";
+  let closeHits = 0;
+  let containerStatus = "stopped";
+  let containerAddr: string[] = [];
+  let containerId = "";
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (u.pathname === "/openapi/v1/challenges" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            unique_code: "c-1",
+            category: "web",
+            flag_count: 1,
+            correct_flag_count: 0,
+            is_completed: false,
+            container_id: containerId,
+            container_status: containerStatus,
+            container_addr: containerAddr,
+          },
+        ]),
+      );
+      return;
+    }
+    if (u.pathname === "/openapi/v1/challenges/start" && req.method === "POST") {
+      containerStatus = "available";
+      containerAddr = ["127.0.0.1:21001"];
+      containerId = `cid-${Date.now()}-${Math.random()}`;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          unique_code: "c-1",
+          container_id: containerId,
+          container_status: containerStatus,
+          container_addr: containerAddr,
+        }),
+      );
+      return;
+    }
+    if (u.pathname === "/openapi/v1/challenges/close" && req.method === "POST") {
+      closeHits++;
+      if (closeMode === "503_once" && closeHits === 1) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "backend_busy" }));
+        return;
+      }
+      if (closeMode === "timeout_then_ok" && closeHits === 1) {
+        // Hang past client requestTimeoutMs so AbortError fires
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200);
+            res.end();
+          }
+        }, 400).unref();
+        return;
+      }
+      if (closeMode === "timeout_already_stopped" && closeHits === 1) {
+        // Server closes container on backend, but response hangs past client requestTimeoutMs
+        containerStatus = "stopped";
+        containerAddr = [];
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.writeHead(200);
+            res.end();
+          }
+        }, 400).unref();
+        return;
+      }
+      containerStatus = "stopped";
+      containerAddr = [];
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as { port: number }).port;
+
+  try {
+    const client = new TSecClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "t",
+      hosted: false,
+      requestTimeoutMs: 80,
+      closeBackoffMs: [15, 25],
+    });
+
+    // Case A: HTTP 503 on first /close retries and succeeds
+    closeMode = "503_once";
+    closeHits = 0;
+    await client.startChallenge("c-1");
+    await client.closeWithRetry("c-1");
+    assert.equal(closeHits, 2);
+    assert.equal(containerStatus, "stopped");
+
+    // Case B: AbortError timeout on first /close retries and succeeds on attempt 2
+    closeMode = "timeout_then_ok";
+    closeHits = 0;
+    await client.startChallenge("c-1");
+    await client.closeWithRetry("c-1");
+    assert.equal(closeHits, 2);
+    assert.equal(containerStatus, "stopped");
+
+    // Case C: AbortError timeout after backend already transitioned container to stopped resolves cleanly
+    closeMode = "timeout_already_stopped";
+    closeHits = 0;
+    await client.startChallenge("c-1");
+    await client.closeWithRetry("c-1");
+    assert.equal(closeHits, 1);
+    assert.equal(containerStatus, "stopped");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("formatLeadBudgetSuffix emits solo-stagnation hint only when solo Lead stalls with remaining budget", () => {
+  const expectedBase = "Team: 0 active, 0 idle (cap 3)";
+  assert.equal(
+    formatLeadBudgetSuffix({
+      active: 0,
+      warm: 0,
+      maxActiveWorkers: 3,
+      spawns: 0,
+      turnsSinceProgress: 21,
+      remainingMs: 600_000,
+    }),
+    expectedBase,
+    "Below turn threshold must not emit hint",
+  );
+  const hinted = formatLeadBudgetSuffix({
+    active: 0,
+    warm: 0,
+    maxActiveWorkers: 3,
+    spawns: 0,
+    turnsSinceProgress: 22,
+    remainingMs: 600_000,
+  });
+  assert.match(hinted, /Team: 0 active, 0 idle \(cap 3\) \| Hint: 22 turns solo.*team_fork\(source='self'\).*team_spawn\(mode='clean'\)/);
+  assert.equal(
+    formatLeadBudgetSuffix({
+      active: 1,
+      warm: 2,
+      maxActiveWorkers: 3,
+      spawns: 1,
+      turnsSinceProgress: 40,
+      remainingMs: 600_000,
+    }),
+    "Team: 1 active, 1 idle (cap 3)",
+    "Once Lead has already spawned a teammate, do not nag",
+  );
+  assert.equal(
+    formatLeadBudgetSuffix({
+      active: 0,
+      warm: 0,
+      maxActiveWorkers: 3,
+      spawns: 0,
+      turnsSinceProgress: 40,
+      remainingMs: 120_000,
+    }),
+    expectedBase,
+    "Near deadline (<= 3m) must not encourage spawning new teammates",
+  );
 });

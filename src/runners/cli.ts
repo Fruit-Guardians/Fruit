@@ -13,6 +13,7 @@ import YAML from "yaml";
 import { createDefaultStrategyHooks } from "../strategy/index.js";
 import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
 import { LocalLlmProxy } from "../kernel/llm_proxy.js";
+import { OfflineEgressProxy } from "../kernel/offline_guard.js";
 import { resolveCodemodeExtensionPath, resolvePiBinary } from "../kernel/pi_runner.js";
 import { appendRunEvent, formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "../kernel/report.js";
 import { DualTrackScheduler } from "../kernel/scheduler.js";
@@ -20,7 +21,11 @@ import { TSecClient } from "../kernel/tsec_client.js";
 import type { ChallengeDomain, ChallengeRunSummary, ProfileConfig } from "../kernel/types.js";
 import { maskSecret, TerminalUI } from "../kernel/ui.js";
 import { KernelWatchdog } from "../kernel/watchdog.js";
-import { extractExplicitHosts, runSecurityMission } from "./mission/runner.js";
+import {
+  extractExplicitHosts,
+  extractExplicitTargetsFromText,
+  runSecurityMission,
+} from "./mission/runner.js";
 import type { MissionSpec } from "./mission/types.js";
 import { readStdinUtf8, runReadOnlyAsk, type AskRequestPayload } from "./ask.js";
 
@@ -37,7 +42,7 @@ const VERSION = (() => {
   }
 })();
 
-const BOOLEAN_FLAGS = new Set(["help", "h", "plain", "all", "allow-private-gateways"]);
+const BOOLEAN_FLAGS = new Set(["help", "h", "plain", "all", "allow-private-gateways", "offline", "no-internet"]);
 
 interface ParsedCli {
   command: string;
@@ -105,6 +110,7 @@ Mission Options (for \`mission\` command):
   --budget-sec <N>          Time budget in seconds (default 900)
   --max-waves <N>           Follow-up deep-dive waves after Phase A (default 2)
   --allow-private-gateways  Explicitly allow RFC1918 .1/.254 gateways in authorized internal pentests
+  --offline                 Block worker public internet egress (allow only private lab targets & loopback)
 
 Options:
   --profile <name>          Profile from config/profiles.yaml (eco | balanced | max | debug)
@@ -117,6 +123,7 @@ Options:
   --max-live-workers <N>    Max concurrent workers per challenge in lead mode
   --base-url <url>          Override BENCHMARK_BASE_URL
   --token <token>           Override BENCHMARK_TOKEN
+  --offline, --no-internet  Offline evaluation mode: block worker public internet egress (env FRUIT_OFFLINE=true)
   --plain                   Disable ANSI colors & live TTY footer (plain timestamped logs)
   -h, --help                Show this help message
 
@@ -433,7 +440,7 @@ const VALID_DOMAINS = new Set<ChallengeDomain>([
 
 async function runMissionCommand(flags: Record<string, string>): Promise<void> {
   const goal = (flags.goal || "").trim();
-  const targets = (flags.target || "")
+  const explicitTargets = (flags.target || "")
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
@@ -442,6 +449,9 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     console.error("Missing required --goal \"<assessment objective>\"");
     process.exit(1);
   }
+  // 容错回退：若用户仅在 --goal 中直接写了显式 http(s):// URL 而未单独传 --target，自动提取为显式授权目标
+  const targets =
+    explicitTargets.length > 0 ? explicitTargets : extractExplicitTargetsFromText(goal);
   if (targets.length === 0 && !repoPath) {
     console.error("Mission requires at least one explicit --target <url|host:port> or --repo <dir>");
     process.exit(1);
@@ -497,6 +507,13 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     modelId: profile.model,
   });
 
+  const envOffline = (process.env.FRUIT_OFFLINE ?? "").trim().toLowerCase();
+  const missionOffline =
+    flags.offline === "true" ||
+    flags["no-internet"] === "true" ||
+    envOffline === "true" ||
+    envOffline === "1";
+
   const spec: MissionSpec = {
     missionId,
     goal,
@@ -513,6 +530,7 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
       blockPlatformApis: true,
       blockInfraPorts: true,
       blockPrivateGateways: flags["allow-private-gateways"] !== "true",
+      blockPublicInternet: missionOffline,
     },
   };
 
@@ -658,6 +676,15 @@ async function main(): Promise<void> {
   } else if (envCodemode === "true" || envCodemode === "1") {
     profile.enableCodemode = true;
   }
+  const envOffline = (process.env.FRUIT_OFFLINE ?? "").trim().toLowerCase();
+  if (
+    args.offline === "true" ||
+    args["no-internet"] === "true" ||
+    envOffline === "true" ||
+    envOffline === "1"
+  ) {
+    profile.offline = true;
+  }
 
   const baseUrl = args["base-url"] || process.env.BENCHMARK_BASE_URL || "";
   const token = args.token || process.env.BENCHMARK_TOKEN || "";
@@ -776,10 +803,32 @@ async function main(): Promise<void> {
       return undefined;
     }
   })();
+
+  let offlineGuard: OfflineEgressProxy | null = null;
+  let offlineProxyPort: number | undefined;
+  if (profile.offline) {
+    offlineGuard = new OfflineEgressProxy({
+      llmProxyPort: proxy.getPort(),
+      benchmarkHost,
+      onBlock: ({ host, method, reason }) => {
+        appendRunEvent(runsDir, {
+          ts: Date.now(),
+          level: "WARN",
+          scope: "offline-guard",
+          message: `[GUARD] offline_egress_block (${method} ${host}): ${reason}`,
+          kind: "guard",
+          data: { guard: "offline_egress_block", host, method, detail: reason.slice(0, 120) },
+        });
+      },
+    });
+    offlineProxyPort = await offlineGuard.start();
+  }
+
   const strategy = createDefaultStrategyHooks({
     proxyPort: () => proxy.getPort(),
     modelId: profile.model,
     benchmarkHost,
+    offline: Boolean(profile.offline),
   });
 
   ui.printBanner({
@@ -790,6 +839,7 @@ async function main(): Promise<void> {
     heterogeneousPlanner: Boolean(plannerBaseUrl),
     maxConcurrency: profile.maxConcurrency,
     hosted: process.env.TSECBENCH_HOSTED === "true",
+    offline: Boolean(profile.offline),
     runsDir,
     upstreamBaseUrl: proxy.getUpstreamBaseUrl(),
     benchmarkBaseUrl: client.baseUrl,
@@ -808,6 +858,7 @@ async function main(): Promise<void> {
       onlyCodes,
       skipCodes: skipCodes.size > 0 ? skipCodes : undefined,
       strategy,
+      offlineProxyPort,
       ui,
       onChallengeComplete: (_summary, allSoFar) => {
         mergeAndPersist(allSoFar, "running");
@@ -818,6 +869,7 @@ async function main(): Promise<void> {
     ui.printFinalReport(latestSummaries, reportPath, Math.round((Date.now() - runStartMs) / 1000));
   } finally {
     ui.stop();
+    await offlineGuard?.stop().catch(() => undefined);
     await proxy.stop();
   }
 }

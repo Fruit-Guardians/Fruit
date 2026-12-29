@@ -273,6 +273,7 @@ export class TSecClient {
 
   private async closeOwned(uniqueCode: string, receipt: { addresses: string; id?: string }): Promise<void> {
     const q = encodeURIComponent(uniqueCode);
+    let closeDispatched = false;
     for (let attempt = 0; attempt <= this.closeBackoffMs.length; attempt++) {
       // 每次重试前都要复核；旧 API 无条件关闭，地址仅用于否决已变化的本地凭证，不用于认领。
       const list = await this.listChallenges().catch(() => {
@@ -280,16 +281,54 @@ export class TSecClient {
       });
       const matches = list.filter(c => c.unique_code === uniqueCode);
       const live = matches[0];
+      const liveStatus = (live?.container_status ?? "").toLowerCase();
+      // 若上一轮 /close 已发出并因超时中断，复核发现该题已落回停机态（且未切换为新实例），视为已安全关闭
+      if (
+        closeDispatched &&
+        matches.length === 1 &&
+        this.owned.get(uniqueCode) === receipt &&
+        (liveStatus === "stopped" || liveStatus === "closed" || liveStatus === "exited" || liveStatus === "")
+      ) {
+        return;
+      }
+      // 若上一轮 /close 已触发平台进入停机过渡态（同实例），按退避表继续轮询等待其落停，不误判为实例变更
+      if (
+        closeDispatched &&
+        matches.length === 1 &&
+        this.owned.get(uniqueCode) === receipt &&
+        live.container_id === receipt.id &&
+        JSON.stringify([...(live.container_addr ?? [])].sort()) === receipt.addresses &&
+        (liveStatus === "stop_pending" || liveStatus === "stopping")
+      ) {
+        if (attempt < this.closeBackoffMs.length) {
+          await sleep(this.closeBackoffMs[attempt]);
+          continue;
+        }
+        throw new Error(`closeWithRetry(${uniqueCode}) failed: container remained ${liveStatus}`);
+      }
       if (matches.length !== 1 || this.owned.get(uniqueCode) !== receipt ||
           live.container_id !== receipt.id ||
           JSON.stringify([...(live.container_addr ?? [])].sort()) !== receipt.addresses ||
-          !["running", "available"].includes((live.container_status ?? "").toLowerCase())) {
+          !["running", "available"].includes(liveStatus)) {
         if (this.owned.get(uniqueCode) === receipt) this.owned.delete(uniqueCode);
         throw new Error("close skipped: instance changed or unconfirmed");
       }
-      const res = await this.rawFetch(`/openapi/v1/challenges/close?unique_code=${q}`, {
-        method: "POST",
-      });
+
+      let res: Response;
+      try {
+        closeDispatched = true;
+        res = await this.rawFetch(`/openapi/v1/challenges/close?unique_code=${q}`, {
+          method: "POST",
+        });
+      } catch (err) {
+        // 捕获瞬态网络超时（AbortError）/ 断链并按退避表重试，避免单次 /close 超时导致容器残留与级联 409
+        if (attempt < this.closeBackoffMs.length) {
+          await sleep(this.closeBackoffMs[attempt]);
+          continue;
+        }
+        throw err;
+      }
+
       if (res.ok || res.status === 404) {
         return;
       }
@@ -300,8 +339,9 @@ export class TSecClient {
           body.toLowerCase().includes("start_pending") ||
           body.toLowerCase().includes("invalid_state") ||
           body.toLowerCase().includes("pending"));
+      const retryableTransient = res.status === 429 || res.status >= 500;
 
-      if (retryable409 && attempt < this.closeBackoffMs.length) {
+      if ((retryable409 || retryableTransient) && attempt < this.closeBackoffMs.length) {
         await sleep(this.closeBackoffMs[attempt]);
         continue;
       }

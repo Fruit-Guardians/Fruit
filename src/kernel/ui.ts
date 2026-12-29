@@ -66,6 +66,7 @@ export interface BannerMeta {
   heterogeneousPlanner: boolean;
   maxConcurrency: number;
   hosted: boolean;
+  offline?: boolean;
   runsDir: string;
   upstreamBaseUrl: string;
   benchmarkBaseUrl: string;
@@ -751,6 +752,7 @@ export class TerminalUI {
       parts2.push(`planner ${meta.plannerModel}`);
     }
     if (meta.hosted) parts2.push("Hosted");
+    if (meta.offline) parts2.push("Offline (no-internet)");
     if (meta.resumedCount && meta.resumedCount > 0) {
       parts2.push(`resume (-${meta.resumedCount} solved)`);
     }

@@ -827,9 +827,12 @@ export class LocalLlmProxy {
           capturedFinishReason = sse.finishReason;
           for (const g of sse.guards) reqGuards.add(g);
 
-          if (sse.preFirstByteIdleTimeout) {
-            lastStatus = 504;
-            lastErrorText = JSON.stringify({ error: "stream_idle_timeout_before_first_byte" });
+          if (sse.preFirstByteIdleTimeout || sse.preFirstByteEmptyStream) {
+            const isIdle = sse.preFirstByteIdleTimeout;
+            lastStatus = isIdle ? 504 : 502;
+            lastErrorText = JSON.stringify({
+              error: isIdle ? "stream_idle_timeout_before_first_byte" : "empty_upstream_stream_before_first_byte",
+            });
             if (target.keys === this.apiKeys) {
               this.keyCursor = (keyIdx + 1) % this.apiKeys.length;
             }
@@ -841,8 +844,8 @@ export class LocalLlmProxy {
               continue;
             }
             if (hasNextTarget) break;
-            appendProxyFailureLog(504, lastErrorText, effectiveModel, target.isFallback);
-            res.writeHead(504, { "Content-Type": "application/json" });
+            appendProxyFailureLog(lastStatus, lastErrorText, effectiveModel, target.isFallback);
+            res.writeHead(lastStatus, { "Content-Type": "application/json" });
             res.end(lastErrorText);
             return;
           }

@@ -10,12 +10,18 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { resolveWorkerRuntimeSpec } from "../src/kernel/pi_runner.js";
 import { parseCliArgs } from "../src/runners/cli.js";
-import { extractExplicitHosts, runSecurityMission } from "../src/runners/mission/runner.js";
+import {
+  extractExplicitHosts,
+  extractExplicitTargetsFromText,
+  runSecurityMission,
+  stageReadOnlyRepo,
+} from "../src/runners/mission/runner.js";
 import { buildMissionSystemPrompt } from "../src/strategy/mission_prompt.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer } from "./mock-arena/server.js";
@@ -342,4 +348,31 @@ rl.on("line", (line) => {
     await proxy.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("stageReadOnlyRepo safely handles self-contained output directory (runs/ inside repo) without ERR_FS_CP_EINVAL", () => {
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-self-repo-"));
+  try {
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repoRoot, ".studio"), { recursive: true });
+    fs.mkdirSync(path.join(repoRoot, "runs", "m1", "m1", "ro"), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, "src", "index.ts"), "export const ok = true;\n");
+    fs.writeFileSync(path.join(repoRoot, ".studio", "workspace.db"), "secret");
+    fs.writeFileSync(path.join(repoRoot, "runs", "old.log"), "old");
+
+    const roDir = path.join(repoRoot, "runs", "m1", "m1", "ro");
+    const dest = stageReadOnlyRepo(repoRoot, roDir);
+    assert.equal(fs.existsSync(path.join(dest, "src", "index.ts")), true);
+    assert.equal(fs.existsSync(path.join(dest, "runs")), false, "must skip self-contained runs/ directory");
+    assert.equal(fs.existsSync(path.join(dest, ".studio")), false, "must skip .studio/ directory");
+  } finally {
+    fs.rmSync(repoRoot, { recursive: true, force: true });
+  }
+});
+
+test("extractExplicitTargetsFromText extracts clean http(s) URLs and rejects credentialed URLs", () => {
+  const urls = extractExplicitTargetsFromText(
+    "请测试 https://app.example.com/login，以及 http://127.0.0.1:8080/api/v1；忽略 https://user:secret@bad.example.com/",
+  );
+  assert.deepEqual(urls, ["https://app.example.com/login", "http://127.0.0.1:8080/api/v1"]);
 });

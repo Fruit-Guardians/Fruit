@@ -46,14 +46,19 @@ export function loadDomainSop(domain: ChallengeDomain): { path: string; content:
   return { path: filePath, content: buf.toString("utf-8").trim() };
 }
 
-export function buildStaticSystemPrompt(domain: ChallengeDomain): string {
+const OFFLINE_SYSTEM_RULE =
+  "6. OFFLINE SANDBOX MODE: Outbound public internet access (GitHub, NVD, PyPI, search engines, external domains/IPs) is disabled by platform policy; do NOT attempt to fetch external repos, PoCs, or packages — work strictly against private lab targets, local tools, and files in ../ro/.";
+
+export function buildStaticSystemPrompt(domain: ChallengeDomain, opts?: { offline?: boolean }): string {
+  const base = opts?.offline ? `${BASE_SYSTEM_PROMPT}\n${OFFLINE_SYSTEM_RULE}` : BASE_SYSTEM_PROMPT;
   const sop = loadDomainSop(domain);
-  if (!sop.content) return BASE_SYSTEM_PROMPT;
-  return `${BASE_SYSTEM_PROMPT}\n\n---\n\n${sop.content}`;
+  if (!sop.content) return base;
+  return `${base}\n\n---\n\n${sop.content}`;
 }
 
-export function buildTeamLeadSystemPrompt(domain: ChallengeDomain): string {
+export function buildTeamLeadSystemPrompt(domain: ChallengeDomain, opts?: { offline?: boolean }): string {
+  const base = opts?.offline ? `${TEAM_LEAD_SYSTEM_PROMPT}\n${OFFLINE_SYSTEM_RULE}` : TEAM_LEAD_SYSTEM_PROMPT;
   const sop = loadDomainSop(domain);
-  if (!sop.content) return TEAM_LEAD_SYSTEM_PROMPT;
-  return `${TEAM_LEAD_SYSTEM_PROMPT}\n\n---\n\n${sop.content}`;
+  if (!sop.content) return base;
+  return `${base}\n\n---\n\n${sop.content}`;
 }

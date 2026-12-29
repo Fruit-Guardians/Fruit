@@ -94,7 +94,7 @@ function resolveRelativeTsTarget(fromFile: string, spec: string): string | null 
 
 test("Phase 0 historical baseline: static System Prompt SHA-256 matches frozen baseline across all 6 domains", () => {
   const EXPECTED_PROMPT_HASHES: Record<ChallengeDomain, string> = {
-    web: "77454ff696c23a75",
+    web: "3f4bcb75f167260d",
     binary_pwn: "eaba9f261a54255c",
     java_audit: "578457c3c2499723",
     intranet_pivot: "5402d5cf9aa3ec75",

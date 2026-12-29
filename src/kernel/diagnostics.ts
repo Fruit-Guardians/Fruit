@@ -542,6 +542,7 @@ export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSumm
       eff.singleFlagWebTimeoutSec ? `webTimeout=${eff.singleFlagWebTimeoutSec}s` : "",
       eff.stage1StallTurns ? `stall=${eff.stage1StallTurns}/${eff.waveStallTurns ?? "?"}` : "",
       eff.hotForkWorkers ? `K=${eff.hotForkWorkers}/${eff.pass2Workers ?? "?"}` : "",
+      eff.offline ? "offline=true" : "",
     ].filter(Boolean);
     if (cfgParts.length > 0) {
       out.push(`- **Effective Config**: ${cfgParts.join(" · ")}`);

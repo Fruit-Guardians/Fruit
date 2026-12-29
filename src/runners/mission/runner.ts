@@ -23,6 +23,7 @@ import {
   type TerminationReason,
 } from "../../kernel/lifecycle.js";
 import type { LocalLlmProxy } from "../../kernel/llm_proxy.js";
+import { OfflineEgressProxy } from "../../kernel/offline_guard.js";
 import { PiRpcWorker } from "../../kernel/pi_runner.js";
 import { appendRunEvent } from "../../kernel/report.js";
 import { ChallengeStateStore } from "../../kernel/state_store.js";
@@ -41,6 +42,31 @@ import type {
 } from "./types.js";
 
 /** 从用户显式传入的 URL/host:port 提取标准化主机名（用于构建不可被模型篡改的 allowedHosts） */
+/** 从自由文本（任务描述/目标）中提取显式 `http://` 或 `https://` 目标 URL，自动剥离尾部中英文标点并拒收含凭据的 `user:pass@host` */
+export function extractExplicitTargetsFromText(text: string): string[] {
+  if (!text) return [];
+  // 严格按 RFC 3986 ASCII URL 字符集匹配，遇中文字符或中文标点（如「，」「；」）立即截断
+  const matches = text.match(/https?:\/\/[a-zA-Z0-9._~:/?#[\]@!$&'()*+,;=%-]+/gi) ?? [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[,.;:!?)\]}'"]+$/g, "").trim();
+    if (!cleaned) continue;
+    try {
+      const u = new URL(cleaned);
+      if (u.username || u.password) continue;
+      const normalized = u.toString();
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+      }
+    } catch {
+      // 忽略无效 URL 片段
+    }
+  }
+  return out;
+}
+
 export function extractExplicitHosts(rawTargets: string[]): string[] {
   const hosts = new Set<string>();
   for (const raw of rawTargets) {
@@ -59,27 +85,69 @@ export function extractExplicitHosts(rawTargets: string[]): string[] {
 }
 
 /** 将用户指定的本地代码目录以只读拷贝方式挂载进 `ro/repo`（避免修改用户源仓库，同时跳过 .git/node_modules 等重目录） */
-function stageReadOnlyRepo(repoPath: string, roDir: string): string {
+/**
+ * 递归安全复制代码目录：显式跳过重型目录（.git/node_modules 等）以及位于源目录内部的 `roDir`/`runs` 子树，
+ * 彻底消除 Node `fs.cpSync` 遇「源目录包含目标输出目录」直接抛出 `ERR_FS_CP_EINVAL` 的问题。
+ */
+function copyRepoTreeSafely(
+  srcDir: string,
+  destDir: string,
+  skipDirNames: Set<string>,
+  excludeAbsPaths: Set<string>,
+): void {
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (skipDirNames.has(entry.name)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    if (excludeAbsPaths.has(path.resolve(srcPath))) continue;
+    if (entry.isSymbolicLink()) continue;
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      copyRepoTreeSafely(srcPath, destPath, skipDirNames, excludeAbsPaths);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+export function stageReadOnlyRepo(repoPath: string, roDir: string): string {
   const absRepo = path.resolve(repoPath);
   if (!fs.existsSync(absRepo)) {
     throw new Error(`Repository path does not exist: ${absRepo}`);
   }
-  const dest = path.join(roDir, path.basename(absRepo));
-  fs.mkdirSync(roDir, { recursive: true });
-  const stat = fs.statSync(absRepo);
+  const realRepo = fs.realpathSync(absRepo);
+  const absRoDir = path.resolve(roDir);
+  const dest = path.join(absRoDir, path.basename(realRepo));
+  fs.mkdirSync(absRoDir, { recursive: true });
+  const stat = fs.statSync(realRepo);
   if (stat.isFile()) {
-    fs.copyFileSync(absRepo, dest);
+    fs.copyFileSync(realRepo, dest);
     return dest;
   }
-  const SKIP_DIRS = new Set([".git", "node_modules", "dist", "build", "target", "__pycache__", ".venv"]);
-  fs.cpSync(absRepo, dest, {
-    recursive: true,
-    dereference: false,
-    filter: (src) => {
-      const name = path.basename(src);
-      return !SKIP_DIRS.has(name);
-    },
-  });
+  const realRoDir = fs.realpathSync(absRoDir);
+  const isSelfContained = realRoDir === realRepo || realRoDir.startsWith(realRepo + path.sep);
+  const SKIP_DIRS = new Set([
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    "__pycache__",
+    ".venv",
+    ".studio",
+    ...(isSelfContained ? ["runs"] : []),
+  ]);
+  const excludeAbs = new Set<string>([realRoDir, path.resolve(dest)]);
+  if (isSelfContained) {
+    let cursor = realRoDir;
+    while (cursor !== realRepo && cursor.startsWith(realRepo + path.sep)) {
+      excludeAbs.add(cursor);
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+  }
+  copyRepoTreeSafely(realRepo, dest, SKIP_DIRS, excludeAbs);
   return dest;
 }
 
@@ -179,6 +247,25 @@ export async function runSecurityMission(
     blockInfraPorts: true,
     blockPrivateGateways: true,
   };
+  let offlineGuard: OfflineEgressProxy | null = null;
+  let offlineProxyPort: number | undefined;
+  if (envConstraints.blockPublicInternet) {
+    offlineGuard = new OfflineEgressProxy({
+      llmProxyPort: deps.proxy.getPort(),
+      environmentConstraints: envConstraints,
+      onBlock: ({ host, method, reason }) => {
+        appendRunEvent(deps.runDir, {
+          ts: Date.now(),
+          level: "WARN",
+          scope: spec.missionId,
+          message: `[GUARD] offline_egress_block (${method} ${host}): ${reason}`,
+          kind: "guard",
+          data: { guard: "offline_egress_block", host, method, detail: reason.slice(0, 120) },
+        });
+      },
+    });
+    offlineProxyPort = await offlineGuard.start();
+  }
 
   let terminationReason: TerminationReason = "normal";
   let releaseStatus: ReleaseStatus = "not_started";
@@ -222,6 +309,7 @@ export async function runSecurityMission(
       allowedHosts: spec.allowedHosts,
       forbiddenHosts: spec.deniedHosts,
       environmentConstraints: envConstraints,
+      ...(offlineProxyPort ? { offlineProxyPort } : {}),
       domain: spec.domain,
       maxNoProgressTurns:
         spec.domain === "binary_pwn" || spec.domain === "java_audit"
@@ -569,6 +657,7 @@ export async function runSecurityMission(
   } finally {
     const rel = await lease.release();
     releaseStatus = rel.status;
+    await offlineGuard?.stop().catch(() => undefined);
   }
 
   const elapsedSec = Math.max(0, Math.round((Date.now() - startMs) / 1000));

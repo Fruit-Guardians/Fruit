@@ -65,6 +65,8 @@ export interface SchedulerOptions {
   platformBackoffMaxMs?: number;
   /** 单题因平台 503 等背压可重排队的最大次数（默认 6 次，覆盖数分钟平台抖动） */
   maxPlatformRetries?: number;
+  /** 离线评测模式下的 L0 本机出网守卫代理端口（启用后同步开启 blockPublicInternet 静态+运行时双拦截） */
+  offlineProxyPort?: number;
   ui?: TerminalUI;
   onChallengeComplete?: (summary: ChallengeRunSummary, allSoFar: ChallengeRunSummary[]) => void;
 }
@@ -613,6 +615,7 @@ export class DualTrackScheduler {
       let stallAbortFired = false;
       const forbiddenHosts = Array.from(new Set([...store.getAssets().forbidden_hosts, ...this.getSiblingTargetIps(ch.unique_code)]));
 
+      const isOfflineMode = Boolean(this.opts.profile.offline || this.opts.offlineProxyPort);
       const worker = new PiRpcWorker({
         workerId,
         challengeCode: ch.unique_code,
@@ -628,6 +631,8 @@ export class DualTrackScheduler {
         systemPrompt: workerOpts?.systemPromptOverride ?? systemPrompt,
         allowedTargets: store.getActiveTargets(),
         forbiddenHosts,
+        ...(isOfflineMode ? { environmentConstraints: { blockPublicInternet: true } } : {}),
+        ...(this.opts.offlineProxyPort ? { offlineProxyPort: this.opts.offlineProxyPort } : {}),
         domain: effectiveDomain,
         maxNoProgressTurns:
           effectiveDomain === "binary_pwn" || effectiveDomain === "java_audit"
@@ -870,6 +875,7 @@ export class DualTrackScheduler {
       const teamRes = await this.opts.strategy.runTeamSession({
         challenge: ch, challengeDir, store, preflight, slotId, pass: task.pass,
         maxActiveWorkers, maxWarmWorkers: Math.max(8, maxActiveWorkers + 3), pass2ForceSniper,
+        offline: Boolean(this.opts.profile.offline || this.opts.offlineProxyPort),
         getDeadlineMs: () => budget.getDeadlineMs(), consumeContextResetFlag,
         getWorkerContextTokens: (wid) => this.opts.proxy.getWorkerContextTokens(wid),
         spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, { ...wOpts, stallTurnLimit: undefined }),

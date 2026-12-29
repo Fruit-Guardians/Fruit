@@ -21,6 +21,25 @@ const LEAD_MAX_TURNS = 240;
 const MAX_AUTO_WAKE_CYCLES = 24;
 const MIN_REMAINING_START_MS = 30_000;
 const MIN_REMAINING_RELAY_MS = 60_000;
+/** Lead 连续单兵推进超过该轮数且无新里程碑/旗帜时，在 tool_result 尾部追加零缓存破坏的并发分叉提醒 */
+const SOLO_STAGNATION_HINT_TURNS = 22;
+
+/** 拼装 Lead 尾部 `[Budget: ...]` 团队状态与单兵停滞分叉提醒（不触碰静态 System Prompt，零 Prefix Cache 破坏） */
+export function formatLeadBudgetSuffix(opts: {
+  active: number;
+  warm: number;
+  maxActiveWorkers: number;
+  spawns: number;
+  turnsSinceProgress: number;
+  remainingMs: number;
+}): string {
+  const idle = Math.max(0, opts.warm - opts.active);
+  const base = `Team: ${opts.active} active, ${idle} idle (cap ${opts.maxActiveWorkers})`;
+  if (opts.spawns === 0 && opts.turnsSinceProgress >= SOLO_STAGNATION_HINT_TURNS && opts.remainingMs > 180_000) {
+    return `${base} | Hint: ${opts.turnsSinceProgress} turns solo w/o new milestone — branch via team_fork(source='self') or team_spawn(mode='clean')`;
+  }
+  return base;
+}
 
 export interface TeamLeadPromptOptions {
   challenge: Challenge;
@@ -214,6 +233,9 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
       ctx.log("INFO", ch.unique_code, `[TEAM] starting full-capability Lead ${leadId}`);
 
       const leadRole: "executor" | "sniper" = pass === 2 && ctx.pass2ForceSniper ? "sniper" : "executor";
+      let leadToolTicks = 0;
+      let lastProgressTick = 0;
+      let lastProgressMark = store.currentEpochMilestoneCount() + store.acceptedFlagCount();
       const leadWorker = await ctx.spawnWorker(leadId, {
         role: leadRole,
         maxTurns: LEAD_MAX_TURNS,
@@ -221,10 +243,23 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         sessionDir: leadSessionDir,
         collabRole: "lead",
         collabMode: "team",
-        systemPromptOverride: buildTeamLeadSystemPrompt(preflight.domain),
+        systemPromptOverride: buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline }),
         getBudgetSuffix: () => {
+          leadToolTicks += 1;
+          const progressMark = store.currentEpochMilestoneCount() + store.acceptedFlagCount();
+          if (progressMark > lastProgressMark) {
+            lastProgressMark = progressMark;
+            lastProgressTick = leadToolTicks;
+          }
           const s = runtime.getStats();
-          return `Team: ${s.active} active, ${Math.max(0, s.warm - s.active)} idle (cap ${runtime.maxActiveWorkers})`;
+          return formatLeadBudgetSuffix({
+            active: s.active,
+            warm: s.warm,
+            maxActiveWorkers: runtime.maxActiveWorkers,
+            spawns: s.spawns,
+            turnsSinceProgress: leadToolTicks - lastProgressTick,
+            remainingMs: Math.max(0, ctx.getDeadlineMs() - Date.now()),
+          });
         },
         onCollab: (subPath, body) => runtime.handleInternalRequest("lead", subPath, body),
       });

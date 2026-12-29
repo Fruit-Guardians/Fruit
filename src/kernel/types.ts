@@ -193,6 +193,8 @@ export interface ProfileConfig {
   waveStallTurns?: number;
   singleFlagProgressBonusSec?: number;
   enableCodemode?: boolean;
+  /** 离线评测模式：禁止 Worker 访问公网，仅允许私网靶机与回环 */
+  offline?: boolean;
   totalBudgetSec: number;
   endgameNoNewSec: number;
   endgameGraceSec: number;
@@ -214,6 +216,8 @@ export interface WorkerConfigFile {
   allowedHosts?: string[];
   /** 可选 Layer 2 环境约束覆盖（缺省全开，绝不影响 Layer 1 运行时安全底线） */
   environmentConstraints?: EnvironmentConstraints;
+  /** 离线评测模式下的 L0 本机出网守卫代理端口（仅注入 Worker bash/pty 子进程环境） */
+  offlineProxyPort?: number;
   domain: ChallengeDomain;
   maxNoProgressTurns: number;
   flagPattern?: string;
@@ -540,6 +544,8 @@ export interface DeepSessionContext {
   slotId: number;
   pass: 1 | 2;
   pass2ForceSniper: boolean;
+  /** 是否开启离线评测模式（同步注入静态 System Prompt 离线约束） */
+  offline?: boolean;
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
   spawnWorker: (
@@ -582,6 +588,8 @@ export interface TeamSessionContext {
   maxActiveWorkers: number;
   maxWarmWorkers: number;
   pass2ForceSniper: boolean;
+  /** 是否开启离线评测模式（同步注入静态 System Prompt 离线约束） */
+  offline?: boolean;
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
   getWorkerContextTokens: (workerId: string) => number;

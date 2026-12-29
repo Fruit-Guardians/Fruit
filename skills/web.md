@@ -9,3 +9,4 @@
    - Use `browse.py <url> [--cookie ...] [--js ...] [--screenshot out.png]` for SPA/DOM/alert/XHR inspection; `httpdiff.py --url-a ... --url-b ...` for response diffing; `oob.py start/poll` with the Briefing `callback_ip` for blind callbacks.
 4. **PoC-First Discipline**:
    - Never guess a vulnerability from a single 500/403. Build a minimal reproducible Python script in your writable worker directory and verify concrete differential output (error, blind timing, OOB, or file read).
+   - Reuse `requests.Session()` with bounded concurrency (<=12 workers) to avoid ephemeral TCP port exhaustion; when a strong mechanism hypothesis fails on first syntax/encoding, test variants before marking it dead.
