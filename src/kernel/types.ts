@@ -458,6 +458,8 @@ export interface LivePoolEvent {
     | "worker_finished"
     | "worker_loop_alert"
     | "flag_accepted"
+    | "finding_recorded"
+    | "external_directive"
     | "milestone"
     | "credential"
     | "pivot"
@@ -522,6 +524,8 @@ export interface LiveLeadContext {
   slotId?: number;
   pass: 1 | 2;
   hasUnstartedChallenges: boolean;
+  /** 可选外部中止信号（如平台提前切题或外部取消），触发后 Lead 与池内 Worker 立即安全收口 */
+  externalAbortSignal?: AbortSignal;
   onLeadEvent?: (action: string, data?: Record<string, unknown>) => void;
 }
 
@@ -540,6 +544,7 @@ export interface DeepSessionContext {
   slotId: number;
   pass: 1 | 2;
   pass2ForceSniper: boolean;
+  externalAbortSignal?: AbortSignal;
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
   spawnWorker: (
@@ -554,6 +559,8 @@ export interface DeepSessionContext {
   concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string, timeoutMs?: number) => Promise<void>;
   cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
   onWorkerErrorTag: () => void;
+  /** 可选：上报真实执行异常文本，供无 Flag 评估模式诚实标记 error 而非误报 completed_no_findings */
+  onWorkerError?: (message: string) => void;
   onUiPhase: (phase: string, lastAction: string) => void;
   log: (level: "INFO" | "WARN" | "RESET" | "ERROR", scope: string, message: string) => void;
   recordEvent: (
@@ -582,6 +589,9 @@ export interface TeamSessionContext {
   maxActiveWorkers: number;
   maxWarmWorkers: number;
   pass2ForceSniper: boolean;
+  externalAbortSignal?: AbortSignal;
+  /** 可选覆盖 Team Lead 静态系统提示词（如 mission 自主评估模式使用无 Flag 语义提示词） */
+  leadSystemPromptOverride?: string;
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
   getWorkerContextTokens: (workerId: string) => number;
@@ -607,6 +617,8 @@ export interface TeamSessionContext {
   concludeWorker: (worker: PiRpcWorker, workerId: string, reason: string, timeoutMs?: number) => Promise<void>;
   cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
   onWorkerErrorTag: () => void;
+  /** 可选：上报真实执行异常文本，供无 Flag 评估模式诚实标记 error 而非误报 completed_no_findings */
+  onWorkerError?: (message: string) => void;
   onUiPhase: (phase: string, lastAction: string) => void;
   log: (level: "INFO" | "WARN" | "RESET" | "ERROR", scope: string, message: string) => void;
   recordEvent: (
@@ -616,9 +628,21 @@ export interface TeamSessionContext {
     kind: "team" | "guard" | "conclude",
     data?: Record<string, unknown>,
   ) => void;
-  /** 将 CollabRuntime 绑定给当前挑战的外部验收/循环告警回调，使外部事件能即时唤醒 team_wait */
+  /** 将 CollabRuntime 绑定给当前挑战的外部验收/循环告警/指令回调，使外部事件能即时唤醒 team_wait */
   bindRuntimeHooks?: (hooks: {
-    onExternalEvent: (kind: "flag_accepted" | "all_flags_captured" | "milestone" | "credential" | "pivot" | "worker_loop_alert", summary: string, workerId?: string) => void;
+    onExternalEvent: (
+      kind:
+        | "flag_accepted"
+        | "all_flags_captured"
+        | "finding_recorded"
+        | "external_directive"
+        | "milestone"
+        | "credential"
+        | "pivot"
+        | "worker_loop_alert",
+      summary: string,
+      workerId?: string,
+    ) => void;
   } | null) => void;
 }
 

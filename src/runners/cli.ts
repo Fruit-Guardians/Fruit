@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import YAML from "yaml";
 import { createDefaultStrategyHooks } from "../strategy/index.js";
 import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
@@ -100,6 +100,7 @@ Mission Options (for \`mission\` command):
   --repo <path>             Local codebase directory/file to mount read-only into ro/
   --goal <text>             Security assessment objective (required)
   --domain <name>           web | binary_pwn | java_audit | intranet_pivot | cloud_k8s | waf_evasion
+  --orchestration <mode>    Orchestration mode: lead | team (Collab V2) | deep | waves
   --allow-host <h1,h2,...>  Additional explicitly authorized hostnames
   --deny-host <h1,h2,...>   Explicitly denied hostnames (Deny Overrides)
   --budget-sec <N>          Time budget in seconds (default 900)
@@ -181,6 +182,33 @@ export function loadProfile(name: string): ProfileConfig {
     endgameGraceSec,
     allowHint: (process.env.ALLOW_HINT as ProfileConfig["allowHint"]) || profile.allowHint,
   };
+}
+
+/** 统一从环境变量与 Profile 装配 L0 本地代理（供 benchmark 与 mission 共享，确保双模式均支持多 Key、Sniper 池与首字节前 Failover） */
+function createLocalProxyFromEnv(profile: ProfileConfig, apiKeys: string[]): LocalLlmProxy {
+  const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || undefined;
+  const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || undefined;
+  const advisorModel = process.env.FRUIT_ADVISOR_MODEL || profile.plannerModel;
+  const sniperModels = (process.env.FRUIT_SNIPER_MODELS || process.env.FRUIT_SNIPER_MODEL || profile.plannerModel || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const fallbackBaseUrl = process.env.FRUIT_FALLBACK_BASE_URL || undefined;
+  const fallbackApiKey = process.env.FRUIT_FALLBACK_API_KEY || undefined;
+  const fallbackModel = process.env.FRUIT_FALLBACK_MODEL || undefined;
+  return new LocalLlmProxy({
+    upstreamBaseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1",
+    apiKeys,
+    plannerModel: profile.plannerModel,
+    plannerBaseUrl,
+    plannerApiKey,
+    advisorModel,
+    sniperModel: sniperModels[0],
+    sniperModels,
+    fallbackBaseUrl,
+    fallbackApiKey,
+    fallbackModel,
+  });
 }
 
 function loadDotEnvIfPresent(): void {
@@ -479,23 +507,27 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
   const runDir = path.resolve(flags["runs-dir"] || path.join(REPO_ROOT, "runs", runId));
   const missionId = (flags["mission-id"] || runId).replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 48);
 
-  const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || undefined;
-  const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || undefined;
-  const advisorModel = process.env.FRUIT_ADVISOR_MODEL || profile.plannerModel;
-  const proxy = new LocalLlmProxy({
-    upstreamBaseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1",
-    apiKeys,
-    plannerModel: profile.plannerModel,
-    plannerBaseUrl,
-    plannerApiKey,
-    advisorModel,
-  });
+  const rawMissionLive = flags["max-live-workers"] || process.env.FRUIT_MAX_LIVE_WORKERS;
+  if (rawMissionLive) {
+    const n = Number(rawMissionLive);
+    if (Number.isFinite(n) && n >= 1 && n <= 8) profile.maxLiveWorkers = Math.floor(n);
+  }
+  const proxy = createLocalProxyFromEnv(profile, apiKeys);
 
   await proxy.start();
   const strategy = createDefaultStrategyHooks({
     proxyPort: () => proxy.getPort(),
     modelId: profile.model,
   });
+
+  const rawMissionOrch = (flags.orchestration || process.env.FRUIT_ORCHESTRATION || "").trim().toLowerCase();
+  const missionOrchestration =
+    rawMissionOrch === "team" ||
+    rawMissionOrch === "lead" ||
+    rawMissionOrch === "deep" ||
+    rawMissionOrch === "waves"
+      ? rawMissionOrch
+      : undefined;
 
   const spec: MissionSpec = {
     missionId,
@@ -508,6 +540,7 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     budgetSec,
     maxWaves,
     maxWaveWorkers: Math.max(1, profile.hotForkWorkers),
+    orchestration: missionOrchestration,
     profileName,
     environmentConstraints: {
       blockPlatformApis: true,
@@ -516,8 +549,9 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     },
   };
 
+  const activeOrch = missionOrchestration ?? profile.orchestration;
   console.log(`\nFruit v${VERSION} — Autonomous Security Mission`);
-  console.log(`Mission: ${missionId} · Domain: ${domain} · Profile: ${profileName} (${profile.model})`);
+  console.log(`Mission: ${missionId} · Domain: ${domain} · Mode: ${activeOrch} · Profile: ${profileName} (${profile.model})`);
   console.log(`Scope:   targets=[${targets.join(", ") || "repo-only"}] allowedHosts=[${allowedHosts.join(", ") || "none"}] denied=[${deniedHosts.join(", ") || "none"}]`);
   if (repoPath) console.log(`Repo:    ${repoPath} (read-only)`);
   console.log(`Output:  ${runDir}\n`);
@@ -692,29 +726,7 @@ async function main(): Promise<void> {
   }
 
   const client = new TSecClient({ baseUrl, token });
-  const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || undefined;
-  const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || undefined;
-  const advisorModel = process.env.FRUIT_ADVISOR_MODEL || profile.plannerModel;
-  const sniperModels = (process.env.FRUIT_SNIPER_MODELS || process.env.FRUIT_SNIPER_MODEL || profile.plannerModel || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const fallbackBaseUrl = process.env.FRUIT_FALLBACK_BASE_URL || undefined;
-  const fallbackApiKey = process.env.FRUIT_FALLBACK_API_KEY || undefined;
-  const fallbackModel = process.env.FRUIT_FALLBACK_MODEL || undefined;
-  const proxy = new LocalLlmProxy({
-    upstreamBaseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1",
-    apiKeys,
-    plannerModel: profile.plannerModel,
-    plannerBaseUrl,
-    plannerApiKey,
-    advisorModel,
-    sniperModel: sniperModels[0],
-    sniperModels,
-    fallbackBaseUrl,
-    fallbackApiKey,
-    fallbackModel,
-  });
+  const proxy = createLocalProxyFromEnv(profile, apiKeys);
 
   const ui = new TerminalUI({
     maxConcurrency: profile.maxConcurrency,
@@ -787,7 +799,7 @@ async function main(): Promise<void> {
     profile: profileName,
     model: profile.model,
     plannerModel: profile.plannerModel,
-    heterogeneousPlanner: Boolean(plannerBaseUrl),
+    heterogeneousPlanner: Boolean(process.env.FRUIT_PLANNER_BASE_URL),
     maxConcurrency: profile.maxConcurrency,
     hosted: process.env.TSECBENCH_HOSTED === "true",
     runsDir,
@@ -822,7 +834,8 @@ async function main(): Promise<void> {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// 跨平台主模块判定：使用 pathToFileURL 规避 Windows 反斜杠与盘符导致 import.meta.url 比对失败
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch((err) => {
     console.error(err);
     process.exit(1);

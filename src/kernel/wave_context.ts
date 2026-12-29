@@ -120,10 +120,13 @@ export function buildLiveWorkerPrompt(opts: {
   const { challenge, challengeDir, store, preflight, workerId, spec, tier } = opts;
   const contextMode: DelegateContextMode = spec.context_mode === "shared_facts" ? "shared_facts" : "clean";
   const isCleanMode = contextMode === "clean";
+  const isOpenAssessment = challenge.flag_count <= 0;
   const workerDir = store.ensureWorkerDir(workerId);
 
   const lines: string[] = [
-    `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
+    isOpenAssessment
+      ? `Mission: ${challenge.unique_code} — ${challenge.name} (open security assessment)`
+      : `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
     `Worker ID: ${workerId} | Role Tier: ${tier} | Context Mode: ${contextMode}`,
     `Read-only shared files (attachments/SourceMaps): ${store.roDir}`,
     `Your isolated writable workspace: ${workerDir}`,
@@ -152,6 +155,10 @@ export function buildLiveWorkerPrompt(opts: {
     }
   }
 
+  const verificationHint = isOpenAssessment
+    ? "Record each empirically verified security finding with `record_finding(...)` and concrete first-hand evidence."
+    : "Verify any candidate flag with `submit_flag`.";
+
   if (isCleanMode) {
     // 客观基建与主观偏见解耦：clean 模式严禁挂载 Pinwhy 主观推理/假设，但可挂载当前 Epoch 的已验凭据与共享 PTY 隧道名
     const assets = store.getAssets();
@@ -175,7 +182,7 @@ export function buildLiveWorkerPrompt(opts: {
     lines.push(
       "",
       "## Independent Clean Context",
-      "You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Lead coordinates multi-worker parallelism—do not call parallel delegate({tasks:[...]}); reserve delegate for single advisor/reverser help when stuck. Verify any candidate flag with `submit_flag`.",
+      `You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Lead coordinates multi-worker parallelism—do not call parallel delegate({tasks:[...]}); reserve delegate for single advisor/reverser help when stuck. ${verificationHint}`,
     );
   } else {
     lines.push(
@@ -183,7 +190,7 @@ export function buildLiveWorkerPrompt(opts: {
       "## Shared Confirmed Facts & Assets Snapshot",
       store.renderCompactSnapshot(2800),
       "",
-      "Build directly on verified facts/credentials/pivots above, avoid already-refuted dead ends, do not call parallel delegate({tasks:[...]}) (Lead manages parallelism), and submit any verified flag with `submit_flag`.",
+      `Build directly on verified facts/credentials/pivots above, avoid already-refuted dead ends, do not call parallel delegate({tasks:[...]}) (Lead manages parallelism), and ${isOpenAssessment ? "record each verified finding with `record_finding(...)`." : "submit any verified flag with `submit_flag`."}`,
     );
   }
 

@@ -15,6 +15,7 @@
 | [0007](0007-local-llm-proxy-stream-guards-and-accounting.md) | L0 本地 LLM 代理、确定性流式护栏与同源三时间记账 | Accepted | `src/kernel/llm_proxy.ts`, `src/kernel/sse_bridge.ts`, `src/kernel/stream_guards.ts`, `src/kernel/diagnostics.ts` |
 | [0008](0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md) | Collab V2：全能型 Pi Lead、三态热保活池、原生 `--fork` 与策略分层双向信箱 | Accepted | `src/kernel/collab_mailbox.ts`, `src/kernel/collab_runtime.ts`, `src/pi-extensions/team-collab.ts`, `src/pi-extensions/team-member.ts`, `src/strategy/team.ts` |
 | [0009](0009-ownership-and-accounting.md) | 跨运行资源归属与只读团队对账 | Accepted | `tsec_client.ts`、`scheduler.ts`、`run_accounting.ts` |
+| [0010](0010-platform-agnostic-task-session-and-arena-adapter.md) | 平台无关单任务攻坚内核（`TaskSessionEngine`）与统一适配器契约（`ArenaAdapter`） | Accepted | `src/kernel/arena_adapter.ts`, `src/kernel/task_session.ts`, `src/kernel/scheduler.ts`, `src/runners/mission/runner.ts` |
 
 ---
 

@@ -52,6 +52,8 @@ export type CollabEventKind =
   | "worker_loop_alert"
   | "task_unblocked"
   | "flag_accepted"
+  | "finding_recorded"
+  | "external_directive"
   | "milestone"
   | "credential"
   | "pivot"
@@ -89,6 +91,8 @@ export interface CollabRuntimeOptions {
   /** 单次 team_close 端到端硬预算（默认 22000ms，严控在 30s+ IPC 超时以内） */
   closeBudgetMs?: number;
   pass2ForceSniper?: boolean;
+  /** 可选外部控制面中止信号（触发时立即唤醒阻塞的 team_wait 并阻断新派生） */
+  externalAbortSignal?: AbortSignal;
   getDeadlineMs: () => number;
   getWorkerContextTokens: (workerId: string) => number;
   spawnWorker: (
@@ -249,8 +253,11 @@ export function buildTeammateInitialPrompt(opts: {
 }): string {
   const { challenge, challengeDir, store, preflight, workerId, workerDir, spec, mode, tier, roster, tasks } = opts;
   const isClean = mode === "clean";
+  const isOpenAssessment = challenge.flag_count <= 0;
   const lines: string[] = [
-    `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
+    isOpenAssessment
+      ? `Mission: ${challenge.unique_code} — ${challenge.name} (open security assessment)`
+      : `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
     `Your Teammate ID: ${workerId} | Collaboration Mode: ${mode} | Tier: ${tier}`,
     `Read-only shared files: ${store.roDir}`,
     `Your isolated writable workspace: ${workerDir}`,
@@ -316,7 +323,9 @@ export function buildTeammateInitialPrompt(opts: {
       "- Write a clear, evidence-backed final report (verified findings, ruled-out paths, exact file paths/scripts created, and any open blocker or question).",
       "- While working, you may call `send_message(to='lead' | '<peer_id>' | 'all', kind, content, attachments?)` asynchronously to share major breakthroughs or ask a teammate directly without stopping your work.",
       "- If you need Lead to answer a blocking question before continuing, call `send_message(to='lead', kind='question', ...)` and finish your turn—you will wake up automatically in this same warm context when Lead replies.",
-      "- Use `submit_flag` immediately whenever you obtain a candidate flag.",
+      isOpenAssessment
+        ? "- Record each empirically verified vulnerability with `record_finding(...)` and concrete first-hand evidence."
+        : "- Use `submit_flag` immediately whenever you obtain a candidate flag.",
     );
   } else {
     lines.push(
@@ -324,7 +333,9 @@ export function buildTeammateInitialPrompt(opts: {
       "## Clean-Room Independent Protocol",
       "- You are running in CLEAN mode: peer worker directories, peer chatter, and .pinwhy/ hypotheses are isolated to prevent confirmation bias.",
       "- Investigate from first principles and raw observations. You may message ONLY `lead` via `send_message(to='lead', ...)`.",
-      "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Verify any candidate flag with `submit_flag`.",
+      isOpenAssessment
+        ? "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Record verified findings via `record_finding(...)`."
+        : "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Verify any candidate flag with `submit_flag`.",
     );
   }
 

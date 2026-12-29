@@ -137,11 +137,12 @@ sequenceDiagram
   3. **横向去耦合同步（`Worker ↔ Worker`）**：**刻意禁止 Worker 间直接私聊**（防信息级联与群体思维），跨 Worker 仅通过经门禁校验的 `[TEAM SYNC]` 游标广播、第 2 节共享底座与 `pty(scope="shared")` 保活隧道协作；
   4. **局部同步委派（`Worker → Depth=1 Subagent`）**：`delegate` 支持 `single` / `chain({previous})`（Waves 模式下另支持 `parallel(2..3)`；**Lead 模式下禁止 Worker 内部 `parallel` 扇出**，将横向并发统一收归 Lead 防双层并发打爆靶机），并发上限 3、单 Worker 累计上限 10，返回摘要与原始观测 Artifact 指针。
 - **兼容与专用形态**：
+  - 单任务完整执行闭环已沉淀为平台无关的 **`TaskSessionEngine`（`src/kernel/task_session.ts`）+ `ArenaAdapter`（`src/kernel/arena_adapter.ts`）**，统一托管 `team` / `lead` / `deep` / `waves` 四类编排，并支持外部提前切题中止（`externalAbortSignal`）与实时指令注入（`injectExternalDirective`）；
   - `--orchestration deep`（长程连续模式，`src/strategy/deep.ts`）：单主控 `PiRpcWorker` 直接持有完整执行工具与 650k/1M 连续上下文（启用原生 `delegate` single/parallel/chain，关闭粗粒度 `stall_reset` 强杀），触达 650k 窗口时温热交接续航，Pass 2 执行纯净无偏见视角重置；
-  - `--orchestration waves` 保留为经典批处理模式（`Stage 1 → 温热 Conclude → 文件探索型 Judge Reasoner（自主读文件输出 progress_verdict）→ Parallel Waves`）；
-  - `mission` 脱离评测平台独立运行并诚实报告 `completed_no_findings`；`ask` 提供零工具纯只读侧问通道（上下文裹 `<untrusted_workspace_context>`）。
+  - `--orchestration waves`（`src/kernel/wave_runner.ts`）保留为经典批处理模式（`Stage 1 → 温热 Conclude → 文件探索型 Judge Reasoner → Parallel Waves`）；
+  - `mission` 复用同一 `TaskSessionEngine` 脱离评测平台独立运行，原生支持 `--orchestration <team|lead|deep|waves>` 并诚实报告 `completed_no_findings`；`ask` 提供零工具纯只读侧问通道（上下文裹 `<untrusted_workspace_context>`）。
 
-### 跨题双轨调度与幂等生命周期（`scheduler.ts` + `lifecycle.ts`）
+### 跨题双轨调度与幂等生命周期（`scheduler.ts` + `task_session.ts` + `lifecycle.ts`）
 - **Pass 1 / Pass 2 双轨**：最多占 `maxConcurrency` 个容器槽；单旗题遇阻且仍有未开始题目排队时 Park 让槽，**多旗题（`flag_count > 1`）绝不中途 `/close`** 并随进展动态续命；Pass 2 对未拿齐 Flag 题目复攻，配置 `FRUIT_SNIPER_MODELS` 时自动强制路由跨家族 Sniper 模型池。
 - **四层生命周期与三维正交终态**：`Run → Mission/Challenge → Attempt → Worker`；每个 Attempt 独立记录 `ExecutionState × TerminationReason × ObjectiveResult`（区分策略停止 `strategy_stop` 与外部 `cancelled`）；资源由单点幂等 `AttemptLease` 统一托管，远端 `/close` 失败绝不伪装成 `confirmed`。资源归属判断与跨运行隔离见 [ADR-0009](../adr/0009-ownership-and-accounting.md)。
 

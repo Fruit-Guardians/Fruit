@@ -21,7 +21,7 @@ import type {
   LiveLeadResult,
   LiveWorkerSpawnSpec,
 } from "../kernel/types.js";
-import { sleep } from "../kernel/utils.js";
+import { isFlagGoalComplete, sleep } from "../kernel/utils.js";
 
 /** 单旗深度黑盒题含查阅 Artifact + 多次 wait/steer，80 轮易在时间充裕时被硬切，基础预算提升至 140 轮 */
 const BASE_LEAD_TURNS = 140;
@@ -454,7 +454,7 @@ export async function runLeadOrchestrator(
   const { challenge: ch, store, preflight, pool } = ctx;
   const inspectedPaths = new Set<string>();
 
-  if (store.acceptedFlagCount() >= ch.flag_count) {
+  if (isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count)) {
     return { status: "done", rationale: "All flags already accepted.", files_inspected: [], turns: 0 };
   }
 
@@ -492,10 +492,13 @@ export async function runLeadOrchestrator(
     ? ["", "## Verified Prior State Snapshot (Pinwhy + Assets)", store.renderCompactSnapshot(2800)].join("\n")
     : "";
 
+  const isOpenAssessment = ch.flag_count <= 0;
   const initialUserPrompt = [
-    `Challenge: ${ch.unique_code} — ${ch.name}`,
+    `${isOpenAssessment ? "Mission" : "Challenge"}: ${ch.unique_code} — ${ch.name}`,
     `Description: ${ch.description}`,
-    `External Acceptance: ${extInit.accepted_flags}/${extInit.flag_count} flags accepted | Pass: ${ctx.pass} | Multi-flag: ${ch.flag_count > 1} | Unstarted challenges remaining: ${ctx.hasUnstartedChallenges}`,
+    isOpenAssessment
+      ? `Assessment Mode: Open Security Assessment (record empirically verified findings via record_finding) | Pass: ${ctx.pass}`
+      : `External Acceptance: ${extInit.accepted_flags}/${extInit.flag_count} flags accepted | Pass: ${ctx.pass} | Multi-flag: ${ch.flag_count > 1} | Unstarted challenges remaining: ${ctx.hasUnstartedChallenges}`,
     `Live Pool Capacity: max_concurrent_workers=${pool.maxActiveWorkers} | max_total_spawns=${pool.maxTotalSpawns} | max_lead_turns=${maxTurns} | remaining_sec=${extInit.remaining_sec}s`,
     "",
     "## Preflight Briefing (Passive)",
@@ -569,10 +572,18 @@ export async function runLeadOrchestrator(
 
   while (turns < maxTurns) {
     const extNow = pool.getExternalStatus();
-    if (extNow.accepted_flags >= extNow.flag_count) {
+    if (isFlagGoalComplete(extNow.accepted_flags, extNow.flag_count)) {
       return {
         status: "done",
         rationale: "All flags confirmed by external platform acceptance.",
+        files_inspected: Array.from(inspectedPaths),
+        turns,
+      };
+    }
+    if (ctx.externalAbortSignal?.aborted) {
+      return {
+        status: "exhausted",
+        rationale: "Session interrupted by external control signal.",
         files_inspected: Array.from(inspectedPaths),
         turns,
       };
@@ -608,7 +619,7 @@ export async function runLeadOrchestrator(
         await pool.waitEvents({ mode: "all", timeout_sec: 45 });
       }
       return {
-        status: store.acceptedFlagCount() >= ch.flag_count ? "done" : "error",
+        status: isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count) ? "done" : "error",
         rationale: `Lead LLM error: ${resp.err ?? "unknown"}`,
         files_inspected: Array.from(inspectedPaths),
         turns,
@@ -662,7 +673,13 @@ export async function runLeadOrchestrator(
         continue;
       }
       return {
-        status: store.acceptedFlagCount() >= ch.flag_count ? "done" : ctx.pass === 1 ? "park" : "exhausted",
+        status: isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count)
+          ? "done"
+          : isOpenAssessment
+            ? "done"
+            : ctx.pass === 1
+              ? "park"
+              : "exhausted",
         rationale: textContent.slice(0, 240) || "Lead stopped without further tool calls.",
         files_inspected: Array.from(inspectedPaths),
         turns,
@@ -804,7 +821,7 @@ export async function runLeadOrchestrator(
 
   // 若触达最大编排轮次时池内仍有刚派出的活 Worker，先等待一轮收口避免白白掐断最后一路探索
   if (
-    store.acceptedFlagCount() < ch.flag_count &&
+    !isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count) &&
     pool.getExternalStatus().remaining_sec > 25 &&
     pool.listWorkers().some((w) => w.status === "running")
   ) {
@@ -812,7 +829,7 @@ export async function runLeadOrchestrator(
   }
 
   return {
-    status: store.acceptedFlagCount() >= ch.flag_count ? "done" : "exhausted",
+    status: isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count) ? "done" : "exhausted",
     rationale: `Reached max Lead turns (${maxTurns}).`,
     files_inspected: Array.from(inspectedPaths),
     turns,

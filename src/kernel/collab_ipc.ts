@@ -176,20 +176,27 @@ export class CollabEventBus {
     isSolved: () => boolean;
     hasRunningTargets: () => boolean;
     hasUnreadLeadMail: () => boolean;
+    externalAbortSignal?: AbortSignal;
   }): Promise<"events" | "all_settled" | "all_flags_captured" | "timeout"> {
-    const { mode, waitMs, isSolved, hasRunningTargets, hasUnreadLeadMail } = params;
+    const { mode, waitMs, isSolved, hasRunningTargets, hasUnreadLeadMail, externalAbortSignal } = params;
     return new Promise((resolve) => {
       let settled = false;
+      const onExternalAbort = () => done("timeout");
       const done = (r: "events" | "all_settled" | "all_flags_captured" | "timeout") => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         this.waiters.delete(check);
+        externalAbortSignal?.removeEventListener("abort", onExternalAbort);
         resolve(r);
       };
       const check = () => {
         if (isSolved()) {
           done("all_flags_captured");
+          return;
+        }
+        if (externalAbortSignal?.aborted) {
+          done("timeout");
           return;
         }
         if (mode === "any") {
@@ -208,6 +215,7 @@ export class CollabEventBus {
       };
       const timer = setTimeout(() => done("timeout"), waitMs);
       timer.unref?.();
+      externalAbortSignal?.addEventListener("abort", onExternalAbort, { once: true });
       this.waiters.add(check);
       check();
     });

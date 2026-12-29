@@ -368,6 +368,50 @@ export class CollabMailbox {
     return { ok: true, message: record, recipients };
   }
 
+  /**
+   * 外部控制面向 Lead 投递高优指令（不注册虚拟成员，绝不污染 `listVisibleRoster` 或 `to='all'` 广播）：
+   * 写入 `mailbox.jsonl` 后返回记录，由 `CollabRuntime` 以 `message_seq` 关联 `CollabEventBus`，
+   * 保证无论 Lead 正在跑工具（被动 `<team_inbox>`）还是阻塞等待（`team_wait`/自动唤醒），都能精确单次送达。
+   */
+  postControlMessageToLead(rawText: string): CollabMessageRecord | null {
+    const cleaned = rawText.trim();
+    if (!cleaned) return null;
+    const nextSeq = ++this.seq;
+    let content = cleaned;
+    let truncated = false;
+    let fullReportPath: string | undefined;
+    if (cleaned.length > MAX_MESSAGE_CHARS) {
+      truncated = true;
+      content = cleaned.slice(0, MAX_MESSAGE_CHARS);
+      try {
+        fs.mkdirSync(this.artifactsDir, { recursive: true });
+        const absPath = path.join(this.artifactsDir, `msg_${nextSeq}_control.md`);
+        fs.writeFileSync(absPath, cleaned, "utf-8");
+        fullReportPath = path.relative(this.challengeDir, absPath);
+      } catch {
+        // 落盘失败仍保留 truncated 标记
+      }
+    }
+    const record: CollabMessageRecord = {
+      seq: nextSeq,
+      id: `msg-${nextSeq}`,
+      ts: Date.now(),
+      from: "control",
+      to: "lead",
+      kind: "directive",
+      content,
+      ...(truncated ? { truncated: true, raw_chars: cleaned.length } : {}),
+      ...(fullReportPath ? { full_report_path: fullReportPath } : {}),
+    };
+    this.messages.push(record);
+    try {
+      fs.appendFileSync(this.mailboxPath, `${JSON.stringify(record)}\n`, "utf-8");
+    } catch {
+      // Ignore append error
+    }
+    return record;
+  }
+
   isDelivered(recipientId: string, seq: number): boolean {
     return this.deliveredSeqs.get(recipientId)?.has(seq) ?? false;
   }

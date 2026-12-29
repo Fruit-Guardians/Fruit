@@ -67,6 +67,8 @@ export function mapExitReasonToTerminationReason(exitReason: string): Terminatio
     case "pinwhy_gate_stop":
     case "reasoner_park":
     case "reasoner_claimed_done_unverified":
+    case "lead_park":
+    case "lead_exhausted":
       return "strategy_stop";
     case "timeout":
       return "budget_exhausted";
@@ -75,6 +77,7 @@ export function mapExitReasonToTerminationReason(exitReason: string): Terminatio
     case "cancelled":
       return "cancelled";
     case "error":
+    case "lead_error":
       return "error";
     default:
       return "normal";

@@ -9,7 +9,7 @@
 | 命令 | 支持参数 | 用途 |
 | :--- | :--- | :--- |
 | `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <team\|lead\|deep\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--base-url <url>` `--token <tok>` `--plain` | 运行评测批次（默认 `balanced` + 稳定基线 `lead`；可通过 `--orchestration team` 启用 Collab V2 全能型 Lead，或选 `deep` / `waves`） |
-| `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域） |
+| `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--orchestration <team\|lead\|deep\|waves>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域，支持全部四类编排） |
 | `npm run ask -- [opts]` | `--question "<text>"` `--model <id>` `--profile <name>`，或通过 stdin 传入 JSON `{ question, history?, contextSummary?, model? }` | 零工具纯只读分析通道（供 CLI 与 Studio Chat 调用） |
 | `npm run doctor` | `[--base-url <url>] [--token <tok>] [--plain]` | 6 项起跑前体检（Node 22、Pi/codemode、tmux/微传感器、LLM 连通性、平台与孤儿预警） |
 | `npm run clean-orphans` | `[--base-url <url>] [--token <tok>]` | 只读列出活跃/启动中候选及跳过原因；不发送关闭请求 |

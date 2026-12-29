@@ -12,6 +12,7 @@ import type {
 } from "./types.js";
 import { sanitizeInlineText, type LogLevel } from "./ui.js";
 import type { RunEventKind } from "./report.js";
+import { isFlagGoalComplete } from "./utils.js";
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".png": "image/png",
@@ -367,12 +368,12 @@ export function createDelegateHandler(
     flags_found?: number;
     error?: string;
   }> => {
-    if (ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) {
+    if (isFlagGoalComplete(ctx.store.acceptedFlagCount(), ctx.challenge.flag_count)) {
       return { role: item.role, ok: true, summary: "Skipped: all required flags already captured.", flags_found: 0 };
     }
     await acquireSlot();
     try {
-      if (ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) {
+      if (isFlagGoalComplete(ctx.store.acceptedFlagCount(), ctx.challenge.flag_count)) {
         return { role: item.role, ok: true, summary: "Skipped: all required flags already captured.", flags_found: 0 };
       }
       const cleanTask = sanitizeInlineText(item.task, 72);
@@ -549,7 +550,7 @@ export function createDelegateHandler(
         const res = await runSingle({ ...rawItem, task: substitutedTask }, ++delegateCount);
         results.push(res);
         prevSummary = res.summary;
-        if (!res.ok || ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) break;
+        if (!res.ok || isFlagGoalComplete(ctx.store.acceptedFlagCount(), ctx.challenge.flag_count)) break;
       }
       const totalFlags = results.reduce((acc, r) => acc + (r.flags_found ?? 0), 0);
       const artifacts = results.map((r) => r.artifact_path).filter((p): p is string => Boolean(p));
