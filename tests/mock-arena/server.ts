@@ -17,6 +17,9 @@ export class MockTSecServer {
   public startCalls: string[] = [];
   public closeCalls: string[] = [];
   public submitCalls: Array<{ unique_code: string; flag: string }> = [];
+  /** 模拟平台并发名额已满：前 capacityRejections 次 /start 返回 409 max active challenge instances reached */
+  public capacityRejections = 0;
+  public capacityRejectedCount = 0;
 
   constructor(token = "mock-bench-token-001") {
     this.expectedToken = token;
@@ -139,6 +142,18 @@ export class MockTSecServer {
       if (!ch) {
         res.writeHead(404, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "not_found" }));
+        return;
+      }
+      if (this.capacityRejectedCount < this.capacityRejections) {
+        this.capacityRejectedCount += 1;
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            code: "invalid_state",
+            message: "max active challenge instances reached (3), please close an existing challenge before starting a new one",
+            detail: {},
+          }),
+        );
         return;
       }
       this.startCalls.push(code);

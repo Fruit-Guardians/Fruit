@@ -125,14 +125,33 @@ test("地址相同但平台实例标识变化，或无法核实归属时拒绝�
   const server = new MockTSecServer("fixture");
   const baseUrl = await server.start();
   t.after(() => server.stop());
-  const client = new TSecClient({ baseUrl, token: "fixture", hosted: false });
+  // 快速退避阶梯：清单抖动按阶梯重试，但测试不能真等 2/4/8/16s。
+  const client = new TSecClient({ baseUrl, token: "fixture", hosted: false, closeBackoffMs: [5, 10] });
   await client.startChallenge("java-01");
   const list = await client.listChallenges();
   client.listChallenges = async () => { throw new Error("private-body"); };
-  await assert.rejects(client.closeWithRetry("java-01"), { message: "close skipped: inventory unavailable" });
+  await assert.rejects(client.closeWithRetry("java-01"), /close skipped: inventory unavailable/);
   client.listChallenges = async () => list.map(c => ({ ...c, container_id: "different" }));
   await assert.rejects(client.closeWithRetry("java-01"), /instance changed/);
   assert.deepEqual(server.closeCalls, []);
+});
+
+test("清单接口抖动按住退避阶梯重试，恢复后仍按归属回收且不误关", async t => {
+  const server = new MockTSecServer("fixture");
+  const baseUrl = await server.start();
+  t.after(() => server.stop());
+  const client = new TSecClient({ baseUrl, token: "fixture", hosted: false, closeBackoffMs: [5, 10] });
+  await client.startChallenge("java-01");
+  const origList = client.listChallenges.bind(client);
+  let listCalls = 0;
+  client.listChallenges = async () => {
+    listCalls += 1;
+    if (listCalls <= 2) throw new Error("temporary inventory outage");
+    return origList();
+  };
+  await client.closeWithRetry("java-01");
+  assert.equal(listCalls >= 3, true, "must retry inventory check before giving up");
+  assert.deepEqual(server.closeCalls, ["java-01"]);
 });
 
 test("历史超时仅识别 L0 原格式，不从其他文本推断；软链接图谱不得回放", t => {

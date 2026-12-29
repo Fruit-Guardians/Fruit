@@ -39,6 +39,8 @@ export interface PiWorkerSpawnOptions {
   workerId: string;
   challengeCode: string;
   challengeDir: string;
+  /** 当前 run 目录（跨 run 隔离边界，Layer 1 不可关闭） */
+  runDir?: string;
   workerDir: string;
   roDir: string;
   artifactsDir: string;
@@ -394,6 +396,7 @@ export class PiRpcWorker {
       proxyPort: this.options.proxyPort,
       challengeCode: this.challengeCode,
       challengeDir: this.options.challengeDir,
+      ...(this.options.runDir ? { runDir: this.options.runDir } : {}),
       workerDir: this.options.workerDir,
       roDir: this.options.roDir,
       artifactsDir: this.options.artifactsDir,

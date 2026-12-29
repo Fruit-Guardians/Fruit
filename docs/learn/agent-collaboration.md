@@ -190,8 +190,10 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
    - `all` 广播仅发给 `mode="team"` 成员，且同一轮内多条未读消息自动合并为单个 `<team_inbox>` 块，防打断风暴。
 2. **Lead 停下时的完整收敛唤醒（Auto-Wake Loop）**：
    - 若 Lead 某回合输出纯文本停下（未调用 `team_wait`），只要后台仍有 `running` Teammate **或**存在尚未被 Lead 消费的协作事件/未读信箱（`hasPendingLeadUpdates()`），且未完成全部外部目标：外层 `strategy/team.ts` 立刻拉取下一批事件/汇报作为新 `prompt` 送回同一热 Lead 会话唤醒继续决策，防止最后一位队友刚进入 `idle` 时 Lead 漏读结项报告直接收工（受最大连续静默止损约束）。
-3. **外部验收唯一权威**：
-   - 与全系统一致，无论 Lead 或 Teammate 在文本中如何声明完成，唯有平台外部验收 `accepted_flags >= flag_count` 才是终态权威；Pass 1 未拿齐全部 Flag 时统一泊入 Pass 2（Pass 2 执行纯净视角重置，不灌入 Pass 1 未验证叙事）。
+3. **外部验收唯一权威与 Pass 2 有差别继承**：
+   - 与全系统一致，无论 Lead 或 Teammate 在文本中如何声明完成，唯有平台外部验收 `accepted_flags >= flag_count` 才是终态权威；Pass 1 未拿齐全部 Flag 时统一泊入 Pass 2（Pass 2 执行纯净视角重置，不灌入 Pass 1 未验证 `hypothesis` 与主观叙事）。
+   - `team` 模式 Pass 1 未通关时同样确定性落盘 `artifacts/lead_handoff.md`；Pass 2 首轮保留已验证 `fact`、有效凭据/客观基建与死胡同清单并挂载交接卡，只隔离未验证假设与叙事。
+   - `team` 的预算检查点（`evaluateBudgetCheckpoint`）接入 `createAttemptBudget` 的确定性进展快照续期；外部 `stagnant` 裁决只作否决权，模型声明不能单独续期。
 4. **不可信数据安全边界**：
    - 经 `attachments` 或 `<team_inbox>` 跨 Agent 传递的消息统一标记发送者来源；外部环境返回仍由 `env-and-scope-guard.ts` 包裹 `<untrusted_tool_output>`；`clean` 模式路径与信箱双重物理隔离。
 5. **同源可观测性**：

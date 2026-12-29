@@ -276,9 +276,20 @@ export class TSecClient {
     let closeDispatched = false;
     for (let attempt = 0; attempt <= this.closeBackoffMs.length; attempt++) {
       // 每次重试前都要复核；旧 API 无条件关闭，地址仅用于否决已变化的本地凭证，不用于认领。
-      const list = await this.listChallenges().catch(() => {
-        throw new Error("close skipped: inventory unavailable");
-      });
+      // 清单接口偶发抖动（超时/5xx）按同一退避阶梯重试，避免一次抖动导致容器泄漏、进而连锁占满平台并发名额；
+      // 重试耗尽仍无法核实则诚实失败，绝不在无法核对归属时盲目关闭。
+      let list: Awaited<ReturnType<TSecClient["listChallenges"]>>;
+      try {
+        list = await this.listChallenges();
+      } catch (err) {
+        if (attempt < this.closeBackoffMs.length) {
+          await sleep(this.closeBackoffMs[attempt]);
+          continue;
+        }
+        throw new Error(
+          `close skipped: inventory unavailable (${err instanceof Error ? err.message : String(err)})`,
+        );
+      }
       const matches = list.filter(c => c.unique_code === uniqueCode);
       const live = matches[0];
       const liveStatus = (live?.container_status ?? "").toLowerCase();

@@ -3,10 +3,26 @@ import { Type } from "typebox";
 import type { MilestoneAsset } from "../kernel/types.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
-const WIDE_FLAG_RE = /(?:flag|tsec|ctf|pace|xbow)\{[^}\s\x00-\x1f]{4,128}\}/gi;
+// 直接用正则表达“合法 Flag body”：可见 ASCII 且排除反斜杠、引号、嵌套花括号与非 ASCII；
+// 配合负向后瞻拒绝 notflag{...}/\flag{...}，匹配即合法，避免逐字符二次校验与回溯长扫描。
+const WIDE_FLAG_RE =
+  /(?<![A-Za-z0-9_\\])(?:flag|tsec|ctf|pace|xbow)\{[\x21\x23-\x26\x28-\x5b\x5d-\x7a\x7c\x7e]{4,128}\}/gi;
+const LOW_CONFIDENCE_BODY_RE = /test|example|placeholder|dummy|fake|decoy|sample|mock|xxxx|\.\.\./i;
+const REPEATED_CHAR_RE = /(.)\1{2,}/;
+// 题目在源码/接口中常埋诱饵词；被动嗅探自动提交前统一拦截（显式 submit_flag 不受影响）
+const DECOY_BODY_RE =
+  /(?:^|[^a-z0-9])(?:fake|decoy|placeholder|dummy|sample|example|test|mock|debug|local|legacy|deprecated|disabled|missing|not[_-]?here|not[_-]?found|notfound|keep[_-]?looking|looking|got[_-]?it|wrong|invalid|unused|template|reconfigure|todo|change[_-]?me)(?:$|[^a-z0-9])/i;
 const FAKE_FLAG_RE = /\{(?:test|example|placeholder|dummy|fake|your[_-]?flag|xxx+|\.\.\.)\}/i;
 const B64_CANDIDATE_RE = /(?:ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rmew|Q1RGew)[A-Za-z0-9+/=]{6,220}/g;
 const HEX_CANDIDATE_RE = /(?:666c61677b|464c41477b)[0-9a-fA-F]{8,256}/g;
+// 先做一次无分配的线性前缀探测（native regex search），没有候选前缀时跳过昂贵的全局匹配与解码
+const B64_PREFIX_TEST = /ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rmew|Q1RGew/;
+const HEX_PREFIX_TEST = /666c61677b|464c41477b/;
+// 所有 Base64/Hex 前缀的首字符并集：输出里连这些字符都没有时，可直接跳过两条全局扫描
+const ENCODED_START_CHAR_RE = /[ZRdVYQ64]/;
+// 无自定义模式时，明文 Flag 必有 `}`，编码 Flag 必有 Z/R/d/V/Y/Q/6/4 之一；单次扫描即可排除绝大多数大输出
+const POTENTIAL_FLAG_CHAR_RE = /[}ZRdVYQ64]/;
+const MAX_DECODE_CACHE_ENTRIES = 2048;
 // 仅被动嗅探默认路由网关以自动加入反作弊禁区；不再对终端输出做无差别私网 IP 正则抓取（避免把扫描超时/本机 ps 噪点灌入 internal_hosts）
 const DEFAULT_ROUTE_GW_RE =
   /\bdefault\s+via\s+((?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}))\b/g;
@@ -133,48 +149,114 @@ export function extractMilestonesFromText(
   return out;
 }
 
+const decodeCaches = {
+  b64: new Map<string, readonly string[]>(),
+  hex: new Map<string, readonly string[]>(),
+};
+
+function scanWideFlags(s: string, sink: Set<string>): void {
+  // 零分配快速排除：缺少任一花括号时不可能出现明文 Flag，直接跳过大文本回溯
+  if (s.indexOf("{") === -1 || s.indexOf("}") === -1) return;
+  WIDE_FLAG_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = WIDE_FLAG_RE.exec(s)) !== null) {
+    if (!FAKE_FLAG_RE.test(m[0])) sink.add(m[0]);
+  }
+}
+
+function scanDecoded(text: string, kind: "b64" | "hex", sink: Set<string>): void {
+  const re = kind === "b64" ? B64_CANDIDATE_RE : HEX_CANDIDATE_RE;
+  const cache = decodeCaches[kind];
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    let token = m[0];
+    if (kind === "hex" && token.length % 2 !== 0) token = token.slice(0, -1);
+    let flags = cache.get(token);
+    if (!flags) {
+      const decoded = Buffer.from(token, kind === "b64" ? "base64" : "hex").toString("utf-8");
+      const tmp = new Set<string>();
+      scanWideFlags(decoded, tmp);
+      flags = Array.from(tmp);
+      if (cache.size >= MAX_DECODE_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(token, flags);
+    }
+    for (const flag of flags) sink.add(flag);
+  }
+}
+
+/** 识别明显诱饵/占位候选（含常见 leet 变体如 d3c0y/l00k1ng）；只抑制被动自动提交，不阻断显式 submit_flag */
+export function isDecoyLikeFlag(flag: string): boolean {
+  const open = flag.indexOf("{");
+  const body = (open >= 0 && flag.endsWith("}") ? flag.slice(open + 1, -1) : flag).toLowerCase();
+  const leet = body
+    .replace(/0/g, "o")
+    .replace(/1/g, "i")
+    .replace(/3/g, "e")
+    .replace(/4/g, "a")
+    .replace(/5/g, "s")
+    .replace(/7/g, "t")
+    .replace(/@/g, "a")
+    .replace(/\$/g, "s");
+  return DECOY_BODY_RE.test(body) || DECOY_BODY_RE.test(leet);
+}
+
+/** 被动自动提交前的轻量置信度排序：低熵占位符/重复字符排到队尾，真实候选优先提交并触发 accepted+completed 短路 */
+export function rankFlagCandidates(candidates: readonly string[]): string[] {
+  return candidates
+    .map((flag, index) => {
+      const open = flag.indexOf("{");
+      const body = open >= 0 && flag.endsWith("}") ? flag.slice(open + 1, -1) : flag;
+      let score = 0;
+      if (body.length >= 16 && body.length <= 64) score += 2;
+      else if (body.length >= 8) score += 1;
+      const distinct = new Set<number>();
+      for (let i = 0; i < body.length; i++) distinct.add(body.charCodeAt(i));
+      if (distinct.size >= 8 && distinct.size / body.length >= 0.5) score += 2;
+      else if (distinct.size >= 5) score += 1;
+      if (LOW_CONFIDENCE_BODY_RE.test(body)) score -= 4;
+      if (REPEATED_CHAR_RE.test(body)) score -= 2;
+      return { flag, index, score };
+    })
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((entry) => entry.flag);
+}
+
 export function extractFlagsFromText(text: string, customPattern?: string): string[] {
   const found = new Set<string>();
+  if (!text) return [];
+  if (!customPattern && !POTENTIAL_FLAG_CHAR_RE.test(text)) return [];
 
-  const scan = (s: string) => {
-    for (const m of s.matchAll(WIDE_FLAG_RE)) {
-      if (!FAKE_FLAG_RE.test(m[0])) found.add(m[0]);
-    }
-    if (customPattern) {
-      try {
-        const re = new RegExp(customPattern, "gi");
-        for (const m of s.matchAll(re)) {
-          if (!FAKE_FLAG_RE.test(m[0])) found.add(m[0]);
+  scanWideFlags(text, found);
+
+  if (customPattern) {
+    try {
+      const re = new RegExp(customPattern, "gi");
+      for (const m of text.matchAll(re)) {
+        if (FAKE_FLAG_RE.test(m[0])) continue;
+        // 自定义模式同样过滤转义噪点与非 ASCII 乱码，但不强制要求 {...} 结构
+        let safe = true;
+        for (let i = 0; i < m[0].length; i++) {
+          const code = m[0].charCodeAt(i);
+          if (code <= 0x20 || code >= 0x7f || code === 0x5c) {
+            safe = false;
+            break;
+          }
         }
-      } catch {
-        // Ignore invalid custom regex
+        if (safe) found.add(m[0]);
       }
-    }
-  };
-
-  scan(text);
-
-  // Zero-cost Base64 decode sniffing
-  for (const m of text.matchAll(B64_CANDIDATE_RE)) {
-    try {
-      const decoded = Buffer.from(m[0], "base64").toString("utf-8");
-      scan(decoded);
     } catch {
-      // Ignore malformed base64
+      // Ignore invalid custom regex
     }
   }
 
-  // Zero-cost Hex decode sniffing
-  for (const m of text.matchAll(HEX_CANDIDATE_RE)) {
-    try {
-      const hex = m[0].length % 2 === 0 ? m[0] : m[0].slice(0, -1);
-      const decoded = Buffer.from(hex, "hex").toString("utf-8");
-      scan(decoded);
-    } catch {
-      // Ignore malformed hex
-    }
-  }
-
+  // 预探测 Base64/Hex 前缀；先按首字符集合零分配排除，存在才进入全局匹配与解码，重复 token 走有界缓存避免重复 Buffer 分配
+  if (!ENCODED_START_CHAR_RE.test(text)) return Array.from(found);
+  if (B64_PREFIX_TEST.test(text)) scanDecoded(text, "b64", found);
+  if (HEX_PREFIX_TEST.test(text)) scanDecoded(text, "hex", found);
   return Array.from(found);
 }
 
@@ -379,7 +461,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       return null;
     }
 
-    const candidates = extractFlagsFromText(text, cfg.flagPattern);
+    const candidates = extractFlagsFromText(text, cfg.flagPattern).filter((f) => !isDecoyLikeFlag(f));
     if (candidates.length === 0) return null;
 
     if (consecutiveRejections >= 2) {
@@ -391,8 +473,9 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     }
 
     const notices: string[] = [];
+    const orderedCandidates = rankFlagCandidates(candidates);
 
-    for (const flag of candidates) {
+    for (const flag of orderedCandidates) {
       if (submittedFlags.has(flag) || selfWrittenFlags.has(flag)) continue;
       submittedFlags.add(flag);
 
@@ -417,6 +500,8 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       if (res.accepted) {
         consecutiveRejections = 0;
         notices.push(`[FLAG ACCEPTED] ${flag}`);
+        // 单题全部 Flag 已被平台确认后立即停止本轮其余候选，避免把同一输出中的二进制解码噪点再次提交成“答题失败”
+        if (res.completed) break;
       } else if (res.previouslyRejected) {
         // 已被其他 Worker/前序轮次验证为拒收的诱饵，L0 本地去重未再打平台，既不伪报 duplicate 也不误扣当前 Worker 熔断计数
         continue;

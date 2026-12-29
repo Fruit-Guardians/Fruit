@@ -8,8 +8,9 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { replay } from "../../vendor/pinwhy-core/lib/core.js";
 import { CollabRuntime } from "../kernel/collab_runtime.js";
-import { buildChallengeFileIndex, exportWorkerTraceArtifact } from "../kernel/evidence_index.js";
+import { buildChallengeFileIndex, exportWorkerTraceArtifact, writeLeadHandoffArtifact } from "../kernel/evidence_index.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import { isAnnouncedNextStep } from "../kernel/stream_guards.js";
@@ -139,12 +140,49 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
       "Continue directly from verified facts and artifacts above without repeating completed baseline steps.",
     );
   } else if (isCleanReset) {
+    // 有差别继承：保留已验证事实、有效凭据、客观基建与死胡同清单（已在上方基建与下方块中挂载），
+    // 仅丢弃未验证 hypothesis 与主观叙事，既避免从零重学已证事实，也保留 clean reset 去锚定的原意。
     lines.push(
       "",
       "## Clean Fresh-Perspective Reset (Pass 2)",
-      "Pass 1 did not capture all required flags. Prior unverified hypotheses, narratives, and Pass 1 workspaces/artifacts are intentionally isolated so you are not anchored to a dead end.",
-      `Analyze the target and ${store.roDir} independently from first principles. Your own Pass 2 teammates' workspaces and reports remain accessible to you.`,
+      "Pass 1 did not capture all required flags. Unverified Pass 1 hypotheses, subjective narratives, and Pass 1 workspaces/artifacts are intentionally isolated so you are not anchored to a dead end.",
+      "Verified facts, valid credentials, objective infrastructure, and confirmed dead-ends from Pass 1 are preserved below — do not waste budget re-learning them.",
+      `Analyze the target and ${store.roDir} independently from first principles for the remaining attack surface. Your own Pass 2 teammates' workspaces and reports remain accessible to you.`,
     );
+
+    const graph = replay(challengeDir);
+    const nodes = Object.values(graph.nodes);
+    const verifiedFacts = nodes
+      .filter((n) => (n.type === "fact" || (n.status === "confirmed" && n.type !== "hypothesis")) && n.status !== "open")
+      .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
+      .slice(0, 12);
+    if (verifiedFacts.length > 0) {
+      lines.push("", "## Verified Facts Preserved from Pass 1 (Confirmed — Do Not Re-Verify)");
+      for (const f of verifiedFacts) {
+        lines.push(`- [${f.id}] ${String(f.title ?? "").slice(0, 140)}${f.detail ? ` — ${String(f.detail).slice(0, 200)}` : ""}`);
+      }
+    }
+    const deadEnds = nodes
+      .filter((n) => n.status === "dead" || n.status === "refuted")
+      .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
+      .slice(0, 12);
+    if (deadEnds.length > 0) {
+      lines.push("", "## Confirmed Dead Ends (Do NOT Repeat)");
+      for (const d of deadEnds) {
+        lines.push(`- [${d.id}] ${String(d.title ?? "").slice(0, 140)}${d.detail ? ` — ${String(d.detail).slice(0, 200)}` : ""}`);
+      }
+    }
+    try {
+      const handoffPath = path.join(store.artifactsDir, "lead_handoff.md");
+      if (fs.existsSync(handoffPath)) {
+        const rawHandoff = fs.readFileSync(handoffPath, "utf-8").trim().slice(0, 3600);
+        if (rawHandoff) {
+          lines.push("", "## Prior Pass Lead Handoff (Verified Frontier — Do Not Repeat Dead Ends)", rawHandoff);
+        }
+      }
+    } catch {
+      // 交接卡不可读不阻断 Pass 2 启动
+    }
   }
 
   lines.push(
@@ -271,6 +309,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         let announcedContinues = 0;
 
         while (nextMessage !== null) {
+          ctx.evaluateBudgetCheckpoint?.("team_turn");
           const remMs = Math.max(15_000, ctx.getDeadlineMs() - Date.now() - 8_000);
           if (remMs <= 15_000 || store.acceptedFlagCount() >= ch.flag_count) break;
 
@@ -282,6 +321,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             await leadWorker.promptAndWait(msgToSend, remMs);
           } catch (err) {
             const isBudgetExpiry = ctx.getDeadlineMs() - Date.now() <= 20_000;
+            if (isBudgetExpiry) ctx.evaluateBudgetCheckpoint?.("team_expiry");
             if (!isBudgetExpiry && store.acceptedFlagCount() < ch.flag_count) ctx.onWorkerErrorTag();
             if (leadWorker.isRunning()) await leadWorker.abort().catch(() => undefined);
             // 执行中断与随后的 Conclude 独立记账；剩余时间本身不能证明等待超时。
@@ -390,6 +430,31 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
   }
   const shouldParkForPass2 = pass === 1 && store.acceptedFlagCount() < ch.flag_count;
   const stats = runtime.getStats();
+
+  // Team 模式 Pass 1 未通关时确定性落盘交接卡，供 Pass 2 首轮挂载“前沿 + 已排雷方向”
+  if (pass === 1 && store.acceptedFlagCount() < ch.flag_count) {
+    writeLeadHandoffArtifact({
+      challengeDir,
+      artifactsDir: store.artifactsDir,
+      pass,
+      acceptedFlags: store.acceptedFlagCount(),
+      flagCount: ch.flag_count,
+      leadStatus: exitReason,
+      rationale: `Team Lead Pass 1 finished (${exitReason}); teammates spawned=${stats.spawns}, forks=${stats.forks}, messages=${stats.messages}. Verified facts, credentials and dead-ends are preserved in the Pass 2 first prompt.`,
+      workers: runtime
+        .listMemberSnapshots()
+        .slice(-12)
+        .map((m) => ({
+          worker_id: m.worker_id,
+          title: m.title,
+          tier: m.tier,
+          status: m.status,
+          turns: m.turns,
+          artifact_path: m.artifact_path,
+          artifact_lines: m.artifact_lines,
+        })),
+    });
+  }
 
   ctx.recordEvent(
     "INFO",

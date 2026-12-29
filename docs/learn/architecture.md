@@ -38,7 +38,7 @@ flowchart TD
 三条硬机制防止记忆污染或膨胀：
 1. **统一证据门禁（`src/kernel/evidence_gate.ts`）**：任何声称 `confirmed` / `dead` / `refuted` / `reproduced` 的写入，必须携带可核验的 `evidence_artifact`（真实存在的目录内文件路径或具体实测标记），否则自动降级为 `hypothesis(open, suspected)`；`isFrameworkMetaNoise()` 拦截 `SIGTERM`/流截断等框架诊断文本；关停假设必须统一走 `retireHypothesis()`，严禁裸调 `patchNode` 绕过门禁（[PM-005](../postmortems/005-control-plane-semantics-and-accounting-drift.md)）。
 2. **Cold-Graph 冷热分区（`src/kernel/snapshot_renderer.ts`）**：向 Agent 渲染紧凑图谱快照（`renderCompactSnapshot(budget)`）时，只从活跃 `intent(open/active)` 与 `finding` 沿出边上溯标记 `HOT` 节点，遇 `dead`/`refuted`/`superseded` 即止——绝不从根 `goal` 出发，避免历史冷事实挤爆预算；重开靶机换 IP 时按边界精确改写旧地址（[PM-003](../postmortems/003-epoch-ip-drift-and-cold-graph-overheating.md)）。
-3. **目标进展与知识增长解耦（`src/kernel/mission_accounting.ts`）**：严格区分 `goalScore`（已验 Flag/里程碑/立足点/凭据/验证主机，显式排除未验证 `pocs` 脚本名）与 `knowledgeScore`（事实/端点），避免纯知识累加制造假进展；死路复活受 `[reopened-once]` 护栏限制每条最多复活一次。
+3. **目标进展与知识增长解耦（`src/kernel/mission_accounting.ts`）**：严格区分 `goalScore`（已验 Flag/里程碑/立足点/凭据/验证主机与已验证原语，显式排除未验证 `pocs` 脚本名）与 `knowledgeScore`（事实/端点），避免纯知识累加制造假进展；死路复活受 `[reopened-once]` 护栏限制每条最多复活一次。
 
 ---
 
@@ -57,7 +57,7 @@ flowchart TD
 - **初始 User 消息按 `context_mode` 二分**：
   - **`clean`（独立探索默认）**：注入目标头、`roDir`、独占 `workerDir`、Preflight 简报、任务目标、`boundaries` 与最多 6 份 `focus_files` 切片；**刻意不挂载 Pinwhy 主观图谱**并开启 `isolatePeerWorkers: true` 物理拦截兄弟 `workers/<other>` 与 `.pinwhy/`，但解耦透传当前 Epoch 的**客观基础设施**（已验有效凭据、立足点与共享 PTY 隧道名），实现零认知偏见 + 零重复登录/重搭隧道。
   - **`shared_facts`（接力利用/多旗横移）**：额外挂载 `store.renderCompactSnapshot(2800)`（由第 2 节 Cold-Graph 渲染的已确认事实与硬资产快照）。
-- **Pass 间交接卡（`artifacts/lead_handoff.md`）**：Pass 1 结束未通关时，L0 确定性落盘已派 Worker 回执精华、全局覆盖账本与 Lead 结语；Pass 2 新 Lead 首轮自动挂载该交接卡，避免前 5 轮重复侦察。
+- **Pass 间交接卡（`artifacts/lead_handoff.md`）**：Pass 1 结束未通关时，L0 确定性落盘已派 Worker 回执精华、全局覆盖账本与 Lead 结语（`team` 模式同样落盘）；`lead` 与 `team` 的 Pass 2 首轮都自动挂载该交接卡，`team` 还执行“有差别继承”——保留已验证 `fact`、有效凭据/客观基建与死胡同清单，只隔离未验证 `hypothesis` 与主观叙事。
 - **无损切片指针（`src/kernel/evidence_index.ts`）**：`read_file` 返回头自动带 `[Ref: <relPath>:<start>-<end>]`；`focus_files` 与 `attach_files` 统一经 `judgeReadFileRef()` 解析精确行切片，未标行号的 `exec_*.md` / `live_*.md` / `*.log` / `*.jsonl` 默认挂载**尾部 100 行**（避免头部截断丢掉关键结论）。
 
 ### Depth=1 Subagent 的上下文（`src/kernel/delegation.ts`）
@@ -143,7 +143,8 @@ sequenceDiagram
 
 ### 跨题双轨调度与幂等生命周期（`scheduler.ts` + `lifecycle.ts`）
 - **Pass 1 / Pass 2 双轨**：最多占 `maxConcurrency` 个容器槽；单旗题遇阻且仍有未开始题目排队时 Park 让槽，**多旗题（`flag_count > 1`）绝不中途 `/close`** 并随进展动态续命；Pass 2 对未拿齐 Flag 题目复攻，配置 `FRUIT_SNIPER_MODELS` 时自动强制路由跨家族 Sniper 模型池。
-- **四层生命周期与三维正交终态**：`Run → Mission/Challenge → Attempt → Worker`；每个 Attempt 独立记录 `ExecutionState × TerminationReason × ObjectiveResult`（区分策略停止 `strategy_stop` 与外部 `cancelled`）；资源由单点幂等 `AttemptLease` 统一托管，远端 `/close` 失败绝不伪装成 `confirmed`。资源归属判断与跨运行隔离见 [ADR-0009](../adr/0009-ownership-and-accounting.md)。
+- **确定性进展快照与预算检查点续期（`progress_snapshot.ts` + `attempt_control.ts`）**：L0 仅从 `ChallengeStateStore` / `assets.json` / Pinwhy 节点计数增量生成 `progress_snapshot.json`（窗口 W 内的 confirmed fact、端点、凭据、pivot、里程碑、原语、refuted hypothesis 与 `lastProgressAgeSec`），不依赖任何常驻 LLM 监控。单旗题在初始预算 70% / 90% / 到期点评估续期：窗口内必须有 ≥1 个目标相关高价值增量且 `goalScore` 实际增长（纯 `knowledgeScore` 增长不触发）；reasoner `stagnant` 具一票否决权，`breakthrough` / `grant_time_extension` 无确定性证据不得单独批准；续期受单题硬上限、全局 `totalBudgetSec` 双闸与 2 次上限约束。`team` 模式通过 `evaluateBudgetCheckpoint` 接入同一套预算控制器（见 [ADR-0011](../adr/0011-deterministic-progress-snapshot-and-budget-renewal.md)）。
+- **四层生命周期与三维正交终态**：`Run → Mission/Challenge → Attempt → Worker`；每个 Attempt 独立记录 `ExecutionState × TerminationReason × ObjectiveResult`（区分策略停止 `strategy_stop` 与外部 `cancelled`）；资源由单点幂等 `AttemptLease` 统一托管，远端 `/close` 失败绝不伪装成 `confirmed`。资源归属判断与跨运行隔离见 [ADR-0009](../adr/0009-ownership-and-accounting.md)。未完成的 `completed`/`timeout` 终态仅在摘要/事件追加 `last_progress_age_sec` 与 `progress_end_class`（`APPROACHING` `<300s`、`ACTIVE`、`STALLED` `>900s`）作为复盘观测，不改变外部验收裁决（ADR-0002）。
 
 ---
 
@@ -154,7 +155,7 @@ sequenceDiagram
 - **多角色路由与首字节前无损 Failover**：按 `x-fruit-role`（Lead 与 Reasoner 共走 `reasoner` 路由，Lead 携带每槽唯一 `s<slot>-p<pass>-lead` 并由 `registerChallengeLog` 绑定题级日志防多槽串题）与 `x-fruit-lane-index` 透明路由主模型（双 Key 轮询）、Planner/Advisor、跨家族 Sniper 与 Hosted `.tsecbench.gw` 降级；`sse_bridge.ts` 延迟写出 HTTP 响应头至首个真实内容分片到达，遇 `401/402/429/5xx` 或 Header 超时自动无损切 Fallback。
 - **四道确定性流式护栏**：① Keepalive 感知静默超时（`: keepalive` 不重置计时器）；② `ReasoningLoopGuard`（思考复读熔断）与 `RunawayToolInputGuard`（参数脱缰熔断）；③ 按请求内声明 `tools` Schema 确定性自愈工具名/参数别名与标量类型（防御原型链污染），并在纯文本收尾时还原泄漏的 DeepSeek DSML / Qwen `<tool_call>`；④ 调度层叠加 `isAnnouncedNextStep()` 自动续推口头预告早停（[PM-004](../postmortems/004-premature-conclude-and-false-doom-loops.md)）。
 - **物理密钥洁净室与三层安全边界（`scope_policy.ts`）**：真实密钥仅留 L0 内存，子进程经 `stripSensitiveEnv` + `BashSpawnHook` 双重剥离；Worker 凭据外置在 `challengeDir/.control/<wid>.json`（`0700`），所有 `/internal/*` IPC 强验随机 `x-fruit-worker-token`。作用域分三层 Fail-Closed：
-  - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、控制面密钥变量名、`.control/`（含 symlink 穿透）、云元数据端点与本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；
+  - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、控制面密钥变量名、`.control/`（含 symlink 穿透）、云元数据端点与本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；同时封锁跨 run / 跨挑战目录（当前 `runDir` 与全局 `runs/` 根下非当前 `challengeDir` 的 realpath）、`/proc/<pid>/(cwd|root|environ|cmdline|fd)` 旁路，覆盖文件工具 `read/write/edit/grep/find/ls` 与 `bash`/`pty` 命令；
   - **Layer 2 `env_constraint`（默认全开）**：平台 API（`/api/v1/ranges`、`.tsecbench.gw`）、宿主机管理端口（`2375`/`2376`/`6443`/`10250`）与私网默认网桥网关（`.1`/`.254`）；
   - **Layer 3 `authorization_policy`（Deny Overrides）**：`extraForbidden`（含邻槽 IP）永远优先于 `allowedHosts`；`clean` 模式额外物理封锁兄弟 `workers/<other>` 与 `.pinwhy/`。
 
@@ -162,7 +163,7 @@ sequenceDiagram
 
 ## 8. 源头自观测与已知演进边界
 
-- **源头确定性遥测（`report.ts` + `diagnostics.ts`）**：`llm_proxy.jsonl` 原样记录 `finish_reason`/`pass`/`cached_tokens`/`guards`，`events.jsonl` 持久化结构化控制面事件；在线与离线同源统计 **Active / Wall / Queue** 三时间并生成 `Harness Diagnostics` 参数体检表与 `effective_profile` 快照（完整契约见 [Reference](../reference/configuration-and-cli.md)）。
+- **源头确定性遥测（`report.ts` + `diagnostics.ts`）**：`llm_proxy.jsonl` 原样记录 `finish_reason`/`pass`/`cached_tokens`/`guards`，`events.jsonl` 持久化结构化控制面事件（含 `progress` 快照/续期与 `attempt_end` 终态进展分类）；在线与离线同源统计 **Active / Wall / Queue** 三时间并生成 `Harness Diagnostics` 参数体检表（含 progress 续期与 `APPROACHING`/`STALLED` 复盘统计）与 `effective_profile` 快照（完整契约见 [Reference](../reference/configuration-and-cli.md)）。
 - **当前架构已知演进边界**：
   1. Lead 已具备按目标规模与进展动态缩放的轮次/派工预算、空闲池读节奏软门禁、L2 无损指针掩码与 `lead_handoff.md` + 快照首轮内联，但跨 Pass 容器重置后仍需重建靶机内网隧道；
   2. Worker 间零直连是有意取舍，未来若尝试强协同须用消融实验证明收益高于群体思维成本；

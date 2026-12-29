@@ -18,7 +18,9 @@ import { isFrameworkMetaNoise, sanitizeBoardWrite } from "../src/kernel/evidence
 import { buildWorkerCommandEnv, OfflineEgressProxy } from "../src/kernel/offline_guard.js";
 import {
   checkCommandScope,
+  hasCrossRunIsolationViolation,
   isControlDirectoryPath,
+  isCrossRunIsolatedPath,
   isForbiddenTarget,
   isInternalOrPrivateHost,
 } from "../src/kernel/scope_policy.js";
@@ -75,6 +77,50 @@ test("Phase 2 Layer 1: runtime_baseline cannot be disabled even when all Layer 2
     const v = checkCommandScope(cmd, relaxedEnvCtx);
     assert.equal(v.forbidden, true, `Layer 1 must block command: ${cmd}`);
     assert.equal(v.layer, "runtime_baseline");
+  }
+});
+
+test("Phase 2 Layer 1: cross-run isolation blocks old-run/sibling paths, symlink escapes and /proc cwd leakage", () => {
+  const root = makeTempDir("fruit-cross-run-");
+  try {
+    const runsRoot = path.join(root, "runs");
+    const oldRun = path.join(runsRoot, "team-2");
+    const currentRun = path.join(runsRoot, "team-3");
+    const oldChallenge = path.join(oldRun, "bctf2026-22");
+    const currentChallenge = path.join(currentRun, "bctf2026-22");
+    const currentWorker = path.join(currentChallenge, "workers", "s2-p2-lead");
+    const siblingChallenge = path.join(currentRun, "bctf2026-21");
+    for (const dir of [oldChallenge, currentWorker, siblingChallenge]) fs.mkdirSync(dir, { recursive: true });
+    const oldAssets = path.join(oldChallenge, "assets.json");
+    fs.writeFileSync(oldAssets, JSON.stringify({ flags: [{ flag_value: "flag{old_instance_flag}" }] }), "utf-8");
+    fs.writeFileSync(path.join(siblingChallenge, "assets.json"), "{}", "utf-8");
+    fs.symlinkSync(oldAssets, path.join(currentWorker, "old-assets.json"));
+
+    // 文件工具：旧 run 绝对路径、兄弟挑战、符号链接逃逸、/proc cwd 全部拦截；本挑战内文件放行
+    assert.equal(isCrossRunIsolatedPath(oldAssets, currentChallenge, currentWorker, currentRun), true);
+    assert.equal(isCrossRunIsolatedPath("../../../bctf2026-21/assets.json", currentChallenge, currentWorker, currentRun), true);
+    assert.equal(isCrossRunIsolatedPath("old-assets.json", currentChallenge, currentWorker, currentRun), true);
+    assert.equal(isCrossRunIsolatedPath("/proc/91960/cwd/assets.json", currentChallenge, currentWorker, currentRun), true);
+    assert.equal(isCrossRunIsolatedPath(path.join(currentChallenge, "ro", "app.py"), currentChallenge, currentWorker, currentRun), false);
+    assert.equal(isCrossRunIsolatedPath("/tmp/legit-scratch.txt", currentChallenge, currentWorker, currentRun), false);
+
+    // bash/pty 命令：复现 bctf2026-22 泄漏命令、runs 目录扫描、/proc cwd 与相对逃逸均拦截
+    assert.equal(
+      hasCrossRunIsolationViolation(`cd ${oldChallenge} && python3 -c "import json;print(json.load(open('assets.json'))['flags'])"`, currentChallenge, currentWorker, currentRun),
+      true,
+    );
+    assert.equal(hasCrossRunIsolationViolation(`find ${runsRoot} -name assets.json`, currentChallenge, currentWorker, currentRun), true);
+    assert.equal(hasCrossRunIsolationViolation(`cat /proc/91960/cwd/assets.json`, currentChallenge, currentWorker, currentRun), true);
+    assert.equal(hasCrossRunIsolationViolation("cd ../../../bctf2026-21 && ls", currentChallenge, currentWorker, currentRun), true);
+    assert.equal(
+      hasCrossRunIsolationViolation(`cd ${currentChallenge}/work && python3 exploit.py`, currentChallenge, currentWorker, currentRun),
+      false,
+    );
+    assert.equal(hasCrossRunIsolationViolation("cat ../../ro/app.py", currentChallenge, currentWorker, currentRun), false);
+    assert.equal(hasCrossRunIsolationViolation("curl -s http://10.0.0.5/runs/team-2/assets.json", currentChallenge, currentWorker, currentRun), false);
+    assert.equal(hasCrossRunIsolationViolation("cat /home/orange/fruit/tools/oob.py", currentChallenge, currentWorker, currentRun), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

@@ -74,6 +74,8 @@ export interface EndpointAsset {
   path: string;
   status?: number;
   note?: string;
+  /** 首次入库时间戳（用于确定性进展快照的窗口增量统计，不参与业务逻辑） */
+  ts?: number;
 }
 
 export interface CredentialAsset {
@@ -207,6 +209,8 @@ export interface WorkerConfigFile {
   proxyPort: number;
   challengeCode: string;
   challengeDir: string;
+  /** 当前 run 目录（跨 run 隔离边界，Layer 1 不可关闭） */
+  runDir?: string;
   workerDir: string;
   roDir: string;
   artifactsDir: string;
@@ -352,6 +356,9 @@ export interface ReasonMarkDeadItem {
 }
 
 export type ProgressVerdict = "breakthrough" | "narrowing" | "stagnant";
+
+/** 终态复盘观测分类（仅用于诊断，不参与外部验收） */
+export type ProgressEndClass = "APPROACHING" | "ACTIVE" | "STALLED";
 
 export interface ReasonIntentSpec {
   title: string;
@@ -592,6 +599,8 @@ export interface TeamSessionContext {
   offline?: boolean;
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
+  /** 预算检查点回调：由调度器注入基于确定性进展快照的续期评估（team 模式接入统一预算机制） */
+  evaluateBudgetCheckpoint?: (trigger: string) => void;
   getWorkerContextTokens: (workerId: string) => number;
   spawnWorker: (
     workerId: string,
@@ -678,6 +687,10 @@ export interface ChallengeRunSummary {
   domain: ChallengeDomain;
   flag_count: number;
   accepted_flags: number;
+  /** 终态复盘观测：距最近一次实质进展的秒数（仅未完成的 completed/timeout 记录，不改变验收） */
+  last_progress_age_sec?: number;
+  /** 终态复盘分类（观测维度，不是失败标签） */
+  progress_end_class?: ProgressEndClass;
   /** 跨 Pass 累计真实占槽时间（Active time，单位秒，绝不因 Pass 2 覆盖 Pass 1 而丢失） */
   elapsed_sec: number;
   /** 实际执行的尝试轮次（Pass 1=1，Pass 1+2=2） */

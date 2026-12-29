@@ -14,6 +14,7 @@
 | [005](005-control-plane-semantics-and-accounting-drift.md) | 控制面状态语义混淆、跨轮丢时、证据门禁旁路与源头可观测性补齐 | `scheduler.ts`, `challenge_ipc.ts`, `state_store.ts`, `report.ts`, `diagnostics.ts`, `reasoner.ts`, `llm_proxy.ts` | `tests/harness_invariants.test.ts`, `tests/diagnostics_telemetry.test.ts` |
 | [006](006-report-health.md) | 空失败标签掩盖运行异常 | `diagnostics.ts`, `runtime_health.ts`, `report.ts` | `tests/runtime_health.test.ts` |
 | [007](007-cross-run-cleanup.md) | 跨运行误回收与不完整团队快照 | `scheduler.ts`, `tsec_client.ts`, `run_accounting.ts` | `tests/collab_accounting.test.ts` |
+| [008](008-platform-capacity-409-and-inventory-retry.md) | 平台并发容量 409 被当普通瞬态错误，整条队列 0 秒全灭 | `attempt_control.ts`, `scheduler.ts`, `tsec_client.ts` | `tests/scheduler_and_strategy.test.ts`, `tests/collab_accounting.test.ts` |
 
 ## 复盘模板（单篇控制在 40 行以内）
 

@@ -415,9 +415,9 @@ test("P1-6: static read never triggers passive flag auto-submit; explicit submit
         };
       }
       if (step === 2) {
-        // Step 2: bash prints 2 decoy flags -> trips passive sniffer circuit breaker
+        // Step 2: bash prints 2 bogus non-decoy flags -> trips passive sniffer circuit breaker
         return {
-          toolCalls: [{ id: "sh_1", name: "bash", arguments: { command: `echo "flag{decoy_bash_111} flag{decoy_bash_222}"` } }],
+          toolCalls: [{ id: "sh_1", name: "bash", arguments: { command: `echo "flag{bogus_bash_111} flag{bogus_bash_222}"` } }],
         };
       }
       if (step === 3) {

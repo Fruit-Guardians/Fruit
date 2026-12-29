@@ -12,6 +12,11 @@ import {
   isAnnouncedNextStep,
   MAX_ANNOUNCED_CONTINUES,
 } from "./stream_guards.js";
+import {
+  evaluateProgressRenewalGate,
+  type ProgressSnapshot,
+  type ProgressTracker,
+} from "./progress_snapshot.js";
 import type { Challenge, ChallengeDomain, ProfileConfig, ProgressVerdict, ReasonDecision, StrategyHooks } from "./types.js";
 import type { LogLevel } from "./ui.js";
 
@@ -131,9 +136,18 @@ export async function runConcludeWithFallback(opts: {
   }
 }
 
+export interface ProgressRenewalResult {
+  evaluated: boolean;
+  trigger?: string;
+  granted: boolean;
+  reason: string;
+  snapshot?: ProgressSnapshot;
+}
+
 /**
  * 单次 Attempt 时间预算与动态续期控制器（纯确定性计算）：
- * 统一计算初始截止时刻、硬上限、多旗进展续期、单旗高信号里程碑安全续期（上限 2 次）与单轮提示预算。
+ * 统一计算初始截止时刻、硬上限、多旗进展续期、单旗高信号里程碑安全续期（上限 2 次）与单轮提示预算；
+ * 同时提供基于确定性进展快照的预算检查点续期（70% / 90% / 初始到期点），受单题硬上限与全局总预算双闸约束。
  */
 export function createAttemptBudget(opts: {
   profile: ProfileConfig;
@@ -142,6 +156,14 @@ export function createAttemptBudget(opts: {
   startMs: number;
   benchmarkStartMs: number;
   onSingleFlagBonus?: (reason: string, bonusSec: number, used: number) => void;
+  progressTracker?: ProgressTracker;
+  getReasonerVerdict?: () => ProgressVerdict | undefined;
+  onProgressSnapshot?: (result: {
+    trigger: string;
+    snapshot: ProgressSnapshot;
+    granted: boolean;
+    reason: string;
+  }) => void;
 }) {
   const { profile, domain, isMultiFlag, startMs, benchmarkStartMs } = opts;
   const initialBudgetSec = isMultiFlag
@@ -150,27 +172,76 @@ export function createAttemptBudget(opts: {
       ? profile.singleFlagBinaryTimeoutSec
       : profile.singleFlagWebTimeoutSec;
   const maxBudgetSec = isMultiFlag ? profile.multiFlagMaxTimeoutSec : initialBudgetSec * 2;
-  let deadlineMs = Math.min(
-    startMs + initialBudgetSec * 1000,
-    benchmarkStartMs + (profile.totalBudgetSec - profile.endgameGraceSec) * 1000,
-  );
-  const hardCapMs = startMs + maxBudgetSec * 1000;
+  const globalBudgetEndMs = benchmarkStartMs + Math.max(0, profile.totalBudgetSec - profile.endgameGraceSec) * 1000;
+  const hardCapMs = Math.min(startMs + maxBudgetSec * 1000, globalBudgetEndMs);
+  let deadlineMs = Math.min(startMs + initialBudgetSec * 1000, globalBudgetEndMs);
+  const effectiveInitialSpanMs = Math.max(1, deadlineMs - startMs);
+  const checkpointDefs = [
+    { key: "70pct", atMs: startMs + Math.floor(effectiveInitialSpanMs * 0.7) },
+    { key: "90pct", atMs: startMs + Math.floor(effectiveInitialSpanMs * 0.9) },
+    { key: "expiry", atMs: deadlineMs },
+  ];
+  const evaluatedCheckpoints = new Set<string>();
+  const maxSingleFlagBonuses = 2;
   let singleFlagBonusesUsed = 0;
+
+  const grantSingleFlagBonus = (reason: string, fromMs = deadlineMs): boolean => {
+    if (isMultiFlag || singleFlagBonusesUsed >= maxSingleFlagBonuses) return false;
+    const bonusSec = profile.singleFlagProgressBonusSec ?? 600;
+    const nextDeadlineMs = Math.min(hardCapMs, Math.max(deadlineMs, fromMs) + bonusSec * 1000);
+    if (nextDeadlineMs <= deadlineMs) return false;
+    singleFlagBonusesUsed += 1;
+    deadlineMs = nextDeadlineMs;
+    opts.onSingleFlagBonus?.(reason, bonusSec, singleFlagBonusesUsed);
+    return true;
+  };
+
+  const evaluateAt = (trigger: string, nowMs: number): ProgressRenewalResult => {
+    if (!opts.progressTracker) return { evaluated: false, granted: false, reason: "no_progress_tracker" };
+    const snapshot = opts.progressTracker.record(nowMs);
+    const headroomBaseMs = Math.max(deadlineMs, nowMs);
+    const gate = evaluateProgressRenewalGate({
+      snapshot,
+      reasonerVerdict: opts.getReasonerVerdict?.(),
+      isMultiFlag,
+      bonusesUsed: singleFlagBonusesUsed,
+      maxBonuses: maxSingleFlagBonuses,
+      remainingHardCapMs: hardCapMs - headroomBaseMs,
+      remainingGlobalMs: globalBudgetEndMs - headroomBaseMs,
+    });
+    const granted = gate.granted ? grantSingleFlagBonus(`progress:${trigger}`, nowMs) : false;
+    const reason = gate.granted && !granted ? "bonus_cap_reached" : gate.reason;
+    const result: ProgressRenewalResult = { evaluated: true, trigger, granted, reason, snapshot };
+    opts.onProgressSnapshot?.({ trigger, snapshot, granted, reason });
+    return result;
+  };
+
+  const evaluateProgressRenewal = (trigger: string, nowMs = Date.now()): ProgressRenewalResult => {
+    if (!opts.progressTracker) return { evaluated: false, granted: false, reason: "no_progress_tracker" };
+    const due = checkpointDefs.filter((c) => nowMs >= c.atMs && !evaluatedCheckpoints.has(c.key));
+    if (due.length === 0) return { evaluated: false, granted: false, reason: "checkpoint_not_due" };
+    for (const c of due) evaluatedCheckpoints.add(c.key);
+    return evaluateAt(due[due.length - 1].key, nowMs);
+  };
+
+  /** 立即按同一确定性门禁评估（用于 judge breakthrough 续期请求：模型声明不构成证据） */
+  const evaluateProgressRenewalNow = (trigger: string, nowMs = Date.now()): ProgressRenewalResult =>
+    evaluateAt(trigger, nowMs);
 
   return {
     getDeadlineMs: () => deadlineMs,
+    getHardCapMs: () => hardCapMs,
+    getGlobalBudgetEndMs: () => globalBudgetEndMs,
     extendMultiFlagDeadline: () => {
       if (!isMultiFlag) return;
       deadlineMs = Math.min(hardCapMs, deadlineMs + profile.multiFlagProgressBonusSec * 1000);
     },
-    grantSingleFlagMilestoneBonus: (reason: string) => {
-      if (isMultiFlag || singleFlagBonusesUsed >= 2) return;
-      singleFlagBonusesUsed += 1;
-      const bonusSec = profile.singleFlagProgressBonusSec ?? 600;
-      deadlineMs = Math.min(hardCapMs, deadlineMs + bonusSec * 1000);
-      opts.onSingleFlagBonus?.(reason, bonusSec, singleFlagBonusesUsed);
-    },
+    grantSingleFlagMilestoneBonus: (reason: string): boolean => grantSingleFlagBonus(reason),
+    evaluateProgressRenewal,
+    evaluateProgressRenewalNow,
     computePromptBudgetMs: (): number => {
+      // 在每次取预算前顺带检查预算检查点：到期前若窗口内有确定性进展则自动续期
+      evaluateProgressRenewal("prompt");
       const rem = deadlineMs - Date.now();
       return rem > 60_000 ? Math.max(15_000, rem - 45_000) : Math.max(15_000, rem);
     },
@@ -181,23 +252,32 @@ export function createAttemptBudget(opts: {
  * 判定槽位异常属于平台任务已终结、平台级背压/不可用（503/resource_unavailable 等），还是普通可重试瞬态故障：
  * - `isPlatformBackpressureErr` 必须与普通单题瞬态故障区分，供调度器触发跨槽共享指数退避冷却，
  *   防止平台短暂过载在几十秒内连续烧毁整条队列。
+ * - `isPlatformCapacityErr` 单独识别“并发实例名额已满”（409 max active challenge instances reached）：
+ *   它与 503 过载不同，也与 Pass 1→Pass 2 状态冲突不同——容量满时题目根本没启动（0 秒 0 token），
+ *   强行快速重试两次只会把整条队列烧成 PLATFORM_ERROR。它需要更长的退避等待且不应消耗单题 attempt 机会。
  */
 export function classifySlotError(msg: string): {
   isTaskFinishedErr: boolean;
   isRetryableSlotErr: boolean;
   isPlatformBackpressureErr: boolean;
+  isPlatformCapacityErr: boolean;
 } {
   const isTaskFinishedErr = /already finished|task[^\n]*finished/i.test(msg);
+  const isPlatformCapacityErr =
+    !isTaskFinishedErr &&
+    /(?:max\s+active[^\n]*(?:challenge\s+)?instances?|max\s+active\s+containers|too many active\s+instances)/i.test(msg);
   const isPlatformBackpressureErr =
     !isTaskFinishedErr &&
+    !isPlatformCapacityErr &&
     /(?:\b(?:429|502|503|504)\b|resource_unavailable|resource not ready|please retry later|service unavailable|too many requests)/i.test(
       msg,
     );
   const isRetryableSlotErr =
     !isTaskFinishedErr &&
     (isPlatformBackpressureErr ||
+      isPlatformCapacityErr ||
       /(?:409|max active|abort|fetch failed|econnreset|etimedout|econnrefused|socket)/i.test(msg));
-  return { isTaskFinishedErr, isRetryableSlotErr, isPlatformBackpressureErr };
+  return { isTaskFinishedErr, isRetryableSlotErr, isPlatformBackpressureErr, isPlatformCapacityErr };
 }
 
 export interface WaveGateEval {

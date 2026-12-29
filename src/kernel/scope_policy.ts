@@ -372,6 +372,99 @@ export function isHarnessInternalPath(
   }
 }
 
+/**
+ * 跨 run / 跨挑战隔离边界（Layer 1，不可关闭）：
+ * - 任何路径只要落在当前 run 目录或全局 runs 根下、但不在当前 challengeDir 内，一律视为跨 run 污染并封锁；
+ * - 同时封锁 `/proc/<pid>/(cwd|root|environ|cmdline|fd)` 这类符号链接旁路，防止旧 run 进程 cwd 泄漏历史 Flag/资产；
+ * - 用最近存在祖先的 realpath 规范化，既覆盖绝对路径，也覆盖 symlink 指向旧 run 资产的绕过。
+ */
+interface RunIsolationRoots {
+  challengeRoot: string;
+  currentRunDir: string;
+  allRunsRoot?: string;
+}
+
+function resolveRunIsolationRoots(challengeDir: string, runDir?: string): RunIsolationRoots {
+  const challengeRoot = resolveNearestRealPath(challengeDir);
+  let currentRunDir = challengeRoot;
+  if (runDir) {
+    currentRunDir = resolveNearestRealPath(runDir);
+  } else {
+    // 兼容旧配置无 runDir：仅当结构确实是 <runs>/<run>/<challenge> 时才推导 run 边界，避免把 /tmp 误判成 run 根
+    const parent = path.dirname(challengeRoot);
+    if (path.basename(path.dirname(parent)) === "runs") currentRunDir = parent;
+  }
+  const parent = path.dirname(currentRunDir);
+  return {
+    challengeRoot,
+    currentRunDir,
+    allRunsRoot: path.basename(parent) === "runs" ? parent : undefined,
+  };
+}
+
+function isPathInsideRoot(target: string, root: string): boolean {
+  return target === root || target.startsWith(root + path.sep);
+}
+
+const CROSS_RUN_PROC_RE = /^\/proc\/(?:\d+|\*|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\[[^\]]+\])\/(?:cwd|root|environ|cmdline|fd)(?:\/|$)/;
+
+export function isCrossRunIsolatedPath(
+  rawTarget: string,
+  challengeDir: string,
+  baseDir: string,
+  runDir?: string,
+): boolean {
+  if (!rawTarget) return false;
+  const resolved = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseDir, rawTarget);
+  if (CROSS_RUN_PROC_RE.test(resolved)) return true;
+  const real = resolveNearestRealPath(resolved);
+  const { challengeRoot, currentRunDir, allRunsRoot } = resolveRunIsolationRoots(challengeDir, runDir);
+  if (isPathInsideRoot(real, challengeRoot)) return false;
+  if (currentRunDir !== challengeRoot && isPathInsideRoot(real, currentRunDir)) return true;
+  return Boolean(allRunsRoot && isPathInsideRoot(real, allRunsRoot));
+}
+
+/**
+ * 扫描 bash/pty 命令中的跨 run 路径引用：
+ * - 先剥离 target URL，避免靶机自身 Web 路由误伤；
+ * - 提取绝对路径与 `../` 相对路径，计算 realpath 后按当前 challengeDir containment 判定；
+ * - 任何 `/proc/<pid>/(cwd|root|environ|cmdline|fd)` 直接拒绝。
+ */
+export function hasCrossRunIsolationViolation(
+  command: string,
+  challengeDir: string,
+  workerDir: string,
+  runDir?: string,
+): boolean {
+  if (!command) return false;
+  const stripped = command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
+  const { challengeRoot, currentRunDir, allRunsRoot } = resolveRunIsolationRoots(challengeDir, runDir);
+  if (/(?:^|[\s"'`;|&()=])\/proc\/(?:[^\s"'`/;|&()]+)\/(?:cwd|root|environ|cmdline|fd)(?:\/|$|\s|[\s"'`;|&)])/i.test(stripped)) {
+    return true;
+  }
+
+  const checkCandidate = (resolved: string): boolean => {
+    const real = resolveNearestRealPath(resolved);
+    if (isPathInsideRoot(real, challengeRoot)) return false;
+    return (
+      (currentRunDir !== challengeRoot && isPathInsideRoot(real, currentRunDir)) ||
+      Boolean(allRunsRoot && isPathInsideRoot(real, allRunsRoot))
+    );
+  };
+
+  for (const token of stripped.match(/(?:~|\$HOME|\$\{HOME\})?\/[^\s"'`;|&<>(){}]*/g) ?? []) {
+    if (token.startsWith("~") || token.startsWith("$")) {
+      if (/\/runs\//.test(token) && !token.includes(challengeRoot)) return true;
+      continue;
+    }
+    if (checkCandidate(path.resolve(token))) return true;
+  }
+  for (const token of stripped.match(/(?:\.\.?\/)+[^\s"'`;|&<>(){}]*/g) ?? []) {
+    if (checkCandidate(path.resolve(workerDir, token))) return true;
+  }
+  return false;
+}
+
 export function isControlDirectoryPath(
   rawTarget: string,
   challengeDir: string,

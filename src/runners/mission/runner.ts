@@ -295,6 +295,7 @@ export async function runSecurityMission(
       workerId,
       challengeCode: spec.missionId,
       challengeDir: missionDir,
+      runDir: deps.runDir,
       workerDir,
       roDir: store.roDir,
       artifactsDir: store.artifactsDir,

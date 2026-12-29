@@ -25,11 +25,13 @@ export function computeChallengeProgress(store: ChallengeStateStore): ChallengeP
     (sum, p) => sum + (p.access === "root" ? 20 : p.access === "user" ? 15 : 8),
     0,
   );
+  const activePrimitives = (a.primitives ?? []).filter((p) => p.epoch === curEpoch).length;
   return {
     goalScore:
       store.acceptedFlagCount() * 100 +
       store.currentEpochMilestoneCount() * 20 +
       pivotAccessWeight +
+      activePrimitives * 10 +
       a.credentials.length * 12 +
       a.internal_hosts.length * 12,
     knowledgeScore: store.confirmedFactCount() * 4 + a.endpoints.length * 2,

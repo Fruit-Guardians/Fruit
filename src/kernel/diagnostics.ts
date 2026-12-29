@@ -82,6 +82,14 @@ export interface RunDiagnostics {
     idleReports: number;
     resumes: number;
   };
+  progress?: {
+    snapshots: number;
+    renewals: number;
+    endClasses: Record<string, number>;
+    maxLastProgressAgeSec: number | null;
+    stalledCodes: string[];
+    approachingCodes: string[];
+  };
   guards: {
     counts: Record<string, number>;
     flagAccepted: number;
@@ -236,6 +244,12 @@ export function buildRunDiagnostics(
   let teamMessages = 0;
   let teamIdleReports = 0;
   let teamResumes = 0;
+  let progressSnapshots = 0;
+  let progressRenewals = 0;
+  const progressEndClasses: Record<string, number> = {};
+  let maxLastProgressAgeSec: number | null = null;
+  const stalledCodes: string[] = [];
+  const approachingCodes: string[] = [];
   let flagAccepted = 0;
   let flagRejected = 0;
   let flagDuplicate = 0;
@@ -285,6 +299,19 @@ export function buildRunDiagnostics(
         ) {
           pushUniqueCap(reasonerDoneIncompleteCodes, ev.scope);
         }
+        const endClass = typeof d.progress_end_class === "string" ? d.progress_end_class : undefined;
+        if (endClass) {
+          progressEndClasses[endClass] = (progressEndClasses[endClass] ?? 0) + 1;
+          if (endClass === "STALLED") pushUniqueCap(stalledCodes, ev.scope);
+          else if (endClass === "APPROACHING") pushUniqueCap(approachingCodes, ev.scope);
+        }
+        const ageSec = Number(d.last_progress_age_sec);
+        if (Number.isFinite(ageSec) && ageSec >= 0) {
+          maxLastProgressAgeSec = maxLastProgressAgeSec === null ? ageSec : Math.max(maxLastProgressAgeSec, ageSec);
+        }
+      } else if (ev.kind === "progress") {
+        progressSnapshots += 1;
+        if (d.granted === true) progressRenewals += 1;
       } else if (ev.kind === "conclude") {
         const mode = String(d.mode ?? "warm");
         const outcome = String(d.outcome ?? "unknown");
@@ -511,6 +538,18 @@ export function buildRunDiagnostics(
           },
         }
       : {}),
+    ...(progressSnapshots > 0 || progressRenewals > 0 || Object.keys(progressEndClasses).length > 0
+      ? {
+          progress: {
+            snapshots: progressSnapshots,
+            renewals: progressRenewals,
+            endClasses: progressEndClasses,
+            maxLastProgressAgeSec,
+            stalledCodes,
+            approachingCodes,
+          },
+        }
+      : {}),
     guards: { counts: guardCounts, flagAccepted, flagRejected, flagDuplicate, flagCircuitOpen },
     delegates,
     alerts,
@@ -598,6 +637,19 @@ export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSumm
     out.push(
       `- **Team Collaboration (Collab V2)**: ${diag.team.sessions} session(s) · spawns=${diag.team.spawns} · forks=${diag.team.forks} · msgs=${diag.team.messages} · idleReports=${diag.team.idleReports}${diag.team.resumes > 0 ? ` · resumes=${diag.team.resumes}` : ""}`,
     );
+  }
+  if (diag.progress) {
+    const bits = [
+      `snapshots=${diag.progress.snapshots}`,
+      `renewals=${diag.progress.renewals}`,
+      `end_classes (${formatKvPairs(diag.progress.endClasses)})`,
+    ];
+    if (diag.progress.maxLastProgressAgeSec !== null) {
+      bits.push(`maxLastProgressAge=${diag.progress.maxLastProgressAgeSec}s`);
+    }
+    if (diag.progress.stalledCodes.length > 0) bits.push(`STALLED: ${diag.progress.stalledCodes.join(", ")}`);
+    if (diag.progress.approachingCodes.length > 0) bits.push(`APPROACHING: ${diag.progress.approachingCodes.join(", ")}`);
+    out.push(`- **Progress Snapshots & Renewals（仅观测，不参与验收）**: ${bits.join(" · ")}`);
   }
   if (diag.lead.sessions > 0) {
     out.push(

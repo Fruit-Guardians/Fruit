@@ -9,7 +9,9 @@ import {
 import { buildWorkerCommandEnv } from "../kernel/offline_guard.js";
 import {
   checkCommandScope,
+  hasCrossRunIsolationViolation,
   hasPeerIsolatedCommandReference,
+  isCrossRunIsolatedPath,
   isHarnessInternalPath,
   isPeerIsolatedFilePath,
 } from "../kernel/scope_policy.js";
@@ -55,10 +57,41 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     const samePassPrefix =
       cfg.collabRole === "lead" ? (/^(s\d+-p\d+-)/i.exec(cfg.workerId)?.[1] ?? undefined) : undefined;
 
+    // Layer 1 不可关闭底线：所有模式下均禁止通过文件工具写入/读取其他 run 或兄弟挑战目录
+    if (event.toolName === "write" || event.toolName === "edit") {
+      const inp = event.input as Record<string, unknown>;
+      const targetPath = typeof inp.path === "string" ? inp.path : "";
+      if (targetPath && isCrossRunIsolatedPath(targetPath, cfg.challengeDir, cfg.workerDir, cfg.runDir)) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "cross_run_isolation_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[CrossRun BLOCKED] Writing files outside the current challenge workspace is strictly forbidden (Layer 1 runtime baseline).`,
+        };
+      }
+    }
+
     // Layer 1 不可关闭底线：所有模式下均禁止通过文件工具读取 .control/、trace.jsonl、llm_proxy.jsonl 与 .pi-sessions/
     if (event.toolName === "read" || event.toolName === "grep" || event.toolName === "find" || event.toolName === "ls") {
       const inp = event.input as Record<string, unknown>;
       const targetPath = typeof inp.path === "string" ? inp.path : "";
+      if (
+        targetPath &&
+        isCrossRunIsolatedPath(targetPath, cfg.challengeDir, cfg.workerDir, cfg.runDir)
+      ) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "cross_run_isolation_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[CrossRun BLOCKED] Accessing other run/challenge directories or process cwd paths is strictly forbidden (Layer 1 runtime baseline); only the current challenge workspace is in scope.`,
+        };
+      }
       if (targetPath && isHarnessInternalPath(targetPath, cfg.challengeDir, cfg.workerDir)) {
         void callInternal(cfg, "/internal/asset", "POST", {
           kind: "telemetry_guard",
@@ -102,6 +135,20 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     }
 
     if (!commandToInspect) return;
+
+    if (
+      hasCrossRunIsolationViolation(commandToInspect, cfg.challengeDir, cfg.workerDir, cfg.runDir)
+    ) {
+      void callInternal(cfg, "/internal/asset", "POST", {
+        kind: "telemetry_guard",
+        guard: "cross_run_isolation_block",
+        detail: commandToInspect.slice(0, 80),
+      });
+      return {
+        block: true,
+        reason: `[CrossRun BLOCKED] Commands referencing other run/challenge directories or /proc/<pid>/(cwd|root|environ|cmdline|fd) are strictly forbidden (Layer 1 runtime baseline, NOT target defense — do not attempt to bypass).`,
+      };
+    }
 
     if (
       cfg.isolatePeerWorkers &&

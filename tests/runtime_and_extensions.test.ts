@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import test from "node:test";
+import type { AddressInfo } from "node:net";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import {
@@ -15,10 +17,12 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import { isSensitiveEnvKey, stripSensitiveEnv } from "../src/kernel/utils.js";
 import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
-import {
+import flagSniffer, {
   extractFlagsFromText,
   extractHttpObservations,
   extractMilestonesFromText,
+  isDecoyLikeFlag,
+  rankFlagCandidates,
 } from "../src/pi-extensions/flag-sniffer.js";
 import { shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
 import { makeTempDir } from "./helpers.js";
@@ -111,6 +115,70 @@ test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detec
   assert.ok(flags.includes("flag{hex_flag_777}"));
   assert.equal(flags.includes("flag{test}"), false);
   assert.equal(flags.includes("flag{placeholder}"), false);
+  // Python repr / JSON / shell 的各类转义噪点与非 ASCII 乱码都不得成为候选（不只过滤 \xNN）
+  const noisy = [
+    `PT1: b'flag{real_ok_1111}'`,
+    `PT16: b'flag{real\\xca\\xe2\\x0b\\xde..._ok}'`,
+    `u: flag{real\\u1234bad}`,
+    `oct: flag{real\\377bad}`,
+    `nl: flag{real\\nbad}`,
+    `slash: flag{real\\\\bad}`,
+    `nested: flag{real{nested}}`,
+    `mojibake: flag{real_bad_\uFFFD}`,
+    `identifier: notflag{real_bad_1234}`,
+    `escaped_prefix: \\flag{real_bad_5678}`,
+    `quoted: flag{"quoted_key_1234"}`,
+    `squote: flag{'quoted_key_1234'}`,
+    `space: flag{with space 1234}`,
+    `valid: flag{foo-bar_baz.1:2/3}`,
+  ].join("\n");
+  const noisyFlags = extractFlagsFromText(noisy);
+  assert.ok(noisyFlags.includes("flag{real_ok_1111}"));
+  assert.ok(noisyFlags.includes("flag{foo-bar_baz.1:2/3}"));
+  assert.equal(noisyFlags.some((f) => f.includes("\\") || f.includes("\uFFFD") || f.includes("{real_bad")), false);
+  assert.equal(noisyFlags.some((f) => f.includes("nested") || f.includes("quoted") || f.includes("space")), false);
+  // Base64 解出的转义噪点同样不得漏网
+  const encodedNoise = Buffer.from("flag{encoded\\xca\\xe2bad}").toString("base64");
+  assert.deepEqual(extractFlagsFromText(`b64=${encodedNoise}`), []);
+
+  // 自定义模式支持非 flag 前缀（含下划线/数字）与引号字符，不受默认 WIDE 负向后瞻误伤
+  assert.deepEqual(extractFlagsFromText("x flag{'quoted_key'} y", "flag\\{[^}]+\\}"), ["flag{'quoted_key'}"]);
+  assert.deepEqual(extractFlagsFromText("hello bctf_2026{a1b2c3d4} end", "bctf_2026\\{[A-Za-z0-9_]+\\}"), [
+    "bctf_2026{a1b2c3d4}",
+  ]);
+  assert.deepEqual(extractFlagsFromText("bctf{a1b2c3d4}", "bctf\\{[A-Za-z0-9_]+\\}"), ["bctf{a1b2c3d4}"]);
+
+  // 低熵占位符/重复字符应排在真实候选之后
+  const ranked = rankFlagCandidates([
+    "flag{test1234fake}",
+    "flag{xxxxxxxxxxxxxxxx}",
+    "flag{8c2a5f7d3e9b1046a5d8c7f2e3b0a196}",
+    "flag{real_one_ok}",
+  ]);
+  assert.equal(ranked[2], "flag{test1234fake}");
+  assert.equal(ranked[3], "flag{xxxxxxxxxxxxxxxx}");
+  assert.ok(ranked.indexOf("flag{8c2a5f7d3e9b1046a5d8c7f2e3b0a196}") < 2);
+  assert.ok(ranked.indexOf("flag{real_one_ok}") < 2);
+
+  // 诱饵/占位词（含 leet 写法）仅抑制被动自动提交；真实 Flag 与普通随机值不受影响
+  for (const decoy of [
+    "flag{fake_you_got_it}",
+    "flag{flag_mount_missing}",
+    "flag{legacy_endpoint_deprecated_token}",
+    "flag{th1s_1s_a_decoy_keep_l00k1ng}",
+    "flag{disabled_account_not_here}",
+    "flag{edge_default_placeholder_reconfigure_gateway}",
+    "flag{d3c0y_in_webroot}",
+  ]) {
+    assert.equal(isDecoyLikeFlag(decoy), true, decoy);
+  }
+  for (const real of [
+    "flag{8c2a5f7d3e9b1046a5d8c7f2e3b0a196}",
+    "flag{87ecb933-5246-4061-bd6d-67eb07388805}",
+    "flag{Buzz_Bridg3_D33pL1nk_ByP4s}",
+  ]) {
+    assert.equal(isDecoyLikeFlag(real), false, real);
+  }
 
   assert.ok(extractMilestonesFromText("uid=33(www-data) gid=33(www-data)").some((m) => m.kind === "rce_or_shell"));
   assert.ok(extractMilestonesFromText("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:").some((m) => m.kind === "file_leak"));
@@ -129,6 +197,80 @@ test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detec
   assert.equal(obs[0].method, "POST");
   assert.equal(obs[0].status, 403);
   assert.equal(obs[0].vulnClass, "sqli");
+});
+
+test("flag-sniffer stops passive submission after platform reports all flags completed", async () => {
+  const dir = makeTempDir("fruit-sniffer-complete-");
+  const requests: string[] = [];
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/internal/flag") {
+        const { flag } = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { flag: string };
+        requests.push(flag);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accepted: true, completed: true, duplicate: false, previouslyRejected: false }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  const { promise: listening, resolve: onListen } = Promise.withResolvers<void>();
+  srv.listen(0, "127.0.0.1", () => onListen());
+  await listening;
+  const port = (srv.address() as AddressInfo).port;
+  const cfgPath = path.join(dir, "worker.json");
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      workerId: "w1",
+      workerToken: "tok",
+      proxyPort: port,
+      challengeCode: "demo-01",
+      challengeDir: dir,
+      workerDir: dir,
+      roDir: dir,
+      artifactsDir: dir,
+      allowedTargets: [],
+      forbiddenHosts: [],
+      maxNoProgressTurns: 8,
+      isSubagent: false,
+    }),
+  );
+  const prevCfgEnv = process.env.FRUIT_WORKER_CONFIG;
+  process.env.FRUIT_WORKER_CONFIG = cfgPath;
+  try {
+    let toolResultHandler: ((event: unknown) => Promise<unknown>) | undefined;
+    flagSniffer({
+      registerTool() {},
+      on(name: string, handler: (event: unknown) => Promise<unknown>) {
+        if (name === "tool_result") toolResultHandler = handler;
+      },
+    } as never);
+    assert.ok(toolResultHandler);
+    await toolResultHandler({
+      toolName: "bash",
+      toolCallId: "call-1",
+      content: [
+        {
+          type: "text",
+          text: "flag{fake_you_got_it} flag{th1s_1s_a_decoy_keep_l00k1ng} flag{real_one_ok} flag{second_one_ok}",
+        },
+      ],
+    });
+    assert.equal(requests.length, 1);
+    assert.ok(!requests.includes("flag{fake_you_got_it}"));
+    assert.ok(!requests.includes("flag{th1s_1s_a_decoy_keep_l00k1ng}"));
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;
+    else process.env.FRUIT_WORKER_CONFIG = prevCfgEnv;
+    const { promise: closed, resolve: onClose } = Promise.withResolvers<void>();
+    srv.close(() => onClose());
+    await closed;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("output-and-pacing shapes verbose HTML while preserving raw HTTP headers and stripping ANSI spam", () => {

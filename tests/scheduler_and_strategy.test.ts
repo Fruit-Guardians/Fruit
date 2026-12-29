@@ -150,6 +150,7 @@ test("Static invariants: 6 SOPs <= 1536B, shell scripts valid, evolve_from_trace
     const sop = loadDomainSop(d);
     assert.ok(sop.content.length > 100);
     assert.ok(Buffer.byteLength(sop.content, "utf-8") <= 1536, `SOP ${d} exceeds 1536 bytes`);
+    assert.match(sop.content, /base64 -w0.*submit_flag/);
   }
 
   execFileSync("bash", ["-n", path.resolve("docker/entrypoint.sh")]);
@@ -792,6 +793,115 @@ test("DualTrackScheduler auto-continues premature announced-next-step stops on t
   }
 });
 
+test("DualTrackScheduler waits on 409 capacity-full instead of burning attempt quota, then recovers", async () => {
+  const runsDir = makeTempDir("fruit-capacity-wait-");
+  const flagWeb = "flag{e2e_plain_ok_42}";
+  const flagJava = "flag{java_jar_ok}";
+
+  const mockTsec = new MockTSecServer("capacity-token");
+  // 前 3 次 /start 被平台容量拒绝，模拟并发名额被长任务占住后释放。
+  mockTsec.capacityRejections = 3;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages.map((m) => JSON.stringify(m.content)).join("\n");
+      const flag = joined.includes("java-01") ? flagJava : flagWeb;
+      if (joined.includes("CAPACITY_OK")) {
+        return { content: "Done.", promptTokens: 300, cachedTokens: 150, completionTokens: 10 };
+      }
+      return {
+        toolCalls: [{ id: "tc_ok", name: "bash", arguments: { command: `echo "CAPACITY_OK ${flag}"` } }],
+        promptTokens: 300,
+        cachedTokens: 0,
+        completionTokens: 20,
+      };
+    },
+  });
+
+  const benchUrl = await mockTsec.start();
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: benchUrl, token: "capacity-token", hosted: false });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  const watchdog = new KernelWatchdog(client);
+
+  try {
+    await proxy.start();
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      runsDir,
+      onlyCodes: ["web-01", "java-01"],
+      slotRetryDelayMs: 10,
+      // 快速容量退避：验证等待语义，不真等 30/60/120s
+      capacityBackoffBaseMs: 20,
+      capacityBackoffMaxMs: 40,
+      maxCapacityWaits: 8,
+      profile: makeTestProfile({ maxConcurrency: 1, singleFlagWebTimeoutSec: 90 }),
+      strategy: {
+        preflight: async (_ch, started) => ({
+          domain: "web",
+          briefing: `Target: ${started.container_addr.join(", ")}`,
+          downloadedFiles: [],
+        }),
+      },
+    });
+
+    const summaries = await scheduler.runAll();
+    const byCode = new Map(summaries.map((s) => [s.unique_code, s]));
+
+    assert.equal(byCode.get("web-01")?.accepted_flags, 1, "web-01 MUST recover after capacity frees up");
+    assert.equal(byCode.get("java-01")?.accepted_flags, 1, "java-01 MUST recover after capacity frees up");
+    assert.equal(mockTsec.capacityRejectedCount, 3);
+    assert.deepEqual(byCode.get("web-01")?.failure_tags ?? [], []);
+    assert.deepEqual(byCode.get("java-01")?.failure_tags ?? [], []);
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("DualTrackScheduler gives up honestly as PLATFORM_ERROR after capacity wait budget is exhausted", async () => {
+  const runsDir = makeTempDir("fruit-capacity-exhaust-");
+  const mockTsec = new MockTSecServer("capacity-dead-token");
+  mockTsec.capacityRejections = 100;
+  const mockLlm = new MockLlmServer([]);
+  const benchUrl = await mockTsec.start();
+  const llmUrl = await mockLlm.start();
+  const client = new TSecClient({ baseUrl: benchUrl, token: "capacity-dead-token", hosted: false });
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+  const watchdog = new KernelWatchdog(client);
+  try {
+    await proxy.start();
+    const scheduler = new DualTrackScheduler({
+      client,
+      proxy,
+      watchdog,
+      runsDir,
+      onlyCodes: ["java-01"],
+      capacityBackoffBaseMs: 10,
+      capacityBackoffMaxMs: 20,
+      maxCapacityWaits: 2,
+      profile: makeTestProfile({ maxConcurrency: 1, singleFlagWebTimeoutSec: 90 }),
+      strategy: {
+        preflight: async () => ({ domain: "web", briefing: "n/a", downloadedFiles: [] }),
+      },
+    });
+    const summaries = await scheduler.runAll();
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].accepted_flags, 0);
+    assert.deepEqual(summaries[0].failure_tags, ["PLATFORM_ERROR"]);
+    assert.equal(mockTsec.capacityRejectedCount, 3, "initial + maxCapacityWaits(2) capacity waits");
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await mockTsec.stop();
+    fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
 test("Single-flag Pass 1 honors Reasoner action='continue' (focus K=1) even with zero Web milestones and retries /start on transient fetch failed", async () => {
   const runsDir = makeTempDir("fruit-continue-retry-");
   const flag = "flag{e2e_plain_ok_42}";
@@ -894,6 +1004,16 @@ test("classifySlotError distinguishes platform backpressure (503/resource_unavai
   assert.equal(err409.isTaskFinishedErr, false);
   assert.equal(err409.isRetryableSlotErr, true);
   assert.equal(err409.isPlatformBackpressureErr, false);
+  assert.equal(err409.isPlatformCapacityErr, true, "capacity rejection must be distinguished from generic 409");
+
+  const err409Generic = classifySlotError("startChallenge(web-08) failed: HTTP 409 invalid_state stop_pending");
+  assert.equal(err409Generic.isRetryableSlotErr, true);
+  assert.equal(err409Generic.isPlatformCapacityErr, false, "generic 409 state conflict must stay a short retry");
+
+  const err409PlatformMsg = classifySlotError(
+    'startChallenge(bctf2026-20) failed: HTTP 409 {"code":"invalid_state","message":"max active challenge instances reached (3), please close an existing challenge before starting a new one"}',
+  );
+  assert.equal(err409PlatformMsg.isPlatformCapacityErr, true);
 
   const errFinished = classifySlotError("HTTP 400 task already finished");
   assert.equal(errFinished.isTaskFinishedErr, true);

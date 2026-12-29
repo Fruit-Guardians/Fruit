@@ -52,6 +52,7 @@ export type RunEventKind =
   | "deep"
   | "flag"
   | "guard"
+  | "progress"
   | "delegate";
 
 export interface RunEventRecord {

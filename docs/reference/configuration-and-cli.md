@@ -90,12 +90,13 @@ runs/<run-id>/
     ├── .control/<wid>.json    # 0700 隔离凭据（Layer 1 全面封锁）
     ├── ro/                    # 只读附件（Preflight 下载或 mission --repo 拷贝）
     ├── workers/<wid>/         # Worker 独占可写目录（含隔离 .pi-agent/models.json）
-    ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · lead_handoff.md · pinwhy_snapshot.md · <wid>/step_*.log
+    ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · lead_handoff.md · progress_snapshot.json · pinwhy_snapshot.md · <wid>/step_*.log
     ├── trace.jsonl            # 全量 Pi RPC 事件流
     └── llm_proxy.jsonl        # 全量 L0 LLM 遥测（role, pass, model, prompt/cached/comp tokens, finish_reason, guards）
 ```
 
-- **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`team`、`deep`、`flag`、`guard`、`delegate`。
+- **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`；未完成的 `completed`/`timeout` 附带复盘观测 `last_progress_age_sec` 与 `progress_end_class`：`APPROACHING`/`ACTIVE`/`STALLED`，不参与验收）、`progress`（预算检查点进展快照与续期结果，`granted`/`reason`/窗口增量）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`team`、`deep`、`flag`、`guard`、`delegate`。
+- **进展快照与续期契约**：`artifacts/progress_snapshot.json` 由 `ProgressTracker` 原子写入（`ts`、`window_sec`、`vector`、`window_delta`、`high_value_increments`、`last_progress_age_sec`）；单旗题初始预算 70%/90%/到期点触发续期门禁，必须同时有窗口内高价值增量与 `goalScore` 增长，受单题硬上限（`singleFlag*TimeoutSec × 2`）、全局 `totalBudgetSec` 与最多 2 次续期约束；`singleFlagProgressBonusSec` 即单次续期秒数。
 - **三时间记账口径**：`elapsed_sec`（Active 跨 Pass 累计占槽）、`wall_span_sec`（首尾自然跨度）、`queue_sec`（`max(0, wall_span_sec - elapsed_sec)` 轮间排队）。
 - **Mission 模式附加产物**：`mission_report.md`、`mission_result.json`。
 
@@ -105,6 +106,7 @@ runs/<run-id>/
 - `attempt_start/end` 增加每次运行的 `run_id` 和每次尝试的 `attempt_id`。同一目录中的不同进程、续跑与重试不共享身份。`run_end` 只证明对应实例已结束。未配对开始分为当前运行进行中、已结束缺终态、待核对。旧记录重叠时只报告净差与歧义组数。
 - `team.action=lead_interrupted` 记录执行中断，`attempt_end.lead_interruption` 保留原因；总结成功、资源释放与目标验收另算。未取得远程释放权时不将本地清理成功记为远程释放成功。
 - 协作任务只读回放 Pinwhy。已验收题目下的 active 和末次团队已结束题目下的 active 可能重叠；不是进程数。统计只输出计数，不包含消息正文、地址或凭证。
+- 平台并发容量已满（`409 max active challenge instances reached`）与普通 409 状态冲突、503 背压分别处理：容量满走跨槽共享退避等待（独立 `capacityWaits`，默认 8 次、退避 30s→180s，不消耗单题 `retries`），耗尽仍诚实记为 `PLATFORM_ERROR`；`closeOwned` 的实例清单复核失败按 `closeBackoffMs` 阶梯重试（见 [ADR-0010](../adr/0010-platform-capacity-wait-and-close-inventory-retry.md)）。
 
 终态（含中断）和离线重建在 `summary.md`、`live_status.json → diagnostics.runtimeHealth` 增加同源计数。运行中不扫描大 Trace。验收结果、失败标签与运行异常是三个独立维度，未通过验收不再自动推断为 `LOOP_STUCK`。
 

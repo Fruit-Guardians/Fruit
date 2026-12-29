@@ -229,7 +229,7 @@ export class ChallengeStateStore {
       (e) => e.target_alias === ep.target_alias && e.method === ep.method && e.path === ep.path,
     );
     if (exists) return false;
-    this.assets.endpoints.push(ep);
+    this.assets.endpoints.push({ ...ep, ts: ep.ts ?? Date.now() });
     this.saveAssets();
     return true;
   }
