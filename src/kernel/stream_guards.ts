@@ -293,7 +293,7 @@ export function parseRelaxedJson(raw: string): { ok: true; value: unknown; repai
   };
 
   const trimmed = raw.trim();
-  if (!trimmed) return { ok: true, value: {}, repaired: false };
+  if (!trimmed) return { ok: true, value: {}, repaired: true };
   const fence = FENCE_RE.exec(trimmed);
   const body = fence ? fence[1].trim() : trimmed;
   const strict = safeParse(body);
@@ -399,34 +399,34 @@ export function healToolCall(
   const propByNorm = new Map<string, string>();
   for (const k of propKeys) propByNorm.set(normalizeKey(k), k);
 
-  const healed: Record<string, unknown> = {};
-  // 第一轮：原样保留已经精确命中 Schema 属性名的字段
+  const healed: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  // 第一轮：使用 Object.hasOwn 原样保留精确命中 Schema 属性名的字段，杜绝 toString/constructor 等原型链误判
   for (const [k, v] of Object.entries(inputObj)) {
     if (isProtoKey(k)) continue;
-    if (k in props) {
+    if (Object.hasOwn(props, k)) {
       healed[k] = v;
     }
   }
 
   // 第二轮：对未命中 Schema 的参数名，通过归一化匹配或别名表自动修复（绝不覆盖已有合法字段）
   for (const [k, v] of Object.entries(inputObj)) {
-    if (isProtoKey(k) || k in props) continue;
+    if (isProtoKey(k) || Object.hasOwn(props, k)) continue;
     const norm = normalizeKey(k);
     let targetKey: string | undefined;
 
     const exactNorm = propByNorm.get(norm);
-    if (exactNorm && !(exactNorm in healed)) {
+    if (exactNorm && !Object.hasOwn(healed, exactNorm)) {
       targetKey = exactNorm;
     } else {
       const candidates = PARAM_KEY_ALIASES[norm];
       if (candidates) {
         for (const c of candidates) {
-          if (c in props && !(c in healed)) {
+          if (Object.hasOwn(props, c) && !Object.hasOwn(healed, c)) {
             targetKey = c;
             break;
           }
           const cNorm = propByNorm.get(normalizeKey(c));
-          if (cNorm && !(cNorm in healed)) {
+          if (cNorm && !Object.hasOwn(healed, cNorm)) {
             targetKey = cNorm;
             break;
           }
@@ -445,7 +445,7 @@ export function healToolCall(
 
   // 第三轮：按 Schema 声明的类型做安全标量转换（如 `"45"` -> `45`、`"true"` -> `true`）
   for (const [k, v] of Object.entries(healed)) {
-    if (!(k in props)) continue;
+    if (!Object.hasOwn(props, k)) continue;
     const coerced = coerceScalarForSchema(v, props[k]);
     if (coerced.changed) {
       healed[k] = coerced.value;
@@ -528,7 +528,7 @@ function unwrapDsmlParams(body: string): string {
   return cur;
 }
 
-/** 缝合在 `reasoning_content` 尾部打开、在 `content` 中关闭的截断 `<tool_call>` 块 */
+/** 缝合在 `reasoning_content` 尾部打开、在 `content` 首段关闭的截断 `<tool_call>` 块 */
 export function stitchSplitReasoningToolCall(reasoning: string, content: string): {
   reasoning: string;
   content: string;
@@ -539,7 +539,12 @@ export function stitchSplitReasoningToolCall(reasoning: string, content: string)
   if (lastOpen < 0) return { reasoning, content, stitched: false };
   const tail = reasoning.slice(lastOpen);
   if (tail.includes("</tool_call>")) return { reasoning, content, stitched: false };
-  if (!content.includes("</tool_call>")) return { reasoning, content, stitched: false };
+  // 仅当 content 确以孤立闭合标签先于任何新的 <tool_call> 开头时才缝合，防止把完整 content 调用块错拼进 reasoning 尾部
+  const firstClose = content.indexOf("</tool_call>");
+  const firstOpen = content.indexOf("<tool_call>");
+  if (firstClose < 0 || (firstOpen >= 0 && firstOpen < firstClose)) {
+    return { reasoning, content, stitched: false };
+  }
   return {
     reasoning: reasoning.slice(0, lastOpen),
     content: tail + content,
@@ -715,16 +720,20 @@ export function isReasoningLooping(
   if (n < needleChars * 2) return false;
 
   const needle = s.slice(n - needleChars);
-  const prev = s.lastIndexOf(needle, n - needleChars - 1);
-  if (prev < 0) return false;
-
-  const period = n - needleChars - prev;
-  if (period <= 0) return false;
-
-  let j = n - 1 - period;
-  while (j >= 0 && s.charCodeAt(j) === s.charCodeAt(j + period)) j--;
-  const span = n - (j + 1);
-  return span >= minSpanChars && span >= minRepeats * period;
+  let searchFrom = n - needleChars - 1;
+  // 若局部短重复提前命中 needle，最多向左回溯 4 次核验更大的真实循环周期
+  for (let tries = 0; tries < 4 && searchFrom >= 0; tries++) {
+    const prev = s.lastIndexOf(needle, searchFrom);
+    if (prev < 0) return false;
+    const period = n - needleChars - prev;
+    if (period <= 0) return false;
+    let j = n - 1 - period;
+    while (j >= 0 && s.charCodeAt(j) === s.charCodeAt(j + period)) j--;
+    const span = n - (j + 1);
+    if (span >= minSpanChars && span >= minRepeats * period) return true;
+    searchFrom = prev - 1;
+  }
+  return false;
 }
 
 export class ReasoningLoopGuard {
@@ -770,7 +779,10 @@ export function detectRepeatingUnit(
 ): string | null {
   if (text.length < windowChars) return null;
   const s = text.length === windowChars ? text : text.slice(-windowChars);
+  const last = s.length - 1;
   outer: for (let p = 1; p <= maxPeriodChars; p++) {
+    // 尾字节快速剪枝，绝大多数非周期文本在 O(1) 跳过
+    if (s.charCodeAt(last) !== s.charCodeAt(last - p)) continue;
     for (let i = p; i < s.length; i++) {
       if (s.charCodeAt(i) !== s.charCodeAt(i - p)) continue outer;
     }

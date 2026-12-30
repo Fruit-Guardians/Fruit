@@ -82,14 +82,24 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
     created: Math.floor(Date.now() / 1000),
   };
   const bufferedToolCalls = new Map<number, { id: string; name: string; arguments: string }>();
+  const MAX_LEAK_SCAN_CHARS = 512_000;
+  const MAX_SSE_BUFFER_CHARS = 8 * 1024 * 1024;
+  const MAX_BUFFERED_TOOL_CALLS = 64;
   let toolCallsFlushed = false;
   let sawNativeToolCalls = false;
   let accumReasoning = "";
   let accumContent = "";
+  let pendingRoleChunk: Record<string, unknown> | null = null;
   let emittedDone = false;
+  let streamReadError = false;
   const triggeredGuards = new Set<string>();
   const reasoningGuard = new ReasoningLoopGuard(reasoningLoopOptions);
   const runawayGuard = new RunawayToolInputGuard(runawayToolInputOptions);
+
+  const appendBounded = (prev: string, delta: string): string => {
+    const next = prev + delta;
+    return next.length > MAX_LEAK_SCAN_CHARS ? next.slice(-MAX_LEAK_SCAN_CHARS) : next;
+  };
 
   const ensureHead = (): void => {
     if (!wroteHead && !res.writableEnded) {
@@ -98,8 +108,17 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
     }
   };
 
+  const flushPendingRoleChunk = (): void => {
+    if (!pendingRoleChunk || res.destroyed || res.writableEnded) return;
+    const roleChunk = pendingRoleChunk;
+    pendingRoleChunk = null;
+    ensureHead();
+    res.write(`data: ${JSON.stringify(roleChunk)}\n\n`);
+  };
+
   const writeSseJson = (obj: Record<string, unknown>): void => {
     if (res.destroyed || res.writableEnded) return;
+    flushPendingRoleChunk();
     ensureHead();
     res.write(`data: ${JSON.stringify(obj)}\n\n`);
   };
@@ -188,6 +207,240 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
 
   armIdleTimer();
   let abortedByGuard = false;
+  const processLine = (line: string): void => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    // SSE keepalive 注释行（如 `: keepalive`）绝不能重置流中静默计时器
+    if (trimmed.startsWith(":")) {
+      if (wroteHead && !res.destroyed && !res.writableEnded) {
+        res.write(`${trimmed}\n\n`);
+      }
+      return;
+    }
+    if (!trimmed.startsWith("data:")) return;
+    const dataStr = trimmed.slice(5).trim();
+    if (!dataStr) return;
+    if (dataStr === "[DONE]") {
+      flushBufferedToolCalls();
+      flushPendingRoleChunk();
+      ensureHead();
+      if (!res.destroyed && !res.writableEnded) {
+        res.write("data: [DONE]\n\n");
+        emittedDone = true;
+      }
+      return;
+    }
+
+    let chunk: Record<string, unknown>;
+    try {
+      chunk = JSON.parse(dataStr) as Record<string, unknown>;
+    } catch {
+      armIdleTimer();
+      if (ttftMs === 0) ttftMs = Date.now() - startTs;
+      flushPendingRoleChunk();
+      ensureHead();
+      if (!res.destroyed && !res.writableEnded) res.write(`data: ${dataStr}\n\n`);
+      return;
+    }
+
+    if (typeof chunk.id === "string") chunkTemplate.id = chunk.id;
+    if (typeof chunk.model === "string") chunkTemplate.model = chunk.model;
+    if (typeof chunk.created === "number") chunkTemplate.created = chunk.created;
+
+    const u = extractUsage(chunk);
+    const hasNonZeroUsage = Boolean(u && (u.prompt > 0 || u.completion > 0));
+    if (hasNonZeroUsage && u) {
+      armIdleTimer();
+      capturedUsage = u;
+      if (chunk.usage && typeof chunk.usage === "object") {
+        capturedRawUsage = chunk.usage as Record<string, unknown>;
+      }
+    }
+
+    const choices = Array.isArray(chunk.choices) ? (chunk.choices as Array<Record<string, unknown>>) : [];
+    const choice = choices[0];
+    if (!choice) {
+      if (hasNonZeroUsage) writeSseJson(chunk);
+      return;
+    }
+
+    const delta =
+      choice.delta && typeof choice.delta === "object"
+        ? (choice.delta as Record<string, unknown>)
+        : {};
+    const finishReason = typeof choice.finish_reason === "string" ? choice.finish_reason : null;
+
+    const rDelta =
+      typeof delta.reasoning_content === "string"
+        ? delta.reasoning_content
+        : typeof delta.reasoning === "string"
+          ? delta.reasoning
+          : "";
+    if (rDelta.length > 0) {
+      armIdleTimer();
+      if (ttftMs === 0) ttftMs = Date.now() - startTs;
+      if (declaredTools.size > 0 && !sawNativeToolCalls) {
+        accumReasoning = appendBounded(accumReasoning, rDelta);
+      }
+      if (reasoningGuard.push(rDelta)) {
+        triggeredGuards.add("reasoning_loop_abort");
+        capturedFinishReason = "guard_abort";
+        abortedByGuard = true;
+        clearIdleTimer();
+        headersAbort.abort();
+        void reader.cancel().catch(() => undefined);
+        emitGuardStop("reasoning loop detected — stopped repeating passage");
+        return;
+      }
+    }
+
+    const cDelta = typeof delta.content === "string" ? delta.content : "";
+    if (cDelta.length > 0) {
+      armIdleTimer();
+      if (ttftMs === 0) ttftMs = Date.now() - startTs;
+      if (declaredTools.size > 0 && !sawNativeToolCalls) {
+        accumContent = appendBounded(accumContent, cDelta);
+      }
+    }
+
+    let strippedToolCalls = false;
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+      armIdleTimer();
+      if (ttftMs === 0) ttftMs = Date.now() - startTs;
+      sawNativeToolCalls = true;
+      accumReasoning = "";
+      accumContent = "";
+      strippedToolCalls = true;
+      for (const rawTc of delta.tool_calls as Array<Record<string, unknown>>) {
+        let tcIdx: number;
+        if (typeof rawTc.index === "number" && Number.isInteger(rawTc.index) && rawTc.index >= 0) {
+          tcIdx = rawTc.index;
+        } else {
+          // 缺失 index 且带新 id 时分配独立槽位，防止多个并行 tool_call 被误合并到 index 0
+          const rawId = typeof rawTc.id === "string" ? rawTc.id : "";
+          const zeroSlot = bufferedToolCalls.get(0);
+          tcIdx = rawId && zeroSlot && zeroSlot.id && zeroSlot.id !== rawId ? bufferedToolCalls.size : 0;
+        }
+        if (!bufferedToolCalls.has(tcIdx) && bufferedToolCalls.size >= MAX_BUFFERED_TOOL_CALLS) continue;
+        const existing = bufferedToolCalls.get(tcIdx) ?? { id: "", name: "", arguments: "" };
+        if (typeof rawTc.id === "string" && rawTc.id) existing.id = rawTc.id;
+        const fn = rawTc.function as Record<string, unknown> | undefined;
+        if (fn && typeof fn.name === "string") existing.name += fn.name;
+        if (fn && typeof fn.arguments === "string") {
+          existing.arguments += fn.arguments;
+          const repeatedUnit = runawayGuard.push(tcIdx, fn.arguments);
+          if (repeatedUnit) {
+            triggeredGuards.add("runaway_tool_input_abort");
+            capturedFinishReason = "guard_abort";
+            abortedByGuard = true;
+            bufferedToolCalls.clear();
+            clearIdleTimer();
+            headersAbort.abort();
+            void reader.cancel().catch(() => undefined);
+            const shown = JSON.stringify(
+              repeatedUnit.length > 40 ? `${repeatedUnit.slice(0, 40)}…` : repeatedUnit,
+            );
+            emitGuardStop(
+              `runaway ${existing.name || "tool"} call arguments degenerated into ${shown} repeated — call stopped before running; rewrite concisely`,
+            );
+            return;
+          }
+        }
+        bufferedToolCalls.set(tcIdx, existing);
+      }
+      if (abortedByGuard) return;
+    }
+
+    if (finishReason !== null) {
+      // 保留上游原始 finish_reason，即使后续触发 leaked_tool_recovered 也不抹掉真实的 length/stop 信号
+      capturedFinishReason = finishReason;
+      armIdleTimer();
+      if (ttftMs === 0) ttftMs = Date.now() - startTs;
+      const { tool_calls: _drop, ...restDelta } = delta;
+      if (bufferedToolCalls.size > 0 && !toolCallsFlushed) {
+        // 先保留末帧附带的非 tool_calls 文本/思考增量，再刷新缓冲的工具调用与终止帧
+        if (Object.keys(restDelta).length > 0) {
+          writeSseJson({
+            ...chunk,
+            choices: [{ ...choice, delta: restDelta, finish_reason: null }],
+          });
+        }
+        flushBufferedToolCalls();
+        writeSseJson({
+          ...chunk,
+          choices: [{ ...choice, delta: {}, finish_reason: finishReason }],
+        });
+      } else if (
+        !sawNativeToolCalls &&
+        declaredTools.size > 0 &&
+        (finishReason === "stop" || finishReason === "length")
+      ) {
+        const recovered = extractLeakedToolCalls(accumReasoning, accumContent, declaredTools);
+        if (recovered.calls.length > 0) {
+          triggeredGuards.add("leaked_tool_recovered");
+          if (!strippedToolCalls && Object.keys(delta).length > 0) {
+            writeSseJson({
+              ...chunk,
+              choices: [{ ...choice, delta, finish_reason: null }],
+            });
+          }
+          emitToolCallsFrame(
+            recovered.calls.map((c, idx) => ({
+              index: idx,
+              id: `call_fruit_rec_${Date.now()}_${idx}`,
+              name: c.name,
+              arguments: c.arguments,
+            })),
+          );
+          writeSseJson({
+            ...chunk,
+            choices: [{ ...choice, delta: {}, finish_reason: "tool_calls" }],
+          });
+        } else {
+          writeSseJson(chunk);
+        }
+      } else if (strippedToolCalls) {
+        if (Object.keys(restDelta).length > 0) {
+          writeSseJson({
+            ...chunk,
+            choices: [{ ...choice, delta: restDelta, finish_reason: null }],
+          });
+        }
+        writeSseJson({
+          ...chunk,
+          choices: [{ ...choice, delta: {}, finish_reason: finishReason }],
+        });
+      } else {
+        writeSseJson(chunk);
+      }
+      return;
+    }
+
+    if (strippedToolCalls) {
+      const { tool_calls: _drop, ...restDelta } = delta;
+      if (Object.keys(restDelta).length > 0) {
+        writeSseJson({
+          ...chunk,
+          choices: [{ ...choice, delta: restDelta }],
+        });
+      }
+      return;
+    }
+
+    const hasRealPayload = cDelta.length > 0 || rDelta.length > 0 || hasNonZeroUsage;
+    if (!hasRealPayload) {
+      // 仅含开场 role 的空帧先暂存不提前 writeHead，避免上游发完 role 后假死阻断首字节前容灾切换
+      if (!wroteHead && typeof delta.role === "string" && !pendingRoleChunk) {
+        pendingRoleChunk = chunk;
+      } else if (wroteHead) {
+        writeSseJson(chunk);
+      }
+      return;
+    }
+    if (ttftMs === 0) ttftMs = Date.now() - startTs;
+    writeSseJson(chunk);
+  };
+
   try {
     while (true) {
       if (res.destroyed || res.writableEnded) {
@@ -195,217 +448,36 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
         break;
       }
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        // EOF 时冲刷 TextDecoder 残余多字节字符与无尾换行符的最后一行 SSE 帧
+        sseBuffer += decoder.decode();
+        if (sseBuffer.trim() && !abortedByGuard) {
+          for (const tailLine of sseBuffer.split("\n")) {
+            processLine(tailLine);
+            if (abortedByGuard) break;
+          }
+        }
+        sseBuffer = "";
+        break;
+      }
       sseBuffer += decoder.decode(value, { stream: true });
+      if (sseBuffer.length > MAX_SSE_BUFFER_CHARS) {
+        streamReadError = true;
+        headersAbort.abort();
+        void reader.cancel().catch(() => undefined);
+        break;
+      }
       const lines = sseBuffer.split("\n");
       sseBuffer = lines.pop() ?? "";
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        // SSE keepalive 注释行（如 `: keepalive`）绝不能重置流中静默计时器
-        if (trimmed.startsWith(":")) {
-          if (wroteHead && !res.destroyed && !res.writableEnded) {
-            res.write(`${trimmed}\n\n`);
-          }
-          continue;
-        }
-        if (!trimmed.startsWith("data:")) continue;
-        const dataStr = trimmed.slice(5).trim();
-        if (!dataStr) continue;
-        if (dataStr === "[DONE]") {
-          flushBufferedToolCalls();
-          ensureHead();
-          if (!res.destroyed && !res.writableEnded) {
-            res.write("data: [DONE]\n\n");
-            emittedDone = true;
-          }
-          continue;
-        }
-
-        let chunk: Record<string, unknown>;
-        try {
-          chunk = JSON.parse(dataStr) as Record<string, unknown>;
-        } catch {
-          armIdleTimer();
-          if (ttftMs === 0) ttftMs = Date.now() - startTs;
-          ensureHead();
-          if (!res.destroyed && !res.writableEnded) res.write(`data: ${dataStr}\n\n`);
-          continue;
-        }
-
-        if (typeof chunk.id === "string") chunkTemplate.id = chunk.id;
-        if (typeof chunk.model === "string") chunkTemplate.model = chunk.model;
-        if (typeof chunk.created === "number") chunkTemplate.created = chunk.created;
-
-        const u = extractUsage(chunk);
-        if (u && (u.prompt > 0 || u.completion > 0)) {
-          armIdleTimer();
-          capturedUsage = u;
-          if (chunk.usage && typeof chunk.usage === "object") {
-            capturedRawUsage = chunk.usage as Record<string, unknown>;
-          }
-        }
-
-        const choices = Array.isArray(chunk.choices) ? (chunk.choices as Array<Record<string, unknown>>) : [];
-        const choice = choices[0];
-        if (!choice) {
-          if (u) writeSseJson(chunk);
-          continue;
-        }
-
-        const delta =
-          choice.delta && typeof choice.delta === "object"
-            ? (choice.delta as Record<string, unknown>)
-            : {};
-        const finishReason = typeof choice.finish_reason === "string" ? choice.finish_reason : null;
-
-        const rDelta =
-          typeof delta.reasoning_content === "string"
-            ? delta.reasoning_content
-            : typeof delta.reasoning === "string"
-              ? delta.reasoning
-              : "";
-        if (rDelta.length > 0) {
-          armIdleTimer();
-          if (ttftMs === 0) ttftMs = Date.now() - startTs;
-          accumReasoning += rDelta;
-          if (reasoningGuard.push(rDelta)) {
-            triggeredGuards.add("reasoning_loop_abort");
-            capturedFinishReason = "guard_abort";
-            abortedByGuard = true;
-            clearIdleTimer();
-            headersAbort.abort();
-            void reader.cancel().catch(() => undefined);
-            emitGuardStop("reasoning loop detected — stopped repeating passage");
-            break;
-          }
-        }
-
-        const cDelta = typeof delta.content === "string" ? delta.content : "";
-        if (cDelta.length > 0) {
-          armIdleTimer();
-          if (ttftMs === 0) ttftMs = Date.now() - startTs;
-          accumContent += cDelta;
-        }
-
-        let strippedToolCalls = false;
-        if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
-          armIdleTimer();
-          if (ttftMs === 0) ttftMs = Date.now() - startTs;
-          sawNativeToolCalls = true;
-          strippedToolCalls = true;
-          for (const rawTc of delta.tool_calls as Array<Record<string, unknown>>) {
-            const tcIdx = typeof rawTc.index === "number" ? rawTc.index : 0;
-            const existing = bufferedToolCalls.get(tcIdx) ?? { id: "", name: "", arguments: "" };
-            if (typeof rawTc.id === "string" && rawTc.id) existing.id = rawTc.id;
-            const fn = rawTc.function as Record<string, unknown> | undefined;
-            if (fn && typeof fn.name === "string") existing.name += fn.name;
-            if (fn && typeof fn.arguments === "string") {
-              existing.arguments += fn.arguments;
-              const repeatedUnit = runawayGuard.push(tcIdx, fn.arguments);
-              if (repeatedUnit) {
-                triggeredGuards.add("runaway_tool_input_abort");
-                capturedFinishReason = "guard_abort";
-                abortedByGuard = true;
-                bufferedToolCalls.clear();
-                clearIdleTimer();
-                headersAbort.abort();
-                void reader.cancel().catch(() => undefined);
-                const shown = JSON.stringify(
-                  repeatedUnit.length > 40 ? `${repeatedUnit.slice(0, 40)}…` : repeatedUnit,
-                );
-                emitGuardStop(
-                  `runaway ${existing.name || "tool"} call arguments degenerated into ${shown} repeated — call stopped before running; rewrite concisely`,
-                );
-                break;
-              }
-            }
-            bufferedToolCalls.set(tcIdx, existing);
-          }
-          if (abortedByGuard) break;
-        }
-
-        if (finishReason !== null) {
-          // 保留上游原始 finish_reason，即使后续触发 leaked_tool_recovered 也不抹掉真实的 length/stop 信号
-          capturedFinishReason = finishReason;
-          armIdleTimer();
-          if (ttftMs === 0) ttftMs = Date.now() - startTs;
-          if (strippedToolCalls) {
-            const { tool_calls: _drop, ...restDelta } = delta;
-            if (Object.keys(restDelta).length > 0) {
-              writeSseJson({
-                ...chunk,
-                choices: [{ ...choice, delta: restDelta, finish_reason: null }],
-              });
-            }
-          }
-          if (bufferedToolCalls.size > 0 && !toolCallsFlushed) {
-            flushBufferedToolCalls();
-            writeSseJson({
-              ...chunk,
-              choices: [{ ...choice, delta: {}, finish_reason: finishReason }],
-            });
-          } else if (
-            !sawNativeToolCalls &&
-            declaredTools.size > 0 &&
-            (finishReason === "stop" || finishReason === "length")
-          ) {
-            const recovered = extractLeakedToolCalls(accumReasoning, accumContent, declaredTools);
-            if (recovered.calls.length > 0) {
-              triggeredGuards.add("leaked_tool_recovered");
-              if (!strippedToolCalls && Object.keys(delta).length > 0) {
-                writeSseJson({
-                  ...chunk,
-                  choices: [{ ...choice, delta, finish_reason: null }],
-                });
-              }
-              emitToolCallsFrame(
-                recovered.calls.map((c, idx) => ({
-                  index: idx,
-                  id: `call_fruit_rec_${Date.now()}_${idx}`,
-                  name: c.name,
-                  arguments: c.arguments,
-                })),
-              );
-              writeSseJson({
-                ...chunk,
-                choices: [{ ...choice, delta: {}, finish_reason: "tool_calls" }],
-              });
-            } else {
-              writeSseJson(chunk);
-            }
-          } else if (strippedToolCalls) {
-            writeSseJson({
-              ...chunk,
-              choices: [{ ...choice, delta: {}, finish_reason: finishReason }],
-            });
-          } else {
-            writeSseJson(chunk);
-          }
-          continue;
-        }
-
-        if (strippedToolCalls) {
-          const { tool_calls: _drop, ...restDelta } = delta;
-          if (Object.keys(restDelta).length > 0) {
-            writeSseJson({
-              ...chunk,
-              choices: [{ ...choice, delta: restDelta }],
-            });
-          }
-          continue;
-        }
-
-        const hasMeaningfulDelta =
-          cDelta.length > 0 || rDelta.length > 0 || typeof delta.role === "string" || u !== null;
-        if (!hasMeaningfulDelta && !wroteHead) continue;
-        if (ttftMs === 0 && hasMeaningfulDelta) ttftMs = Date.now() - startTs;
-        writeSseJson(chunk);
+        processLine(line);
+        if (abortedByGuard) break;
       }
       if (abortedByGuard) break;
     }
   } catch {
-    // Stream aborted by client disconnect or idle timeout
+    // 上游断链或读流异常：标记 streamReadError，绝不将半截 bufferedToolCalls 强行补全执行
+    streamReadError = true;
   } finally {
     clearIdleTimer();
     res.off("close", onClientClose);
@@ -451,11 +523,12 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
     triggeredGuards.add("stream_idle_timeout");
     capturedFinishReason = "stream_idle_timeout";
     emitGuardStop("upstream stream stalled without real output — aborted");
-  } else if (!abortedByGuard && !emittedDone && bufferedToolCalls.size > 0 && !toolCallsFlushed) {
+  } else if (!abortedByGuard && !streamReadError && !emittedDone && bufferedToolCalls.size > 0 && !toolCallsFlushed) {
+    // 仅在流正常 EOF（无中途断链异常）时才冲刷未收尾的工具调用，杜绝断流半截 JSON 被自动闭合后执行截断命令
     flushBufferedToolCalls();
   }
   // 流中已写出部分响应头/分片但上游异常断开未发送 finish_reason：补齐护栏与终止原因，确保 llm_proxy.jsonl 如实留痕
-  if (wroteHead && !abortedByGuard && !streamIdleTimedOut && !capturedFinishReason) {
+  if ((wroteHead || streamReadError) && !abortedByGuard && !streamIdleTimedOut && !capturedFinishReason) {
     triggeredGuards.add("incomplete_stream");
     capturedFinishReason = "incomplete_stream";
   }
@@ -538,6 +611,8 @@ export function transformNonStreamingCompletion(
             msg.content = recovered.cleanedContent || null;
             if (typeof msg.reasoning_content === "string") {
               msg.reasoning_content = recovered.cleanedReasoning;
+            } else if (typeof msg.reasoning === "string") {
+              msg.reasoning = recovered.cleanedReasoning;
             }
             choice.finish_reason = "tool_calls";
             triggeredGuards.add("leaked_tool_recovered");

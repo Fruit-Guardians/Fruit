@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { isHarnessInternalPath } from "./scope_policy.js";
 
 export interface BoardWriteCandidate {
   type: string;
@@ -14,6 +15,8 @@ export interface BoardWriteCandidate {
   status?: string | null;
   confidence?: string | null;
   evidence_artifact?: string;
+  /** 写入来源身份：仅受控内核作者允许使用 `platform:` 内部凭证直通 */
+  author?: string;
 }
 
 export interface SanitizedBoardWrite {
@@ -39,22 +42,44 @@ export function isFrameworkMetaNoise(text: string): boolean {
 }
 
 const CONCRETE_EVIDENCE_MARKER_RE =
-  /(?:platform:|http\s|status\s*[=:]?\s*\d{3}|\b(?:200|201|204|301|302|401|403|404|405|500)\b|flag\{|0x[0-9a-f]+|\bsql\b|\bport\b|\bcookie\b|\bjwt\b|\bheader\b|\bbody\b|\boutput\b|\berror\b|\bline\s+\d+|\bbanner\b|artifacts\/|"[\w-]+"\s*:|\/[a-z0-9._-]+\/[a-z0-9._-]+|\b(?:redirect|token|session|table|column|response|bytes|len=|hash|md5|sha)\b)/i;
+  /(?:http\s|status\s*[=:]?\s*\d{3}|\b(?:200|201|204|301|302|401|403|404|405|500)\b|flag\{|0x[0-9a-f]+|\bsql\b|\bport\b|\bcookie\b|\bjwt\b|\bheader\b|\bbody\b|\boutput\b|\berror\b|\bline\s+\d+|\bbanner\b|artifacts\/|"[\w-]+"\s*:|\/[a-z0-9._-]+\/[a-z0-9._-]+|\b(?:redirect|token|session|table|column|response|bytes|len=|hash|md5|sha)\b)/i;
+
+const TRUSTED_PLATFORM_AUTHORS = new Set(["kernel", "consolidator", "preflight"]);
+
+function isValidRegularEvidenceFile(absPath: string, realRoot: string): boolean {
+  try {
+    const real = fs.realpathSync(absPath);
+    if (real !== realRoot && !real.startsWith(realRoot + path.sep)) return false;
+    if (isHarnessInternalPath(real, realRoot, realRoot)) return false;
+    return fs.statSync(real).isFile();
+  } catch {
+    return false;
+  }
+}
 
 function artifactExistsInChallenge(ev: string, challengeDir: string): boolean {
-  const root = path.resolve(challengeDir);
-  const direct = path.isAbsolute(ev) ? path.resolve(ev) : path.resolve(root, ev);
-  if ((direct === root || direct.startsWith(root + path.sep)) && fs.existsSync(direct)) {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(path.resolve(challengeDir));
+  } catch {
+    realRoot = path.resolve(challengeDir);
+  }
+  const direct = path.isAbsolute(ev) ? path.resolve(ev) : path.resolve(realRoot, ev);
+  if ((direct === realRoot || direct.startsWith(realRoot + path.sep)) && isValidRegularEvidenceFile(direct, realRoot)) {
     return true;
   }
   // Also allow bare artifact filenames (e.g., "step_0003_bash.log") under artifacts/<workerId>/
   if (!ev.includes("/") && !ev.includes("\\") && !ev.includes("..")) {
-    const artDir = path.join(root, "artifacts");
+    const artDir = path.join(realRoot, "artifacts");
     if (fs.existsSync(artDir)) {
       try {
         for (const entry of fs.readdirSync(artDir, { withFileTypes: true })) {
-          if (entry.isFile() && entry.name === ev) return true;
-          if (entry.isDirectory() && fs.existsSync(path.join(artDir, entry.name, ev))) return true;
+          if (entry.isFile() && entry.name === ev && isValidRegularEvidenceFile(path.join(artDir, entry.name), realRoot)) {
+            return true;
+          }
+          if (entry.isDirectory() && isValidRegularEvidenceFile(path.join(artDir, entry.name, ev), realRoot)) {
+            return true;
+          }
         }
       } catch {
         // Ignore unreadable artifacts dir
@@ -72,18 +97,22 @@ export function sanitizeBoardWrite(
   challengeDir: string,
 ): SanitizedBoardWrite {
   const needsEvidence =
+    op.type === "fact" ||
     op.status === "confirmed" ||
     op.status === "dead" ||
     op.status === "refuted" ||
-    op.confidence === "reproduced";
+    op.confidence === "reproduced" ||
+    op.confidence === "confirmed" ||
+    op.confidence === "static-confirmed";
 
   const ev = (op.evidence_artifact ?? "").trim();
   let hasValidEvidence = false;
+  const trustedPlatformAuthor = !op.author || TRUSTED_PLATFORM_AUTHORS.has(op.author);
 
   if (ev.length > 0 && !isFrameworkMetaNoise(`${op.title} ${op.detail ?? ""} ${ev}`)) {
     if (artifactExistsInChallenge(ev, challengeDir)) {
       hasValidEvidence = true;
-    } else if (ev.startsWith("platform:")) {
+    } else if (trustedPlatformAuthor && ev.startsWith("platform:") && ev.length > "platform:".length) {
       hasValidEvidence = true;
     } else if (
       ev.length >= 16 &&

@@ -543,11 +543,28 @@ export class TerminalUI {
   }
 
   private currentCols(): number {
-    return Math.max(48, (this.stream as NodeJS.WriteStream).columns ?? 96);
+    // 遵循终端真实列宽（最低 16 列防负值），避免窄窗格强设 48 列引发自动折行破坏行高计算
+    const rawCols = (this.stream as NodeJS.WriteStream).columns;
+    return typeof rawCols === "number" && rawCols > 0 ? Math.max(16, rawCols) : 96;
+  }
+
+  private currentMaxFooterRows(): number {
+    const rawRows = (this.stream as NodeJS.WriteStream).rows;
+    return typeof rawRows === "number" && rawRows > 0 ? Math.max(6, rawRows - 2) : 40;
   }
 
   private writeRaw(text: string): void {
-    this.stream.write(text);
+    const s = this.stream as NodeJS.WriteStream;
+    if (s.destroyed || s.writableEnded || s.writable === false) return;
+    try {
+      this.stream.write(text);
+    } catch {
+      // 输出管道断开（如 EPIPE）时主动停止刷新定时器，绝不因 UI 渲染异常拖垮主控制面
+      if (this.timer) {
+        clearInterval(this.timer);
+        this.timer = null;
+      }
+    }
   }
 
   private buildSnapshot(): DashboardRenderSnapshot {
@@ -584,7 +601,16 @@ export class TerminalUI {
 
   private renderFooterSeq(): string {
     if (!this.interactive || this.stopped) return "";
-    const lines = renderDashboardLines(this.buildSnapshot());
+    const snap = this.buildSnapshot();
+    let lines = renderDashboardLines(snap);
+    const maxRows = this.currentMaxFooterRows();
+    if (lines.length > maxRows) {
+      const hidden = lines.length - (maxRows - 1);
+      lines = [
+        ...lines.slice(0, maxRows - 1),
+        truncateAnsiToWidth(this.c(ANSI.gray, `  ... +${hidden} more line(s)`), snap.cols),
+      ];
+    }
     this.lastFooterLines = lines.length;
     return `${lines.join("\n")}\n`;
   }

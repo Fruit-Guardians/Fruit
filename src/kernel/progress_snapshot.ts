@@ -59,15 +59,19 @@ export interface ProgressSnapshot {
   last_progress_ts: number | null;
 }
 
-export function computeProgressVector(store: ChallengeStateStore): ProgressVector {
+export function computeProgressVector(
+  store: ChallengeStateStore,
+  preloadedGraph?: ReturnType<typeof replay>,
+): ProgressVector {
   const assets = store.getAssets();
   const epoch = assets.instance_epoch;
-  const graph = replay(store.challengeDir);
+  const graph = preloadedGraph ?? replay(store.challengeDir);
   const nodes = Object.values(graph.nodes);
-  const progress = computeChallengeProgress(store);
+  const confirmedFacts = nodes.filter((n) => n.type === "fact" || n.status === "confirmed").length;
+  const progress = computeChallengeProgress(store, confirmedFacts);
   return {
     accepted_flags: store.acceptedFlagCount(),
-    confirmed_facts: nodes.filter((n) => n.type === "fact" || n.status === "confirmed").length,
+    confirmed_facts: confirmedFacts,
     hypotheses_refuted: nodes.filter((n) => n.status === "dead" || n.status === "refuted").length,
     open_hypotheses: nodes.filter((n) => n.type === "hypothesis" && n.status === "open").length,
     endpoints: assets.endpoints.length,
@@ -138,8 +142,8 @@ function hasProgressIncrement(prev: ProgressVector, cur: ProgressVector): boolea
   );
 }
 
-/** 仅从带可信时间戳的内核事实源推导最近一次实质进展时间，不信任模型文本或叙述 */
-function latestProgressTimestamp(store: ChallengeStateStore): number | null {
+/** 仅从带可信时间戳的内核事实源推导最近一次实质进展时间（同时采纳节点 `updated` 变更时间戳），不信任模型文本或叙述 */
+function latestProgressTimestamp(store: ChallengeStateStore, preloadedGraph?: ReturnType<typeof replay>): number | null {
   const assets = store.getAssets();
   const epoch = assets.instance_epoch;
   const candidates: number[] = [];
@@ -150,10 +154,14 @@ function latestProgressTimestamp(store: ChallengeStateStore): number | null {
   for (const h of assets.internal_hosts) if (h.epoch === epoch) candidates.push(h.ts);
   for (const p of assets.primitives ?? []) if (p.epoch === epoch) candidates.push(p.ts);
   for (const ep of assets.endpoints) if (typeof ep.ts === "number") candidates.push(ep.ts);
-  const graph = replay(store.challengeDir);
+  const graph = preloadedGraph ?? replay(store.challengeDir);
   for (const n of Object.values(graph.nodes)) {
     if (n.type === "fact" || n.status === "confirmed" || n.status === "dead" || n.status === "refuted") {
-      if (typeof n.ts === "number") candidates.push(n.ts);
+      const nodeTs = Math.max(
+        typeof n.ts === "number" && Number.isFinite(n.ts) ? n.ts : 0,
+        typeof n.updated === "number" && Number.isFinite(n.updated) ? n.updated : 0,
+      );
+      if (nodeTs > 0) candidates.push(nodeTs);
     }
   }
   const max = candidates.length > 0 ? Math.max(...candidates) : 0;
@@ -165,29 +173,40 @@ export class ProgressTracker {
   private readonly windowMs: number;
   private readonly startedAtMs: number;
   private readonly samples: Array<{ ts: number; vector: ProgressVector }> = [];
+  private lastEpoch: number;
   private lastProgressTs: number | null;
 
   constructor(opts: { store: ChallengeStateStore; startedAtMs: number; windowSec?: number }) {
     this.store = opts.store;
     this.startedAtMs = opts.startedAtMs;
     this.windowMs = Math.max(1, opts.windowSec ?? DEFAULT_PROGRESS_WINDOW_SEC) * 1000;
-    this.samples.push({ ts: this.startedAtMs, vector: computeProgressVector(this.store) });
-    this.lastProgressTs = latestProgressTimestamp(this.store);
+    const graph = replay(this.store.challengeDir);
+    this.lastEpoch = this.store.getAssets().instance_epoch;
+    this.samples.push({ ts: this.startedAtMs, vector: computeProgressVector(this.store, graph) });
+    this.lastProgressTs = latestProgressTimestamp(this.store, graph);
   }
 
-  /** 产出确定性快照（可每回合 / 预算检查点调用；persist=false 用于高频内存采样） */
+  /** 产出确定性快照（单次 Pinwhy replay；遇容器 Epoch 切换自动重锚基线，避免跨 Pass 误判进度） */
   record(nowMs = Date.now(), opts: { persist?: boolean } = {}): ProgressSnapshot {
     const now = Math.max(nowMs, this.startedAtMs);
-    const current = computeProgressVector(this.store);
+    const graph = replay(this.store.challengeDir);
+    const curEpoch = this.store.getAssets().instance_epoch;
+    const current = computeProgressVector(this.store, graph);
+    if (curEpoch !== this.lastEpoch) {
+      this.lastEpoch = curEpoch;
+      this.samples.length = 0;
+      this.samples.push({ ts: now, vector: current });
+      this.lastProgressTs = latestProgressTimestamp(this.store, graph);
+    }
     const prev = this.samples[this.samples.length - 1];
     if (hasProgressIncrement(prev.vector, current)) {
-      const latestTs = latestProgressTimestamp(this.store);
+      const latestTs = latestProgressTimestamp(this.store, graph);
       const candidate = Math.max(this.lastProgressTs ?? 0, latestTs ?? 0, prev.ts);
       this.lastProgressTs = candidate > 0 ? Math.min(now, candidate) : now;
     }
     if (prev.ts === now) {
       prev.vector = current;
-    } else if (!sameVector(prev.vector, current) || prev.ts !== now) {
+    } else if (!sameVector(prev.vector, current)) {
       this.samples.push({ ts: now, vector: current });
       if (this.samples.length > 2000) this.samples.shift();
     }

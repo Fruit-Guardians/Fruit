@@ -10,6 +10,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { isCleanIsolatedPath } from "./collab_mailbox.js";
+import { readBoundedResponseBuffer } from "./proxy_helpers.js";
 import { isHarnessInternalPath } from "./scope_policy.js";
 import type { LlmUsageRecord } from "./types.js";
 
@@ -26,6 +28,8 @@ export interface VisionAnalyzeInput {
   challengeDir: string;
   baseDir?: string;
   prompt?: string;
+  isolatePeerWorkers?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface VisionAnalysisResult {
@@ -51,8 +55,8 @@ const VISION_SYSTEM_PROMPT = [
   "3) Exact location (e.g. bottom-left quadrant) and geometry of any QR code, barcode, DataMatrix, hidden pattern, or distorted text — explicitly call out aspect-ratio stretch, rotation, color inversion, horizontal noise, or missing white quiet-zone margin so an engineer can crop/deskew and decode it programmatically.",
 ].join("\n");
 
-/** 按二进制魔数识别常见图片 MIME 类型（优先于扩展名，避免错名文件绕过或漏判） */
-export function detectImageMimeType(buf: Buffer, filePath: string): string | null {
+/** 严格按二进制魔数识别图片 MIME 类型（不降级信任扩展名，防止伪装文本/敏感文件经扩展名骗过视觉通道外发） */
+export function detectImageMimeType(buf: Buffer, _filePath?: string): string | null {
   if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
     return "image/png";
   }
@@ -72,23 +76,19 @@ export function detectImageMimeType(buf: Buffer, filePath: string): string | nul
   if (buf.length >= 2 && buf[0] === 0x42 && buf[1] === 0x4d) {
     return "image/bmp";
   }
-  const ext = path.extname(filePath).toLowerCase();
-  if (ext === ".png") return "image/png";
-  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
-  if (ext === ".gif") return "image/gif";
-  if (ext === ".webp") return "image/webp";
-  if (ext === ".bmp") return "image/bmp";
   return null;
 }
 
 /**
- * 校验并规范化待检图片路径：必须经 `realpathSync` 落在 `challengeDir` 内且非内部控制/遥测文件。
+ * 校验并规范化待检图片路径：必须经 `realpathSync` 落在 `challengeDir` 内且非内部控制/遥测文件；
+ * clean 隔离模式下同时封锁兄弟 Worker 目录与 `.pinwhy/`。
  */
 export function resolveSafeVisionImagePath(
   rawPath: string,
   challengeDir: string,
   baseDir?: string,
   maxBytes = DEFAULT_MAX_IMAGE_BYTES,
+  isolatePeerWorkers = false,
 ): { ok: true; realPath: string; size: number } | { ok: false; error: string } {
   const trimmed = (rawPath || "").trim();
   if (!trimmed) return { ok: false, error: "empty_image_path" };
@@ -104,8 +104,11 @@ export function resolveSafeVisionImagePath(
     }
     const realPath = fs.realpathSync(candidate);
     const rel = path.relative(chReal, realPath);
-    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       return { ok: false, error: "image_path_outside_challenge_dir" };
+    }
+    if (isolatePeerWorkers && isCleanIsolatedPath(chReal, rel)) {
+      return { ok: false, error: "forbidden_peer_isolated_path" };
     }
     const st = fs.statSync(realPath);
     if (!st.isFile()) return { ok: false, error: "not_a_regular_file" };
@@ -117,6 +120,42 @@ export function resolveSafeVisionImagePath(
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** 单次打开 fd + fstat 校验 + 有界读取，消除 stat 与 readFileSync 之间的 TOCTOU 与异常逃逸 */
+function readBoundedFileByFd(
+  realPath: string,
+  maxBytes: number,
+): { ok: true; buf: Buffer; size: number } | { ok: false; error: string } {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(realPath, fs.constants.O_RDONLY);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return { ok: false, error: "not_a_regular_file" };
+    if (st.size <= 0) return { ok: false, error: "empty_image_file" };
+    if (st.size > maxBytes) return { ok: false, error: `image_too_large (${st.size} > ${maxBytes} bytes)` };
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const slice = offset === st.size ? buf : buf.subarray(0, offset);
+    if (slice.length <= 0) return { ok: false, error: "empty_image_file" };
+    return { ok: true, buf: slice, size: slice.length };
+  } catch (err) {
+    return { ok: false, error: `image_read_error: ${err instanceof Error ? err.message : String(err)}` };
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function toFiniteNonNegInt(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
 }
 
 function extractTextFromVisionChoice(content: unknown): string {
@@ -145,7 +184,13 @@ export async function analyzeImageWithVisionChannel(
 ): Promise<VisionAnalysisResult> {
   const startTs = Date.now();
   const maxBytes = config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
-  const resolved = resolveSafeVisionImagePath(input.rawPath, input.challengeDir, input.baseDir, maxBytes);
+  const resolved = resolveSafeVisionImagePath(
+    input.rawPath,
+    input.challengeDir,
+    input.baseDir,
+    maxBytes,
+    Boolean(input.isolatePeerWorkers),
+  );
   if (!resolved.ok) {
     return {
       ok: false,
@@ -156,8 +201,17 @@ export async function analyzeImageWithVisionChannel(
     };
   }
 
-  const buf = fs.readFileSync(resolved.realPath);
-  const mime = detectImageMimeType(buf, resolved.realPath);
+  const readRes = readBoundedFileByFd(resolved.realPath, maxBytes);
+  if (!readRes.ok) {
+    return {
+      ok: false,
+      model: config.model,
+      error: readRes.error,
+      status: 400,
+      totalMs: Date.now() - startTs,
+    };
+  }
+  const mime = detectImageMimeType(readRes.buf, resolved.realPath);
   if (!mime) {
     return {
       ok: false,
@@ -168,15 +222,24 @@ export async function analyzeImageWithVisionChannel(
     };
   }
 
-  const dataUrl = `data:${mime};base64,${buf.toString("base64")}`;
+  const dataUrl = `data:${mime};base64,${readRes.buf.toString("base64")}`;
   const userText =
     input.prompt?.trim() ||
-    `Inspect this image (${path.basename(resolved.realPath)}, ${resolved.size} bytes). Describe its content, transcribe legible text, and point out any QR/barcodes, hidden visuals, or geometric distortions.`;
+    `Inspect this image (${path.basename(resolved.realPath)}, ${readRes.size} bytes). Describe its content, transcribe legible text, and point out any QR/barcodes, hidden visuals, or geometric distortions.`;
 
   const endpoint = `${config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const envTimeout = Number(process.env.FRUIT_VISION_TIMEOUT_MS ?? "");
   const timeoutMs =
     config.timeoutMs ?? (Number.isFinite(envTimeout) && envTimeout >= 1000 ? envTimeout : DEFAULT_VISION_TIMEOUT_MS);
+
+  const reqAbort = new AbortController();
+  const onParentAbort = () => reqAbort.abort();
+  if (input.signal) {
+    if (input.signal.aborted) reqAbort.abort();
+    else input.signal.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const reqTimer = setTimeout(() => reqAbort.abort(), timeoutMs);
+  reqTimer.unref?.();
 
   try {
     const upstreamRes = await fetch(endpoint, {
@@ -201,10 +264,15 @@ export async function analyzeImageWithVisionChannel(
           },
         ],
       }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: reqAbort.signal,
     });
 
-    const rawText = await upstreamRes.text();
+    const rawBuf = await readBoundedResponseBuffer(upstreamRes, {
+      maxBytes: 4 * 1024 * 1024,
+      timeoutMs: Math.max(5_000, timeoutMs - (Date.now() - startTs)),
+      externalAbort: reqAbort,
+    });
+    const rawText = rawBuf.toString("utf-8");
     if (!upstreamRes.ok) {
       return {
         ok: false,
@@ -223,15 +291,14 @@ export async function analyzeImageWithVisionChannel(
     const details = rawUsage?.prompt_tokens_details as Record<string, unknown> | undefined;
     const usage = rawUsage
       ? {
-          prompt: Number(rawUsage.prompt_tokens ?? rawUsage.input_tokens ?? 0),
-          cached: Number(
+          prompt: toFiniteNonNegInt(rawUsage.prompt_tokens ?? rawUsage.input_tokens),
+          cached: toFiniteNonNegInt(
             details?.cached_tokens ??
               details?.cached_input_tokens ??
               rawUsage.cached_tokens ??
-              rawUsage.prompt_cache_hit_tokens ??
-              0,
+              rawUsage.prompt_cache_hit_tokens,
           ),
-          completion: Number(rawUsage.completion_tokens ?? rawUsage.output_tokens ?? 0),
+          completion: toFiniteNonNegInt(rawUsage.completion_tokens ?? rawUsage.output_tokens),
         }
       : undefined;
 
@@ -262,6 +329,9 @@ export async function analyzeImageWithVisionChannel(
       status: 502,
       totalMs: Date.now() - startTs,
     };
+  } finally {
+    clearTimeout(reqTimer);
+    if (input.signal) input.signal.removeEventListener("abort", onParentAbort);
   }
 }
 

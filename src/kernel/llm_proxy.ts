@@ -414,9 +414,12 @@ export class LocalLlmProxy {
         return;
       }
       const body = JSON.parse((await readRequestBody(req)).toString("utf-8")) as { path?: string; cwd?: string; prompt?: string };
+      const visionAbort = new AbortController();
+      const onClose = () => { if (!res.writableEnded) visionAbort.abort(); };
+      res.once("close", onClose);
       const vr = await analyzeImageWithVisionChannel(this.visionConfig, {
-        rawPath: String(body.path ?? ""), challengeDir: worker.challengeDir, baseDir: body.cwd || worker.challengeDir, prompt: body.prompt,
-      });
+        rawPath: String(body.path ?? ""), challengeDir: worker.challengeDir, baseDir: body.cwd || worker.challengeDir, prompt: body.prompt, signal: visionAbort.signal,
+      }).finally(() => res.off("close", onClose));
       if (vr.usage) {
         this.totalUsage.prompt += vr.usage.prompt; this.totalUsage.cached += vr.usage.cached;
         this.totalUsage.completion += vr.usage.completion; this.totalUsage.requests += 1;
@@ -425,8 +428,10 @@ export class LocalLlmProxy {
         this.usageByChallenge.set(worker.challengeCode, ch);
       }
       try { fs.appendFileSync(worker.proxyLogPath, `${JSON.stringify(buildVisionUsageRecord(worker, vr))}\n`, "utf-8"); } catch { /* best-effort */ }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: vr.ok, configured: true, model: vr.model, description: vr.description, error: vr.error }));
+      if (!res.destroyed && !res.writableEnded) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: vr.ok, configured: true, model: vr.model, description: vr.description, error: vr.error }));
+      }
       return;
     }
 

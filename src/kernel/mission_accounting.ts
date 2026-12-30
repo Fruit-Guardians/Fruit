@@ -31,7 +31,10 @@ export interface ChallengeProgressSnapshot {
  * 客观硬资产快照（仅保留作历史/无判断 Agent 时的保守兜底；主进展裁决已交由自主查阅文件的判断 Agent）：
  * 明确排除未验证的本地脚本文件名 `a.pocs`，杜绝写草稿脚本刷假进展。
  */
-export function computeChallengeProgress(store: ChallengeStateStore): ChallengeProgressSnapshot {
+export function computeChallengeProgress(
+  store: ChallengeStateStore,
+  confirmedFactCountOverride?: number,
+): ChallengeProgressSnapshot {
   const a = store.getAssets();
   const curEpoch = a.instance_epoch;
   const activePivots = (a.pivots ?? []).filter((p) => p.epoch === curEpoch);
@@ -40,15 +43,19 @@ export function computeChallengeProgress(store: ChallengeStateStore): ChallengeP
     0,
   );
   const activePrimitives = (a.primitives ?? []).filter((p) => p.epoch === curEpoch).length;
+  // 按当前 Epoch 过滤凭据与内网主机，防止跨 Pass 容器重建后旧 Epoch 资产虚假抬高本轮 goalScore
+  const activeCredentials = a.credentials.filter((c) => c.epoch === curEpoch || c.epoch === undefined).length;
+  const activeInternalHosts = a.internal_hosts.filter((h) => h.epoch === curEpoch).length;
+  const confirmedFacts = confirmedFactCountOverride ?? store.confirmedFactCount();
   return {
     goalScore:
       store.acceptedFlagCount() * 100 +
       store.currentEpochMilestoneCount() * 20 +
       pivotAccessWeight +
       activePrimitives * 10 +
-      a.credentials.length * 12 +
-      a.internal_hosts.length * 12,
-    knowledgeScore: store.confirmedFactCount() * 4 + a.endpoints.length * 2,
+      activeCredentials * 12 +
+      activeInternalHosts * 12,
+    knowledgeScore: confirmedFacts * 4 + a.endpoints.length * 2,
   };
 }
 

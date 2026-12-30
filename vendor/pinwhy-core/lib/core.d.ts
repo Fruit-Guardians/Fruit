@@ -12,6 +12,7 @@ export interface PinwhyNode {
   title: string;
   detail?: string;
   ts: number;
+  updated?: number;
   session?: string;
   status?: string | null;
   severity?: string | null;
@@ -36,7 +37,9 @@ export interface PinwhyCheckpoint {
   agentId: string;
   summary: string;
   trigger?: string;
-  ts: number;
+  /** Pinwhy core 持久化时间戳字段为 `at`，保留可选 `ts` 兼容历史快照 */
+  at?: number;
+  ts?: number;
 }
 
 export interface PinwhyGraph {

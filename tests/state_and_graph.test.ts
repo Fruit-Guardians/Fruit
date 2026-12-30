@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { evaluateWaveDecision } from "../src/kernel/attempt_control.js";
+import { computeChallengeProgress } from "../src/kernel/mission_accounting.js";
+import { ProgressTracker } from "../src/kernel/progress_snapshot.js";
+import { detectImageMimeType } from "../src/kernel/vision.js";
 import { parseCliArgs } from "../src/runners/cli.js";
 import {
   executePtyAction,
@@ -1084,6 +1088,117 @@ test("Asset denoising filters anonymous/stale cookies and malformed IPs while tr
     assert.deepEqual(listSharedPtySessions(code), []);
   } finally {
     killSharedPtyServer(code);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Wave 3 Kernel Correctness: EvidenceGate, StateStore epoch/sibling invariants, Vision magic bytes, Wave narrowing reset, ProgressTracker epoch reanchor, and TerminalUI height/EPIPE safety", () => {
+  const dir = makeTempDir("fruit-w3-kernel-");
+  try {
+    const ctrlDir = path.join(dir, ".control");
+    fs.mkdirSync(ctrlDir, { recursive: true });
+    fs.writeFileSync(path.join(ctrlDir, "secret.json"), "{}");
+
+    // 1. EvidenceGate: bare type='fact' requires evidence; directories & .control/ rejected; untrusted author cannot spoof platform:
+    assert.equal(sanitizeBoardWrite({ type: "fact", title: "Bare fact" }, dir).downgraded, true);
+    assert.equal(sanitizeBoardWrite({ type: "fact", title: "Dir spoof", status: "confirmed", evidence_artifact: "." }, dir).downgraded, true);
+    assert.equal(sanitizeBoardWrite({ type: "fact", title: "Ctrl spoof", status: "confirmed", evidence_artifact: ".control/secret.json" }, dir).downgraded, true);
+    assert.equal(
+      sanitizeBoardWrite({ type: "fact", title: "Spoof platform", status: "confirmed", evidence_artifact: "platform:fake", author: "w1" }, dir).downgraded,
+      true,
+    );
+    assert.equal(
+      sanitizeBoardWrite({ type: "fact", title: "Real platform", status: "confirmed", evidence_artifact: "platform:hint", author: "kernel" }, dir).downgraded,
+      false,
+    );
+
+    // 2. StateStore: siblingTargetIps enforced without persisting to permanent forbidden_hosts; reused=true bumps epoch on addr change;
+    //    duplicate internal_host returns added:false; ProgressTracker re-anchors on epoch bump
+    const ch = { unique_code: "w3-01", name: "W3", description: "", flag_count: 1, correct_flag_count: 0, is_completed: false };
+    const store = new ChallengeStateStore(dir, ch);
+    const tracker = new ProgressTracker({ store, startedAtMs: Date.now() - 1000, windowSec: 600 });
+
+    const ep1 = store.registerContainerEpoch(["[fd00::10]:8080"], false);
+    assert.equal(ep1, 1);
+    const sibBlocked = store.upsertInternalHost({ ip: "10.0.5.99", source: "conclude", ports: [80] }, "w1", {
+      proxyPort: 9999,
+      extraForbidden: ["10.0.5.99"],
+    });
+    assert.equal(sibBlocked.accepted, false);
+    assert.equal(store.getAssets().forbidden_hosts.includes("10.0.5.99"), false, "Transient sibling IP must NOT pollute permanent forbidden_hosts");
+
+    const add1 = store.upsertInternalHost({ ip: "10.0.5.20", source: "conclude", ports: [80] }, "w1", { proxyPort: 9999 });
+    assert.equal(add1.accepted, true);
+    assert.equal(add1.added, true);
+    const addDup = store.upsertInternalHost({ ip: "10.0.5.20", source: "conclude", ports: [443] }, "w1", { proxyPort: 9999 });
+    assert.equal(addDup.accepted, true);
+    assert.equal(addDup.added, false);
+
+    assert.equal(computeChallengeProgress(store).goalScore, 12);
+    // Reused=true with changed address MUST bump epoch and exclude prior-epoch internal_hosts from goalScore
+    const ep2 = store.registerContainerEpoch(["[fd00::20]:9090"], true);
+    assert.equal(ep2, 2);
+    assert.equal(computeChallengeProgress(store).goalScore, 0);
+    const snapAfterEpoch = tracker.record(Date.now());
+    assert.equal(snapAfterEpoch.vector.goal_score, 0);
+
+    const rendered = store.renderCompactSnapshot(2000);
+    assert.match(rendered, /\[fd00::20\]:9090/);
+
+    // 3. Vision magic-byte enforcement: text file disguised as .png MUST be rejected
+    assert.equal(detectImageMimeType(Buffer.from("not-a-png-text-secret"), "fake.png"), null);
+
+    // 4. Wave narrowing verdict resets consecutive staleWaves counter
+    const narrowEval = evaluateWaveDecision({
+      decision: { action: "continue", investment: "focus", progress_verdict: "narrowing", rationale: "ruled out A" },
+      pass: 1,
+      wave: 2,
+      maxWaves: 4,
+      extraWavesGranted: 0,
+      staleWaves: 1,
+      lastRunHitContextReset: false,
+      acceptedFlags: 0,
+      expectedFlags: 1,
+      remainingMs: 300_000,
+    });
+    assert.equal(narrowEval.nextStaleWaves, 0);
+    assert.equal(narrowEval.shouldBreak, false);
+
+    // 5. TerminalUI: destroyed stream never throws, and tall footer clamps to terminal rows - 2
+    const fakeTty = new PassThrough() as PassThrough & { isTTY?: boolean; columns?: number; rows?: number };
+    fakeTty.isTTY = true;
+    fakeTty.columns = 80;
+    fakeTty.rows = 8;
+    const chunks: string[] = [];
+    fakeTty.on("data", (c) => chunks.push(c.toString("utf-8")));
+    const prevCi = process.env.CI;
+    const prevNoColor = process.env.NO_COLOR;
+    const prevHosted = process.env.TSECBENCH_HOSTED;
+    const prevTerm = process.env.TERM;
+    delete process.env.CI;
+    delete process.env.NO_COLOR;
+    delete process.env.TSECBENCH_HOSTED;
+    process.env.TERM = "xterm-256color";
+    try {
+      const ui = new TerminalUI({ maxConcurrency: 4, totalBudgetSec: 600, stream: fakeTty });
+      assert.equal(ui.isInteractive(), true);
+      ui.start();
+      for (let s = 1; s <= 4; s++) {
+        ui.updateSlot(s, { status: "active", challengeCode: `ch-${s}`, phase: "Team", lastAction: "probing" });
+      }
+      ui.logEvent("INFO", "test", "hello");
+      const renderedOut = chunks.join("");
+      assert.match(renderedOut, /\+\d+ more line\(s\)/);
+      fakeTty.destroy();
+      assert.doesNotThrow(() => ui.logEvent("INFO", "test", "after-destroy"));
+      ui.stop();
+    } finally {
+      if (prevCi !== undefined) process.env.CI = prevCi;
+      if (prevNoColor !== undefined) process.env.NO_COLOR = prevNoColor;
+      if (prevHosted !== undefined) process.env.TSECBENCH_HOSTED = prevHosted;
+      if (prevTerm !== undefined) process.env.TERM = prevTerm; else delete process.env.TERM;
+    }
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

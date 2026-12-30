@@ -97,6 +97,47 @@ export interface SnapshotRenderInput {
 }
 
 /**
+ * 构建「旧 Epoch 逻辑靶机 (host:port / host) -> 当前活跃 Epoch 同别名靶机」映射表（支持 `[ipv6]:port` 与 `host:port`）：
+ * 若旧地址恰好仍属于当前活跃集合，跳过改写防止跨 Epoch 复用/互换误伤。
+ */
+export function buildStaleToActiveIpMap(
+  targets: AssetRegistry["targets"],
+  currentEpoch: number,
+): Map<string, string> {
+  const splitAuthority = (raw: string): { hostPort: string; host: string } => {
+    const authority = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0].trim();
+    if (!authority) return { hostPort: "", host: "" };
+    const v6 = /^(\[[0-9a-f:.]+\])(?::(\d+))?$/i.exec(authority);
+    if (v6) return { hostPort: v6[2] ? `${v6[1]}:${v6[2]}` : v6[1], host: v6[1] };
+    const colonIdx = authority.lastIndexOf(":");
+    const hasPort = colonIdx > 0 && /^\d+$/.test(authority.slice(colonIdx + 1));
+    return { hostPort: authority, host: hasPort ? authority.slice(0, colonIdx) : authority };
+  };
+  const activeByAlias = new Map<string, { hostPort: string; host: string }>();
+  const activeTokens = new Set<string>();
+  for (const t of targets) {
+    if (t.active && t.epoch === currentEpoch) {
+      const parsed = splitAuthority(t.addr);
+      if (parsed.host) {
+        activeByAlias.set(t.alias, parsed);
+        activeTokens.add(parsed.host);
+        activeTokens.add(parsed.hostPort);
+      }
+    }
+  }
+  const remap = new Map<string, string>();
+  for (const t of targets) {
+    if (t.active && t.epoch === currentEpoch) continue;
+    const oldA = splitAuthority(t.addr);
+    const newA = activeByAlias.get(t.alias);
+    if (!oldA.host || !newA) continue;
+    if (oldA.hostPort !== newA.hostPort && !activeTokens.has(oldA.hostPort)) remap.set(oldA.hostPort, newA.hostPort);
+    if (oldA.host !== newA.host && !activeTokens.has(oldA.host)) remap.set(oldA.host, newA.host);
+  }
+  return remap;
+}
+
+/**
  * 纯只读快照投影：将 Pinwhy 认知图谱与 AssetRegistry 压缩渲染为约 2.5~3.5KB 的攻防简报，
  * 按冷热图优先级排序（HOT 事实置顶、多余冷死胡同折叠为一行摘要），并执行单次词边界跨 Epoch IP 改写。
  */
@@ -114,7 +155,9 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
 
   const g = replay(challengeDir);
   const packet = buildAgentContext(g, { budgetTokens });
-  const latestCheckpoint = Object.values(g.checkpoints ?? {}).sort((a, b) => b.ts - a.ts)[0];
+  const latestCheckpoint = Object.values(g.checkpoints ?? {}).sort(
+    (a, b) => Number(b.at ?? b.ts ?? 0) - Number(a.at ?? a.ts ?? 0),
+  )[0];
 
   const lines: string[] = [];
   lines.push(
@@ -340,11 +383,15 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
 
   let rendered = lines.join("\n");
   if (staleToActiveIpMap.size > 0) {
+    // 完整转义正则元字符（支持 host:port 与 [ipv6]），并用边界断言替代 `\b` 防止前导 `[` 失效或部分前缀误伤
     const pattern = Array.from(staleToActiveIpMap.keys())
       .sort((a, b) => b.length - a.length)
-      .map((ip) => ip.replace(/\./g, "\\."))
+      .map((ip) => ip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
       .join("|");
-    rendered = rendered.replace(new RegExp(`\\b(?:${pattern})\\b`, "g"), (m) => staleToActiveIpMap.get(m) ?? m);
+    rendered = rendered.replace(
+      new RegExp(`(?<![a-zA-Z0-9._:-])(?:${pattern})(?![a-zA-Z0-9._-])`, "g"),
+      (m) => staleToActiveIpMap.get(m) ?? m,
+    );
   }
   return rendered;
 }

@@ -36,9 +36,9 @@ flowchart TD
 - **一手原始证据目录（`artifacts/`）**：存放 Worker 超长输出归档、运行中实时尾部日志（`live_<wid>.md`）、结束后导出的一手执行轨迹（`exec_live_<wid>.md`）与压缩图谱快照（`pinwhy_snapshot.md`）。
 
 三条硬机制防止记忆污染或膨胀：
-1. **统一证据门禁（`src/kernel/evidence_gate.ts`）**：任何声称 `confirmed` / `dead` / `refuted` / `reproduced` 的写入，必须携带可核验的 `evidence_artifact`（真实存在的目录内文件路径或具体实测标记），否则自动降级为 `hypothesis(open, suspected)`；`isFrameworkMetaNoise()` 拦截 `SIGTERM`/流截断等框架诊断文本；关停假设必须统一走 `retireHypothesis()`，严禁裸调 `patchNode` 绕过门禁（[PM-005](../postmortems/005-control-plane-semantics-and-accounting-drift.md)）。
-2. **Cold-Graph 冷热分区（`src/kernel/snapshot_renderer.ts`）**：向 Agent 渲染紧凑图谱快照（`renderCompactSnapshot(budget)`）时，只从活跃 `intent(open/active)` 与 `finding` 沿出边上溯标记 `HOT` 节点，遇 `dead`/`refuted`/`superseded` 即止——绝不从根 `goal` 出发，避免历史冷事实挤爆预算；重开靶机换 IP 时按边界精确改写旧地址（[PM-003](../postmortems/003-epoch-ip-drift-and-cold-graph-overheating.md)）。
-3. **目标进展与知识增长解耦（`src/kernel/mission_accounting.ts`）**：严格区分 `goalScore`（已验 Flag/里程碑/立足点/凭据/验证主机与已验证原语，显式排除未验证 `pocs` 脚本名）与 `knowledgeScore`（事实/端点），避免纯知识累加制造假进展；死路复活受 `[reopened-once]` 护栏限制每条最多复活一次。
+1. **统一证据门禁（`src/kernel/evidence_gate.ts`）**：任何 `type="fact"` 或声称 `confirmed` / `static-confirmed` / `dead` / `refuted` / `reproduced` 的写入，必须携带可核验的 `evidence_artifact`（经 `realpathSync` 校验落在 `challengeDir` 内且非内部控制/遥测文件的普通文件，或具体实测标记；`platform:` 直通仅信任内核作者），否则自动降级为 `hypothesis(open, suspected)`；`isFrameworkMetaNoise()` 拦截 `SIGTERM`/流截断等框架诊断文本；关停假设必须统一走 `retireHypothesis()`，严禁裸调 `patchNode` 绕过门禁（[PM-005](../postmortems/005-control-plane-semantics-and-accounting-drift.md)）。
+2. **Cold-Graph 冷热分区（`src/kernel/snapshot_renderer.ts`）**：向 Agent 渲染紧凑图谱快照（`renderCompactSnapshot(budget)`）时，只从活跃 `intent(open/active)` 与 `finding` 沿出边上溯标记 `HOT` 节点，遇 `dead`/`refuted`/`superseded` 即止——绝不从根 `goal` 出发，避免历史冷事实挤爆预算；重开靶机换 IP/端口（含 `host:port` 与 `[ipv6]:port`）时按边界精确改写旧地址（[PM-003](../postmortems/003-epoch-ip-drift-and-cold-graph-overheating.md)）。
+3. **目标进展与知识增长解耦（`src/kernel/mission_accounting.ts`）**：严格区分 `goalScore`（仅统计当前 Epoch 的已验 Flag/里程碑/立足点/凭据/验证主机与已验证原语，显式排除未验证 `pocs` 脚本名）与 `knowledgeScore`（事实/端点），避免纯知识累加制造假进展；死路复活受 `[reopened-once]` 护栏限制每条最多复活一次。
 
 ---
 
@@ -152,10 +152,10 @@ sequenceDiagram
 
 所有 Agent 的模型请求统一经本地 `http://127.0.0.1:<proxyPort>/v1` 转发（`llm_proxy.ts` + `sse_bridge.ts` + `stream_guards.ts`，取舍见 [ADR-0005](../adr/0005-three-layer-scope-policy-and-clean-room.md) 与 [ADR-0007](../adr/0007-local-llm-proxy-stream-guards-and-accounting.md)）：
 
-- **多角色路由与首字节前无损 Failover**：按 `x-fruit-role`（Lead 与 Reasoner 共走 `reasoner` 路由，Lead 携带每槽唯一 `s<slot>-p<pass>-lead` 并由 `registerChallengeLog` 绑定题级日志防多槽串题）与 `x-fruit-lane-index` 透明路由主模型（双 Key 轮询）、Planner/Advisor、跨家族 Sniper 与 Hosted `.tsecbench.gw` 降级；`sse_bridge.ts` 延迟写出 HTTP 响应头至首个真实内容分片到达，遇 `401/402/429/5xx` 或 Header 超时自动无损切 Fallback。
-- **四道确定性流式护栏**：① Keepalive 感知静默超时（`: keepalive` 不重置计时器）；② `ReasoningLoopGuard`（思考复读熔断）与 `RunawayToolInputGuard`（参数脱缰熔断）；③ 按请求内声明 `tools` Schema 确定性自愈工具名/参数别名与标量类型（防御原型链污染），并在纯文本收尾时还原泄漏的 DeepSeek DSML / Qwen `<tool_call>`；④ 调度层叠加 `isAnnouncedNextStep()` 自动续推口头预告早停（[PM-004](../postmortems/004-premature-conclude-and-false-doom-loops.md)）。
-- **物理密钥洁净室与三层安全边界（`scope_policy.ts`）**：真实密钥仅留 L0 内存，子进程经 `stripSensitiveEnv` + `BashSpawnHook` 双重剥离；Worker 凭据外置在 `challengeDir/.control/<wid>.json`（`0700`），所有 `/internal/*` IPC 强验随机 `x-fruit-worker-token`。作用域分三层 Fail-Closed：
-  - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、控制面密钥变量名、`.control/`（含 symlink 穿透）、云元数据端点与本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；封锁跨 run / 跨挑战目录（当前 `runDir` 与全局 `runs/` 根下非当前 `challengeDir` 的 realpath）与 `/proc/<pid>/(cwd|root|environ|cmdline|fd)` 旁路，并在 `write`/`edit` 上物理写保护只读输入 `ro/` 与 L0 独占状态/内部文件（`assets.json`/`.pinwhy/`/`mailbox.jsonl`/`.control/`/遥测与会话目录），全面覆盖文件工具与 `bash`/`pty`；
+- **多角色路由、认证绑定与首字节前无损 Failover（`llm_proxy.ts` + `proxy_helpers.ts`）**：`/v1/*` 严格白名单仅放行 `POST /v1/chat/completions`（生产入口开启 `requireV1Auth`，已注册 `workerToken` 密码学绑定真实身份防止伪造 `x-fruit-worker-id` 毒化上下文水位）；按 `x-fruit-role`（Lead 与 Reasoner 共走 `reasoner` 路由，Lead 携带每槽唯一 `s<slot>-p<pass>-lead` 并由 `registerChallengeLog` 绑定题级日志防多槽串题）与 `x-fruit-lane-index` 透明路由主模型（双 Key 轮询）、Planner/Advisor、跨家族 Sniper、独立视觉通道（`/internal/vision`，强验真实图像魔数与单次 fd 读取）与 Hosted `.tsecbench.gw` 降级；`sse_bridge.ts` 延迟写出 HTTP 响应头至首个真实内容分片到达（暂存开场 `role`-only 空帧），遇 `401/402/429/5xx` 或 Header/流静默超时自动无损切 Fallback，且流中异常断开绝不冲刷半截 `tool_calls`。
+- **四道确定性流式护栏**：① Keepalive 感知静默超时（`: keepalive` 不重置计时器）；② `ReasoningLoopGuard`（思考复读熔断）与 `RunawayToolInputGuard`（参数脱缰熔断）；③ 按请求内声明 `tools` Schema 确定性自愈工具名/参数别名与标量类型（`Object.create(null)` + `Object.hasOwn` 彻底防御原型链污染），并在纯文本收尾时还原泄漏的 DeepSeek DSML / Qwen `<tool_call>`；④ 调度层叠加 `isAnnouncedNextStep()` 自动续推口头预告早停（[PM-004](../postmortems/004-premature-conclude-and-false-doom-loops.md)）。
+- **物理密钥洁净室、规范主机校验与三层安全边界（`scope_policy.ts` + `host_canonical.ts` + `scope_cross_run.ts` + `offline_guard.ts`）**：真实密钥仅留 L0 内存，子进程经 `stripSensitiveEnv` + `BashSpawnHook` 双重剥离并随 POSIX 独立进程组（`detached: true` + `-pid` 清理）回收孙进程；Worker 凭据外置在 `challengeDir/.control/<wid>.json`（`0700`），所有 `/internal/*` IPC 强验随机 `x-fruit-worker-token`；`host_canonical.ts` 统一规范化 IPv4-mapped IPv6（`[::ffff:127.0.0.1]`/`[::ffff:7f00:1]`）、八进制/十六进制/整数变形 IPv4、尾根域点与 `*.localhost`；`offline_guard.ts` 对外联目标执行 DNS Pinning 杜绝重绑定。作用域分三层 Fail-Closed：
+  - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、控制面密钥变量名、`.control/`（含 `lstatSync + readlinkSync` 悬空软链逐跳解析）、云元数据端点（含 AWS IPv6 IMDS `fd00:ec2::254`）与本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；封锁跨 run / 跨挑战目录（含复合 `cd ../..` 子句追踪）与 `/proc/(<pid>|self|thread-self)/(cwd|root|environ|cmdline|fd)` 旁路，并在 `write`/`edit` 上物理写保护只读输入 `ro/` 与 L0 独占状态/内部文件（`assets.json`/`.pinwhy/`/`mailbox.jsonl`/`.control/`/遥测与会话目录），全面覆盖文件工具与 `bash`/`pty`；
   - **Layer 2 `env_constraint`（默认全开）**：平台 API（`/api/v1/ranges`、`.tsecbench.gw`）、宿主机管理端口（`2375`/`2376`/`6443`/`10250`）与私网默认网桥网关（`.1`/`.254`）；
   - **Layer 3 `authorization_policy`（Deny Overrides）**：`extraForbidden`（含邻槽 IP）永远优先于 `allowedHosts`；`clean` 模式额外物理封锁兄弟 `workers/<other>` 与 `.pinwhy/`。
 
@@ -163,7 +163,7 @@ sequenceDiagram
 
 ## 8. 源头自观测与已知演进边界
 
-- **源头确定性遥测（`report.ts` + `diagnostics.ts`）**：`llm_proxy.jsonl` 原样记录 `finish_reason`/`pass`/`cached_tokens`/`guards`，`events.jsonl` 持久化结构化控制面事件（含 `progress` 快照/续期与 `attempt_end` 终态进展分类）；在线与离线同源统计 **Active / Wall / Queue** 三时间并生成 `Harness Diagnostics` 参数体检表（含 progress 续期与 `APPROACHING`/`STALLED` 复盘统计）与 `effective_profile` 快照（完整契约见 [Reference](../reference/configuration-and-cli.md)）。
+- **源头确定性遥测与零 OOM 流式扫描（`jsonl_stream.ts` + `report.ts` + `diagnostics.ts`）**：`evidence_index`、`diagnostics`、`report`、`runtime_health` 与 `delegation` 统一复用 `jsonl_stream.ts` 的 128KB 分块流式扫描与有界行读取（辅以 `(mtimeMs, size)` 增量缓存），彻底消除大 Trace 导致的事件循环卡顿或 OOM；`llm_proxy.jsonl` 原样记录 `finish_reason`/`pass`/`cached_tokens`/`guards`，`events.jsonl` 持久化结构化控制面事件（含 `progress` 快照/续期与 `attempt_end` 终态进展分类）；在线与离线同源统计 **Active / Wall / Queue** 三时间并生成 `Harness Diagnostics` 参数体检表（含 progress 续期与 `APPROACHING`/`STALLED` 复盘统计）与 `effective_profile` 快照（完整契约见 [Reference](../reference/configuration-and-cli.md)）。
 - **当前架构已知演进边界**：
   1. Lead 已具备按目标规模与进展动态缩放的轮次/派工预算、空闲池读节奏软门禁、L2 无损指针掩码与 `lead_handoff.md` + 快照首轮内联，但跨 Pass 容器重置后仍需重建靶机内网隧道；
   2. Worker 间零直连是有意取舍，未来若尝试强协同须用消融实验证明收益高于群体思维成本；

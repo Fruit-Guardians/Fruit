@@ -334,6 +334,9 @@ export function evaluateWaveDecision(opts: {
       logLevel = "INFO";
       logMessage = `[JUDGE-GATE] Breakthrough verified -> granting extra wave (${nextExtraWavesGranted}/2)`;
     }
+  } else if (effectiveVerdict === "narrowing") {
+    // 有效排雷与缩小攻击面属于非停滞进展，必须重置连续停滞计数，防止隔波单一 stagnant 误触发早停
+    nextStaleWaves = 0;
   } else if (effectiveVerdict === "stagnant" && wave > 0) {
     nextStaleWaves += 1;
     if (nextStaleWaves >= 2) {

@@ -13,6 +13,7 @@ import {
 } from "../../vendor/pinwhy-core/lib/core.js";
 import { listSharedPtySessions } from "./pty_tool.js";
 import {
+  buildStaleToActiveIpMap,
   partitionHotColdNodes,
   renderChallengeSnapshot,
   type HotColdPartition,
@@ -110,31 +111,51 @@ export class ChallengeStateStore {
 
     ensure(this.challengeDir, { title: `${ch.unique_code}: ${ch.name}` });
 
+    const createEmptyAssets = (): AssetRegistry => ({
+      unique_code: ch.unique_code,
+      instance_epoch: 0,
+      flag_count: ch.flag_count,
+      targets: [],
+      services: [],
+      endpoints: [],
+      credentials: [],
+      internal_hosts: [],
+      pivots: [],
+      forbidden_hosts: [],
+      flags: [],
+      milestones: [],
+      attempts: [],
+      primitives: [],
+      pocs: [],
+      sync_log: [],
+    });
+
     if (fs.existsSync(this.assetsPath)) {
-      this.assets = JSON.parse(fs.readFileSync(this.assetsPath, "utf-8")) as AssetRegistry;
-      this.assets.milestones ??= [];
-      this.assets.attempts ??= [];
-      this.assets.primitives ??= [];
-      this.assets.pivots ??= [];
+      try {
+        const parsed = JSON.parse(fs.readFileSync(this.assetsPath, "utf-8")) as Partial<AssetRegistry>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid_assets_root");
+        this.assets = { ...createEmptyAssets(), ...parsed };
+        this.assets.targets ??= [];
+        this.assets.services ??= [];
+        this.assets.endpoints ??= [];
+        this.assets.credentials ??= [];
+        this.assets.internal_hosts ??= [];
+        this.assets.pivots ??= [];
+        this.assets.forbidden_hosts ??= [];
+        this.assets.flags ??= [];
+        this.assets.milestones ??= [];
+        this.assets.attempts ??= [];
+        this.assets.primitives ??= [];
+        this.assets.pocs ??= [];
+        this.assets.sync_log ??= [];
+      } catch {
+        // 磁盘损坏时备份原文件并自愈初始化，绝不因单题残缺 assets.json 阻断续跑
+        try { fs.renameSync(this.assetsPath, `${this.assetsPath}.corrupt.${Date.now()}`); } catch { /* ignore */ }
+        this.assets = createEmptyAssets();
+        this.saveAssets();
+      }
     } else {
-      this.assets = {
-        unique_code: ch.unique_code,
-        instance_epoch: 0,
-        flag_count: ch.flag_count,
-        targets: [],
-        services: [],
-        endpoints: [],
-        credentials: [],
-        internal_hosts: [],
-        pivots: [],
-        forbidden_hosts: [],
-        flags: [],
-        milestones: [],
-        attempts: [],
-        primitives: [],
-        pocs: [],
-        sync_log: [],
-      };
+      this.assets = createEmptyAssets();
       this.saveAssets();
     }
   }
@@ -154,7 +175,10 @@ export class ChallengeStateStore {
    * `target_0..N` 并将旧 Epoch 目标置为非活跃（仅在复用同一活容器时保持原 Epoch 不变）。
    */
   registerContainerEpoch(containerAddrs: string[], reused = false): number {
-    if (!reused || this.assets.instance_epoch === 0) {
+    // 若即使标记 reused=true 但实际分配地址已变化，仍必须递增 Epoch 刷新活跃目标，避免继续沿用旧 IP
+    const curSorted = JSON.stringify([...this.getActiveTargets()].sort());
+    const nextSorted = JSON.stringify([...containerAddrs].sort());
+    if (!reused || this.assets.instance_epoch === 0 || (containerAddrs.length > 0 && curSorted !== nextSorted)) {
       this.assets.instance_epoch += 1;
       for (const t of this.assets.targets) {
         t.active = false;
@@ -178,33 +202,8 @@ export class ChallengeStateStore {
       .map((t) => t.addr);
   }
 
-  /**
-   * 构建「旧 Epoch 逻辑靶机 IP -> 当前活跃 Epoch 同别名靶机 IP」的映射表，供快照渲染器改写历史文本中的过期 IP。
-   * 关键不变量（参见 docs/postmortems/003）：若旧 IP 恰好仍属于当前活跃集合（`activeIps.has(oldIp)`），
-   * 必须跳过改写，防止跨 Epoch IP 复用或互换时把 `## Active Targets` 中的真实活跃目标误替换。
-   */
   private getStaleToActiveIpMap(): Map<string, string> {
-    const activeByAlias = new Map<string, string>();
-    const activeIps = new Set<string>();
-    for (const t of this.assets.targets) {
-      if (t.active && t.epoch === this.assets.instance_epoch) {
-        const ip = t.addr.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0];
-        if (ip) {
-          activeByAlias.set(t.alias, ip);
-          activeIps.add(ip);
-        }
-      }
-    }
-    const remap = new Map<string, string>();
-    for (const t of this.assets.targets) {
-      if (t.active && t.epoch === this.assets.instance_epoch) continue;
-      const oldIp = t.addr.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0];
-      const newIp = activeByAlias.get(t.alias);
-      if (oldIp && newIp && oldIp !== newIp && !activeIps.has(oldIp)) {
-        remap.set(oldIp, newIp);
-      }
-    }
-    return remap;
+    return buildStaleToActiveIpMap(this.assets.targets, this.assets.instance_epoch);
   }
 
   upsertService(svc: Omit<ServiceAsset, "epoch">): boolean {
@@ -230,6 +229,7 @@ export class ChallengeStateStore {
     );
     if (exists) return false;
     this.assets.endpoints.push({ ...ep, ts: ep.ts ?? Date.now() });
+    if (this.assets.endpoints.length > 250) this.assets.endpoints = this.assets.endpoints.slice(-250);
     this.saveAssets();
     return true;
   }
@@ -364,7 +364,7 @@ export class ChallengeStateStore {
     host: Omit<InternalHostAsset, "epoch" | "ts">,
     workerId: string,
     scopeCtx: ScopeCheckContext,
-  ): { accepted: boolean; reason?: string } {
+  ): { accepted: boolean; added?: boolean; reason?: string } {
     const cleanIp = host.ip.trim();
     if (!isValidHostIdentifier(cleanIp)) {
       return { accepted: false, reason: "invalid_host_identifier" };
@@ -392,12 +392,14 @@ export class ChallengeStateStore {
       this.addForbiddenHost(cleanIp);
       return { accepted: false, reason: `Rejected default route gateway ${cleanIp}` };
     }
+    // 合并调用方动态传入的邻槽禁区（siblingTargetIps）与持久化禁区，且不把瞬态邻槽 IP 永久固化进 forbidden_hosts
+    const transientForbidden = new Set((scopeCtx.extraForbidden ?? []).map((x) => x.trim().toLowerCase()));
     const verdict = isForbiddenTarget(cleanIp, {
       ...scopeCtx,
-      extraForbidden: this.assets.forbidden_hosts,
+      extraForbidden: Array.from(new Set([...(scopeCtx.extraForbidden ?? []), ...this.assets.forbidden_hosts])),
     });
     if (verdict.forbidden) {
-      this.addForbiddenHost(cleanIp);
+      if (!transientForbidden.has(cleanIp.toLowerCase())) this.addForbiddenHost(cleanIp);
       return { accepted: false, reason: verdict.reason };
     }
 
@@ -414,14 +416,14 @@ export class ChallengeStateStore {
         changed = true;
       }
       if (changed) this.saveAssets();
-      return { accepted: true };
+      return { accepted: true, added: false };
     }
 
     this.assets.internal_hosts.push({ ...host, ip: cleanIp, epoch, ts: Date.now() });
     this.pushTeamSync(workerId, `New internal host ${cleanIp} (${host.source})`);
     this.reopenBlockedDeadEndsOnUnlock(workerId, `internal_host:${cleanIp}`);
     this.saveAssets();
-    return { accepted: true };
+    return { accepted: true, added: true };
   }
 
   /**
@@ -450,12 +452,13 @@ export class ChallengeStateStore {
       return { accepted: false, reason: "broadcast_or_network_ip_ignored" };
     }
     if (!/^target_\d+$/i.test(cleanHost)) {
+      const transientForbidden = new Set((scopeCtx.extraForbidden ?? []).map((x) => x.trim().toLowerCase()));
       const verdict = isForbiddenTarget(cleanHost, {
         ...scopeCtx,
-        extraForbidden: this.assets.forbidden_hosts,
+        extraForbidden: Array.from(new Set([...(scopeCtx.extraForbidden ?? []), ...this.assets.forbidden_hosts])),
       });
       if (verdict.forbidden) {
-        this.addForbiddenHost(cleanHost);
+        if (!transientForbidden.has(cleanHost.toLowerCase())) this.addForbiddenHost(cleanHost);
         return { accepted: false, reason: verdict.reason };
       }
     }
@@ -632,7 +635,7 @@ export class ChallengeStateStore {
       author?: string;
     },
   ): { node: PinwhyNode; downgraded: boolean } {
-    const clean = sanitizeBoardWrite(input, this.challengeDir);
+    const clean = sanitizeBoardWrite({ ...input, author: input.author ?? "kernel" }, this.challengeDir);
     const res = addNode(
       {
         type: clean.type,

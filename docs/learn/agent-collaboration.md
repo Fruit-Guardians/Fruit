@@ -91,7 +91,7 @@ stateDiagram-v2
 - **`maxActiveWorkers`（并发执行槽上限，默认取 `profile.maxLiveWorkers`，如 `5`）**：只统计处于 **`running`** 状态的 Teammate；进入 `idle` 的队友**立即释放执行槽**，绝不阻塞 Lead 派生新任务。
 - **`maxWarmWorkers`（热进程总上限，默认 `Math.max(8, maxActiveWorkers + 3)`）**：统计 `running + idle` 总进程数。当需要新建/分叉 Worker 且总数触达上限时，L0 按严格单调活跃序淘汰**最久未活动的 `idle` Worker** 释放常驻进程，并完整保留其磁盘 `workers/<wid>/.pi-sessions/*.jsonl`；若 Lead 后续再次向该淘汰成员发消息，L0 自动经 Pi `--session` 透明恢复上下文续跑。
 - **满槽唤醒排队（Strict Concurrency Cap）**：若当前 `running` 数已达 `maxActiveWorkers`，Lead/队友发往 `idle` 成员的消息会安全进入唤醒队列（返回 `queued_at_capacity`），并在任意执行中队友结算进入 `idle` 或关闭后自动拉起，绝不击穿并发执行槽上限。
-- **原子容量准入、物理关闭计数与确定性停机**：所有会增加活跃或热成员的入口（`spawnMembers` / `forkMember` / `resumeEvictedMember`）均串行经过 `withCapacityLock` 并先预留槽位再执行异步 LRU 淘汰；正在关闭的成员在 `cleanupWorker` 物理退出前保持 `closing=true` 并继续计入 `maxWarmWorkers`，新申请自动等待 `closingPromise` 收敛后再准入。单次 `team_close` 收敛为纯粹确定性的 `abort` / `activeTurn` / `export artifact` / `cleanup`（共享 `22s` 端到端硬预算，不再在关闭路径跑竞态 LLM 总结）；`shutdownAll()` 等待所有在途启动与关闭收敛后清理退出。
+- **原子容量准入、物理关闭计数与确认式停机状态机**：所有会增加活跃或热成员的入口（`spawnMembers` / `forkMember` / `resumeEvictedMember`）均串行经过 `withCapacityLock` 并先预留槽位再执行异步 LRU 淘汰；成员关闭严格遵循 `running/idle → closing → closed | close_unconfirmed` 状态机——仅当 `cleanupWorker` 返回成功且真实 OS 进程已退出（`!worker.isRunning()`）才进入 `closed`，超时/报错/进程仍存活则进入 `close_unconfirmed` 并保留物理热槽占额与 Lease/Watchdog 追踪；单成员清理通过 `closingPromise` 串行化，并用 `cleanupEpoch` 保障迟到退出确认无竞态转正；`close_unconfirmed` 复核仍必走完整 `cleanupWorker` 摘除追踪；`shutdownAll()` 等待所有在途启动与关闭收敛后清理退出。
 - **诚实回合终态（`turn_outcome`）与无损超长报告**：成员回合结算时确定性区分 `completed` / `max_turns` / `aborted` / `empty`，绝不把触达 `maxTurns` 中断或空回复包装为正常完成；超 3000 字符的报告自动落盘 `artifacts/report_<wid>_<seq>.md` 并附带 `truncated: true`、`raw_chars` 与 `full_report_path`。
 
 ---
@@ -104,7 +104,7 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
   1. L0 定位源进程的 `sessionFile`；
   2. **干净回合边界裁剪（`prepareCleanForkSnapshot`）**：
      - **为什么必须裁剪**：当 Lead 在自身工具调用 `team_fork(source="self")` 执行到一半时，或者分叉一个正在 `running` 中的队友时，源 `session.jsonl` 末尾必然挂着一条**尚未收到 `toolResult` 的 `assistant(toolCall)`**。如果直接原样 `--fork`，下游 OpenAI/DeepSeek API 会立刻报 `400: assistant message with tool_calls must be followed by tool messages`。
-     - **确定性算法**：按行解析源 JSONL（保留首行 `{ type: "session" }` 头），向后扫描匹配 `assistant(toolCall)` 与对应的 `toolResult`；若末尾存在未闭环的在途 `toolCall` 或不完整的半截回合，回退裁掉该未闭环尾部，写入目标目录下的 `.fork-source.jsonl` 快照。
+     - **确定性算法**：按行解析源 JSONL（保留首行 `{ type: "session" }` 头），向后扫描（含越过尾随 `user` / `toolResult` 残帧）定位最近一条 `assistant` 消息并校验其全部 `toolCall` ID 是否已闭环；若末尾存在未闭环的在途 `toolCall`，连同其后半截记录一并裁掉，写入目标目录下的 `.fork-source.jsonl` 快照。
   3. **洁净室边界限制**：`team_fork` 因会继承源会话的全部已闭环历史，**L0 物理禁止 `mode="clean"`**；需要无先验偏见的独立视角时必须使用全新 `team_spawn(mode="clean")`；
   4. L0 为新队友分配独立 `workerDir`（防文件互踩），传 `--session-dir workers/<newWid>/.pi-sessions --fork <cleanSnapshot>` 启动 Pi；
   5. 启动后发一条简洁的分支任务 `prompt`（说明新身份、新工作目录与分支目标），使分支队友在已有上下文基础上直接推进（注：Lead 与 Teammate 工具 Schema 存在差异，首轮缓存命中率受上游缓存键对工具定义敏感度的影响，不作固定百分比承诺）。
@@ -140,7 +140,7 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 
 - `kind` 枚举：`"update" | "finding" | "question" | "directive" | "handoff" | "idle_report"`。
 - `turn_outcome`（仅 `idle_report`）：`"completed" | "max_turns" | "aborted" | "empty"`；超出 inline 上限时必附 `truncated: true`、`raw_chars`、`full_report_path`。
-- **真实投递语义**：`to="all"` 若无任何可达 `team` 成员（如全为 `clean` 成员）或直发已永久关闭目标时直接拒绝并返回 `ok: false`，不写入死信。
+- **真实投递语义**：`to="all"` 物理排除所有已关闭（含 LRU 淘汰）成员且若无任何可达 `team` 成员（如全为 `clean` 成员）或直发已永久关闭目标时直接拒绝并返回 `ok: false`，不写入死信、亦不因广播意外重建淘汰进程。
 - `attachments`：经 `judgeReadFileRef()` 校验的安全工作区内行切片引用（`clean` 模式下依然遵循路径安全校验，封锁 `.control/` 与运行日志）。
 
 ### 5.3 投递语义与「零死锁请示」

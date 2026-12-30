@@ -217,9 +217,13 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       return { accepted: added };
     }
     if (payload.kind === "http_obs" && typeof payload.path === "string") {
-      // 过滤非目标公网 FQDN（如外部文档/搜索引擎 URL），防噪声挤占 Discovered Endpoints
+      // 过滤非目标公网 FQDN 与越界 IPv4（如外部文档/搜索引擎 URL 或 999.999.1.1 畸形地址），防噪声挤占 Discovered Endpoints
       const obsHost = typeof payload.host === "string" ? payload.host.trim().toLowerCase() : "";
-      if (obsHost && obsHost.includes(".") && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(obsHost) && !obsHost.includes(":") && !/\.(?:local|internal|lan|corp|test|home|arpa|svc|cluster)$/i.test(obsHost)) {
+      const ipv4Parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(obsHost);
+      if (ipv4Parts && ipv4Parts.slice(1).some((p) => Number(p) > 255)) {
+        return { accepted: false, reason: "invalid_ipv4_host" };
+      }
+      if (obsHost && obsHost.includes(".") && !ipv4Parts && !obsHost.includes(":") && !/\.(?:local|internal|lan|corp|test|home|arpa|svc|cluster)$/i.test(obsHost)) {
         const targetHosts = new Set(
           store.getActiveTargets().map((t) => t.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0].toLowerCase()),
         );
@@ -270,7 +274,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
           extraForbidden: ctx.siblingTargetIps(),
         },
       );
-      if (res.accepted) {
+      if (res.accepted && res.added !== false) {
         ctx.onMilestoneResetStall();
         ctx.onGraphChanged?.();
         ctx.extendMultiFlagDeadline();
@@ -286,7 +290,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       }
       return { accepted: true };
     }
-    return { accepted: true };
+    return { accepted: false, reason: "unsupported_asset_kind" };
   };
 
   return { onFlag, onAsset };

@@ -9,6 +9,7 @@ import {
   healToolCall,
   isAnnouncedNextStep,
   parseRelaxedJson,
+  stitchSplitReasoningToolCall,
 } from "../src/kernel/stream_guards.js";
 
 const SAMPLE_TOOLS = [
@@ -303,4 +304,93 @@ test("isAnnouncedNextStep distinguishes real action announcements from questions
   assert.equal(isAnnouncedNextStep("All leads exhausted, nothing left to try."), false);
   assert.equal(isAnnouncedNextStep("先到这。"), false);
   assert.equal(isAnnouncedNextStep(""), false);
+});
+
+test("Wave 3 Stream Guards & SSE Bridge: role-only pre-first-byte failover, split-stitch guard, empty JSON repair, and mid-stream drop safety", async () => {
+  const schemas = extractDeclaredToolSchemas({ tools: SAMPLE_TOOLS });
+
+  // 1. parseRelaxedJson("") marks repaired=true so empty args normalize to "{}"
+  const emptyParsed = parseRelaxedJson("");
+  assert.equal(emptyParsed.ok, true);
+  if (emptyParsed.ok) {
+    assert.equal(emptyParsed.repaired, true);
+    assert.deepEqual(emptyParsed.value, {});
+  }
+  const healedEmpty = healToolCall("bash", "", schemas);
+  assert.equal(healedEmpty.arguments, "{}");
+  assert.equal(healedEmpty.repaired, true);
+
+  // 2. stitchSplitReasoningToolCall must NOT stitch when content starts with a fresh complete <tool_call>...</tool_call>
+  const noStitch = stitchSplitReasoningToolCall(
+    "thinking <tool_call> abandoned",
+    "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"id\"}}</tool_call>",
+  );
+  assert.equal(noStitch.stitched, false);
+
+  // 3. SSE bridge: opening role-only delta MUST NOT lock writeHead before real payload (allows failover),
+  //    and mid-stream drop MUST NOT flush half-buffered tool_calls!
+  let mode: "role_stall" | "mid_drop" = "role_stall";
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (mode === "role_stall") {
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] })}\n\n`);
+      // Stall without any real tokens -> must fail over to fallback
+      return;
+    }
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "starting..." }, finish_reason: null }] })}\n\n`);
+    res.write(
+      `data: ${JSON.stringify({
+        choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "tc_drop", function: { name: "bash", arguments: '{"command":"rm -rf /tmp/par' } }] }, finish_reason: null }],
+      })}\n\n`,
+    );
+    // Abrupt socket destruction mid-tool-call
+    res.socket?.destroy();
+  });
+  const fallback = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "role-failover-ok" }, finish_reason: "stop" }] })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+  await new Promise<void>((r) => fallback.listen(0, "127.0.0.1", () => r()));
+  const upPort = (upstream.address() as { port: number }).port;
+  const fbPort = (fallback.address() as { port: number }).port;
+
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKeys: ["k1"],
+    fallbackBaseUrl: `http://127.0.0.1:${fbPort}/v1`,
+    fallbackApiKey: "k-fb",
+    streamIdleTimeoutMs: 180,
+    retryBackoffMs: [10],
+    hosted: false,
+  });
+  const proxyPort = await proxy.start();
+  try {
+    mode = "role_stall";
+    const r1 = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w1", "x-fruit-role": "executor" },
+      body: JSON.stringify({ model: "m1", stream: true, tools: SAMPLE_TOOLS, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const t1 = await r1.text();
+    assert.equal(r1.status, 200);
+    assert.match(t1, /role-failover-ok/, "Opening role-only delta must stay in pre-first-byte failover window");
+
+    mode = "mid_drop";
+    const r2 = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w1", "x-fruit-role": "executor" },
+      body: JSON.stringify({ model: "m1", stream: true, tools: SAMPLE_TOOLS, messages: [{ role: "user", content: "hi" }] }),
+    });
+    const t2 = await r2.text();
+    assert.doesNotMatch(t2, /tc_drop/, "Abrupt mid-stream disconnect must NEVER flush partial tool_calls");
+  } finally {
+    await proxy.stop();
+    upstream.closeAllConnections?.();
+    fallback.closeAllConnections?.();
+    await new Promise<void>((r) => upstream.close(() => r()));
+    await new Promise<void>((r) => fallback.close(() => r()));
+  }
 });
