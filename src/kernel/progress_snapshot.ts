@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { replay } from "../../vendor/pinwhy-core/lib/core.js";
+import { computeCapabilityProfile } from "./dead_end_revival.js";
 import { computeChallengeProgress } from "./mission_accounting.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { ProgressEndClass, ProgressVerdict } from "./types.js";
@@ -28,6 +29,8 @@ export interface ProgressVector {
   internal_hosts: number;
   milestones: number;
   primitives: number;
+  capability_level: number;
+  capability_score: number;
   goal_score: number;
   knowledge_score: number;
 }
@@ -43,9 +46,10 @@ export interface ProgressWindowDelta {
   accepted_flags: number;
   hypotheses_refuted: number;
   open_hypotheses_delta: number;
+  capability_score_delta: number;
   goal_score_delta: number;
   knowledge_score_delta: number;
-  /** 窗口内目标相关增量总数（Flag/里程碑/原语/凭据/立足点/内网主机），纯事实与端点不计入 */
+  /** 窗口内能力阶梯有效跃迁（按同层去重/边际衰减后的高价值增量），纯事实、端点与同层重复不计入 */
   high_value_increments: number;
 }
 
@@ -69,8 +73,10 @@ export function computeProgressVector(
   const nodes = Object.values(graph.nodes);
   const confirmedFacts = nodes.filter((n) => n.type === "fact" || n.status === "confirmed").length;
   const progress = computeChallengeProgress(store, confirmedFacts);
+  const accepted = store.acceptedFlagCount();
+  const capability = computeCapabilityProfile(assets, accepted);
   return {
-    accepted_flags: store.acceptedFlagCount(),
+    accepted_flags: accepted,
     confirmed_facts: confirmedFacts,
     hypotheses_refuted: nodes.filter((n) => n.status === "dead" || n.status === "refuted").length,
     open_hypotheses: nodes.filter((n) => n.type === "hypothesis" && n.status === "open").length,
@@ -80,6 +86,8 @@ export function computeProgressVector(
     internal_hosts: assets.internal_hosts.filter((h) => h.epoch === epoch).length,
     milestones: (assets.milestones ?? []).filter((m) => m.epoch === epoch).length,
     primitives: (assets.primitives ?? []).filter((p) => p.epoch === epoch).length,
+    capability_level: capability.level,
+    capability_score: capability.score,
     goal_score: progress.goalScore,
     knowledge_score: progress.knowledgeScore,
   };
@@ -97,17 +105,13 @@ function diffVectors(current: ProgressVector, base: ProgressVector): ProgressWin
     accepted_flags: Math.max(0, current.accepted_flags - base.accepted_flags),
     hypotheses_refuted: Math.max(0, current.hypotheses_refuted - base.hypotheses_refuted),
     open_hypotheses_delta: current.open_hypotheses - base.open_hypotheses,
+    capability_score_delta: current.capability_score - base.capability_score,
     goal_score_delta: current.goal_score - base.goal_score,
     knowledge_score_delta: current.knowledge_score - base.knowledge_score,
     high_value_increments: 0,
   };
-  delta.high_value_increments =
-    delta.accepted_flags +
-    delta.milestones +
-    delta.primitives +
-    delta.credentials +
-    delta.pivots +
-    delta.internal_hosts;
+  // 只有能力阶梯真实跃迁才计入；同层重复原语/账号/端点或纯知识增长不刷新续期
+  delta.high_value_increments = delta.capability_score_delta > 0 ? 1 : 0;
   return delta;
 }
 
@@ -123,27 +127,19 @@ function sameVector(a: ProgressVector, b: ProgressVector): boolean {
     a.internal_hosts === b.internal_hosts &&
     a.milestones === b.milestones &&
     a.primitives === b.primitives &&
+    a.capability_level === b.capability_level &&
+    a.capability_score === b.capability_score &&
     a.goal_score === b.goal_score &&
     a.knowledge_score === b.knowledge_score
   );
 }
 
 function hasProgressIncrement(prev: ProgressVector, cur: ProgressVector): boolean {
-  return (
-    cur.accepted_flags > prev.accepted_flags ||
-    cur.confirmed_facts > prev.confirmed_facts ||
-    cur.hypotheses_refuted > prev.hypotheses_refuted ||
-    cur.endpoints > prev.endpoints ||
-    cur.credentials > prev.credentials ||
-    cur.pivots > prev.pivots ||
-    cur.internal_hosts > prev.internal_hosts ||
-    cur.milestones > prev.milestones ||
-    cur.primitives > prev.primitives
-  );
+  return cur.accepted_flags > prev.accepted_flags || cur.capability_score > prev.capability_score;
 }
 
-/** 仅从带可信时间戳的内核事实源推导最近一次实质进展时间（同时采纳节点 `updated` 变更时间戳），不信任模型文本或叙述 */
-function latestProgressTimestamp(store: ChallengeStateStore, preloadedGraph?: ReturnType<typeof replay>): number | null {
+/** 仅从带可信时间戳的内核硬资产推导最近一次实质进展时间，不采信模型文本或噪声端点 */
+function latestProgressTimestamp(store: ChallengeStateStore): number | null {
   const assets = store.getAssets();
   const epoch = assets.instance_epoch;
   const candidates: number[] = [];
@@ -152,18 +148,14 @@ function latestProgressTimestamp(store: ChallengeStateStore, preloadedGraph?: Re
   for (const c of assets.credentials) if (c.epoch === epoch || c.epoch === undefined) candidates.push(c.ts);
   for (const p of assets.pivots ?? []) if (p.epoch === epoch) candidates.push(p.ts);
   for (const h of assets.internal_hosts) if (h.epoch === epoch) candidates.push(h.ts);
-  for (const p of assets.primitives ?? []) if (p.epoch === epoch) candidates.push(p.ts);
-  for (const ep of assets.endpoints) if (typeof ep.ts === "number") candidates.push(ep.ts);
-  const graph = preloadedGraph ?? replay(store.challengeDir);
-  for (const n of Object.values(graph.nodes)) {
-    if (n.type === "fact" || n.status === "confirmed" || n.status === "dead" || n.status === "refuted") {
-      const nodeTs = Math.max(
-        typeof n.ts === "number" && Number.isFinite(n.ts) ? n.ts : 0,
-        typeof n.updated === "number" && Number.isFinite(n.updated) ? n.updated : 0,
-      );
-      if (nodeTs > 0) candidates.push(nodeTs);
-    }
+  // 同 kind 的原语只取首次出现时间，避免同层原语变体反复刷新最近进展时间
+  const firstPrimitiveByKind = new Map<string, number>();
+  for (const p of assets.primitives ?? []) {
+    if (p.epoch !== epoch) continue;
+    const prev = firstPrimitiveByKind.get(p.kind);
+    if (prev === undefined || p.ts < prev) firstPrimitiveByKind.set(p.kind, p.ts);
   }
+  for (const ts of firstPrimitiveByKind.values()) candidates.push(ts);
   const max = candidates.length > 0 ? Math.max(...candidates) : 0;
   return max > 0 ? max : null;
 }
@@ -183,7 +175,7 @@ export class ProgressTracker {
     const graph = replay(this.store.challengeDir);
     this.lastEpoch = this.store.getAssets().instance_epoch;
     this.samples.push({ ts: this.startedAtMs, vector: computeProgressVector(this.store, graph) });
-    this.lastProgressTs = latestProgressTimestamp(this.store, graph);
+    this.lastProgressTs = latestProgressTimestamp(this.store);
   }
 
   /** 产出确定性快照（单次 Pinwhy replay；遇容器 Epoch 切换自动重锚基线，避免跨 Pass 误判进度） */
@@ -196,11 +188,11 @@ export class ProgressTracker {
       this.lastEpoch = curEpoch;
       this.samples.length = 0;
       this.samples.push({ ts: now, vector: current });
-      this.lastProgressTs = latestProgressTimestamp(this.store, graph);
+      this.lastProgressTs = latestProgressTimestamp(this.store);
     }
     const prev = this.samples[this.samples.length - 1];
     if (hasProgressIncrement(prev.vector, current)) {
-      const latestTs = latestProgressTimestamp(this.store, graph);
+      const latestTs = latestProgressTimestamp(this.store);
       const candidate = Math.max(this.lastProgressTs ?? 0, latestTs ?? 0, prev.ts);
       this.lastProgressTs = candidate > 0 ? Math.min(now, candidate) : now;
     }

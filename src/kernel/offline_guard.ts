@@ -122,14 +122,21 @@ export function buildGitCeilingDirectories(
 export function buildWorkerCommandEnv(
   baseEnv: NodeJS.ProcessEnv,
   cfg:
-    | Pick<
+    | (Pick<
         WorkerConfigFile,
-        "allowedTargets" | "allowedHosts" | "offlineProxyPort" | "environmentConstraints" | "challengeDir" | "workerDir"
-      > & { forbiddenHosts?: string[] }
+        | "allowedTargets"
+        | "allowedHosts"
+        | "offlineProxyPort"
+        | "environmentConstraints"
+        | "challengeDir"
+        | "workerDir"
+        | "processTag"
+      > & { forbiddenHosts?: string[] })
     | null
     | undefined,
 ): NodeJS.ProcessEnv {
   const clean = stripSensitiveEnv(baseEnv);
+  if (cfg?.processTag) clean.FRUIT_PROCESS_TAG = cfg.processTag;
   const gitCeiling = buildGitCeilingDirectories(cfg?.challengeDir, cfg?.workerDir, clean.GIT_CEILING_DIRECTORIES);
   if (gitCeiling) {
     clean.GIT_CEILING_DIRECTORIES = gitCeiling;

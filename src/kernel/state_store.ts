@@ -11,11 +11,19 @@ import {
   replay,
   type PinwhyNode,
 } from "../../vendor/pinwhy-core/lib/core.js";
+import {
+  computeCapabilityProfile,
+  computeReopenTier,
+  reopenBlockedDeadEnds,
+  reopenDeadEndByTier,
+  retireHypothesisNode,
+} from "./dead_end_revival.js";
 import { listSharedPtySessions } from "./pty_tool.js";
 import {
   buildStaleToActiveIpMap,
   partitionHotColdNodes,
   renderChallengeSnapshot,
+  scanReusableWorkerFiles,
   type HotColdPartition,
 } from "./snapshot_renderer.js";
 import type {
@@ -24,6 +32,7 @@ import type {
   Challenge,
   CredentialAsset,
   EndpointAsset,
+  FailureClass,
   FlagAsset,
   InternalHostAsset,
   MilestoneAsset,
@@ -34,7 +43,11 @@ import type {
   ServiceAsset,
 } from "./types.js";
 import { atomicWriteFileSync } from "./utils.js";
-import { isForbiddenTarget, sanitizeBoardWrite, type ScopeCheckContext } from "./verifier_gate.js";
+import {
+  isForbiddenTarget,
+  sanitizeBoardWrite,
+  type ScopeCheckContext,
+} from "./verifier_gate.js";
 
 export { partitionHotColdNodes, type HotColdPartition };
 
@@ -258,7 +271,10 @@ export class ChallengeStateStore {
       ts: Date.now(),
     });
     this.pushTeamSync(workerId, `New credential (${normKind}) ${cred.principal} @ ${cred.scope}`);
-    this.reopenBlockedDeadEndsOnUnlock(workerId, `credential:${normKind}`);
+    this.reopenBlockedDeadEndsOnUnlock(workerId, `credential:${normKind}`, {
+      tokens: [cred.scope, cred.principal],
+      failureClasses: ["access_denied"],
+    });
     this.saveAssets();
     return true;
   }
@@ -283,7 +299,13 @@ export class ChallengeStateStore {
     this.assets.milestones.push({ ...milestone, epoch, ts: Date.now() });
     this.pushTeamSync(workerId, `Milestone (${milestone.kind}): ${milestone.summary}`);
     if (milestone.kind === "rce_or_shell" || milestone.kind === "auth_session") {
-      this.reopenBlockedDeadEndsOnUnlock(workerId, `milestone:${milestone.kind}`);
+      this.reopenBlockedDeadEndsOnUnlock(workerId, `milestone:${milestone.kind}`, {
+        tokens: [milestone.summary],
+        failureClasses:
+          milestone.kind === "rce_or_shell"
+            ? ["access_denied", "unmet_precondition", "no_observable_effect"]
+            : ["access_denied"],
+      });
     }
     this.saveAssets();
     return true;
@@ -327,30 +349,29 @@ export class ChallengeStateStore {
     return true;
   }
 
+  /** 手动复活单条死胡同，与解锁复活同样按前置状态层级计次（同层级最多一次） */
+  reopenDeadEndInCurrentTier(nodeId: string, by = "reasoner"): boolean {
+    return reopenDeadEndByTier(this.challengeDir, this.assets, this.acceptedFlagCount(), nodeId, by);
+  }
+
   /**
-   * 权限解锁复活机制：每当捕获新凭据、认证会话、RCE 或内网主机时，自动扫描 Pinwhy 中因 401/403/未登录
-   * 被判死胡同（dead/refuted）的线索并重新激活为 `open`（每次最多 3 条，且通过 `[reopened-once]` 保证每条线索只复活一次防死循环）。
+   * 前置状态解锁复活：委托 `dead_end_revival.ts` 按结构化 `failure_class` / `target_scope` /
+   * `evaluated_tier` 有界复活最多 3 条死胡同，并广播团队同步事件。
    */
-  reopenBlockedDeadEndsOnUnlock(workerId: string, reason: string): number {
-    const g = replay(this.challengeDir);
-    const blockerRe = /\b(401|403|unauthorized|forbidden|unauthenticated|login required|no cred|access denied)\b/i;
-    let reopened = 0;
-    for (const n of Object.values(g.nodes)) {
-      if (reopened >= 3) break;
-      if (n.status !== "dead" && n.status !== "refuted") continue;
-      if (String(n.detail ?? "").includes("[reopened-once]")) continue;
-      const text = `${n.title ?? ""} ${n.detail ?? ""}`;
-      if (!blockerRe.test(text)) continue;
-      try {
-        const nextDetail = n.detail ? `${n.detail}\n[reopened-once]` : "[reopened-once]";
-        patchNode(n.id, { status: "open", detail: nextDetail }, this.challengeDir, { by: "kernel" });
-        reopened += 1;
-      } catch {
-        // Ignore patch failures
-      }
-    }
+  reopenBlockedDeadEndsOnUnlock(
+    workerId: string,
+    reason: string,
+    unlock?: { tokens?: string[]; failureClasses?: FailureClass[] },
+  ): number {
+    const { reopened, tier } = reopenBlockedDeadEnds(
+      this.challengeDir,
+      this.assets,
+      this.acceptedFlagCount(),
+      reason,
+      unlock,
+    );
     if (reopened > 0) {
-      this.pushTeamSync(workerId, `Reopened ${reopened} previously auth-blocked lead(s) after ${reason}`);
+      this.pushTeamSync(workerId, `Reopened ${reopened} structured lead(s) at tier ${tier} after ${reason}`);
     }
     return reopened;
   }
@@ -421,7 +442,10 @@ export class ChallengeStateStore {
 
     this.assets.internal_hosts.push({ ...host, ip: cleanIp, epoch, ts: Date.now() });
     this.pushTeamSync(workerId, `New internal host ${cleanIp} (${host.source})`);
-    this.reopenBlockedDeadEndsOnUnlock(workerId, `internal_host:${cleanIp}`);
+    this.reopenBlockedDeadEndsOnUnlock(workerId, `internal_host:${cleanIp}`, {
+      tokens: [cleanIp, cleanIp.split(".").slice(0, 3).join(".")],
+      failureClasses: ["unmet_precondition", "no_observable_effect"],
+    });
     this.saveAssets();
     return { accepted: true, added: true };
   }
@@ -511,7 +535,10 @@ export class ChallengeStateStore {
           `Pivot updated: ${cleanHost} [${existing.access}]${existing.pty_session ? ` pty=${existing.pty_session}` : ""}${existing.via ? ` via=${existing.via}` : ""}`,
         );
         if (existing.access === "user" || existing.access === "root") {
-          this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${existing.access}`);
+          this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${existing.access}`, {
+            tokens: [cleanHost, ...(existing.reachable_subnets ?? []).map((s) => s.split(".").slice(0, 3).join("."))],
+            failureClasses: ["access_denied", "unmet_precondition", "no_observable_effect"],
+          });
         }
       }
       this.saveAssets();
@@ -535,7 +562,10 @@ export class ChallengeStateStore {
       `New pivot: ${cleanHost} [${access}]${cleanPty ? ` pty=${cleanPty}` : ""}${cleanVia ? ` via=${cleanVia}` : ""}`,
     );
     if (access === "user" || access === "root") {
-      this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${access}`);
+      this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${access}`, {
+        tokens: [cleanHost, ...(cleanSubnets ?? []).map((s) => s.split(".").slice(0, 3).join("."))],
+        failureClasses: ["access_denied", "unmet_precondition", "no_observable_effect"],
+      });
     }
     this.saveAssets();
     return { accepted: true };
@@ -630,12 +660,31 @@ export class ChallengeStateStore {
       status?: string | null;
       confidence?: string | null;
       evidence_artifact?: string;
+      excluded_scope?: string;
+      failure_class?: FailureClass | string;
+      target_scope?: string;
       to?: string | string[];
       relation?: string;
       author?: string;
     },
   ): { node: PinwhyNode; downgraded: boolean } {
-    const clean = sanitizeBoardWrite({ ...input, author: input.author ?? "kernel" }, this.challengeDir);
+    const author = input.author ?? "kernel";
+    const clean = sanitizeBoardWrite({ ...input, author }, this.challengeDir);
+    const accepted = this.acceptedFlagCount();
+    const capability = computeCapabilityProfile(this.assets, accepted);
+    const structured = clean.excluded_scope
+      ? {
+          tags: ["exhausted_method"],
+          extra: {
+            excluded_scope: clean.excluded_scope,
+            evaluated_tier: computeReopenTier(this.assets, accepted),
+            evaluated_score: capability.score,
+            evaluated_level: capability.level,
+            ...(clean.failure_class ? { failure_class: clean.failure_class } : {}),
+            ...(clean.target_scope ? { target_scope: clean.target_scope } : {}),
+          },
+        }
+      : {};
     const res = addNode(
       {
         type: clean.type,
@@ -646,6 +695,7 @@ export class ChallengeStateStore {
         to: input.to,
         relation: input.relation,
         author: input.author ?? "kernel",
+        ...structured,
       },
       this.challengeDir,
     );
@@ -656,62 +706,31 @@ export class ChallengeStateStore {
   }
 
   /**
-   * 统一受控的假设关停入口（与 `VerifierGate` 保持同一套证据约束与来源追溯）：
+   * 统一受控的假设关停入口（与 `VerifierGate` 保持同一套证据约束与结构化死胡同元数据）：
    * 禁止 Reasoner 等上层模块绕过门禁裸调 `patchNode(..., { status: "dead" })`。
-   * 必须提供有效 `evidence_artifact`（指向已确认事实节点 `f<N>`，或通过 `sanitizeBoardWrite` 实测证据校验）
-   * 才允许标记为 `dead`，并在节点 detail 中落盘 `[Evidence]` 与操作来源 `[By: ...]`。
    */
   retireHypothesis(
     nodeId: string,
-    opts: { evidence_artifact?: string; reason?: string; by?: string },
+    opts: {
+      evidence_artifact?: string;
+      reason?: string;
+      by?: string;
+      excluded_scope?: string;
+      failure_class?: FailureClass | string;
+      target_scope?: string;
+    },
     preloadedGraph?: ReturnType<typeof replay>,
   ): { retired: boolean; reason?: string } {
-    const g = preloadedGraph ?? replay(this.challengeDir);
-    const existing = g.nodes[nodeId];
-    if (!existing || existing.type !== "hypothesis" || existing.status !== "open") {
-      return { retired: false, reason: "not_open_hypothesis" };
-    }
-    const ev = (opts.evidence_artifact ?? "").trim();
-    const by = opts.by ?? "reasoner";
-    let hasValidEvidence = false;
-
-    if (ev.length > 0) {
-      // 允许显式引用图谱中已确认的事实节点（如 "f3: ..."）作为反驳依据
-      const factRef = /\b(f\d+)\b/i.exec(ev);
-      if (factRef) {
-        const refNode = g.nodes[factRef[1].toLowerCase()] ?? g.nodes[factRef[1]];
-        if (refNode && (refNode.type === "fact" || refNode.status === "confirmed")) {
-          hasValidEvidence = true;
-        }
-      }
-      if (!hasValidEvidence) {
-        const clean = sanitizeBoardWrite(
-          {
-            type: "hypothesis",
-            title: String(existing.title ?? nodeId),
-            detail: opts.reason,
-            status: "dead",
-            evidence_artifact: ev,
-          },
-          this.challengeDir,
-        );
-        hasValidEvidence = !clean.downgraded;
-      }
-    }
-
-    if (!hasValidEvidence) {
-      this.downgradedNodeCount += 1;
-      return { retired: false, reason: "missing_valid_evidence" };
-    }
-
-    const noteLine = `[Evidence] ${ev} [By: ${by}]${opts.reason ? ` — ${opts.reason}` : ""}`;
-    const nextDetail = existing.detail ? `${existing.detail}\n${noteLine}` : noteLine;
-    try {
-      patchNode(nodeId, { status: "dead", detail: nextDetail }, this.challengeDir, { by });
-      return { retired: true };
-    } catch {
-      return { retired: false, reason: "patch_failed" };
-    }
+    const res = retireHypothesisNode(
+      this.challengeDir,
+      this.assets,
+      this.acceptedFlagCount(),
+      nodeId,
+      opts,
+      preloadedGraph,
+    );
+    if (res.downgraded) this.downgradedNodeCount += 1;
+    return { retired: res.retired, ...(res.reason ? { reason: res.reason } : {}) };
   }
 
   /**
@@ -913,52 +932,15 @@ export class ChallengeStateStore {
     };
   }
 
-  /**
-   * 列出历史 Worker 目录（深度 1）下可复用的脚本源码文件，供后续波次/Pass 2 直接复用；
-   * 仅索引代码后缀（.py/.sh/.js/.ts/.c/.go），故意排除易过期的 .txt/.json/.out 状态文件。
-   */
+  /** 列出历史 Worker 目录（深度 1）下可复用的脚本源码文件，供后续波次/Pass 2 直接复用 */
   listReusableWorkerFiles(limit = 12): string[] {
-    if (!fs.existsSync(this.workersDir)) return [];
-    // Only index reusable code scripts; exclude stale .txt/.json/.out state files from prior container epochs
-    const allowedExt = new Set([".py", ".sh", ".js", ".ts", ".c", ".go"]);
-    const found: Array<{ rel: string; mtimeMs: number }> = [];
-    let workerDirs: fs.Dirent[];
-    try {
-      workerDirs = fs.readdirSync(this.workersDir, { withFileTypes: true });
-    } catch {
-      return [];
-    }
-    for (const wd of workerDirs) {
-      if (!wd.isDirectory() || wd.name.startsWith(".")) continue;
-      const wPath = path.join(this.workersDir, wd.name);
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(wPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const e of entries) {
-        if (!e.isFile() || e.name.startsWith(".")) continue;
-        const ext = path.extname(e.name).toLowerCase();
-        if (!allowedExt.has(ext)) continue;
-        try {
-          const st = fs.statSync(path.join(wPath, e.name));
-          found.push({ rel: `../${wd.name}/${e.name}`, mtimeMs: st.mtimeMs });
-        } catch {
-          // Ignore disappeared file
-        }
-      }
-    }
-    return found
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, limit)
-      .map((f) => f.rel);
+    return scanReusableWorkerFiles(this.workersDir, limit);
   }
 
   /**
    * 通过无副作用的 `snapshot_renderer.ts` 渲染约 2.5~3.5KB 的紧凑攻防快照，用于注入新一波次 Worker。
    */
-  renderCompactSnapshot(budgetTokens = 6000, focusIntentId?: string): string {
+  renderCompactSnapshot(budgetTokens = 6000, focusIntentId?: string, mode: "full" | "assets_only" = "full"): string {
     return renderChallengeSnapshot({
       challengeDir: this.challengeDir,
       assets: this.assets,
@@ -968,6 +950,7 @@ export class ChallengeStateStore {
       reusableWorkerFiles: this.listReusableWorkerFiles(12),
       staleToActiveIpMap: this.getStaleToActiveIpMap(),
       liveSharedPtys: listSharedPtySessions(this.assets.unique_code),
+      mode,
     });
   }
 

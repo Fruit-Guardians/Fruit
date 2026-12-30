@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildGitCeilingDirectories } from "./offline_guard.js";
+import { buildWorkerIsolationLaunch, supportsPidNamespace } from "./process_isolation.js";
 import { killPtyServer } from "./pty_tool.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
@@ -396,6 +397,9 @@ export class PiRpcWorker {
     fs.mkdirSync(this.options.artifactsDir, { recursive: true });
     fs.mkdirSync(path.dirname(this.workerConfigPath), { recursive: true, mode: 0o700 });
 
+    const pidIsolated = supportsPidNamespace();
+    const processTag = `fruit:${this.challengeCode}:${this.workerId}:${crypto.randomUUID().slice(0, 8)}`;
+
     writeIsolatedModelsJson(
       this.agentDir,
       this.options.proxyPort,
@@ -429,6 +433,8 @@ export class PiRpcWorker {
       isolatePeerWorkers: this.options.isolatePeerWorkers,
       ...(this.options.collabRole ? { collabRole: this.options.collabRole } : {}),
       ...(this.options.collabMode ? { collabMode: this.options.collabMode } : {}),
+      ...(processTag ? { processTag } : {}),
+      ...(pidIsolated ? { processNamespaceIsolated: true } : {}),
       maxTurns: this.options.maxTurns,
     };
     fs.writeFileSync(this.workerConfigPath, JSON.stringify(workerCfg, null, 2), { mode: 0o600 });
@@ -492,6 +498,8 @@ export class PiRpcWorker {
     // 洁净室子进程环境：物理剥离全部真实平台 Token 与 LLM 密钥，锁死 Git 目录天花板防向上修改宿主仓库，并同时同步 NO_PROXY 与小写 no_proxy 绕过外部代理
     const childEnv: NodeJS.ProcessEnv = stripSensitiveEnv(process.env);
     childEnv.FRUIT_WORKER_CONFIG = this.workerConfigPath;
+    childEnv.FRUIT_PROCESS_TAG = processTag;
+    childEnv.FRUIT_PID_NS = pidIsolated ? "1" : "0";
     const mergedNoProxy = childEnv.NO_PROXY
       ? `${childEnv.NO_PROXY},127.0.0.1,localhost`
       : childEnv.no_proxy
@@ -509,12 +517,13 @@ export class PiRpcWorker {
     }
 
     const piBin = resolvePiBinary(this.options.piBinary);
-    // POSIX 下使用 detached: true 让子进程自成独立进程组，shutdown 时按 -pid 整组清理，避免 bash 孙进程（如 sleep/curl）成为孤儿残留
-    this.child = spawn(piBin, args, {
+    // 优先经 Linux user+PID namespace 隔离启动；POSIX 下始终 detached 自成进程组，shutdown 按 -pid 整树清理防孤儿残留
+    const isolationLaunch = buildWorkerIsolationLaunch(piBin, args, pidIsolated);
+    this.child = spawn(isolationLaunch.command, isolationLaunch.args, {
       cwd: this.options.workerDir,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
-      detached: process.platform !== "win32",
+      detached: isolationLaunch.isolated || process.platform !== "win32",
     });
 
     // 防御子进程关闭瞬间并发写入触发 EPIPE / ERR_STREAM_WRITE_AFTER_END 未捕获 error 事件导致主进程崩溃

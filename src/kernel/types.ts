@@ -235,10 +235,14 @@ export interface WorkerConfigFile {
   collabRole?: "lead" | "member";
   /** Collab V2 成员协作模式（team 允许点对点互通与共享任务板，clean 物理锁死仅与 lead 单线互通） */
   collabMode?: "team" | "clean";
+  /** Worker 专属进程标记（所有子进程继承，用于兜底校验进程归属） */
+  processTag?: string;
+  /** 是否已在独立 Linux user+PID namespace 中运行 */
+  processNamespaceIsolated?: boolean;
   maxTurns?: number;
 }
 
-export type DelegateContextMode = "clean" | "shared_facts";
+export type DelegateContextMode = "clean" | "shared_facts" | "assets_only";
 
 export interface DelegateTaskItem {
   role: "scout" | "reverser" | "advisor";
@@ -327,6 +331,8 @@ export interface PreflightResult {
   downloadedFiles: string[];
 }
 
+export type FailureClass = "access_denied" | "unmet_precondition" | "no_observable_effect" | "input_rejected";
+
 export interface ConcludeReport {
   confirmed_facts: Array<{ title: string; detail: string; evidence_artifact: string }>;
   credentials: Array<{ kind: string; principal: string; secret: string; scope: string }>;
@@ -340,7 +346,24 @@ export interface ConcludeReport {
     flags_claimed?: number;
     note?: string;
   }>;
-  dead_ends: Array<{ title: string; detail: string; evidence_artifact: string }>;
+  dead_ends: Array<{
+    title: string;
+    detail: string;
+    evidence_artifact: string;
+    /** 明确排除的尝试范围（载荷/参数/编码/条件），禁止凭少量试错把整个攻击面判死 */
+    excluded_scope?: string;
+    /** 结构化失败类型（由 Conclude/Reasoner 填写枚举，不由报错文案正则推断） */
+    failure_class?: FailureClass;
+    /** 关联的服务/主机/端点/组件实体标识，用于按实体相关性做有界复活 */
+    target_scope?: string;
+  }>;
+  blocking_anomalies?: Array<{
+    title: string;
+    detail?: string;
+    expected?: string;
+    observed?: string;
+    evidence_artifact?: string;
+  }>;
   open_leads: Array<{ title: string; detail: string }>;
   artifact_refs: string[];
 }
@@ -362,6 +385,12 @@ export interface ReasonMarkDeadItem {
   id: string;
   evidence_artifact?: string;
   reason?: string;
+  /** 有作用域的已排除手段（具体 payload/参数/条件），禁止一句概括整个攻击面 */
+  excluded_scope?: string;
+  /** 结构化失败类型（access_denied|unmet_precondition|no_observable_effect|input_rejected） */
+  failure_class?: FailureClass;
+  /** 关联实体标识（服务/主机/端点/组件名） */
+  target_scope?: string;
 }
 
 export type ProgressVerdict = "breakthrough" | "narrowing" | "stagnant";
@@ -540,7 +569,7 @@ export interface LiveLeadContext {
   preflight: PreflightResult;
   pool: LivePoolHandle;
   slotId?: number;
-  pass: 1 | 2;
+  pass: 1 | 2 | 3;
   hasUnstartedChallenges: boolean;
   onLeadEvent?: (action: string, data?: Record<string, unknown>) => void;
 }

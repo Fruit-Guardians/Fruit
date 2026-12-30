@@ -266,7 +266,7 @@ test("team Pass 1 writes handoff and Pass 2 first prompt preserves verified fact
       confidence: "suspected",
       author: "w1",
     }).node;
-    assert.equal(store.retireHypothesis(deadHyp.id, { evidence_artifact: fact.id, reason: "proven false" }).retired, true);
+    assert.equal(store.retireHypothesis(deadHyp.id, { evidence_artifact: fact.id, reason: "proven false", excluded_scope: "SSTI probe against /preview using plain context", failure_class: "no_observable_effect", target_scope: "/preview" }).retired, true);
     assert.ok(hyp.id);
     store.upsertCredential(
       { kind: "password", principal: "admin", secret: "ADMIN_SECRET_42", scope: "target_0/panel", source: "conclude" },

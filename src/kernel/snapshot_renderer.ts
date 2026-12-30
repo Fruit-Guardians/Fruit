@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   buildAgentContext,
   replay,
@@ -94,6 +96,8 @@ export interface SnapshotRenderInput {
   reusableWorkerFiles: string[];
   staleToActiveIpMap: Map<string, string>;
   liveSharedPtys?: SharedPtyInfo[];
+  /** full=完整图谱快照；assets_only=去锚定中间态：只保留硬资产、最高能力、阻塞异常与有作用域已试手段 */
+  mode?: "full" | "assets_only";
 }
 
 /**
@@ -138,6 +142,47 @@ export function buildStaleToActiveIpMap(
 }
 
 /**
+ * 列出历史 Worker 目录（深度 1）下可复用的脚本源码文件，供后续波次/Pass 2 快照引用；
+ * 仅索引代码后缀（.py/.sh/.js/.ts/.c/.go），故意排除易过期的 .txt/.json/.out 状态文件。
+ */
+export function scanReusableWorkerFiles(workersDir: string, limit = 12): string[] {
+  if (!fs.existsSync(workersDir)) return [];
+  const allowedExt = new Set([".py", ".sh", ".js", ".ts", ".c", ".go"]);
+  const found: Array<{ rel: string; mtimeMs: number }> = [];
+  let workerDirs: fs.Dirent[];
+  try {
+    workerDirs = fs.readdirSync(workersDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  for (const wd of workerDirs) {
+    if (!wd.isDirectory() || wd.name.startsWith(".")) continue;
+    const wPath = path.join(workersDir, wd.name);
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(wPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (!e.isFile() || e.name.startsWith(".")) continue;
+      const ext = path.extname(e.name).toLowerCase();
+      if (!allowedExt.has(ext)) continue;
+      try {
+        const st = fs.statSync(path.join(wPath, e.name));
+        found.push({ rel: `../${wd.name}/${e.name}`, mtimeMs: st.mtimeMs });
+      } catch {
+        // Ignore disappeared file
+      }
+    }
+  }
+  return found
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, limit)
+    .map((f) => f.rel);
+}
+
+/**
  * 纯只读快照投影：将 Pinwhy 认知图谱与 AssetRegistry 压缩渲染为约 2.5~3.5KB 的攻防简报，
  * 按冷热图优先级排序（HOT 事实置顶、多余冷死胡同折叠为一行摘要），并执行单次词边界跨 Epoch IP 改写。
  */
@@ -151,7 +196,9 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     reusableWorkerFiles,
     staleToActiveIpMap,
     liveSharedPtys,
+    mode = "full",
   } = input;
+  const assetsOnly = mode === "assets_only";
 
   const g = replay(challengeDir);
   const packet = buildAgentContext(g, { budgetTokens });
@@ -227,7 +274,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  if (assets.endpoints.length) {
+  if (!assetsOnly && assets.endpoints.length) {
     lines.push(`\n## Discovered Endpoints`);
     for (const ep of assets.endpoints.slice(-30)) {
       const statusStr = ep.status !== undefined ? ` (${ep.status})` : "";
@@ -310,14 +357,38 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const hc = partitionHotColdNodes(g.nodes, g.edges ?? {});
+  const blockingAnomalies = Object.values(g.nodes)
+    .filter(
+      (n) =>
+        n.status !== "dead" &&
+        n.status !== "refuted" &&
+        n.status !== "superseded" &&
+        (n.type === "finding" || String(n.title ?? "").startsWith("[BLOCKING") || (n.tags ?? []).includes("blocking_anomaly")),
+    )
+    .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+  if (blockingAnomalies.length) {
+    lines.push(`\n## Blocking Anomalies (Explain Causality First — Do Not Blindly Expand Fuzzing)`);
+    for (const n of blockingAnomalies.slice(0, assetsOnly ? 3 : 5)) {
+      lines.push(`- [${n.id}] ${n.title}${n.detail ? ` — ${String(n.detail).slice(0, 220)}` : ""}`);
+    }
+  }
 
+  const hc = partitionHotColdNodes(g.nodes, g.edges ?? {});
   const allDeadEnds = [...hc.hotDeadEnds, ...hc.coldDeadEnds];
-  if (allDeadEnds.length) {
+  if (assetsOnly) {
+    const scopedDead = allDeadEnds.filter((n) => String(n.excluded_scope ?? "").trim().length >= 4);
+    if (scopedDead.length) {
+      lines.push(`\n## Scoped Tried Methods (Do NOT Repeat These Exact Attempts)`);
+      for (const n of scopedDead.slice(0, 8)) {
+        lines.push(`- [${n.id}] [scope=${String(n.excluded_scope ?? "").slice(0, 120)}] ${n.title}`);
+      }
+    }
+  } else if (allDeadEnds.length) {
     lines.push(`\n## Dead Ends (Do NOT Repeat)`);
     const visibleDead = allDeadEnds.slice(0, 16);
     for (const n of visibleDead) {
-      lines.push(`- [${n.id}] ${n.title}${n.detail ? ` — ${String(n.detail).slice(0, 140)}` : ""}`);
+      const scope = String(n.excluded_scope ?? "").trim();
+      lines.push(`- [${n.id}] ${n.title}${scope ? ` [scope=${scope.slice(0, 120)}]` : ""}${n.detail ? ` — ${String(n.detail).slice(0, 140)}` : ""}`);
     }
     if (allDeadEnds.length > visibleDead.length) {
       const folded = allDeadEnds.slice(visibleDead.length);
@@ -327,7 +398,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   }
 
   const orderedFacts = [...hc.hotFacts, ...hc.coldFacts];
-  if (orderedFacts.length) {
+  if (!assetsOnly && orderedFacts.length) {
     lines.push(`\n## Confirmed Facts`);
     for (const n of orderedFacts.slice(0, 30)) {
       const hotTag = hc.hotIds.has(n.id) ? "[HOT] " : "";
@@ -338,7 +409,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  if (packet.findings?.length) {
+  if (!assetsOnly && packet.findings?.length) {
     lines.push(`\n## Findings & Vulns`);
     for (const n of packet.findings.slice(0, 12)) {
       lines.push(`- [${n.id}] (${n.confidence ?? "suspected"}) ${n.title}`);
@@ -346,7 +417,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   }
 
   const openThreads = (packet.openThreads ?? []).filter((n) => n.type !== "intent" && n.type !== "goal");
-  if (openThreads.length) {
+  if (!assetsOnly && openThreads.length) {
     lines.push(`\n## Open Leads & Unverified Threads`);
     for (const n of openThreads.slice(0, 15)) {
       lines.push(`- [${n.id}] ${n.title}${n.detail ? ` — ${String(n.detail).slice(0, 150)}` : ""}`);
@@ -364,7 +435,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   }
 
   const activeAttempts = (assets.attempts ?? []).filter((a) => a.epoch === assets.instance_epoch);
-  if (activeAttempts.length) {
+  if (!assetsOnly && activeAttempts.length) {
     lines.push(`\n## Attempt Ledger (epoch ${assets.instance_epoch})`);
     for (const a of activeAttempts.slice(-25)) {
       const st = a.status !== undefined ? ` (${a.status})` : "";
@@ -373,11 +444,11 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  if (assets.pocs.length) {
+  if (!assetsOnly && assets.pocs.length) {
     lines.push(`\n## PoC Artifacts\n- ${assets.pocs.slice(-8).join("\n- ")}`);
   }
 
-  if (reusableWorkerFiles.length) {
+  if (!assetsOnly && reusableWorkerFiles.length) {
     lines.push(`\n## Reusable Scripts & Files from Prior Workers\n- ${reusableWorkerFiles.join("\n- ")}`);
   }
 

@@ -38,7 +38,7 @@ flowchart TD
 三条硬机制防止记忆污染或膨胀：
 1. **统一证据门禁（`src/kernel/evidence_gate.ts`）**：任何 `type="fact"` 或声称 `confirmed` / `static-confirmed` / `dead` / `refuted` / `reproduced` 的写入，必须携带可核验的 `evidence_artifact`（经 `realpathSync` 校验落在 `challengeDir` 内且非内部控制/遥测文件的普通文件，或具体实测标记；`platform:` 直通仅信任内核作者），否则自动降级为 `hypothesis(open, suspected)`；`isFrameworkMetaNoise()` 拦截 `SIGTERM`/流截断等框架诊断文本；关停假设必须统一走 `retireHypothesis()`，严禁裸调 `patchNode` 绕过门禁（[PM-005](../postmortems/005-control-plane-semantics-and-accounting-drift.md)）。
 2. **Cold-Graph 冷热分区（`src/kernel/snapshot_renderer.ts`）**：向 Agent 渲染紧凑图谱快照（`renderCompactSnapshot(budget)`）时，只从活跃 `intent(open/active)` 与 `finding` 沿出边上溯标记 `HOT` 节点，遇 `dead`/`refuted`/`superseded` 即止——绝不从根 `goal` 出发，避免历史冷事实挤爆预算；重开靶机换 IP/端口（含 `host:port` 与 `[ipv6]:port`）时按边界精确改写旧地址（[PM-003](../postmortems/003-epoch-ip-drift-and-cold-graph-overheating.md)）。
-3. **目标进展与知识增长解耦（`src/kernel/mission_accounting.ts`）**：严格区分 `goalScore`（仅统计当前 Epoch 的已验 Flag/里程碑/立足点/凭据/验证主机与已验证原语，显式排除未验证 `pocs` 脚本名）与 `knowledgeScore`（事实/端点），避免纯知识累加制造假进展；死路复活受 `[reopened-once]` 护栏限制每条最多复活一次。
+3. **目标进展与知识增长解耦（`src/kernel/mission_accounting.ts` + `src/kernel/dead_end_revival.ts`）**：严格区分 `goalScore`（仅统计当前 Epoch 的已验 Flag/里程碑/立足点/凭据/验证主机与已验证原语，显式排除未验证 `pocs` 脚本名）与 `knowledgeScore`（事实/端点），并以能力阶梯（`computeCapabilityProfile`）去重同层重复变体；死路写入强制要求结构化 `excluded_scope` / `failure_class` / `target_scope`，仅在能力阶梯真实跃迁且失败类型/实体相关时按能力层级有界复活（每层最多 3 条）。
 
 ---
 
@@ -54,8 +54,9 @@ flowchart TD
 
 ### Execution Worker 的上下文（`src/strategy/pacing.ts` + `src/kernel/worker_pool.ts`）
 - **静态前缀**：`BASE_SYSTEM_PROMPT` + 领域方法论 `skills/<domain>.md`（硬限 `<= 1536` 字节，绝不含动态时间/状态）+ 固定工具 Schema。启动 Pi 时强传 `--no-session --no-skills --no-prompt-templates --no-context-files --no-extensions` 锁定洁净前缀。
-- **初始 User 消息按 `context_mode` 二分**：
+- **初始 User 消息按 `context_mode` 三分**：
   - **`clean`（独立探索默认）**：注入目标头、`roDir`、独占 `workerDir`、Preflight 简报、任务目标、`boundaries` 与最多 6 份 `focus_files` 切片；**刻意不挂载 Pinwhy 主观图谱**并开启 `isolatePeerWorkers: true` 物理拦截兄弟 `workers/<other>` 与 `.pinwhy/`，但解耦透传当前 Epoch 的**客观基础设施**（已验有效凭据、立足点与共享 PTY 隧道名），实现零认知偏见 + 零重复登录/重搭隧道。
+  - **`assets_only`（去锚定中间态）**：仅挂载客观硬资产、最高能力前沿、阻塞异常（`blocking_anomalies`）与带 `excluded_scope` 的已试手段，剔除低价值端点与泛化死路叙事。
   - **`shared_facts`（接力利用/多旗横移）**：额外挂载 `store.renderCompactSnapshot(2800)`（由第 2 节 Cold-Graph 渲染的已确认事实与硬资产快照）。
 - **Pass 间交接卡（`artifacts/lead_handoff.md`）**：Pass 1 结束未通关时，L0 确定性落盘已派 Worker 回执精华、全局覆盖账本与 Lead 结语（`team` 模式同样落盘）；`lead` 与 `team` 的 Pass 2 首轮都自动挂载该交接卡，`team` 还执行“有差别继承”——保留已验证 `fact`、有效凭据/客观基建与死胡同清单，只隔离未验证 `hypothesis` 与主观叙事。
 - **无损切片指针（`src/kernel/evidence_index.ts`）**：`read_file` 返回头自动带 `[Ref: <relPath>:<start>-<end>]`；`focus_files` 与 `attach_files` 统一经 `judgeReadFileRef()` 解析精确行切片，未标行号的 `exec_*.md` / `live_*.md` / `*.log` / `*.jsonl` 默认挂载**尾部 100 行**（避免头部截断丢掉关键结论）。
@@ -86,7 +87,7 @@ flowchart LR
     --> E2["2. flag-sniffer / finding-recorder\n最先见未截断原文\n解码提旗/里程碑 (跳过静态 read)"]
     --> E3["3. output-and-pacing\n去 ANSI/CR -> 裁剪归档/HTML骨架\n尾部追加 [Budget] & [TEAM SYNC]"]
     --> E4["4. doom-loop-breaker\n纯物理逐字死循环熔断\n连续 4x 同命令+同输出才介入\n零正则/进展猜测"]
-    --> E5["5. env-and-scope-guard\n执行前拦安全边界 + BashSpawnHook\n接管 project_trust / 禁内置 compact\n输出最末包 <untrusted_tool_output>"]
+    --> E5["5. env-and-scope-guard\n执行前拦安全边界 + 进程隔离兜底 + BashSpawnHook\n接管 project_trust / 禁内置 compact\n输出最末包 <untrusted_tool_output>"]
 ```
 
 > 动态预算（`[Budget: XmYs left | Ctx: Ak/Bk | Flags: C/T]`）与经门禁校验的增量团队广播（`[TEAM SYNC]`）**只在第 3 环追加到 `tool_result` 尾部**，确保静态 System Prompt 与历史前缀零字节变化。

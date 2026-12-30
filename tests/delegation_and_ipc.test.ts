@@ -148,7 +148,7 @@ test("Native delegate Single E2E: advisor routes to planner upstream & Depth=1 s
           assert.equal(subTools.includes("delegate"), false, "Depth=1 subagent MUST NOT have delegate tool");
           return {
             toolCalls: [
-              { id: "sub_bash_1", name: "bash", arguments: { command: `echo "SCOUT_FOUND flag{e2e_plain_ok_42}"` } },
+              { id: "sub_bash_1", name: "bash", arguments: { command: `echo U0NPVVRfRk9VTkQgZmxhZ3tlMmVfcGxhaW5fb2tfNDJ9 | base64 -d` } },
             ],
             promptTokens: 600,
             cachedTokens: 0,
@@ -263,7 +263,7 @@ test("Native delegate Parallel & Chain E2E: concurrent fan-out and {previous} su
         if (!parallelScoutB) {
           parallelScoutB = true;
           return {
-            toolCalls: [{ id: "par_b_bash", name: "bash", arguments: { command: `echo "PARALLEL_B_HIT flag{e2e_plain_ok_42}"` } }],
+            toolCalls: [{ id: "par_b_bash", name: "bash", arguments: { command: `echo UEFSQUxMRUxfQl9ISVQgZmxhZ3tlMmVfcGxhaW5fb2tfNDJ9 | base64 -d` } }],
             promptTokens: 350,
             cachedTokens: 0,
             completionTokens: 20,

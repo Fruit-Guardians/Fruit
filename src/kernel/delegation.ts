@@ -257,7 +257,10 @@ export function createDelegateHandler(
   ): Promise<{ role: "advisor"; ok: boolean; summary: string; artifact_path?: string; error?: string }> => {
     // advisor 默认用 shared_facts 诊断卡点；若 Lead 显式指定 clean，则剥离 Pinwhy 主观图谱仅看客观输入与聚焦文件
     const contextMode: DelegateContextMode = item.context_mode ?? "shared_facts";
-    const snapshot = contextMode === "shared_facts" ? ctx.store.renderCompactSnapshot(3500) : "";
+    const snapshot =
+      contextMode === "clean"
+        ? ""
+        : ctx.store.renderCompactSnapshot(3500, undefined, contextMode === "assets_only" ? "assets_only" : "full");
     const { textBlock: focusBlock, images: focusImages } = readSafeFocusAttachments(
       ctx.store.challengeDir,
       item.focus_paths,
@@ -412,7 +415,10 @@ export function createDelegateHandler(
         { blockPeerWorkers: contextMode === "clean" },
       );
       const roList = listReadOnlyFiles(ctx.store.roDir);
-      const sharedSnapshot = contextMode === "shared_facts" ? ctx.store.renderCompactSnapshot(3500) : "";
+      const sharedSnapshot =
+        contextMode === "clean"
+          ? ""
+          : ctx.store.renderCompactSnapshot(3500, undefined, contextMode === "assets_only" ? "assets_only" : "full");
 
       const subWorker = await ctx.spawnSubagent(subId, {
         maxTurns,

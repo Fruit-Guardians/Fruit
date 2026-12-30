@@ -54,7 +54,7 @@ export interface LiveWorkerPoolOptions {
   store: ChallengeStateStore;
   preflight: PreflightResult;
   slotId: number;
-  pass: 1 | 2;
+  pass: 1 | 2 | 3;
   maxActiveWorkers: number;
   maxTotalSpawns?: number;
   getDeadlineMs: () => number;
@@ -355,7 +355,9 @@ export class LiveWorkerPool implements LivePoolHandle {
       const tier: "fast" | "sniper" =
         this.opts.pass2ForceSniper || rawSpec.tier === "sniper" ? "sniper" : "fast";
       const contextMode: DelegateContextMode =
-        rawSpec.context_mode === "shared_facts" ? "shared_facts" : "clean";
+        rawSpec.context_mode === "shared_facts" || rawSpec.context_mode === "assets_only"
+          ? rawSpec.context_mode
+          : "clean";
       const maxTurns = Math.max(6, Math.min(180, Number(rawSpec.max_turns) || 120));
 
       const intent = this.opts.store.createIntent(

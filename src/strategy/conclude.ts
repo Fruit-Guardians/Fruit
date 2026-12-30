@@ -11,12 +11,16 @@ Based strictly on what you directly observed in this session, output ONLY a sing
   "credentials": [{ "kind": "password|token|jwt|ssh_key|cookie", "principal": "user", "secret": "value", "scope": "target/service" }],
   "internal_hosts": [{ "ip": "172.x.x.x", "source": "how discovered", "ports": [8080] }],
   "pivots": [{ "host": "172.x.x.x", "access": "unauth|user|root|pivot_only", "via": "direct|socks5://127.0.0.1:10808", "pty_session": "shared pty name if open", "reachable_subnets": ["192.168.10.0/24"], "flags_claimed": 1, "note": "role/service" }],
-  "dead_ends": [{ "title": "path ruled out", "detail": "why ruled out", "evidence_artifact": "artifact path or response proof" }],
+  "dead_ends": [{ "title": "specific tried method ruled out", "detail": "why ruled out", "evidence_artifact": "artifact path or response proof", "excluded_scope": "exact payloads/params/encodings/conditions tested — NEVER claim an entire endpoint/vulnerability class is dead from partial trials", "failure_class": "access_denied|unmet_precondition|no_observable_effect|input_rejected", "target_scope": "affected service/host/endpoint/component identifier" }],
+  "blocking_anomalies": [{ "title": "unexplained expected-vs-observed discrepancy", "detail": "why this blocks progress", "expected": "expected behavior", "observed": "observed behavior", "evidence_artifact": "artifact path or response proof" }],
   "open_leads": [{ "title": "promising next angle", "detail": "concrete next step" }],
   "artifact_refs": ["relative or absolute artifact paths created"]
 }
 Rules:
 - Every confirmed_fact and dead_end MUST include a real evidence_artifact (file path or verbatim response digest). Claims without evidence will be automatically downgraded to hypotheses.
+- Every dead_end MUST include excluded_scope describing the exact tested payloads/parameters/encoding/conditions; missing or over-broad scope will be auto-downgraded to an open hypothesis instead of poisoning the graph.
+- Every dead_end MUST include failure_class (one of access_denied, unmet_precondition, no_observable_effect, input_rejected) and target_scope (the affected service/host/endpoint/component identifier), never inferred from wording quirks.
+- Use blocking_anomalies ONLY for mechanism-level blockers that satisfy ALL three: (1) a prerequisite action or bypass is observably in effect (processed/written, boundary passed, or valid input accepted); (2) downstream did not produce the expected effect matching that prerequisite (empty result, state not applied, or still rejected by a downstream check); (3) which layer (decoding, routing, state binding, validation, or downstream service) causes the discrepancy is not yet localized. Ordinary 404/403, missing credentials, or normal dictionary misses are NOT blocking_anomalies; record them as regular dead_ends with excluded_scope.
 - Only list verified live hosts (with open ports/services or foothold) in internal_hosts/pivots; never list Docker bridge default gateways (.1 or .254), unresponsive scan IPs, or anonymous/pre-auth captcha cookies.`;
 
 export function parseConcludeJson(raw: string): ConcludeReport | null {
@@ -38,6 +42,7 @@ export function parseConcludeJson(raw: string): ConcludeReport | null {
       internal_hosts: Array.isArray(obj.internal_hosts) ? obj.internal_hosts : [],
       pivots: Array.isArray(obj.pivots) ? obj.pivots : [],
       dead_ends: Array.isArray(obj.dead_ends) ? obj.dead_ends : [],
+      blocking_anomalies: Array.isArray(obj.blocking_anomalies) ? obj.blocking_anomalies : [],
       open_leads: Array.isArray(obj.open_leads) ? obj.open_leads : [],
       artifact_refs: Array.isArray(obj.artifact_refs) ? obj.artifact_refs : [],
     };
@@ -79,9 +84,32 @@ export function ingestConcludeReport(
       detail: d.detail,
       status: "dead",
       evidence_artifact: d.evidence_artifact,
+      excluded_scope: d.excluded_scope,
+      failure_class: d.failure_class,
+      target_scope: d.target_scope,
       author: workerId,
     });
     if (res.downgraded) downgradedCount += 1;
+  }
+
+  for (const a of report.blocking_anomalies ?? []) {
+    if (!a?.title || isFrameworkMetaNoise(`${a.title} ${a.detail ?? ""}`)) continue;
+    const anomalyDetail = [
+      a.expected ? `Expected: ${a.expected}` : "",
+      a.observed ? `Observed: ${a.observed}` : "",
+      a.detail ?? "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    store.recordValidatedNode({
+      type: "finding",
+      title: `[BLOCKING] ${a.title}`,
+      detail: anomalyDetail,
+      status: "open",
+      confidence: "suspected",
+      evidence_artifact: a.evidence_artifact,
+      author: workerId,
+    });
   }
 
   for (const lead of report.open_leads) {
