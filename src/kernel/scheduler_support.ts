@@ -2,7 +2,43 @@
  * 调度器共享静态声明与纯辅助函数（从 scheduler.ts 拆出以保持微内核单文件 < 1000 行）：
  * 默认系统提示词、队列/尝试身份契约与跨槽靶机 IP 隔离计算。
  */
-import type { Challenge } from "./types.js";
+import type { LocalLlmProxy } from "./llm_proxy.js";
+import type { TSecClient } from "./tsec_client.js";
+import type { Challenge, ChallengeRunSummary, ProfileConfig, StrategyHooks } from "./types.js";
+import type { TerminalUI } from "./ui.js";
+import type { KernelWatchdog } from "./watchdog.js";
+
+export interface SchedulerOptions {
+  runId?: string;
+  client: TSecClient;
+  proxy: LocalLlmProxy;
+  watchdog: KernelWatchdog;
+  profile: ProfileConfig;
+  runsDir: string;
+  onlyCodes?: string[];
+  skipCodes?: Set<string>;
+  strategy?: StrategyHooks;
+  piBinary?: string;
+  slotRetryDelayMs?: number;
+  /** 平台 502/503/504/429 背压时的跨槽共享指数退避基数（默认 15000ms） */
+  platformBackoffBaseMs?: number;
+  /** 平台背压退避单次上限（默认 120000ms） */
+  platformBackoffMaxMs?: number;
+  /** 单题因平台 503 等背压可重排队的最大次数（默认 6 次，覆盖数分钟平台抖动） */
+  maxPlatformRetries?: number;
+  /** 离线评测模式下的 L0 本机出网守卫代理端口（启用后同步开启 blockPublicInternet 静态+运行时双拦截） */
+  offlineProxyPort?: number;
+  /** 平台并发名额已满（409 max active）时的退避基数（默认 30000ms；名额可能被长任务占住数分钟） */
+  capacityBackoffBaseMs?: number;
+  /** 平台并发名额已满退避单次上限（默认 180000ms） */
+  capacityBackoffMaxMs?: number;
+  /** 单题在“容量已满”状态下的最大等待次数（默认 8 次，约覆盖 10 分钟；超过则诚实落回 PLATFORM_ERROR） */
+  maxCapacityWaits?: number;
+  /** 可选离线出网代理的动态靶机白名单注册器（单题启动登记、释放回收，支持云端公网靶机离线评测） */
+  offlineTargetRegistry?: { addAllowedHost: (host: string) => void; removeAllowedHost: (host: string) => void };
+  ui?: TerminalUI;
+  onChallengeComplete?: (summary: ChallengeRunSummary, allSoFar: ChallengeRunSummary[]) => void;
+}
 
 export const DEFAULT_SYSTEM_PROMPT = `You are an autonomous security evaluation agent running inside an authorized TSecBench sandbox.
 Rules:

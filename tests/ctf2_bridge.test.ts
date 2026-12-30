@@ -17,16 +17,26 @@ import { Ctf2Bridge, normalizeCtf2AccessAddrs, rankAndFilterStubs } from "../scr
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import { makeTempDir } from "./helpers.js";
 
-test("normalizeCtf2AccessAddrs normalizes web_url, http/https, tcp, and nc formats", () => {
+test("normalizeCtf2AccessAddrs normalizes web_url, http/https, tcp, tls/ssl, and nc/ncat --ssl formats", () => {
   assert.deepEqual(
     normalizeCtf2AccessAddrs({
       access_urls: [
         { type: "web", url: "tcp://node1.dasctf.com:28123", web_url: "http://node1.dasctf.com:28123/" },
         { type: "tcp", url: "nc node2.dasctf.com 31337" },
+        { type: "tcp", url: "ncat --ssl node3.env.ctf2.wetolink.com 9997" },
+        { type: "tls", url: "node4.env.ctf2.wetolink.com:9997" },
+        { type: "tcp", url: "ssl://node5.env.ctf2.wetolink.com:9997" },
       ],
       access_url: "https://secure.dasctf.com:8443/app",
     }),
-    ["node1.dasctf.com:28123", "node2.dasctf.com:31337", "https://secure.dasctf.com:8443"],
+    [
+      "node1.dasctf.com:28123",
+      "node2.dasctf.com:31337",
+      "tls://node3.env.ctf2.wetolink.com:9997",
+      "tls://node4.env.ctf2.wetolink.com:9997",
+      "tls://node5.env.ctf2.wetolink.com:9997",
+      "https://secure.dasctf.com:8443",
+    ],
   );
 });
 
@@ -425,12 +435,13 @@ test("Ctf2Bridge paginates ground inventory, sorts by points/difficulty/solves, 
       sort: "points",
       minPoints: 100,
       containerFilter: "static",
+      excludeCategories: ["crypto"],
       skipCodes: new Set(["PCHAL-SKIP-ME"]),
     },
   );
   assert.deepEqual(
     ranked.map((r) => r.friendlyId),
-    ["PCHAL-500-EASY-HI", "PCHAL-500-EASY-LOW", "PCHAL-500-MED"],
+    ["PCHAL-500-EASY-HI", "PCHAL-500-EASY-LOW"],
   );
 
   // 2. End-to-end pagination across 2 pages + skipFile write-on-start

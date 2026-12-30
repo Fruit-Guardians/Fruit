@@ -83,6 +83,7 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
   const isCleanReset = pass >= 2 && segment === 0;
   const fileIndex = buildChallengeFileIndex(challengeDir, {
     excludeInternalLogs: true,
+    workerView: { workerDir },
     ...(isCleanReset ? { cleanResetPass: pass } : {}),
   });
 

@@ -54,10 +54,12 @@
 | `FRUIT_ADVISOR_MODEL` | 单独覆盖 `advisor` 子智能体模型 |
 | `FRUIT_SNIPER_MODEL` / `FRUIT_SNIPER_MODELS` | Sniper 模型或逗号分隔的跨家族轮转模型池 |
 | `FRUIT_FALLBACK_BASE_URL` / `FRUIT_FALLBACK_API_KEY` / `FRUIT_FALLBACK_MODEL` | 首字节前无损 Failover 备用上游（遇 `401/402/429/5xx` 或 Header 超时切换） |
+| `FRUIT_VISION_MODEL` / `FRUIT_VISION_BASE_URL` / `FRUIT_VISION_API_KEY` | 可选独立视觉理解通道（纯文本主模型调 `read` 看图时经 L0 `/internal/vision` 透明转发并记账，兼容 `--offline` 与密钥洁净室；省略 URL/Key 时复用主上游） |
+| `FRUIT_MODEL_VISION` | `false`；主模型自身原生支持多模态图像输入时设 `true` 放开 `models.json` 的 `input: ["text", "image"]` |
 | `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式（`team\|lead\|deep\|waves`）、活 Worker 上限与并发槽数 |
 | `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；DeepSeek 默认 `high`） |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
-| `FRUIT_OFFLINE` | `false`；`true`/`1`（或 `--offline`/`--no-internet`）启用离线评测模式：静态 `scope_policy` + L0 `OfflineEgressProxy` 双层封锁 Worker 公网外连，仅放行私网靶机与回环 |
+| `FRUIT_OFFLINE` | `false`；`true`/`1`（或 `--offline`/`--no-internet`）启用离线评测模式：静态 `scope_policy` + L0 `OfflineEgressProxy` 双层封锁 Worker 公网外连，仅放行私网靶机、当前题显式活跃靶机（`allowedTargets`）与非代理回环 |
 | `FRUIT_MAX_TOKENS` | 单轮输出 token 上限（默认 DeepSeek `16384`，其他 `8192`） |
 | `FRUIT_CONTEXT_WINDOW` | Pi `models.json` 声明的模型上下文窗口（默认 DeepSeek `1000000`，其他 `262144`；自动不低于 `1.2 × FRUIT_CONTEXT_RESET_TOKENS`） |
 | `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（默认 `650000`，下限 `16000`）与粘性观测掩码水位线（默认 `200000`） |

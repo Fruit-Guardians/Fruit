@@ -192,22 +192,30 @@ export class AttemptLease {
         }
       };
 
-      // 1. 兜底停止所有未退出的残留 Worker 子进程与代理注册
+      // 1. 兜底停止所有未退出的残留 Worker 子进程与代理注册；仅在确认退出后才从 activeWorkers 摘除，
+      //    未确认退出的 Worker 保留在 activeWorkers 并记入 unconfirmedResources 供 Watchdog 兜底
       const surviving = Array.from(this.activeWorkers);
       for (const w of surviving) {
-        await runStep(`stop_worker(${w.workerId})`, `worker:${w.workerId}`, async () => {
+        const stopped = await runStep(`stop_worker(${w.workerId})`, `worker:${w.workerId}`, async () => {
           if (this.hooks.onStopSurvivingWorker) {
             await this.hooks.onStopSurvivingWorker(w);
           } else {
             await w.shutdown();
+            if (w.isRunning()) {
+              throw new Error(`Worker ${w.workerId} still running after shutdown`);
+            }
           }
         });
+        if (stopped) {
+          this.activeWorkers.delete(w);
+        }
       }
-      this.activeWorkers.clear();
 
-      // 2. 摘除内存注册与 UI 槽位
+      // 2. 摘除内存注册与 UI 槽位（若仍存在未确认退出的 Worker，保留 activeWorkersByMission 映射以保持可观测性）
       await runStep("clear_registries", null, () => {
-        this.hooks.activeWorkersByMission.delete(code);
+        if (this.activeWorkers.size === 0) {
+          this.hooks.activeWorkersByMission.delete(code);
+        }
         this.hooks.activeTargetIpsByMission.delete(code);
         this.hooks.clearUiSlot?.(this.hooks.slotId);
       });

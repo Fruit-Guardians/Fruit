@@ -44,13 +44,13 @@ flowchart TD
 
 ## 3. 上下文是怎么组装的（Context Assembly）
 
-在派生任何 Agent 之前，L0 先执行 ≤25s 的纯被动预检 **Preflight**（`src/strategy/preflight/`）：静默采集指纹、抓取静态线索/SourceMap/源码包入只读目录 `ro/`，并由 `capabilities.ts` 在进程级实测本机可用 CLI 与 Python 微传感器（`browse.py`/`httpdiff.py`/`oob.py`），生成 ≤1.5KB 简报——**只向模型通告实测可用的工具**。
+在派生任何 Agent 之前，L0 先执行 ≤25s 的纯被动预检 **Preflight**（`src/strategy/preflight/`）：静默采集指纹与被动 TLS+SNI 握手探测、抓取并安全解压静态线索/SourceMap/源码包（`.zip`/`.tar.gz`/`.tar.xz`/`.xz`）入只读目录 `ro/`，并由 `capabilities.ts` 在进程级实测本机可用 CLI、Python 库与微传感器（`browse.py`/`httpdiff.py`/`oob.py`），生成 ≤1.5KB 简报——**只向模型通告实测可用的工具**。
 
 随后各角色按「**静态前缀不变（保护 Prefix Cache）+ 按需装配动态载荷**」构造上下文：
 
 ### Lead 的上下文（`src/strategy/lead.ts`）
 - **静态前缀**：`LEAD_SYSTEM_PROMPT` + 固定 8 工具 Schema（`list_dir` / `read_file` / `grep_files` / `spawn_workers` / `wait_events` / `steer_worker` / `stop_worker` / `finish_session`）。
-- **初始 User 消息**：题目描述 + 外部验收计数 + 池容量/剩余时间 + Preflight 简报 + `buildChallengeFileIndex()` **客观文件索引**（仅列 `ro/`、`artifacts/`、`workers/` 的路径、大小与行数，不灌正文，由 Lead 按需调用 `read_file`）。
+- **初始 User 消息**：题目描述 + 外部验收计数 + 池容量/剩余时间 + Preflight 简报 + `buildChallengeFileIndex(..., { workerView })` **客观文件索引**（按 `workerDir` 对齐 `../../ro/`、`../../artifacts/`、`../../assets.json` 等相对路径、大小与行数，不灌正文，由 Lead 按需调用 `read` / `grep` 查阅）。
 
 ### Execution Worker 的上下文（`src/strategy/pacing.ts` + `src/kernel/worker_pool.ts`）
 - **静态前缀**：`BASE_SYSTEM_PROMPT` + 领域方法论 `skills/<domain>.md`（硬限 `<= 1536` 字节，绝不含动态时间/状态）+ 固定工具 Schema。启动 Pi 时强传 `--no-session --no-skills --no-prompt-templates --no-context-files --no-extensions` 锁定洁净前缀。

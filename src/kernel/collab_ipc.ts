@@ -5,7 +5,14 @@
  * - 按页逐条确认事件（`peekUnread` + `markDelivered`），配合预算分页绝不把截断遗漏的报告误标已读；
  * - `routeCollabInternalRequest`：按角色（Lead / team / clean）与跨 Pass 唯一主体（`principal`）鉴权分发 IPC 请求。
  */
-import type { CollabEventRecord, CollabForkSpec, CollabSpawnSpec } from "./collab_context.js";
+import type {
+  CollabEventRecord,
+  CollabForkSpec,
+  CollabMemberStatus,
+  CollabSpawnSpec,
+  ManagedTeamMember,
+} from "./collab_context.js";
+import type { PiRpcWorker } from "./pi_runner.js";
 import {
   estimateMessagePayloadChars,
   formatTeamInboxBlock,
@@ -17,35 +24,126 @@ import type { SharedTaskBoard } from "./collab_tasks.js";
 
 export type WaitWakeReason = "events" | "all_settled" | "all_flags_captured" | "timeout" | "no_running_workers";
 
-/** 带 `.unref()` 的有界异步超时封装，确保 `team_close` 全阶段严格收敛在端到端预算内 */
-export function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+/** 有界异步超时结果：显式区分正常完成、超时与异常，杜绝 Promise<void> 正常返回 undefined 与超时/报错混淆 */
+export type BoundedTimeoutResult<T> =
+  | { status: "ok"; value: T }
+  | { status: "timeout" }
+  | { status: "error"; error: unknown };
+
+/** 带 `.unref()` 的有界异步超时封装，确保 `team_close` 全阶段严格收敛在端到端预算内且保留真实结局 */
+export function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<BoundedTimeoutResult<T>> {
   const ms = Math.max(10, Math.floor(timeoutMs));
-  return new Promise<T | undefined>((resolve) => {
+  return new Promise<BoundedTimeoutResult<T>>((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        resolve(undefined);
+        resolve({ status: "timeout" });
       }
     }, ms);
     timer.unref?.();
     promise.then(
-      (val) => {
+      (value) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          resolve(val);
+          resolve({ status: "ok", value });
         }
       },
-      () => {
+      (error: unknown) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          resolve(undefined);
+          resolve({ status: "error", error });
         }
       },
     );
   });
+}
+
+export type CloseMemberResult = {
+  ok: boolean;
+  worker_id: string;
+  status: CollabMemberStatus;
+  close_error?: string;
+  artifact_path?: string;
+  message: string;
+};
+
+/** 构造诚实的成员关闭结果（仅 `closed` 才返回 ok=true，`close_unconfirmed` 显式暴露错误并保留追踪） */
+export function buildCloseMemberResponse(
+  member: ManagedTeamMember,
+  fallbackReason: string,
+  includeTrace = true,
+): CloseMemberResult {
+  const status: CollabMemberStatus = member.status;
+  const confirmed = status === "closed";
+  const traceSuffix = includeTrace && member.artifactPath ? ` Trace at ${member.artifactPath}.` : "";
+  return {
+    ok: confirmed,
+    worker_id: member.workerId,
+    status,
+    ...(member.closeError ? { close_error: member.closeError } : {}),
+    artifact_path: member.artifactPath,
+    message: confirmed
+      ? `Closed '${member.workerId}' (${member.closeReason ?? fallbackReason}).${traceSuffix}`
+      : `Close unconfirmed for '${member.workerId}' (${member.closeError ?? "cleanup_not_confirmed"}); process tracking retained.${traceSuffix}`,
+  };
+}
+
+/**
+ * 确认式执行单个物理 Worker 清理（状态机：running/idle -> closing -> closed | close_unconfirmed）：
+ * - 仅当 `cleanupWorker(w)` 返回 `ok` 且 `!w.isRunning()` 时进入 `closed`；
+ * - 超时/异常/仍存活必须进入 `close_unconfirmed`，保留物理热池占槽与 Lease/Watchdog 追踪；
+ * - 若超时后在途清理稍晚自然收敛且 `!w.isRunning()`，异步转正为 `closed` 并触发 `onLateConfirmed`。
+ */
+export async function confirmMemberCleanup(params: {
+  member: ManagedTeamMember;
+  worker: PiRpcWorker | undefined;
+  timeoutMs: number;
+  cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
+  onLateConfirmed?: (member: ManagedTeamMember) => void;
+  manageClosingFlag?: boolean;
+}): Promise<CollabMemberStatus> {
+  const { member, worker, timeoutMs, cleanupWorker, onLateConfirmed, manageClosingFlag = true } = params;
+  member.status = "closing";
+  if (manageClosingFlag) member.closing = true;
+  try {
+    if (!worker) {
+      member.status = "closed";
+      member.closeError = undefined;
+      return "closed";
+    }
+    const cleanupPromise = Promise.resolve().then(() => cleanupWorker(worker));
+    const res = await withBoundedTimeout(cleanupPromise, timeoutMs);
+    if (res.status === "ok" && !worker.isRunning()) {
+      member.status = "closed";
+      member.closeError = undefined;
+      return "closed";
+    }
+    member.status = "close_unconfirmed";
+    member.closeError =
+      res.status === "timeout"
+        ? `cleanup_timeout_after_${Math.max(10, Math.floor(timeoutMs))}ms`
+        : res.status === "error"
+          ? `cleanup_error: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(0, 200)
+          : "worker_still_running_after_cleanup";
+    if (res.status === "timeout") {
+      void cleanupPromise.then(
+        () => {
+          if (member.status === "close_unconfirmed" && !member.closing && !worker.isRunning()) {
+            member.status = "closed";
+            member.closeError = undefined;
+            onLateConfirmed?.(member);
+          }
+        },
+        () => undefined,
+      );
+    }
+    return "close_unconfirmed";
+  } finally {
+    if (manageClosingFlag) member.closing = false;
+  }
 }
 
 function estimateEventPayloadChars(ev: CollabEventRecord): number {

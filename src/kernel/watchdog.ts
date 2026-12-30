@@ -23,6 +23,8 @@ export class KernelWatchdog {
   private activeWorkers = new Map<string, PiRpcWorker>();
   /** 关停完成后仍未确认释放的远端容器（诚实保留状态，绝不静默清空伪装已释放） */
   public readonly unconfirmedContainers = new Set<string>();
+  /** 关停完成后仍未确认退出的 Worker 进程 ID（绝不静默清空伪装已退出） */
+  public readonly unconfirmedWorkers = new Set<string>();
   private shuttingDown = false;
   private shutdownPromise: Promise<void> | null = null;
   private signalHandlersInstalled = false;
@@ -107,21 +109,43 @@ export class KernelWatchdog {
       }
       this.activeLeases.clear();
 
-      // 2. 兜底关停任何未被 Lease 确认停止的活跃 Pi Worker
+      // 2. 兜底关停任何未被 Lease 确认停止的活跃 Pi Worker；仅确认退出后才从 activeWorkers 摘除，
+      //    未确认退出的进程诚实保留在 activeWorkers 与 unconfirmedWorkers 中
       const standaloneWorkers = Array.from(this.activeWorkers.values()).filter(
         (w) => !confirmedLeaseWorkers.has(w.workerId),
       );
       if (standaloneWorkers.length > 0) {
-        const workerStops = standaloneWorkers.map((w) =>
-          w.shutdown(Math.min(3_000, timeoutMs / 2)).catch(() => undefined),
-        );
+        const workerStops = standaloneWorkers.map(async (w) => {
+          try {
+            await w.shutdown(Math.min(3_000, timeoutMs / 2));
+            if (!w.isRunning()) {
+              this.activeWorkers.delete(w.workerId);
+              this.unconfirmedWorkers.delete(w.workerId);
+            } else {
+              this.unconfirmedWorkers.add(w.workerId);
+            }
+          } catch {
+            this.unconfirmedWorkers.add(w.workerId);
+          }
+        });
         const wTimer = new Promise<void>((r) => {
           const t = setTimeout(r, Math.min(3_500, timeoutMs / 2));
           t.unref();
         });
         await Promise.race([Promise.allSettled(workerStops), wTimer]);
+        for (const w of standaloneWorkers) {
+          if (w.isRunning()) {
+            this.unconfirmedWorkers.add(w.workerId);
+          } else {
+            this.activeWorkers.delete(w.workerId);
+            this.unconfirmedWorkers.delete(w.workerId);
+          }
+        }
       }
-      this.activeWorkers.clear();
+      for (const wid of confirmedLeaseWorkers) {
+        this.activeWorkers.delete(wid);
+        this.unconfirmedWorkers.delete(wid);
+      }
 
       // 3. 对未被 Lease 确认关闭的活跃容器（含 Lease 关闭失败的未确认容器）执行共享 PTY 清理与平台 /close 兜底
       const remainingCodes = Array.from(this.activeContainers).filter(

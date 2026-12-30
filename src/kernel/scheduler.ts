@@ -34,7 +34,9 @@ import {
   extractHostname,
   type AttemptIdentity,
   type QueuedTask,
+  type SchedulerOptions,
 } from "./scheduler_support.js";
+export type { SchedulerOptions };
 import { ChallengeStateStore } from "./state_store.js";
 import type { TSecClient } from "./tsec_client.js";
 import type {
@@ -56,36 +58,6 @@ import { sleep } from "./utils.js";
 import type { KernelWatchdog } from "./watchdog.js";
 import { executeLeadSessionOnPool, type LiveWorkerPool } from "./worker_pool.js";
 import { runLegacyWavesLoop } from "./wave_runner.js";
-
-export interface SchedulerOptions {
-  runId?: string;
-  client: TSecClient;
-  proxy: LocalLlmProxy;
-  watchdog: KernelWatchdog;
-  profile: ProfileConfig;
-  runsDir: string;
-  onlyCodes?: string[];
-  skipCodes?: Set<string>;
-  strategy?: StrategyHooks;
-  piBinary?: string;
-  slotRetryDelayMs?: number;
-  /** 平台 502/503/504/429 背压时的跨槽共享指数退避基数（默认 15000ms） */
-  platformBackoffBaseMs?: number;
-  /** 平台背压退避单次上限（默认 120000ms） */
-  platformBackoffMaxMs?: number;
-  /** 单题因平台 503 等背压可重排队的最大次数（默认 6 次，覆盖数分钟平台抖动） */
-  maxPlatformRetries?: number;
-  /** 离线评测模式下的 L0 本机出网守卫代理端口（启用后同步开启 blockPublicInternet 静态+运行时双拦截） */
-  offlineProxyPort?: number;
-  /** 平台并发名额已满（409 max active）时的退避基数（默认 30000ms；名额可能被长任务占住数分钟） */
-  capacityBackoffBaseMs?: number;
-  /** 平台并发名额已满退避单次上限（默认 180000ms） */
-  capacityBackoffMaxMs?: number;
-  /** 单题在“容量已满”状态下的最大等待次数（默认 8 次，约覆盖 10 分钟；超过则诚实落回 PLATFORM_ERROR） */
-  maxCapacityWaits?: number;
-  ui?: TerminalUI;
-  onChallengeComplete?: (summary: ChallengeRunSummary, allSoFar: ChallengeRunSummary[]) => void;
-}
 
 /**
  * L0 核心调度器：事件驱动的双轨并发调度引擎（默认 3 槽并发）。
@@ -439,13 +411,18 @@ export class DualTrackScheduler {
       clearUiSlot: (sid) => this.opts.ui?.clearSlot(sid),
       onStopSurvivingWorker: async (w) => {
         const piWorker = w as PiRpcWorker;
+        // 必须先确认子进程真正退出，再解除 Watchdog、UI 与代理注册；未退出则抛错保留外层追踪
+        await piWorker.shutdown();
+        if (piWorker.isRunning()) {
+          throw new Error(`Surviving worker ${piWorker.workerId} still running after shutdown`);
+        }
         this.opts.watchdog.untrackWorker(piWorker.workerId);
         this.opts.ui?.removeSlotLane(slotId, piWorker.workerId);
-        await piWorker.shutdown();
         this.opts.proxy.unregisterWorker(piWorker.workerToken);
       },
     });
 
+    const registeredOfflineHosts: string[] = [];
     try {
       if (task.pass === 1) {
         store.addGoal(`Capture ${ch.flag_count} flag(s) for ${ch.unique_code} (${ch.name})`, ch.description);
@@ -503,10 +480,16 @@ export class DualTrackScheduler {
       this.opts.proxy.registerChallengeLog(ch.unique_code, store.proxyLogPath, task.pass);
       const currentIps = new Set(
         started.container_addr
-          .map((a) => a.replace(/^https?:\/\//i, "").split(":")[0])
+          .map((a) => a.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0])
           .filter(Boolean),
       );
       lease.setTargetIps(currentIps);
+      if (this.opts.offlineTargetRegistry) {
+        for (const h of currentIps) {
+          this.opts.offlineTargetRegistry.addAllowedHost(h);
+          registeredOfflineHosts.push(h);
+        }
+      }
 
       this.opts.ui?.updateSlot(slotId, { phase: "Preflight", lastAction: "passive recon" });
       const preflight = this.opts.strategy?.preflight
@@ -845,10 +828,15 @@ export class DualTrackScheduler {
     };
 
     const cleanupWorker = async (worker: PiRpcWorker): Promise<void> => {
+      // 关键不变量：必须先确认 worker.shutdown() 真正退出（!isRunning），才可摘除 Lease、Watchdog 与代理注册；
+      // 若 shutdown 超时、抛错或进程仍存活，必须保留追踪供外层 AttemptLease/Watchdog 兜底回收。
+      await worker.shutdown();
+      if (worker.isRunning()) {
+        throw new Error(`Worker ${worker.workerId} still running after shutdown`);
+      }
       lease.detachWorker(worker);
       this.opts.watchdog.untrackWorker(worker.workerId);
       this.opts.ui?.removeSlotLane(slotId, worker.workerId);
-      await worker.shutdown();
       this.opts.proxy.unregisterWorker(worker.workerToken);
       syncSlotGraphStats();
     };
@@ -942,6 +930,9 @@ export class DualTrackScheduler {
     }
     } finally {
       clearInterval(budgetTimer);
+      for (const h of registeredOfflineHosts) {
+        this.opts.offlineTargetRegistry?.removeAllowedHost(h);
+      }
       this.opts.proxy.unregisterChallengeLog(ch.unique_code);
       // 硬不变量：通过 AttemptLease 单点幂等释放（与 Watchdog 共享同一 releasePromise）；
       // 仅当全部释放确认成功后才从 Watchdog 摘除 Lease，释放失败时诚实上报 unconfirmedResources。

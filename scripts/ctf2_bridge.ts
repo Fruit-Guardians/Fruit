@@ -51,6 +51,7 @@ export interface Ctf2BridgeOptions {
   competitionId?: string;
   stageId?: string;
   category?: string;
+  excludeCategories?: string[];
   difficulty?: string;
   limit?: number;
   sort?: Ctf2SortMode;
@@ -174,12 +175,17 @@ export function rankAndFilterStubs(
     sort?: Ctf2SortMode;
     minPoints?: number;
     containerFilter?: Ctf2ContainerFilter;
+    excludeCategories?: string[];
     skipCodes?: ReadonlySet<string>;
   },
 ): Ctf2ChallengeStub[] {
+  const excludedCats = new Set(
+    (opts.excludeCategories ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean),
+  );
   const filtered = stubs.filter((s) => {
     const code = sanitizeCode(s.friendlyId || s.challengeId);
     if (opts.skipCodes?.has(code)) return false;
+    if (excludedCats.size > 0 && excludedCats.has((s.category ?? "").trim().toLowerCase())) return false;
     if (opts.minPoints !== undefined && (s.points ?? 0) < opts.minPoints) return false;
     if (opts.containerFilter === "static" && s.hasContainer) return false;
     if (opts.containerFilter === "container" && !s.hasContainer) return false;
@@ -203,26 +209,33 @@ export function normalizeCtf2AccessAddrs(envData: Record<string, unknown>): stri
   const out: string[] = [];
   const seen = new Set<string>();
 
-  const pushRaw = (raw: string): void => {
+  const pushRaw = (raw: string, forceTls = false): void => {
     const s = raw.trim();
     if (!s) return;
-    // 处理 `nc host port` / `ncat --ssl host port` 文本格式
+    // 处理 `nc host port` / `ncat --ssl host port` 文本格式：保留 TLS/SSL 协议前缀，避免 Preflight 与 Worker 盲猜明文 TCP
     const ncMatch = /\b(?:nc|ncat|netcat)\s+(?:-[a-zA-Z0-9-]+\s+)*([a-zA-Z0-9.-]+)\s+(\d{1,5})\b/.exec(s);
     if (ncMatch) {
-      const addr = `${ncMatch[1]}:${ncMatch[2]}`;
+      const isTls = forceTls || /\s(?:--ssl|--tls)\b/i.test(s);
+      const addr = isTls ? `tls://${ncMatch[1]}:${ncMatch[2]}` : `${ncMatch[1]}:${ncMatch[2]}`;
       if (!seen.has(addr)) {
         seen.add(addr);
         out.push(addr);
       }
       return;
     }
-    // 处理标准 URL（保留 https:// 协议前缀；http:// 与 tcp:// 归一化为 host:port 贴合 TSecBench 习惯）
+    // 处理标准 URL（保留 https:// 与 tls://；ssl:// 归一化为 tls://；http:// 与 tcp:// 归一化为 host:port 贴合 TSecBench 习惯）
     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
       try {
         const u = new URL(s);
         const port = u.port || (u.protocol === "https:" ? "443" : u.protocol === "http:" ? "80" : "");
         if (u.hostname && port) {
-          const normalized = u.protocol === "https:" ? `https://${u.hostname}:${port}` : `${u.hostname}:${port}`;
+          const isTls = forceTls || u.protocol === "tls:" || u.protocol === "ssl:";
+          const normalized =
+            u.protocol === "https:"
+              ? `https://${u.hostname}:${port}`
+              : isTls
+                ? `tls://${u.hostname}:${port}`
+                : `${u.hostname}:${port}`;
           if (!seen.has(normalized)) {
             seen.add(normalized);
             out.push(normalized);
@@ -235,7 +248,7 @@ export function normalizeCtf2AccessAddrs(envData: Record<string, unknown>): stri
     }
     const hpMatch = /^([a-zA-Z0-9.-]+):(\d{1,5})$/.exec(s);
     if (hpMatch) {
-      const addr = `${hpMatch[1]}:${hpMatch[2]}`;
+      const addr = forceTls ? `tls://${hpMatch[1]}:${hpMatch[2]}` : `${hpMatch[1]}:${hpMatch[2]}`;
       if (!seen.has(addr)) {
         seen.add(addr);
         out.push(addr);
@@ -248,21 +261,25 @@ export function normalizeCtf2AccessAddrs(envData: Record<string, unknown>): stri
     for (const item of urlsRaw) {
       if (item && typeof item === "object") {
         const rec = item as Record<string, unknown>;
+        const recProto = String(rec.protocol ?? rec.type ?? "").trim().toLowerCase();
+        const isTlsRec = recProto === "tls" || recProto === "ssl" || rec.tls === true || rec.ssl === true;
         if (typeof rec.web_url === "string" && rec.web_url.trim()) {
-          pushRaw(rec.web_url);
+          pushRaw(rec.web_url, isTlsRec);
         } else if (typeof rec.url === "string" && rec.url.trim()) {
-          pushRaw(rec.url);
+          pushRaw(rec.url, isTlsRec);
         }
       } else if (typeof item === "string") {
         pushRaw(item);
       }
     }
   }
+  const topProto = String(envData.protocol ?? "").trim().toLowerCase();
+  const topTls = topProto === "tls" || topProto === "ssl" || envData.tls === true || envData.ssl === true;
   if (typeof envData.web_url === "string" && envData.web_url.trim()) {
-    pushRaw(envData.web_url);
+    pushRaw(envData.web_url, topTls);
   }
   if (typeof envData.access_url === "string" && envData.access_url.trim()) {
-    pushRaw(envData.access_url);
+    pushRaw(envData.access_url, topTls);
   }
   return out;
 }
@@ -320,6 +337,7 @@ export class Ctf2Bridge {
   private readonly competitionId?: string;
   private readonly stageId?: string;
   private readonly category?: string;
+  private readonly excludeCategories: string[];
   private readonly difficulty?: string;
   private readonly limit: number;
   private readonly sort: Ctf2SortMode;
@@ -356,6 +374,7 @@ export class Ctf2Bridge {
     this.competitionId = opts.competitionId;
     this.stageId = opts.stageId;
     this.category = opts.category;
+    this.excludeCategories = (opts.excludeCategories ?? []).map((c) => c.trim()).filter(Boolean);
     this.difficulty = opts.difficulty;
     this.limit = Math.min(250, Math.max(1, opts.limit ?? 20));
     this.sort = opts.sort ?? "default";
@@ -703,15 +722,13 @@ export class Ctf2Bridge {
         }
       }
     } else if (this.groundId) {
-      // CTF² 练习场列表接口每页上限 50 题；翻页拉齐以便全局按分值排序或筛选静/动态池（最多 20 页 = 1000 题）
-      const needFullScan =
-        this.sort === "points" ||
-        this.minPoints !== undefined ||
-        this.containerFilter !== "all" ||
-        this.skipCodes.size > 0;
+      // CTF² 练习场列表接口每页上限 50 题；最多翻 70 页覆盖 3,500 题大型题库（如 BUUCTF），
+      // 若无需全局按分值排序，凑够过滤后的 limit 条即提前止步，深翻页时附加轻量节流避免触发 120 reads/min 限流
+      const needGlobalSort = this.sort === "points";
       const seenIds = new Set<string>();
-      const maxPages = 20;
+      const maxPages = 70;
       for (let page = 1; page <= maxPages; page++) {
+        if (page > 15) await sleep(150);
         const q = new URLSearchParams({ unsolved_only: "true", page: String(page), limit: "50" });
         if (this.category) q.set("category", this.category);
         if (this.difficulty) q.set("difficulty", this.difficulty);
@@ -750,11 +767,23 @@ export class Ctf2Bridge {
         }
         const totalPage = typeof res.data?.total_page === "number" ? res.data.total_page : undefined;
         if (added === 0 || items.length < 50 || (totalPage !== undefined && page >= totalPage)) break;
-        if (!needFullScan && stubs.length >= this.limit) break;
+        if (!needGlobalSort) {
+          const matchedSoFar = rankAndFilterStubs(stubs, {
+            sort: "default",
+            minPoints: this.minPoints,
+            containerFilter: this.containerFilter,
+            excludeCategories: this.excludeCategories,
+            skipCodes: this.skipCodes,
+          });
+          if (matchedSoFar.length >= this.limit) break;
+        }
       }
     } else {
       const fetchLimit =
-        this.sort === "points" || this.containerFilter !== "all" || this.skipCodes.size > 0
+        this.sort === "points" ||
+        this.containerFilter !== "all" ||
+        this.excludeCategories.length > 0 ||
+        this.skipCodes.size > 0
           ? Math.min(100, Math.max(this.limit * 2, 50))
           : Math.min(100, this.limit);
       const q = new URLSearchParams({ source: this.source, limit: String(fetchLimit) });
@@ -799,6 +828,7 @@ export class Ctf2Bridge {
       sort: this.sort,
       minPoints: this.minPoints,
       containerFilter: this.containerFilter,
+      excludeCategories: this.excludeCategories,
       skipCodes: this.skipCodes,
     });
 
@@ -1246,6 +1276,10 @@ function parseBridgeCli(argv: string[]): {
     else if (a === "--competition" && ownArgs[i + 1]) bridgeOpts.competitionId = ownArgs[++i];
     else if (a === "--stage" && ownArgs[i + 1]) bridgeOpts.stageId = ownArgs[++i];
     else if (a === "--category" && ownArgs[i + 1]) bridgeOpts.category = ownArgs[++i];
+    else if (a === "--exclude-category" && ownArgs[i + 1]) {
+      const items = ownArgs[++i].split(",").map((s) => s.trim()).filter(Boolean);
+      bridgeOpts.excludeCategories = [...(bridgeOpts.excludeCategories ?? []), ...items];
+    }
     else if (a === "--difficulty" && ownArgs[i + 1]) bridgeOpts.difficulty = ownArgs[++i];
     else if (a === "--limit" && ownArgs[i + 1]) bridgeOpts.limit = Number(ownArgs[++i]);
     else if (a === "--sort" && ownArgs[i + 1]) bridgeOpts.sort = ownArgs[++i] as Ctf2SortMode;
@@ -1281,6 +1315,7 @@ Bridge Options:
   --competition <uuid>                 Target a specific Agent competition UUID
   --stage <uuid>                       Optional competition stage UUID
   --category <name>                    Filter category (e.g. WEB, PWN, REVERSE, CRYPTO, MISC)
+  --exclude-category <a,b>             Exclude categories (comma-separated, e.g. PWN or PWN,BLOCKCHAIN)
   --difficulty <level>                 Filter difficulty (e.g. Easy, Medium, Hard)
   --limit <N>                          Max challenges per batch (default: 20, max: 250)
   --sort <default|points>              Sort candidates (points = points DESC, Easy->Hard, solves DESC)

@@ -73,7 +73,7 @@ export function listSharedPtySessions(challengeCode: string): SharedPtyInfo[] {
   const socket = sharedTmuxSocketName(challengeCode);
   let raw = "";
   try {
-    raw = runTmux(socket, ["list-sessions", "-F", "#{session_name}\t#{pane_current_command}"], 2_000).trim();
+    raw = runTmux(socket, ["list-sessions", "-F", "#{session_name}\t#{pane_current_command}\t#{pane_dead}"], 2_000).trim();
   } catch {
     return [];
   }
@@ -81,7 +81,8 @@ export function listSharedPtySessions(challengeCode: string): SharedPtyInfo[] {
 
   const sessions: SharedPtyInfo[] = [];
   for (const line of raw.split("\n").slice(0, 8)) {
-    const [nameRaw, cmdRaw] = line.split("\t");
+    const [nameRaw, cmdRaw, deadRaw] = line.split("\t");
+    if (deadRaw?.trim() === "1") continue;
     const name = (nameRaw ?? "").trim();
     if (!name) continue;
     const command = (cmdRaw ?? "").trim() || "sh";
@@ -111,6 +112,34 @@ export interface PtyActionParams {
   lines?: number;
 }
 
+/** 查询指定 tmux 会话是否存在及其进程存活状态（使用 `list-panes -t =<sess>` 精确核验，配合 `remain-on-exit on` 保留退出后现场输出） */
+function inspectPaneState(
+  socket: string,
+  sess: string,
+  env?: NodeJS.ProcessEnv,
+): { exists: boolean; dead: boolean; exitCode?: string } {
+  const exactTarget = `=${sess}`;
+  try {
+    const raw = runTmux(
+      socket,
+      ["list-panes", "-t", exactTarget, "-F", "#{pane_dead}:#{pane_dead_status}"],
+      5_000,
+      env,
+    )
+      .trim()
+      .split("\n")[0] ?? "";
+    if (!raw) return { exists: false, dead: false };
+    const [deadStr, codeStr] = raw.split(":");
+    return {
+      exists: true,
+      dead: deadStr === "1",
+      exitCode: codeStr !== undefined && codeStr !== "" ? codeStr : undefined,
+    };
+  } catch {
+    return { exists: false, dead: false };
+  }
+}
+
 export async function executePtyAction(
   socket: string,
   cwd: string,
@@ -119,7 +148,12 @@ export async function executePtyAction(
 ): Promise<string> {
   if (params.action === "list") {
     try {
-      const out = runTmux(socket, ["list-sessions", "-F", "#{session_name}"], 10_000, env).trim();
+      const out = runTmux(
+        socket,
+        ["list-sessions", "-F", "#{session_name}#{?pane_dead, (exited:#{pane_dead_status}), (running)}"],
+        10_000,
+        env,
+      ).trim();
       return `[pty list]\n${out || "(no active sessions)"}`;
     } catch {
       return `[pty list]\n(no active sessions)`;
@@ -135,6 +169,8 @@ export async function executePtyAction(
     } catch {
       // Session didn't exist yet
     }
+    // 在同一 tmux 命令序列内原子启用 `remain-on-exit on`，确保即使短命命令在毫秒内退出或崩溃，
+    // 窗格和最后输出也完整保留，杜绝 `no server running` 丢失报错现场。
     runTmux(
       socket,
       [
@@ -149,31 +185,69 @@ export async function executePtyAction(
         "-y",
         "60",
         startCmd,
+        ";",
+        "set-option",
+        "-t",
+        sess,
+        "remain-on-exit",
+        "on",
       ],
       10_000,
       env,
     );
     const waitMs = Math.min(Math.max(params.wait_ms ?? 300, 50), 5000);
     await sleep(waitMs);
+    const state = inspectPaneState(socket, sess, env);
+    if (!state.exists) {
+      return `[pty open:${sess}] session exited immediately before output could be captured.`;
+    }
     const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", "-120"], 10_000, env));
-    return `[pty open:${sess}]\n${out.trimEnd()}`;
+    const suffix = state.dead
+      ? `\n[pty session exited${state.exitCode !== undefined ? ` with code ${state.exitCode}` : ""}]`
+      : "";
+    return `[pty open:${sess}]\n${out.trimEnd()}${suffix}`;
   }
 
   if (params.action === "send") {
+    const beforeState = inspectPaneState(socket, sess, env);
+    if (!beforeState.exists) {
+      return `[pty send:${sess}] session not found (closed or never opened). Use action='list' or action='open'.`;
+    }
+    const lines = Math.min(Math.max(params.lines ?? 120, 20), 500);
+    if (beforeState.dead) {
+      const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`], 10_000, env));
+      return `[pty send:${sess}] session already exited${beforeState.exitCode !== undefined ? ` (code ${beforeState.exitCode})` : ""}; final output:\n${out.trimEnd()}`;
+    }
     const text = params.input ?? "";
-    runTmux(socket, ["send-keys", "-t", sess, "-l", text]);
-    runTmux(socket, ["send-keys", "-t", sess, "Enter"]);
+    runTmux(socket, ["send-keys", "-t", sess, "-l", text], 10_000, env);
+    runTmux(socket, ["send-keys", "-t", sess, "Enter"], 10_000, env);
     const waitMs = Math.min(Math.max(params.wait_ms ?? 500, 50), 15_000);
     await sleep(waitMs);
-    const lines = Math.min(Math.max(params.lines ?? 120, 20), 500);
-    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`]));
-    return `[pty send:${sess}]\n${out.trimEnd()}`;
+    const afterState = inspectPaneState(socket, sess, env);
+    if (!afterState.exists) {
+      return `[pty send:${sess}] session closed during execution.`;
+    }
+    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`], 10_000, env));
+    const suffix = afterState.dead
+      ? `\n[pty session exited${afterState.exitCode !== undefined ? ` with code ${afterState.exitCode}` : ""}]`
+      : "";
+    return `[pty send:${sess}]\n${out.trimEnd()}${suffix}`;
   }
 
   if (params.action === "read") {
+    if (typeof params.wait_ms === "number" && params.wait_ms > 0) {
+      await sleep(Math.min(params.wait_ms, 15_000));
+    }
+    const state = inspectPaneState(socket, sess, env);
+    if (!state.exists) {
+      return `[pty read:${sess}] session not found (closed or never opened). Use action='list' or action='open'.`;
+    }
     const lines = Math.min(Math.max(params.lines ?? 120, 20), 500);
-    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`]));
-    return `[pty read:${sess}]\n${out.trimEnd()}`;
+    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`], 10_000, env));
+    const suffix = state.dead
+      ? `\n[pty session exited${state.exitCode !== undefined ? ` with code ${state.exitCode}` : ""}]`
+      : "";
+    return `[pty read:${sess}]\n${out.trimEnd()}${suffix}`;
   }
 
   if (params.action === "close") {

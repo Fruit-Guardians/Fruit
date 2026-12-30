@@ -492,6 +492,9 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
   const plannerBaseUrl = process.env.FRUIT_PLANNER_BASE_URL || undefined;
   const plannerApiKey = process.env.FRUIT_PLANNER_API_KEY || undefined;
   const advisorModel = process.env.FRUIT_ADVISOR_MODEL || profile.plannerModel;
+  const visionBaseUrl = process.env.FRUIT_VISION_BASE_URL || undefined;
+  const visionApiKey = process.env.FRUIT_VISION_API_KEY || undefined;
+  const visionModel = process.env.FRUIT_VISION_MODEL || undefined;
   const proxy = new LocalLlmProxy({
     upstreamBaseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1",
     apiKeys,
@@ -499,6 +502,9 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     plannerBaseUrl,
     plannerApiKey,
     advisorModel,
+    visionBaseUrl,
+    visionApiKey,
+    visionModel,
   });
 
   await proxy.start();
@@ -729,6 +735,9 @@ async function main(): Promise<void> {
   const fallbackBaseUrl = process.env.FRUIT_FALLBACK_BASE_URL || undefined;
   const fallbackApiKey = process.env.FRUIT_FALLBACK_API_KEY || undefined;
   const fallbackModel = process.env.FRUIT_FALLBACK_MODEL || undefined;
+  const visionBaseUrl = process.env.FRUIT_VISION_BASE_URL || undefined;
+  const visionApiKey = process.env.FRUIT_VISION_API_KEY || undefined;
+  const visionModel = process.env.FRUIT_VISION_MODEL || undefined;
   const proxy = new LocalLlmProxy({
     upstreamBaseUrl: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1",
     apiKeys,
@@ -741,6 +750,9 @@ async function main(): Promise<void> {
     fallbackBaseUrl,
     fallbackApiKey,
     fallbackModel,
+    visionBaseUrl,
+    visionApiKey,
+    visionModel,
   });
 
   const ui = new TerminalUI({
@@ -837,6 +849,7 @@ async function main(): Promise<void> {
     model: profile.model,
     plannerModel: profile.plannerModel,
     heterogeneousPlanner: Boolean(plannerBaseUrl),
+    visionModel,
     maxConcurrency: profile.maxConcurrency,
     hosted: process.env.TSECBENCH_HOSTED === "true",
     offline: Boolean(profile.offline),
@@ -859,6 +872,7 @@ async function main(): Promise<void> {
       skipCodes: skipCodes.size > 0 ? skipCodes : undefined,
       strategy,
       offlineProxyPort,
+      offlineTargetRegistry: offlineGuard ?? undefined,
       ui,
       onChallengeComplete: (_summary, allSoFar) => {
         mergeAndPersist(allSoFar, "running");

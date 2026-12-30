@@ -223,6 +223,9 @@ export async function runSecurityMission(
     onStopSurvivingWorker: async (w) => {
       const piWorker = w as PiRpcWorker;
       await piWorker.shutdown();
+      if (piWorker.isRunning()) {
+        throw new Error(`Surviving worker ${piWorker.workerId} still running after shutdown`);
+      }
       deps.proxy.unregisterWorker(piWorker.workerToken);
     },
   });
@@ -252,6 +255,7 @@ export async function runSecurityMission(
   if (envConstraints.blockPublicInternet) {
     offlineGuard = new OfflineEgressProxy({
       llmProxyPort: deps.proxy.getPort(),
+      allowedHosts: spec.allowedHosts,
       environmentConstraints: envConstraints,
       onBlock: ({ host, method, reason }) => {
         appendRunEvent(deps.runDir, {
@@ -273,8 +277,12 @@ export async function runSecurityMission(
   let errorMessage: string | undefined;
 
   const cleanupWorker = async (worker: PiRpcWorker): Promise<void> => {
-    lease.detachWorker(worker);
+    // 必须先确认子进程退出，才可从 Lease 摘除并注销代理令牌，防止进程泄漏
     await worker.shutdown();
+    if (worker.isRunning()) {
+      throw new Error(`Worker ${worker.workerId} still running after shutdown`);
+    }
+    lease.detachWorker(worker);
     deps.proxy.unregisterWorker(worker.workerToken);
   };
 

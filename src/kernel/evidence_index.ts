@@ -268,18 +268,43 @@ function walkRelFiles(rootDir: string, subDir: string, maxFiles: number, depthLi
 }
 
 /**
- * 构建零预筛选偏见的客观文件清单（Evidence Index），供判断 Agent 自行决定查阅哪些一手文件：
+ * 构建零预筛选偏见的客观文件清单（Evidence Index），供判断 Agent 或执行期 Lead 自行决定查阅哪些一手文件：
  * 仅列出相对路径、体积与行数，绝不替模型摘要或裁切正文。
+ * - 默认面向 Reasoner（`read_file / grep_files / list_dir`，路径相对 `challengeDir`）；
+ * - 传入 `workerView: { workerDir }` 时面向执行期 Worker/Lead（`read / grep / find / ls`，路径直接按 `workerDir` 换算为 `../../ro/...` 等可用相对路径，消除开局 `ENOENT`）。
  */
 export function buildChallengeFileIndex(
   challengeDir: string,
-  options: { recentArtifacts?: string[]; excludeInternalLogs?: boolean; cleanResetPass?: number } = {},
+  options: {
+    recentArtifacts?: string[];
+    excludeInternalLogs?: boolean;
+    cleanResetPass?: number;
+    workerView?: { workerDir: string };
+  } = {},
 ): string {
   const root = resolveChallengeRoot(challengeDir);
   const recentSet = new Set(options.recentArtifacts ?? []);
   const isCleanPass = typeof options.cleanResetPass === "number" && options.cleanResetPass >= 2;
   const passToken = isCleanPass ? `-p${options.cleanResetPass}-` : "";
-  const sections: string[] = ["## Available Challenge Files (Inspect Freely via read_file / grep_files / list_dir)"];
+  const workerBase = options.workerView
+    ? (() => {
+        try {
+          return fs.realpathSync(options.workerView.workerDir);
+        } catch {
+          return path.resolve(root, path.relative(path.resolve(challengeDir), path.resolve(options.workerView.workerDir)));
+        }
+      })()
+    : null;
+  const displayRel = (relFromRoot: string): string => {
+    if (!workerBase) return relFromRoot;
+    const rel = path.relative(workerBase, path.join(root, relFromRoot)).split(path.sep).join("/");
+    return rel || ".";
+  };
+  const sections: string[] = [
+    workerBase
+      ? "## Available Challenge Files (Paths relative to your cwd; inspect via read / grep / find / ls)"
+      : "## Available Challenge Files (Inspect Freely via read_file / grep_files / list_dir)",
+  ];
 
   // 1. 核心状态与图谱文件（执行期 Team Lead 隐藏 trace.jsonl/llm_proxy.jsonl；Pass 2 洁净重置同步隐藏 Pass 1 图谱叙事）
   const coreFiles = isCleanPass
@@ -291,7 +316,7 @@ export function buildChallengeFileIndex(
   for (const rel of coreFiles) {
     const abs = path.join(root, rel);
     if (fs.existsSync(abs)) {
-      coreLines.push(`- \`${rel}\` (${formatMeta(abs)})`);
+      coreLines.push(`- \`${displayRel(rel)}\` (${formatMeta(abs)})`);
     }
   }
   if (coreLines.length) {
@@ -304,7 +329,7 @@ export function buildChallengeFileIndex(
     for (const rel of recentSet) {
       const abs = path.join(root, rel);
       if (fs.existsSync(abs)) {
-        latestLines.push(`- \`${rel}\` (${formatMeta(abs)}) [LATEST WAVE]`);
+        latestLines.push(`- \`${displayRel(rel)}\` (${formatMeta(abs)}) [LATEST WAVE]`);
       }
     }
     if (latestLines.length) {
@@ -316,8 +341,8 @@ export function buildChallengeFileIndex(
   const roFiles = walkRelFiles(root, "ro", 30, 3);
   if (roFiles.length) {
     sections.push(
-      "### Original Read-Only Inputs (`ro/`)",
-      ...roFiles.map((rel) => `- \`${rel}\` (${formatMeta(path.join(root, rel))})`),
+      `### Original Read-Only Inputs (\`${displayRel("ro")}/\`)`,
+      ...roFiles.map((rel) => `- \`${displayRel(rel)}\` (${formatMeta(path.join(root, rel))})`),
     );
   }
 
@@ -329,8 +354,8 @@ export function buildChallengeFileIndex(
   });
   if (artFiles.length) {
     sections.push(
-      "### Artifacts & Archived Logs (`artifacts/`)",
-      ...artFiles.slice(-25).map((rel) => `- \`${rel}\` (${formatMeta(path.join(root, rel))})`),
+      `### Artifacts & Archived Logs (\`${displayRel("artifacts")}/\`)`,
+      ...artFiles.slice(-25).map((rel) => `- \`${displayRel(rel)}\` (${formatMeta(path.join(root, rel))})`),
     );
   }
 
@@ -340,8 +365,8 @@ export function buildChallengeFileIndex(
   );
   if (workerFiles.length) {
     sections.push(
-      "### Worker Scripts & Outputs (`workers/`)",
-      ...workerFiles.slice(-20).map((rel) => `- \`${rel}\` (${formatMeta(path.join(root, rel))})`),
+      `### Worker Scripts & Outputs (\`${displayRel("workers")}/\`)`,
+      ...workerFiles.slice(-20).map((rel) => `- \`${displayRel(rel)}\` (${formatMeta(path.join(root, rel))})`),
     );
   }
 

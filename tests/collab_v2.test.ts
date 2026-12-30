@@ -18,7 +18,9 @@ import {
   CollabRuntime,
   prepareCleanForkSnapshot,
 } from "../src/kernel/collab_runtime.js";
+import { withBoundedTimeout } from "../src/kernel/collab_ipc.js";
 import { buildChallengeFileIndex } from "../src/kernel/evidence_index.js";
+import { AttemptLease } from "../src/kernel/lifecycle.js";
 import { LocalLlmProxy, resolveObservationMaskWatermark } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker, resolveWorkerRuntimeSpec } from "../src/kernel/pi_runner.js";
 import {
@@ -26,6 +28,7 @@ import {
   buildRunDiagnostics,
   formatChallengeInspectReport,
   formatRunDiagnosticsMarkdown,
+  writeRunSummary,
 } from "../src/kernel/report.js";
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
 import {
@@ -1763,8 +1766,9 @@ test("C2-16: Review R2-5 & R2-9 — Closing processes stay counted in physical m
     await rt1.spawnMembers([{ title: "W1", task: "Hold", mode: "team" }]);
     const closeP = rt1.closeMember("w1", "lead_closed");
     await new Promise((r) => setTimeout(r, 15));
-    // While w1's abort is pending, physical live is 1 AND reported warm MUST still be 1!
+    // While w1's abort is pending, physical live is 1, snapshot MUST expose status="closing", AND reported warm MUST still be 1!
     assert.equal(livePhysical, 1);
+    assert.equal(rt1.listMemberSnapshots().find((m) => m.worker_id === "w1")?.status, "closing");
     assert.equal(rt1.getStats().warm, 1, "Closing worker must still count toward physical warm capacity");
 
     const spawnW2P = rt1.spawnMembers([{ title: "W2", task: "After close", mode: "team" }]);
@@ -1824,7 +1828,11 @@ test("C2-16: Review R2-5 & R2-9 — Closing processes stay counted in physical m
     const t0 = Date.now();
     const closeRes = await rt2.closeMember("w1", "hang_test");
     const elapsedMs = Date.now() - t0;
-    assert.equal(closeRes.ok, true);
+    assert.equal(closeRes.ok, false, "Stalled cleanup MUST NOT fabricate ok=true");
+    assert.equal(closeRes.status, "close_unconfirmed", "Stalled cleanup MUST enter close_unconfirmed instead of closed");
+    assert.match(closeRes.close_error ?? "", /cleanup_timeout_after_/);
+    assert.equal(rt2.listMemberSnapshots().find((m) => m.worker_id === "w1")?.status, "close_unconfirmed");
+    assert.equal(rt2.getStats().warm, 1, "close_unconfirmed worker MUST stay counted in physical warm pool");
     assert.ok(elapsedMs < 650, `End-to-end closeMember must stay within closeBudgetMs=260 (took ${elapsedMs}ms)`);
     assert.equal(concludeCalls, 0, "closeMember must NOT invoke racy LLM concludeWorker during shutdown");
   } finally {
@@ -2204,6 +2212,88 @@ test("C2-21: Runtime-log bypass closure, '/workers' API route false-positive fix
       true,
     );
 
+    // 3b. Pass 2 Lead regression: allow reading own/same-pass relative paths & artifacts after cd to challengeDir,
+    // while strictly blocking bare directory listing (ls artifacts/ / ls workers/) and mixed-clause bypasses!
+    assert.equal(
+      hasPeerIsolatedCommandReference(
+        `cd ${chDir} && ls -la ro/ workers/s1-p2-lead/ 2>/dev/null; cat assets.json`,
+        "s1-p2-lead",
+        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
+      ),
+      false,
+      "Pass 2 Lead cd to challengeDir + ls own relative workers/s1-p2-lead/ MUST be allowed",
+    );
+    assert.equal(
+      hasPeerIsolatedCommandReference(
+        `cd ${chDir} && tail -40 artifacts/live_s1-p2-w1.md 2>/dev/null; tail -30 artifacts/exec_team_s1-p2-w2.md 2>/dev/null`,
+        "s1-p2-lead",
+        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
+      ),
+      false,
+      "Pass 2 Lead reading same-pass artifacts/live_s1-p2-* & exec_team_s1-p2-* MUST be allowed",
+    );
+    assert.equal(
+      hasPeerIsolatedCommandReference(
+        `tail -40 ../../artifacts/live_s1-p2-w1.md`,
+        "s1-p2-lead",
+        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
+      ),
+      false,
+      "Pass 2 Lead reading relative ../../artifacts/live_s1-p2-* MUST be allowed",
+    );
+    assert.equal(
+      hasPeerIsolatedCommandReference(
+        `cd ${chDir} && sed -n '1,20p' artifacts/msg_18_s1-p2-w2.md; ls artifacts/ | head`,
+        "s1-p2-lead",
+        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
+      ),
+      true,
+      "Mixed command appending bare `ls artifacts/` MUST stay blocked",
+    );
+    assert.equal(
+      hasPeerIsolatedCommandReference(
+        `cd ${p2LeadDir} && ls ../../artifacts/`,
+        "s1-p2-lead",
+        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
+      ),
+      true,
+      "Bypass attempt mixing own /workers/s1-p2-lead with `ls ../../artifacts/` MUST stay blocked",
+    );
+    assert.equal(
+      hasPeerIsolatedCommandReference(
+        `ls ${chDir}/workers/s1-p2-w1/out.txt; ls ${chDir}/workers/`,
+        "s1-p2-lead",
+        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
+      ),
+      true,
+      "Mixed command appending bare `ls <chDir>/workers/` MUST stay blocked",
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(artDir, chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
+      true,
+      "Listing bare artifacts directory via file tools MUST be blocked in Pass 2 clean reset",
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(artDir, "s1-p2-w1", "step_0001_bash.log"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
+      false,
+      "Pass 2 Lead reading same-pass worker step artifact MUST be allowed",
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(artDir, "s1-p1-w1", "step_0001_bash.log"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
+      true,
+      "Pass 2 Lead reading Pass 1 worker step artifact MUST be blocked",
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(artDir, "s1-p2-w2", "step_0001_bash.log"), chDir, p2CleanDir),
+      false,
+      "Clean worker (s1-p2-w2) reading its OWN archived step output MUST be allowed",
+    );
+    assert.equal(
+      isPeerIsolatedFilePath(path.join(artDir, "s1-p2-w1", "step_0001_bash.log"), chDir, p2CleanDir),
+      true,
+      "Clean worker (s1-p2-w2) reading sibling s1-p2-w1 archived step output MUST be blocked",
+    );
+
     // 4. Clean teammate (no allowWorkerPrefix) stays strictly quarantined even from same-pass peers & artifacts
     assert.equal(isPeerIsolatedFilePath(path.join(p2W1Dir, "out.txt"), chDir, p2CleanDir), true);
     assert.equal(isPeerIsolatedFilePath(path.join(artDir, "report_s1-p2-w1_1.md"), chDir, p2CleanDir), true);
@@ -2308,5 +2398,221 @@ test("C2-22: Dynamic observation masking watermark scales with worker contextRes
     await proxy.stop();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
     fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("buildChallengeFileIndex workerView aligns paths relative to workerDir and report renders Teammates/Parallel header in team mode", () => {
+  const chDir = makeTempDir("fruit-idx-workerview-");
+  try {
+    const workerDir = path.join(chDir, "workers", "s1-p1-lead");
+    fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
+    fs.mkdirSync(path.join(chDir, "artifacts"), { recursive: true });
+    fs.mkdirSync(workerDir, { recursive: true });
+    fs.writeFileSync(path.join(chDir, "assets.json"), "{}", "utf-8");
+    fs.writeFileSync(path.join(chDir, "ro", "chall.c"), "int main(){return 0;}\n", "utf-8");
+    fs.writeFileSync(path.join(chDir, "artifacts", "preflight.log"), "Domain: binary_pwn\n", "utf-8");
+
+    const workerIdx = buildChallengeFileIndex(chDir, {
+      excludeInternalLogs: true,
+      workerView: { workerDir },
+    });
+    assert.match(workerIdx, /Paths relative to your cwd; inspect via read \/ grep \/ find \/ ls/);
+    assert.doesNotMatch(workerIdx, /read_file/);
+    assert.match(workerIdx, /`\.\.\/\.\.\/assets\.json`/);
+    assert.match(workerIdx, /`\.\.\/\.\.\/ro\/chall\.c`/);
+    assert.match(workerIdx, /`\.\.\/\.\.\/artifacts\/preflight\.log`/);
+
+    // Reasoner view (no workerView) keeps original challengeDir-relative contract
+    const reasonerIdx = buildChallengeFileIndex(chDir);
+    assert.match(reasonerIdx, /read_file \/ grep_files \/ list_dir/);
+    assert.match(reasonerIdx, /`ro\/chall\.c`/);
+
+    // Report summary renders Teammates | Parallel header for team orchestration
+    const runDir = path.join(chDir, "run-team-hdr");
+    const reportPath = writeRunSummary(
+      runDir,
+      [
+        {
+          unique_code: "ch-team-1",
+          name: "ch-team-1",
+          domain: "web",
+          flag_count: 1,
+          accepted_flags: 1,
+          elapsed_sec: 120,
+          prompt_tokens: 10_000,
+          cached_tokens: 8_000,
+          completion_tokens: 500,
+          resets: 1,
+          hot_forked: true,
+          failure_tags: [],
+        },
+      ],
+      {
+        profile: "balanced",
+        model: "test-model",
+        effectiveProfile: { orchestration: "team" },
+      },
+    );
+    const md = fs.readFileSync(reportPath, "utf-8");
+    assert.match(md, /\| Code \| Domain \| Flags \| Time \(s\) \| Teammates \| Parallel \| Tokens \| Failure Tags \|/);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-23: Close lifecycle state machine distinguishes ok/timeout/error, retains tracking on close_unconfirmed, and reconciles late exits", async () => {
+  // 1. withBoundedTimeout MUST distinguish Promise<void> ok vs timeout vs error
+  const okVoid = await withBoundedTimeout(Promise.resolve(), 100);
+  assert.deepEqual(okVoid, { status: "ok", value: undefined });
+  const errRes = await withBoundedTimeout(Promise.reject(new Error("boom")), 100);
+  assert.equal(errRes.status, "error");
+  const keepAlive = setTimeout(() => undefined, 1_500);
+  try {
+    const toRes = await withBoundedTimeout(new Promise<void>(() => undefined), 25);
+    assert.deepEqual(toRes, { status: "timeout" });
+
+    // 2. CollabRuntime: timeout -> close_unconfirmed (retains warm cap & blocks messaging) -> late exit reconciles to closed!
+    const chDir = makeTempDir("fruit-c2-close-sm-");
+    const ch: Challenge = {
+      unique_code: "close-sm-01",
+      name: "Close State Machine",
+      description: "Verify closing -> closed | close_unconfirmed and resource tracking",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    const events: string[] = [];
+    let w1Running = true;
+    let releaseW1Cleanup: (() => void) | null = null;
+    let w2Running = true;
+
+    const rt = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 1,
+      maxWarmWorkers: 1,
+      closeBudgetMs: 120,
+      getDeadlineMs: () => Date.now() + 300_000,
+      getWorkerContextTokens: () => 1_000,
+      onCollabEventLog: (action) => events.push(action),
+      spawnWorker: async (runtimeWid, opts) => {
+        const isW1 = runtimeWid.endsWith("-w1");
+        return {
+          workerId: runtimeWid,
+          isRunning: () => (isW1 ? w1Running : w2Running),
+          getTurnCount: () => 1,
+          getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+          getLastAssistantText: () => "ok",
+          promptAndWait: async () => new Promise<string>(() => undefined),
+          steer: async () => undefined,
+          abort: async () => undefined,
+          shutdown: async () => {
+            if (isW1) {
+              await new Promise<void>((r) => { releaseW1Cleanup = r; });
+              w1Running = false;
+            } else {
+              throw new Error("sigkill_failed");
+            }
+          },
+        } as unknown as PiRpcWorker;
+      },
+      cleanupWorker: async (w) => {
+        await w.shutdown();
+        if (w.isRunning()) throw new Error("still_running");
+      },
+    });
+
+    try {
+      await rt.spawnMembers([{ title: "W1", task: "Run", mode: "team" }]);
+      const c1 = await rt.closeMember("w1", "timeout_case");
+      assert.equal(c1.ok, false);
+      assert.equal(c1.status, "close_unconfirmed");
+      assert.equal(rt.getStats().warm, 1, "Unconfirmed worker must occupy warm slot");
+
+      // Cannot spawn w2 on top of unconfirmed w1 when maxWarmWorkers=1
+      const blockedSpawn = await rt.spawnMembers([{ title: "W2", task: "Blocked", mode: "team" }]);
+      assert.equal(blockedSpawn.spawned[0].ok, false);
+
+      // Cannot deliver messages to close_unconfirmed worker
+      const msgRes = await rt.sendMessage("lead", { to: "w1", content: "hello?" });
+      assert.equal(msgRes.ok, false);
+
+      // Late completion of w1 cleanup reconciles close_unconfirmed -> closed and frees warm slot
+      releaseW1Cleanup?.();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(rt.listMemberSnapshots().find((m) => m.worker_id === "w1")?.status, "closed");
+      assert.equal(rt.getStats().warm, 0);
+      assert.ok(events.includes("team_close_confirmed_late"));
+
+      // 3. Cleanup error enters close_unconfirmed and shutdownAll preserves close_unconfirmed (never falsifies closed)
+      const sp2 = await rt.spawnMembers([{ title: "W2", task: "ErrCleanup", mode: "team" }]);
+      assert.equal(sp2.spawned[0].ok, true);
+      const c2 = await rt.closeMember("w2", "err_case");
+      assert.equal(c2.ok, false);
+      assert.equal(c2.status, "close_unconfirmed");
+      assert.match(c2.close_error ?? "", /sigkill_failed/);
+
+      await rt.shutdownAll();
+      assert.equal(rt.listMemberSnapshots().find((m) => m.worker_id === "w2")?.status, "close_unconfirmed");
+    } finally {
+      releaseW1Cleanup?.();
+      fs.rmSync(chDir, { recursive: true, force: true });
+    }
+
+    // 4. AttemptLease & KernelWatchdog retain tracking when worker.shutdown() fails or worker stays running
+    const runningMissions = new Set<string>();
+    const activeTargetIpsByMission = new Map<string, Set<string>>();
+    const activeWorkersByMission = new Map<string, Set<PiRpcWorker>>();
+    const fakeClient = { closeWithRetry: async () => undefined } as unknown as TSecClient;
+    const watchdog = new KernelWatchdog(fakeClient);
+
+    let stubbornRunning = true;
+    const stubbornWorker = {
+      workerId: "s1-p1-stubborn",
+      workerToken: "tok-stubborn",
+      isRunning: () => stubbornRunning,
+      abort: async () => undefined,
+      shutdown: async () => {
+        // Simulates shutdown returning without killing process
+      },
+    } as unknown as PiRpcWorker;
+
+    const lease = new AttemptLease({
+      missionCode: "leak-check-01",
+      slotId: 1,
+      runningMissions,
+      activeTargetIpsByMission,
+      activeWorkersByMission,
+      closeContainer: async () => undefined,
+      untrackContainer: () => undefined,
+      onStopSurvivingWorker: async (w) => {
+        await w.shutdown();
+        if (w.isRunning()) throw new Error(`Worker ${w.workerId} still running`);
+        watchdog.untrackWorker(w.workerId);
+      },
+    });
+    lease.begin();
+    lease.attachWorker(stubbornWorker);
+    watchdog.trackLease(lease);
+    watchdog.trackWorker(stubbornWorker);
+
+    const rel = await lease.release();
+    assert.equal(rel.status, "failed");
+    assert.ok(rel.unconfirmedResources.includes("worker:s1-p1-stubborn"));
+    assert.equal(lease.activeWorkers.has(stubbornWorker), true, "Lease must retain unconfirmed worker");
+    assert.equal(activeWorkersByMission.has("leak-check-01"), true, "Mission map must keep unconfirmed worker");
+
+    await watchdog.gracefulShutdown(500);
+    assert.equal(watchdog.unconfirmedWorkers.has("s1-p1-stubborn"), true, "Watchdog must retain unconfirmed worker");
+
+    // Once process actually exits, shutdown cleans up cleanly
+    stubbornRunning = false;
+  } finally {
+    clearTimeout(keepAlive);
   }
 });

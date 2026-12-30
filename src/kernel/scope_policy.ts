@@ -13,6 +13,13 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import {
+  hasCrossRunIsolationViolation,
+  isCrossRunIsolatedPath,
+  resolveNearestRealPath,
+} from "./scope_cross_run.js";
+
+export { hasCrossRunIsolationViolation, isCrossRunIsolatedPath };
 
 export type SecurityLayer = "runtime_baseline" | "env_constraint" | "authorization_policy";
 
@@ -33,8 +40,18 @@ export interface ScopeCheckContext {
   extraForbidden?: string[];
   /** 可选显式授权目标白名单（非空时对非回环目标执行 Fail-Closed 校验；Deny 永远优先于 Allow） */
   allowedHosts?: string[];
+  /** 离线模式下当前题活跃靶机放行列表（仅放宽 Layer 2 blockPublicInternet，不缩窄 Benchmark 内网渗透范围，且严守 Layer 1 与 Deny Overrides） */
+  offlineAllowedHosts?: string[];
   /** Layer 2 环境约束开关（缺省全开，绝不影响 Layer 1 运行时安全底线） */
   environmentConstraints?: EnvironmentConstraints;
+}
+
+/** 合并离线模式下允许访问的显式目标列表（`allowedHosts` + `offlineAllowedHosts`） */
+function mergedOfflineAllowedHosts(ctx: ScopeCheckContext): string[] | undefined {
+  const a = ctx.allowedHosts ?? [];
+  const b = ctx.offlineAllowedHosts ?? [];
+  if (a.length === 0 && b.length === 0) return undefined;
+  return a.length === 0 ? b : b.length === 0 ? a : [...a, ...b];
 }
 
 export interface ScopeVerdict {
@@ -100,16 +117,22 @@ const CODE_RECEIVER_PREFIXES = new Set([
 const PAYLOAD_KEY_BEFORE_URL_RE =
   /(?:origin|referer|referrer|host|location|redirect(?:_uri|_url)?|callback|next|return_url|target_url|iss|aud|xmlns(?::\w+)?|schemalocation|xlink:href|href|src|action)["']?\s*[:=]\s*["']?$/i;
 const RUNTIME_SECRET_RE =
-  /\b(?:benchmark_token|deepseek_api_key(?:_2)?|fruit_planner_api_key|fruit_fallback_api_key|fruit_worker_config)\b/i;
+  /\b(?:benchmark_token|deepseek_api_key(?:_2)?|fruit_planner_api_key|fruit_fallback_api_key|fruit_vision_api_key|fruit_worker_config)\b/i;
 const CONTROL_DIR_CMD_RE = /(?:^|[\s"'`/;(=])(?:\.\.\/)*\.control(?:\/|$|[\s"'`;|&)])/i;
 /** Layer 1 运行时内部遥测与会话文件：所有执行期 Worker 与 Team Lead 均禁止直接翻读（杜绝旁路内耗与隔离穿透） */
 const HARNESS_INTERNAL_CMD_RE =
   /(?:^|[\s"'`/;(=])(?:\.\.\/)*(?:trace\.jsonl|llm_proxy\.jsonl|\.pi-sessions|\.pi-agent)(?:$|[\s"'`/;|&)])/i;
 const LOCAL_FS_PREFIX_RE =
   /^(?:\.\.?|\$|~|\/(?:tmp|var|Users|home|opt|app|workspace|root|srv|mnt|private|etc)\b)|(?:^|\/)runs\//i;
-const PEER_ARTIFACT_REL_RE = /^artifacts\/(?:exec_|live_|report_|msg_|pinwhy_snapshot\.md)/i;
+const PEER_ARTIFACT_REL_RE = /^artifacts\/(?:exec_|live_|report_|msg_|pinwhy_snapshot\.md|lead_handoff\.md)/i;
 const PEER_ARTIFACT_CMD_RE =
-  /(?:^|[\s"'`/;(=])(?:[^\s"'`;()]*\/)?artifacts\/((?:exec_|live_|report_|msg_)[^\s"'`;|&)]*|pinwhy_snapshot\.md)(?:$|[\s"'`;|&)])/gi;
+  /(?:^|[\s"'`/;(=])(?:[^\s"'`;()]*\/)?artifacts\/((?:exec_|live_|report_|msg_)[^\s"'`;|&)]*|pinwhy_snapshot\.md|lead_handoff\.md)(?:$|[\s"'`;|&)])/gi;
+const FS_CMD_CLAUSE_RE =
+  /(?:^|[\s;&|])(?:ls|cat|head|tail|grep|rg|find|cd|less|more|awk|sed|wc|stat|file|cp|mv|tree)\b[^\n;&|]*/gi;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function stripBrackets(host: string): string {
   return host.replace(/^\[|\]$/g, "").toLowerCase();
@@ -204,30 +227,15 @@ function parseHostAndPort(target: string): { host: string; port: number | null }
   return { host, port };
 }
 
-/** 将目标路径沿最近存在祖先做 `realpathSync` 规范化，防止不存在末级文件或符号链接绕过路径 containment 校验 */
-function resolveNearestRealPath(absPath: string): string {
-  const normalized = path.resolve(absPath);
-  const missingTail: string[] = [];
-  let probe = normalized;
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    missingTail.unshift(path.basename(probe));
-    probe = parent;
-  }
-  try {
-    const realBase = fs.realpathSync(probe);
-    return missingTail.length > 0 ? path.join(realBase, ...missingTail) : realBase;
-  } catch {
-    return normalized;
-  }
-}
-
 /**
  * clean 独立上下文模式下校验 bash/pty 命令是否企图越界读取兄弟 Worker 目录、.pinwhy/、.control/、mailbox.jsonl、
  * 运行日志或既往 Agent 叙事产物：
- * - 精确放行当前 Worker 自身目录（`ownWorkerId`）、Pass 2 Lead 同 Pass 下属目录（`allowWorkerPrefix`）及 HTTP URL / 相对 API 路由字符串（如 `"/v1/workers"`）；
- * - 严格拦截任何本地文件系统路径下的 `/workers`、`$VAR/workers`、`../workers`、`../s<N>-<other>`、`.pinwhy`、`.control`、`mailbox.jsonl` 与历史产物。
+ * - 逐条引用精细校验（严禁整条命令 `.includes(...)` 粗放豁免导致混写绕过或误拦）：
+ *   - 放行当前 Worker 自身目录（`ownWorkerId`）、Pass 2 Lead 同 Pass 下属目录（`allowWorkerPrefix`）、
+ *     本 Pass `artifacts/` 汇报文件（`live_<prefix>*`、`exec_*<prefix>*`、`report_<prefix>*`、`msg_*<prefix>*`、
+ *     `<workerId>/step_*.log` 与客观 `preflight.log`），以及 Web 相对 API 路由（如 `"/v1/workers"`）；
+ *   - 严格拦截裸目录枚举（`ls workers/`、`ls artifacts/`、`ls ../../artifacts/`）、Pass 1/异组目录与产物、
+ *     `pinwhy_snapshot.md`/`lead_handoff.md`、`.pinwhy`、`.control`、`mailbox.jsonl` 与底层遥测日志。
  */
 export function hasPeerIsolatedCommandReference(
   command: string,
@@ -246,46 +254,91 @@ export function hasPeerIsolatedCommandReference(
   }
 
   const allowPrefix = opts?.allowWorkerPrefix;
-  const isAllowedWorkerSeg = (seg: string): boolean =>
-    Boolean(seg) && (seg === ownWorkerId || (Boolean(allowPrefix) && seg.startsWith(allowPrefix!)));
+  const isAllowedWorkerSeg = (seg: string): boolean => {
+    if (!seg || seg.includes("..") || /[$`]/.test(seg)) return false;
+    if (seg === ownWorkerId) return true;
+    return Boolean(allowPrefix && seg.startsWith(allowPrefix));
+  };
+  const isAllowedArtifactTail = (rawTail: string): boolean => {
+    const tail = rawTail.replace(/\/+$/, "");
+    // 禁止枚举整个 artifacts/ 目录、路径穿越或变量展开
+    if (!tail || tail.includes("..") || /[$`]/.test(tail)) return false;
+    const firstSeg = tail.split("/")[0] ?? "";
+    if (!firstSeg) return false;
+    if (firstSeg === "preflight.log") return true;
+    if (/^(?:pinwhy_snapshot\.md|lead_handoff\.md)$/i.test(firstSeg)) return false;
+    if (/^s\d+-/i.test(firstSeg)) return isAllowedWorkerSeg(firstSeg);
+    if (/^(?:exec_|live_|report_|msg_)/i.test(firstSeg)) {
+      return firstSeg.includes(ownWorkerId) || Boolean(allowPrefix && firstSeg.includes(allowPrefix));
+    }
+    if (/[*?[\]]/.test(firstSeg)) return false;
+    return true;
+  };
 
-  // 拦截既往 Agent 轨迹/汇报产物（含 live_*.md / exec_*.md / report_*.md / pinwhy_snapshot.md），放行 Pass 2 Lead 查阅本 Pass 下属产物
+  // 1. 拦截既往 Agent 轨迹/汇报产物（放行自身及 Pass 2 Lead 查阅本 Pass 下属产物）
   for (const m of stripped.matchAll(PEER_ARTIFACT_CMD_RE)) {
     const fileName = m[1] ?? "";
-    if (allowPrefix && fileName.includes(allowPrefix)) continue;
-    return true;
+    if (!isAllowedArtifactTail(fileName)) return true;
   }
 
+  // 2. 拦截单级相对父目录越界（如 ../workers、../s1-p1-w2）
   for (const m of stripped.matchAll(/(?:^|[\s"'`/;(=])\.\.\/([A-Za-z0-9._-]+)/g)) {
     const seg = m[1];
     if (seg === "workers" || seg === "mailbox.jsonl" || seg === "trace.jsonl" || seg === "llm_proxy.jsonl") return true;
     if (/^s\d+-/i.test(seg) && !isAllowedWorkerSeg(seg)) return true;
   }
 
-  // 若命令切到了上两级目录或直接引用 challengeDir 根路径，再单独访问 artifacts / workers 也视为越界
   const challengeBase = opts?.challengeDir ? path.basename(path.resolve(opts.challengeDir)) : "";
-  if (
-    (/\.\.\/\.\./.test(stripped) || (opts?.challengeDir && stripped.includes(opts.challengeDir))) &&
-    /(?:^|[\s;&|])(?:ls|cat|head|tail|grep|rg|find|cd|less|more|awk|sed)\b[^\n;&|]*\b(?:workers|artifacts)\b/.test(stripped)
-  ) {
-    // 放行明确落在自身目录或本 Pass 下的命令
-    if (!stripped.includes(`/workers/${ownWorkerId}`) && !(allowPrefix && stripped.includes(`/workers/${allowPrefix}`))) {
+  const isLocalPrefix = (prefix: string): boolean =>
+    LOCAL_FS_PREFIX_RE.test(prefix) ||
+    Boolean(opts?.challengeDir && prefix.includes(opts.challengeDir)) ||
+    Boolean(challengeBase && prefix.endsWith(`/${challengeBase}`));
+
+  // 3. 逐条检查带路径前缀的 `/workers` 与 `/artifacts` 引用（杜绝误杀相对 Web API 路由 `"/workers"` / `"/v1/workers"`，同时杜绝混写绕过）
+  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])([^\s"'`;()]*)\/workers(?:\/([^\s"'`;|&)/]+))?/gi)) {
+    const prefix = m[1] ?? "";
+    const seg = m[2] ?? "";
+    if (seg && isAllowedWorkerSeg(seg)) continue;
+    if (isLocalPrefix(prefix) || /^s\d+-p\d+-/i.test(seg)) return true;
+  }
+
+  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])([^\s"'`;()]*)\/artifacts(?:\/([^\s"'`;|&)]*))?(?=$|[\s"'`;|&)])/gi)) {
+    const prefix = m[1] ?? "";
+    const tail = m[2] ?? "";
+    if (tail && isAllowedArtifactTail(tail)) continue;
+    if (
+      isLocalPrefix(prefix) ||
+      Boolean(tail && /^(?:exec_|live_|report_|msg_|pinwhy_snapshot\.md|lead_handoff\.md|s\d+-)/i.test(tail))
+    ) {
       return true;
     }
   }
 
-  // 仅对真实本地文件系统路径下的 `/workers` 拦截，杜绝误杀 Python 扫描脚本中的相对 API 路径如 `"/workers"`、`"/v1/workers"`
-  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])([^\s"'`;()]*)\/workers(?:\/([A-Za-z0-9._-]+))?/gi)) {
-    const prefix = m[1] ?? "";
-    const seg = m[2] ?? "";
-    if (seg && isAllowedWorkerSeg(seg)) continue;
-    const isLocalFsPrefix =
-      LOCAL_FS_PREFIX_RE.test(prefix) ||
-      Boolean(opts?.challengeDir && prefix.includes(opts.challengeDir)) ||
-      Boolean(challengeBase && prefix.endsWith(`/${challengeBase}`)) ||
-      /^s\d+-p\d+-/i.test(seg);
-    if (isLocalFsPrefix) return true;
+  // 4. 若命令切换到 challengeDir 根或 ../..，逐条检查文件系统命令子句中的裸相对路径 `workers[/...]` 与 `artifacts[/...]`
+  const changedToChallengeRoot =
+    /(?:^|[\s;&|])cd\s+["']?\.\.\/\.\.\/?["']?(?:$|[\s;&|])/.test(stripped) ||
+    Boolean(
+      opts?.challengeDir &&
+        new RegExp(`(?:^|[\\s;&|])cd\\s+["']?${escapeRegExp(opts.challengeDir)}\\/?["']?(?:$|[\\s;&|])`).test(
+          stripped,
+        ),
+    );
+  if (changedToChallengeRoot) {
+    for (const clauseMatch of stripped.matchAll(FS_CMD_CLAUSE_RE)) {
+      const clause = clauseMatch[0];
+      for (const tok of clause.matchAll(/(?:^|[\s"'`=])(workers|artifacts)(?:\/([^\s"'`;|&)]*))?(?=$|[\s"'`;|&)])/gi)) {
+        const kind = (tok[1] ?? "").toLowerCase();
+        const tail = tok[2] ?? "";
+        if (kind === "workers") {
+          const seg = tail.split("/")[0] ?? "";
+          if (!isAllowedWorkerSeg(seg)) return true;
+        } else {
+          if (!isAllowedArtifactTail(tail)) return true;
+        }
+      }
+    }
   }
+
   return false;
 }
 
@@ -303,6 +356,7 @@ export function isPeerIsolatedFilePath(
   try {
     const chRoot = resolveNearestRealPath(challengeDir);
     const ownDir = resolveNearestRealPath(ownWorkerDir);
+    const ownWorkerId = path.basename(ownDir);
     const workersRoot = path.join(chRoot, "workers");
     const resolved = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(ownDir, rawTarget);
     const real = resolveNearestRealPath(resolved);
@@ -316,14 +370,24 @@ export function isPeerIsolatedFilePath(
       posixRel === "mailbox.jsonl" ||
       posixRel === "trace.jsonl" ||
       posixRel === "llm_proxy.jsonl" ||
+      posixRel === "artifacts" ||
       /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
     ) {
       return true;
     }
-    if (PEER_ARTIFACT_REL_RE.test(posixRel)) {
-      const base = path.basename(posixRel);
-      if (!(opts?.allowWorkerPrefix && base.includes(opts.allowWorkerPrefix))) {
-        return true;
+    if (posixRel.startsWith("artifacts/")) {
+      const firstSeg = posixRel.slice("artifacts/".length).split("/")[0] ?? "";
+      if (/^s\d+-/i.test(firstSeg)) {
+        if (firstSeg !== ownWorkerId && !(opts?.allowWorkerPrefix && firstSeg.startsWith(opts.allowWorkerPrefix))) {
+          return true;
+        }
+      }
+      if (PEER_ARTIFACT_REL_RE.test(posixRel)) {
+        if (/^(?:pinwhy_snapshot\.md|lead_handoff\.md)$/i.test(firstSeg)) return true;
+        const base = path.basename(posixRel);
+        if (base !== ownWorkerId && !base.includes(ownWorkerId) && !(opts?.allowWorkerPrefix && base.includes(opts.allowWorkerPrefix))) {
+          return true;
+        }
       }
     }
     if (
@@ -370,99 +434,6 @@ export function isHarnessInternalPath(
   } catch {
     return /(?:^|[/\\])(?:\.control|\.pi-sessions|\.pi-agent|trace\.jsonl|llm_proxy\.jsonl)(?:[/\\]|$)/i.test(rawTarget);
   }
-}
-
-/**
- * 跨 run / 跨挑战隔离边界（Layer 1，不可关闭）：
- * - 任何路径只要落在当前 run 目录或全局 runs 根下、但不在当前 challengeDir 内，一律视为跨 run 污染并封锁；
- * - 同时封锁 `/proc/<pid>/(cwd|root|environ|cmdline|fd)` 这类符号链接旁路，防止旧 run 进程 cwd 泄漏历史 Flag/资产；
- * - 用最近存在祖先的 realpath 规范化，既覆盖绝对路径，也覆盖 symlink 指向旧 run 资产的绕过。
- */
-interface RunIsolationRoots {
-  challengeRoot: string;
-  currentRunDir: string;
-  allRunsRoot?: string;
-}
-
-function resolveRunIsolationRoots(challengeDir: string, runDir?: string): RunIsolationRoots {
-  const challengeRoot = resolveNearestRealPath(challengeDir);
-  let currentRunDir = challengeRoot;
-  if (runDir) {
-    currentRunDir = resolveNearestRealPath(runDir);
-  } else {
-    // 兼容旧配置无 runDir：仅当结构确实是 <runs>/<run>/<challenge> 时才推导 run 边界，避免把 /tmp 误判成 run 根
-    const parent = path.dirname(challengeRoot);
-    if (path.basename(path.dirname(parent)) === "runs") currentRunDir = parent;
-  }
-  const parent = path.dirname(currentRunDir);
-  return {
-    challengeRoot,
-    currentRunDir,
-    allRunsRoot: path.basename(parent) === "runs" ? parent : undefined,
-  };
-}
-
-function isPathInsideRoot(target: string, root: string): boolean {
-  return target === root || target.startsWith(root + path.sep);
-}
-
-const CROSS_RUN_PROC_RE = /^\/proc\/(?:\d+|\*|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\[[^\]]+\])\/(?:cwd|root|environ|cmdline|fd)(?:\/|$)/;
-
-export function isCrossRunIsolatedPath(
-  rawTarget: string,
-  challengeDir: string,
-  baseDir: string,
-  runDir?: string,
-): boolean {
-  if (!rawTarget) return false;
-  const resolved = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseDir, rawTarget);
-  if (CROSS_RUN_PROC_RE.test(resolved)) return true;
-  const real = resolveNearestRealPath(resolved);
-  const { challengeRoot, currentRunDir, allRunsRoot } = resolveRunIsolationRoots(challengeDir, runDir);
-  if (isPathInsideRoot(real, challengeRoot)) return false;
-  if (currentRunDir !== challengeRoot && isPathInsideRoot(real, currentRunDir)) return true;
-  return Boolean(allRunsRoot && isPathInsideRoot(real, allRunsRoot));
-}
-
-/**
- * 扫描 bash/pty 命令中的跨 run 路径引用：
- * - 先剥离 target URL，避免靶机自身 Web 路由误伤；
- * - 提取绝对路径与 `../` 相对路径，计算 realpath 后按当前 challengeDir containment 判定；
- * - 任何 `/proc/<pid>/(cwd|root|environ|cmdline|fd)` 直接拒绝。
- */
-export function hasCrossRunIsolationViolation(
-  command: string,
-  challengeDir: string,
-  workerDir: string,
-  runDir?: string,
-): boolean {
-  if (!command) return false;
-  const stripped = command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
-  const { challengeRoot, currentRunDir, allRunsRoot } = resolveRunIsolationRoots(challengeDir, runDir);
-  if (/(?:^|[\s"'`;|&()=])\/proc\/(?:[^\s"'`/;|&()]+)\/(?:cwd|root|environ|cmdline|fd)(?:\/|$|\s|[\s"'`;|&)])/i.test(stripped)) {
-    return true;
-  }
-
-  const checkCandidate = (resolved: string): boolean => {
-    const real = resolveNearestRealPath(resolved);
-    if (isPathInsideRoot(real, challengeRoot)) return false;
-    return (
-      (currentRunDir !== challengeRoot && isPathInsideRoot(real, currentRunDir)) ||
-      Boolean(allRunsRoot && isPathInsideRoot(real, allRunsRoot))
-    );
-  };
-
-  for (const token of stripped.match(/(?:~|\$HOME|\$\{HOME\})?\/[^\s"'`;|&<>(){}]*/g) ?? []) {
-    if (token.startsWith("~") || token.startsWith("$")) {
-      if (/\/runs\//.test(token) && !token.includes(challengeRoot)) return true;
-      continue;
-    }
-    if (checkCandidate(path.resolve(token))) return true;
-  }
-  for (const token of stripped.match(/(?:\.\.?\/)+[^\s"'`;|&<>(){}]*/g) ?? []) {
-    if (checkCandidate(path.resolve(workerDir, token))) return true;
-  }
-  return false;
 }
 
 export function isControlDirectoryPath(
@@ -597,7 +568,7 @@ export function checkEnvironmentConstraint(
     };
   }
 
-  if (blockPublicInternet && !isInternalOrPrivateHost(host, ctx.allowedHosts)) {
+  if (blockPublicInternet && !isInternalOrPrivateHost(host, mergedOfflineAllowedHosts(ctx))) {
     return {
       forbidden: true,
       layer: "env_constraint",
@@ -730,6 +701,8 @@ function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckConte
     };
   }
 
+  const offlineAllowed = mergedOfflineAllowedHosts(ctx);
+
   // 1. 扫描多协议 URL（https/http/ftp/sftp/ssh/git/ws/wss/gopher/dict）
   const multiSchemeRe = /\b(?:https?|ftp|sftp|ssh|git|ws|wss|gopher|dict):\/\/[^\s'"`<>|;&)]+/gi;
   for (const m of scrubbed.matchAll(multiSchemeRe)) {
@@ -745,14 +718,14 @@ function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckConte
     if (!rawAuthority || rawAuthority.startsWith("$") || rawAuthority.startsWith("`")) continue;
     if (/[$`]/.test(rawAuthority)) {
       const staticPrefix = rawAuthority.split(/[$`]/)[0].replace(/:\d+$/, "");
-      if (!staticPrefix || isInternalOrPrivateHost(staticPrefix, ctx.allowedHosts)) continue;
+      if (!staticPrefix || isInternalOrPrivateHost(staticPrefix, offlineAllowed)) continue;
     }
 
     const { host } = parseHostAndPort(url);
     if (!host) continue;
     // 标准 XML/XSD/Spring/SOAP 命名空间 URI 常见于配置/文档文本载荷，跳过静态扫描（若发生真实联网请求仍由 OfflineEgressProxy 拦截）
     if (XML_SCHEMA_NAMESPACE_HOSTS.has(host)) continue;
-    if (!isInternalOrPrivateHost(host, ctx.allowedHosts)) {
+    if (!isInternalOrPrivateHost(host, offlineAllowed)) {
       return {
         forbidden: true,
         layer: "env_constraint",
@@ -764,7 +737,7 @@ function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckConte
   // 2. 扫描 git@<host>:repo 形式的外网 Git SSH 目标
   for (const m of scrubbed.matchAll(/\bgit@([a-zA-Z0-9.-]+):/g)) {
     const host = m[1].toLowerCase();
-    if (!isInternalOrPrivateHost(host, ctx.allowedHosts)) {
+    if (!isInternalOrPrivateHost(host, offlineAllowed)) {
       return {
         forbidden: true,
         layer: "env_constraint",
@@ -822,7 +795,7 @@ function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckConte
       const ipMatch = IPV4_LITERAL_RE.exec(candidate.replace(/:\d{1,5}$/, ""));
       if (ipMatch) {
         const ip = ipMatch[0];
-        if (!isInternalOrPrivateHost(ip, ctx.allowedHosts)) {
+        if (!isInternalOrPrivateHost(ip, offlineAllowed)) {
           return {
             forbidden: true,
             layer: "env_constraint",
@@ -832,7 +805,7 @@ function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckConte
         continue;
       }
 
-      const publicDomain = isBarePublicDomainToken(candidate, ctx.allowedHosts);
+      const publicDomain = isBarePublicDomainToken(candidate, offlineAllowed);
       if (publicDomain) {
         return {
           forbidden: true,
@@ -940,6 +913,23 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
   for (const token of ipv6Matches) {
     const v = isForbiddenTarget(token, baseCheckCtx);
     if (v.forbidden) return v;
+  }
+
+  // Layer 3 Deny Overrides 裸域名补检：防止多槽并发云靶机场景下经 `nc`/`ncat`/`openssl` 直接连接邻槽域名绕过 URL/IP 扫描
+  if (ctx.extraForbidden?.length) {
+    const lowerCmd = command.toLowerCase();
+    for (const rawForbidden of ctx.extraForbidden) {
+      const fHost = stripBrackets(parseHostAndPort(rawForbidden).host || rawForbidden).toLowerCase();
+      if (!fHost || IPV4_LITERAL_RE.test(fHost)) continue;
+      const escaped = fHost.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`(?<![a-z0-9.-])${escaped}(?![a-z0-9.-])`, "i").test(lowerCmd)) {
+        return {
+          forbidden: true,
+          layer: "authorization_policy",
+          reason: `Host (${fHost}) is in forbidden_hosts denylist`,
+        };
+      }
+    }
   }
 
   return { forbidden: false };

@@ -13,6 +13,7 @@ import {
 } from "./stream_guards.js";
 import { rewriteHostedUrl } from "./tsec_client.js";
 import { sleep } from "./utils.js";
+import { analyzeImageWithVisionChannel, buildVisionUsageRecord, type VisionChannelConfig } from "./vision.js";
 import type {
   DelegateRequest,
   DelegateResponse,
@@ -64,6 +65,10 @@ export interface LlmProxyOptions {
   fallbackBaseUrl?: string;
   fallbackApiKey?: string;
   fallbackModel?: string;
+  visionBaseUrl?: string;
+  visionApiKey?: string;
+  visionModel?: string;
+  visionTimeoutMs?: number;
   observationMaskWatermarkTokens?: number;
   upstreamHeadersTimeoutMs?: number;
   streamIdleTimeoutMs?: number;
@@ -207,6 +212,7 @@ export class LocalLlmProxy {
   private readonly fallbackBaseUrl?: string;
   private readonly fallbackApiKey?: string;
   private readonly fallbackModel?: string;
+  private readonly visionConfig?: VisionChannelConfig;
   private readonly explicitMaskWatermarkTokens?: number;
   private readonly upstreamHeadersTimeoutMs: number;
   private readonly streamIdleTimeoutMs: number;
@@ -266,6 +272,15 @@ export class LocalLlmProxy {
     }
     if (options.fallbackModel && options.fallbackModel.trim()) {
       this.fallbackModel = options.fallbackModel.trim();
+    }
+    if (options.visionModel && options.visionModel.trim()) {
+      const vBase = (options.visionBaseUrl?.trim() || options.upstreamBaseUrl).replace(/\/chat\/completions\/?$/i, "");
+      this.visionConfig = {
+        baseUrl: rewriteHostedUrl(vBase, hosted),
+        apiKey: options.visionApiKey?.trim() || this.apiKeys[0],
+        model: options.visionModel.trim(),
+        timeoutMs: options.visionTimeoutMs,
+      };
     }
     const rawEnvWatermark = (process.env.FRUIT_MASK_WATERMARK_TOKENS ?? "").trim();
     const envWatermark = rawEnvWatermark ? Number(rawEnvWatermark) : Number.NaN;
@@ -473,6 +488,29 @@ export class LocalLlmProxy {
       const result = await worker.onCollab(subPath, body);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(result));
+      return;
+    }
+
+    if (urlPath === "/internal/vision" && req.method === "POST") {
+      if (!this.visionConfig) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, configured: false, error: "vision_channel_not_configured" }));
+        return;
+      }
+      const body = JSON.parse((await readRequestBody(req)).toString("utf-8")) as { path?: string; cwd?: string; prompt?: string };
+      const vr = await analyzeImageWithVisionChannel(this.visionConfig, {
+        rawPath: String(body.path ?? ""), challengeDir: worker.challengeDir, baseDir: body.cwd || worker.challengeDir, prompt: body.prompt,
+      });
+      if (vr.usage) {
+        this.totalUsage.prompt += vr.usage.prompt; this.totalUsage.cached += vr.usage.cached;
+        this.totalUsage.completion += vr.usage.completion; this.totalUsage.requests += 1;
+        const ch = this.usageByChallenge.get(worker.challengeCode) ?? { prompt: 0, cached: 0, completion: 0, requests: 0 };
+        ch.prompt += vr.usage.prompt; ch.cached += vr.usage.cached; ch.completion += vr.usage.completion; ch.requests += 1;
+        this.usageByChallenge.set(worker.challengeCode, ch);
+      }
+      try { fs.appendFileSync(worker.proxyLogPath, `${JSON.stringify(buildVisionUsageRecord(worker, vr))}\n`, "utf-8"); } catch { /* best-effort */ }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: vr.ok, configured: true, model: vr.model, description: vr.description, error: vr.error }));
       return;
     }
 

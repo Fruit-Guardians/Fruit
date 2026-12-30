@@ -280,7 +280,7 @@ export interface DelegateResponse {
 export interface LlmUsageRecord {
   ts: number;
   workerId: string;
-  role: "executor" | "conclude" | "reasoner" | "advisor" | "subagent" | "sniper";
+  role: "executor" | "conclude" | "reasoner" | "advisor" | "subagent" | "sniper" | "vision";
   model: string;
   keyIndex: number;
   status: number;

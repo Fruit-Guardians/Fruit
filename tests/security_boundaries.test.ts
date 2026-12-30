@@ -409,3 +409,98 @@ test("CLI --offline / --no-internet boolean flags and static offline system prom
   assert.match(buildTeamLeadSystemPrompt("web", { offline: true }), /OFFLINE SANDBOX MODE/);
   assert.doesNotMatch(buildTeamLeadSystemPrompt("web"), /OFFLINE SANDBOX MODE/);
 });
+
+test("Layer 1 GIT_CEILING_DIRECTORIES blocks worker git escape into host repo while allowing local sub-repos", async () => {
+  // Simulate a nested host git repository with runs/<ch>/workers/w1 inside it
+  const hostRepo = makeTempDir("fruit-git-ceiling-");
+  const challengeDir = path.join(hostRepo, "runs", "ch-1");
+  const workerDir = path.join(challengeDir, "workers", "w1");
+  const subRepo = path.join(workerDir, "cloned-repo");
+  fs.mkdirSync(subRepo, { recursive: true });
+
+  try {
+    await execFileAsync("git", ["init", "-q"], { cwd: hostRepo });
+    const workerEnv = buildWorkerCommandEnv(process.env, {
+      challengeDir,
+      workerDir,
+    });
+    assert.ok(workerEnv.GIT_CEILING_DIRECTORIES, "GIT_CEILING_DIRECTORIES must be set even in online mode");
+
+    // 1. Running git inside workerDir MUST NOT walk up into hostRepo/.git
+    await assert.rejects(
+      execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd: workerDir, env: workerEnv }),
+      /not a git repository/i,
+      "Worker git MUST fail instead of mutating host repository .git",
+    );
+
+    // 2. Running git inside an isolated sub-repo created within workerDir MUST still work normally
+    await execFileAsync("git", ["init", "-q"], { cwd: subRepo, env: workerEnv });
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd: subRepo, env: workerEnv });
+    assert.equal(fs.realpathSync(stdout.trim()), fs.realpathSync(subRepo));
+  } finally {
+    fs.rmSync(hostRepo, { recursive: true, force: true });
+  }
+});
+
+test("Offline mode allows active challenge public target domains while blocking other public hosts, sibling targets, and preserving RFC1918 pivoting", async () => {
+  const ctx = {
+    proxyPort: 43210,
+    extraForbidden: ["sibling.env.ctf2.wetolink.com"],
+    offlineAllowedHosts: ["active.env.ctf2.wetolink.com"],
+    environmentConstraints: { blockPublicInternet: true },
+  };
+
+  // 1. Active challenge public target is allowed (HTTP, TLS, ncat --ssl, curl)
+  assert.equal(checkCommandScope("ncat --ssl active.env.ctf2.wetolink.com 9997", ctx).forbidden, false);
+  assert.equal(checkCommandScope("curl -s https://active.env.ctf2.wetolink.com:9997/", ctx).forbidden, false);
+  // 2. Newly discovered RFC1918 pivot host remains allowed (not narrowed to strict mission allowedHosts)
+  assert.equal(checkCommandScope("curl -s http://10.20.30.40:8080/internal", ctx).forbidden, false);
+  // 3. Unrelated public hosts (GitHub / PyPI / arbitrary domains) remain strictly blocked
+  assert.equal(checkCommandScope("curl -s https://api.github.com/repos/CrateOrg/crate-ctf", ctx).forbidden, true);
+  assert.equal(checkCommandScope("curl -s https://raw.githubusercontent.com/foo/bar/main/solve.py", ctx).forbidden, true);
+  // 4. Deny Overrides: sibling target in extraForbidden stays blocked even if also listed in offlineAllowedHosts
+  const siblingCtx = {
+    ...ctx,
+    offlineAllowedHosts: ["active.env.ctf2.wetolink.com", "sibling.env.ctf2.wetolink.com"],
+  };
+  assert.equal(checkCommandScope("ncat --ssl sibling.env.ctf2.wetolink.com 9997", siblingCtx).forbidden, true);
+  assert.equal(isForbiddenTarget("https://sibling.env.ctf2.wetolink.com:9997", siblingCtx).layer, "authorization_policy");
+
+  // 5. buildWorkerCommandEnv adds active cloud target domain to NO_PROXY while excluding forbidden hosts & metadata
+  const env = buildWorkerCommandEnv(process.env, {
+    allowedTargets: ["tls://active.env.ctf2.wetolink.com:9997", "http://169.254.169.254/latest"],
+    forbiddenHosts: ["sibling.env.ctf2.wetolink.com"],
+    offlineProxyPort: 54321,
+  });
+  assert.ok(env.NO_PROXY?.includes("active.env.ctf2.wetolink.com"), "Active cloud target MUST be in NO_PROXY");
+  assert.equal(env.NO_PROXY?.includes("169.254.169.254"), false, "Metadata IP MUST NEVER enter NO_PROXY");
+
+  // 6. OfflineEgressProxy ref-counted addAllowedHost/removeAllowedHost revokes access cleanly after challenge ends
+  const blocked: string[] = [];
+  const guard = new OfflineEgressProxy({
+    llmProxyPort: 43210,
+    onBlock: ({ host }) => blocked.push(host),
+  });
+  const port = await guard.start();
+  try {
+    guard.addAllowedHost("tls://ephemeral.example.invalid:9997");
+    guard.removeAllowedHost("tls://ephemeral.example.invalid:9997");
+
+    // Once revoked, proxy MUST reject with 403 Forbidden
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port, method: "GET", path: "http://ephemeral.example.invalid/" },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(status, 403);
+    assert.ok(blocked.includes("ephemeral.example.invalid"));
+  } finally {
+    await guard.stop();
+  }
+});

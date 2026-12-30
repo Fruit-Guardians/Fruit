@@ -415,13 +415,15 @@ test("Phase 1.1 P0+P1: Watchdog & AttemptLease concurrent release is single-shot
   } as unknown as TSecClient;
   const watchdog = new KernelWatchdog(fakeClient);
 
+  let workerRunning = true;
   const fakeWorker: StoppableWorker = {
     workerId: "w-concurrent",
-    isRunning: () => true,
+    isRunning: () => workerRunning,
     abort: async () => undefined,
     shutdown: async () => {
       workerShutdowns += 1;
       await new Promise((r) => setTimeout(r, 15));
+      workerRunning = false;
     },
   };
   const lease = new AttemptLease({

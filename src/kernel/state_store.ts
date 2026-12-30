@@ -188,7 +188,7 @@ export class ChallengeStateStore {
     const activeIps = new Set<string>();
     for (const t of this.assets.targets) {
       if (t.active && t.epoch === this.assets.instance_epoch) {
-        const ip = t.addr.replace(/^https?:\/\//i, "").split(":")[0];
+        const ip = t.addr.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0];
         if (ip) {
           activeByAlias.set(t.alias, ip);
           activeIps.add(ip);
@@ -198,7 +198,7 @@ export class ChallengeStateStore {
     const remap = new Map<string, string>();
     for (const t of this.assets.targets) {
       if (t.active && t.epoch === this.assets.instance_epoch) continue;
-      const oldIp = t.addr.replace(/^https?:\/\//i, "").split(":")[0];
+      const oldIp = t.addr.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0];
       const newIp = activeByAlias.get(t.alias);
       if (oldIp && newIp && oldIp !== newIp && !activeIps.has(oldIp)) {
         remap.set(oldIp, newIp);
@@ -371,7 +371,7 @@ export class ChallengeStateStore {
     }
     // 过滤题目自身入口靶机 IP、宿主机/VPN 本机网卡 IP、广播/网络地址以及默认路由网关，避免污染内网资产与误触发里程碑
     const entryIps = new Set(
-      this.assets.targets.map((t) => t.addr.replace(/^https?:\/\//i, "").split(":")[0]),
+      this.assets.targets.map((t) => t.addr.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0]),
     );
     if (entryIps.has(cleanIp)) {
       return { accepted: false, reason: "entry_target_ip_ignored" };

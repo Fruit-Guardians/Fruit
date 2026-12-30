@@ -92,6 +92,36 @@ test("pty_tool preserves >150-char unwrapped lines (-x 220 -J) and persists shar
     killPtyServer(code, "w1");
     const listed = await executePtyAction(sharedSock, dir, { action: "list", scope: "shared" });
     assert.match(listed, /tunnel1/);
+
+    // Short-lived command exits immediately: remain-on-exit MUST preserve final output & exit code for read/send
+    const openDead = await executePtyAction(workerSock, dir, {
+      action: "open",
+      session: "short1",
+      cmd: "echo SHORT_CMD_OUTPUT_99; exit 7",
+      wait_ms: 250,
+    });
+    assert.match(openDead, /SHORT_CMD_OUTPUT_99/);
+    assert.match(openDead, /exited with code 7/);
+
+    const readDead = await executePtyAction(workerSock, dir, {
+      action: "read",
+      session: "short1",
+      lines: 30,
+    });
+    assert.match(readDead, /SHORT_CMD_OUTPUT_99/);
+    assert.match(readDead, /exited with code 7/);
+
+    const sendDead = await executePtyAction(workerSock, dir, {
+      action: "send",
+      session: "short1",
+      input: "echo should_not_crash",
+    });
+    assert.match(sendDead, /session already exited \(code 7\)/);
+    assert.match(sendDead, /SHORT_CMD_OUTPUT_99/);
+
+    // Non-existent session returns friendly notice instead of raw tmux crash
+    const readMissing = await executePtyAction(workerSock, dir, { action: "read", session: "never_opened" });
+    assert.match(readMissing, /session not found/);
     const readOut = await executePtyAction(sharedSock, dir, {
       action: "read",
       session: "tunnel1",
@@ -108,11 +138,26 @@ test("pty_tool preserves >150-char unwrapped lines (-x 220 -J) and persists shar
 test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detects milestones and HTTP observations", () => {
   const b64 = Buffer.from("flag{e2e_b64_ok_99}").toString("base64");
   const hex = Buffer.from("flag{hex_flag_777}").toString("hex");
-  const sample = `fake: flag{test} flag{placeholder} real: flag{plain_1234} b64=${b64} hex=${hex}`;
+  const dasB64 = Buffer.from("dasctf{0123_b64_prefixed}").toString("base64");
+  const dasHex = Buffer.from("dasctf{hex_prefixed_88}").toString("hex");
+  const sample = [
+    "fake: flag{test} flag{placeholder}",
+    "real: flag{plain_1234}",
+    "prefixed: cratectf{i_use_arch_btw} CTF2{5bbbd7dc-5385-46e3} bctf2026{hello_utf8_åäö}",
+    `b64=${b64} hex=${hex} dasb64=${dasB64} dashex=${dasHex}`,
+  ].join(" ");
   const flags = extractFlagsFromText(sample);
   assert.ok(flags.includes("flag{plain_1234}"));
   assert.ok(flags.includes("flag{e2e_b64_ok_99}"));
   assert.ok(flags.includes("flag{hex_flag_777}"));
+  assert.ok(flags.includes("cratectf{i_use_arch_btw}"), "Must capture full compound prefix cratectf{...}");
+  assert.equal(flags.includes("ctf{i_use_arch_btw}"), false, "MUST NOT truncate compound prefix cratectf{...} into ctf{...}");
+  assert.ok(flags.includes("CTF2{5bbbd7dc-5385-46e3}"), "Must capture digit-suffixed prefix CTF2{...}");
+  assert.ok(flags.includes("bctf2026{hello_utf8_åäö}"), "Must capture year-suffixed prefix & UTF-8 body");
+  assert.ok(flags.includes("dasctf{0123_b64_prefixed}"), "Base64 sniff must preserve full prefix without slicing mid-token");
+  assert.equal(flags.includes("ctf{0123_b64_prefixed}"), false, "Base64 sniff MUST NOT emit truncated ctf{...}");
+  assert.ok(flags.includes("dasctf{hex_prefixed_88}"), "Hex sniff must preserve full prefix without slicing mid-token");
+  assert.equal(flags.includes("ctf{hex_prefixed_88}"), false, "Hex sniff MUST NOT emit truncated ctf{...}");
   assert.equal(flags.includes("flag{test}"), false);
   assert.equal(flags.includes("flag{placeholder}"), false);
   // Python repr / JSON / shell 的各类转义噪点与非 ASCII 乱码都不得成为候选（不只过滤 \xNN）
@@ -565,4 +610,35 @@ test("Real Pi 1.11.0 RPC E2E: clean-room env, ScopeGuard, FlagSniffer, pipeline 
     await mockTsec.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("extractFlagsFromText strips leading \\n/\\r/\\t/\\xNN escapes without corrupting \\flag or \\tsec and filters self-test placeholders", () => {
+  // Python repr() literal escape before CTF2{...} / flag{...} must NOT produce nCTF2{...} or rflag{...}
+  const pyRepr = String.raw`b'ok\nCTF2{89ea8733-0943-467d-9902-aa5aa49eaccf}\r\nflag{clean_body_42}\x00cratectf{svenska_ok}'`;
+  const extracted = extractFlagsFromText(pyRepr);
+  assert.deepEqual(extracted.sort(), [
+    "CTF2{89ea8733-0943-467d-9902-aa5aa49eaccf}",
+    "cratectf{svenska_ok}",
+    "flag{clean_body_42}",
+  ]);
+  assert.equal(extracted.some((f) => f.startsWith("nCTF2")), false);
+
+  // Backslash before flag{ or tsec{ must be rejected by left-boundary guard (never mangled into lag{ or sec{)
+  const paths = String.raw`C:\tmp\flag{win_path_99} and C:\tmp\tsec{win_tsec_88}`;
+  assert.deepEqual(extractFlagsFromText(paths), []);
+
+  // Local test placeholder flags must be filtered while real flags containing 'test' root survive
+  const mixed = [
+    "cratectf{TESTFLAG_1234567890abcdef}",
+    "flag{DUMMY_FLAG_001}",
+    "flag{FAKE_SECRET_123}",
+    "flag{YOUR_FLAG_HERE}",
+    "flag{REDACTED}",
+    "flag{test_my_app_9a8b}",
+    "cratectf{har_du_testat_att_kora_zig}",
+  ].join(" ");
+  assert.deepEqual(extractFlagsFromText(mixed).sort(), [
+    "cratectf{har_du_testat_att_kora_zig}",
+    "flag{test_my_app_9a8b}",
+  ]);
 });

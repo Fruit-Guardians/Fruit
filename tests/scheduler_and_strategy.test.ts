@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import test from "node:test";
+import tls from "node:tls";
 import { generateEvolutionBrief } from "../scripts/evolve_from_trace.js";
 import { classifySlotError } from "../src/kernel/attempt_control.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
@@ -19,6 +21,7 @@ import {
   runFallbackConclude,
   runPreflight,
 } from "../src/strategy/index.js";
+import { safeExtractArchive } from "../src/strategy/preflight/index.js";
 import { replay } from "../vendor/pinwhy-core/lib/core.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
@@ -1102,5 +1105,86 @@ test("DualTrackScheduler backs off across slots on platform 503 resource_unavail
     await mockLlm.stop();
     await mockTsec.stop();
     fs.rmSync(runsDir, { recursive: true, force: true });
+  }
+});
+
+test("Preflight detects TLS+SNI services (explicit tls:// and fallback probe), marks plain non-HTTP TCP as tcp, and safely extracts .xz/.tar.xz", async () => {
+  const dir = makeTempDir("fruit-preflight-tls-xz-");
+  const keyPath = path.join(dir, "key.pem");
+  const certPath = path.join(dir, "cert.pem");
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-keyout", keyPath, "-out", certPath, "-days", "1", "-nodes", "-subj", "/CN=localhost"],
+    { stdio: "ignore", timeout: 10_000 },
+  );
+
+  // 1. Local TLS+SNI banner service (non-HTTP)
+  const tlsServer = tls.createServer(
+    { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) },
+    (socket) => {
+      socket.write("WELCOME_TLS_SERVICE_BANNER\n");
+      socket.on("error", () => undefined);
+    },
+  );
+  // 2. Plain non-HTTP non-TLS silent TCP service (closes immediately on HTTP bytes without valid HTTP status)
+  const rawTcpServer = net.createServer((socket) => {
+    socket.on("data", () => {
+      socket.destroy();
+    });
+    socket.on("error", () => undefined);
+  });
+
+  await new Promise<void>((r) => tlsServer.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => rawTcpServer.listen(0, "127.0.0.1", r));
+  const tlsPort = (tlsServer.address() as AddressInfo).port;
+  const tcpPort = (rawTcpServer.address() as AddressInfo).port;
+
+  try {
+    const store = new ChallengeStateStore(path.join(dir, "ch-tls"), "ch-tls", 1);
+    const addrs = [`127.0.0.1:${tlsPort}`, `tls://127.0.0.1:${tlsPort}`, `127.0.0.1:${tcpPort}`];
+    store.registerContainerEpoch(addrs, false);
+    const ch: Challenge = {
+      unique_code: "ch-tls",
+      name: "TLS & Raw TCP Challenge",
+      description: "Connect to the service",
+      flag_count: 1,
+    };
+
+    const res = await runPreflight(ch, { container_addr: addrs, reused: false }, store);
+    const svcs = store.getAssets().services;
+    const svc0 = svcs.find((s) => s.target_alias === "target_0");
+    const svc1 = svcs.find((s) => s.target_alias === "target_1");
+    const svc2 = svcs.find((s) => s.target_alias === "target_2");
+
+    assert.equal(svc0?.proto, "tls", "Bare host:port speaking TLS MUST be classified as proto=tls via fallback probe");
+    assert.match(svc0?.banner ?? "", /WELCOME_TLS_SERVICE_BANNER/);
+    assert.equal(svc1?.proto, "tls", "Explicit tls:// target MUST be classified as proto=tls directly");
+    assert.equal(svc2?.proto, "tcp", "Non-HTTP, non-TLS TCP port MUST be classified as proto=tcp (NOT http)");
+    assert.match(res.briefing, /TLS\+SNI service/);
+    assert.match(res.briefing, /TCP open \(non-HTTP, non-TLS/);
+
+    // 3. Standalone .xz & .tar.xz extraction
+    const xzSrc = path.join(dir, "sample.txt");
+    const xzFile = path.join(dir, "sample.txt.xz");
+    fs.writeFileSync(xzSrc, "HELLO_XZ_CONTENT_42\n", "utf-8");
+    fs.writeFileSync(xzFile, execFileSync("xz", ["-zc", xzSrc], { timeout: 5_000 }));
+    const xzOutDir = path.join(dir, "xz-out");
+    const xzEntries = safeExtractArchive(xzFile, xzOutDir);
+    assert.deepEqual(xzEntries, ["sample.txt"]);
+    assert.equal(fs.readFileSync(path.join(xzOutDir, "sample.txt"), "utf-8"), "HELLO_XZ_CONTENT_42\n");
+
+    const tarSrcDir = path.join(dir, "txz-src");
+    fs.mkdirSync(tarSrcDir, { recursive: true });
+    fs.writeFileSync(path.join(tarSrcDir, "inner.bin"), "TAR_XZ_OK", "utf-8");
+    const tarXzFile = path.join(dir, "bundle.tar.xz");
+    execFileSync("tar", ["-cJf", tarXzFile, "-C", tarSrcDir, "inner.bin"], { timeout: 5_000 });
+    const tarOutDir = path.join(dir, "txz-out");
+    const tarEntries = safeExtractArchive(tarXzFile, tarOutDir);
+    assert.ok(tarEntries.some((e) => e.endsWith("inner.bin")));
+    assert.equal(fs.readFileSync(path.join(tarOutDir, "inner.bin"), "utf-8"), "TAR_XZ_OK");
+  } finally {
+    await new Promise<void>((r) => tlsServer.close(() => r()));
+    await new Promise<void>((r) => rawTcpServer.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

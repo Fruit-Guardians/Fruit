@@ -3,21 +3,33 @@ import { Type } from "typebox";
 import type { MilestoneAsset } from "../kernel/types.js";
 import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
-// 直接用正则表达“合法 Flag body”：可见 ASCII 且排除反斜杠、引号、嵌套花括号与非 ASCII；
-// 配合负向后瞻拒绝 notflag{...}/\flag{...}，匹配即合法，避免逐字符二次校验与回溯长扫描。
+// 直接用正则表达“合法 Flag body”：可见字符且排除空白、控制字符、反斜杠、引号、嵌套花括号与 U+FFFD 乱码；
+// 允许复合 CTF 赛事前缀（cratectf{...}/dasctf{...}/CTF2{...}/bctf2026{...}），同时严格锁死左边界拒绝 notflag{...}/\flag{...}。
 const WIDE_FLAG_RE =
-  /(?<![A-Za-z0-9_\\])(?:flag|tsec|ctf|pace|xbow)\{[\x21\x23-\x26\x28-\x5b\x5d-\x7a\x7c\x7e]{4,128}\}/gi;
+  /(?<![A-Za-z0-9_\\-])(?:(?:[A-Za-z0-9][A-Za-z0-9_-]{0,20})?ctf(?:[0-9]{1,4})?|(?:flag|tsec|pace|xbow)(?:[0-9]{1,4})?)\{[^\x00-\x20"'\\{}\x7f-\x9f\uFFFD]{4,128}\}/gi;
+// 清理 Python repr() / JSON 字符串中紧邻 Flag 前缀的字面转义（如 `\nCTF2{...}`、`\rflag{...}`、`\x00CTF2{...}`），
+// 仅在后随完整 Flag 关键词前缀时剥离转义字符，避免误伤 `\flag{...}`（应被左边界拒绝）
+const LEADING_ESCAPE_BEFORE_FLAG_RE =
+  /\\(?:[nrt0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})(?=(?:(?:[A-Za-z0-9][A-Za-z0-9_-]{0,20})?ctf(?:[0-9]{1,4})?|(?:flag|tsec|pace|xbow)(?:[0-9]{1,4})?)\{)/gi;
 const LOW_CONFIDENCE_BODY_RE = /test|example|placeholder|dummy|fake|decoy|sample|mock|xxxx|\.\.\./i;
 const REPEATED_CHAR_RE = /(.)\1{2,}/;
 // 题目在源码/接口中常埋诱饵词；被动嗅探自动提交前统一拦截（显式 submit_flag 不受影响）
 const DECOY_BODY_RE =
   /(?:^|[^a-z0-9])(?:fake|decoy|placeholder|dummy|sample|example|test|mock|debug|local|legacy|deprecated|disabled|missing|not[_-]?here|not[_-]?found|notfound|keep[_-]?looking|looking|got[_-]?it|wrong|invalid|unused|template|reconfigure|todo|change[_-]?me)(?:$|[^a-z0-9])/i;
-const FAKE_FLAG_RE = /\{(?:test|example|placeholder|dummy|fake|your[_-]?flag|xxx+|\.\.\.)\}/i;
-const B64_CANDIDATE_RE = /(?:ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rmew|Q1RGew)[A-Za-z0-9+/=]{6,220}/g;
-const HEX_CANDIDATE_RE = /(?:666c61677b|464c41477b)[0-9a-fA-F]{8,256}/g;
+// 拦截显而易见的模板/自测占位 Flag（如 `{test}`、`{TESTFLAG_1234}`、`{DUMMY_...}`、`{YOUR_FLAG_HERE}`、`{REDACTED}`），
+// 避免误杀含正常词根的真实 Flag（如 `{test_my_app_9a8b}`）
+const FAKE_FLAG_RE =
+  /\{(?:test|(?:test[_-]?flag|dummy|fake|example|sample|placeholder|redacted|your[_-]?flag)(?:[_-][a-z0-9_-]*)?|xxx+|\.\.\.)\}/i;
+// 识别通过 bash 重定向/heredoc 写本地文件或测试样本的命令（要求重定向符两侧空白且排除 `2>&1` / `=>` / HTML 标签）
+const BASH_FILE_WRITE_RE = /(?:^|[\s;|&])(?:cat\s+<<|tee\s)|\s>>?\s+[^&\s]/;
+// Base64 / Hex 嗅探同样锁死左边界并允许捕获前置 3 字节倍数前缀，避免把 dasctf{...} 的 Base64/Hex 截断成 ctf{...}
+const B64_CANDIDATE_RE =
+  /(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{4}){0,8}(?:ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rme[yz0123]|Q1RGe[yz0123])[A-Za-z0-9+/=]{6,220}/g;
+const HEX_CANDIDATE_RE =
+  /(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){0,16}(?:666c61677b|464c41477b|6374667b|4354467b)[0-9a-fA-F]{8,256}/g;
 // 先做一次无分配的线性前缀探测（native regex search），没有候选前缀时跳过昂贵的全局匹配与解码
-const B64_PREFIX_TEST = /ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rmew|Q1RGew/;
-const HEX_PREFIX_TEST = /666c61677b|464c41477b/;
+const B64_PREFIX_TEST = /ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rme[yz0123]|Q1RGe[yz0123]/;
+const HEX_PREFIX_TEST = /666c61677b|464c41477b|6374667b|4354467b/;
 // 所有 Base64/Hex 前缀的首字符并集：输出里连这些字符都没有时，可直接跳过两条全局扫描
 const ENCODED_START_CHAR_RE = /[ZRdVYQ64]/;
 // 无自定义模式时，明文 Flag 必有 `}`，编码 Flag 必有 Z/R/d/V/Y/Q/6/4 之一；单次扫描即可排除绝大多数大输出
@@ -157,9 +169,10 @@ const decodeCaches = {
 function scanWideFlags(s: string, sink: Set<string>): void {
   // 零分配快速排除：缺少任一花括号时不可能出现明文 Flag，直接跳过大文本回溯
   if (s.indexOf("{") === -1 || s.indexOf("}") === -1) return;
+  const cleaned = s.indexOf("\\") !== -1 ? s.replace(LEADING_ESCAPE_BEFORE_FLAG_RE, " ") : s;
   WIDE_FLAG_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = WIDE_FLAG_RE.exec(s)) !== null) {
+  while ((m = WIDE_FLAG_RE.exec(cleaned)) !== null) {
     if (!FAKE_FLAG_RE.test(m[0])) sink.add(m[0]);
   }
 }
@@ -234,14 +247,15 @@ export function extractFlagsFromText(text: string, customPattern?: string): stri
 
   if (customPattern) {
     try {
+      const cleaned = text.indexOf("\\") !== -1 ? text.replace(LEADING_ESCAPE_BEFORE_FLAG_RE, " ") : text;
       const re = new RegExp(customPattern, "gi");
-      for (const m of text.matchAll(re)) {
+      for (const m of cleaned.matchAll(re)) {
         if (FAKE_FLAG_RE.test(m[0])) continue;
-        // 自定义模式同样过滤转义噪点与非 ASCII 乱码，但不强制要求 {...} 结构
+        // 自定义模式同样过滤转义噪点与控制/乱码字符，但不强制要求 {...} 结构
         let safe = true;
         for (let i = 0; i < m[0].length; i++) {
           const code = m[0].charCodeAt(i);
-          if (code <= 0x20 || code >= 0x7f || code === 0x5c) {
+          if (code <= 0x20 || code === 0x5c || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) {
             safe = false;
             break;
           }
@@ -368,6 +382,13 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     if (isToolCallEventType("bash", event)) {
       const cmd = String(event.input.command ?? "");
       lastBashCommand = cmd;
+      // 仅当 bash 命令含文件写入/重定向（如 `echo 'xxx{...}' > /tmp/flag` 或 heredoc 造测试样本）时，
+      // 才将命令正文里自写的字面量 Flag 记入 selfWrittenFlags，避免误伤普通 stdout 探测/解码输出。
+      if (BASH_FILE_WRITE_RE.test(cmd)) {
+        for (const f of extractFlagsFromText(cmd, cfg.flagPattern)) {
+          selfWrittenFlags.add(f);
+        }
+      }
       const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "");
       if (callId) {
         bashCommandsByCallId.set(callId, cmd);
@@ -435,7 +456,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
 
       if (toolName === "bash" && matchedCmd && reportedHttpObs.size < 40) {
         const allowedTargetHosts = (cfg.allowedTargets ?? [])
-          .map((t) => t.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0])
+          .map((t) => t.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0])
           .filter(Boolean);
         for (const obs of extractHttpObservations(matchedCmd, text, allowedTargetHosts)) {
           const obsKey = `${obs.method}:${obs.path}:${obs.vulnClass ?? ""}:${obs.status ?? ""}`;

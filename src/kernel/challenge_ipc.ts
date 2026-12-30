@@ -221,7 +221,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       const obsHost = typeof payload.host === "string" ? payload.host.trim().toLowerCase() : "";
       if (obsHost && obsHost.includes(".") && !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(obsHost) && !obsHost.includes(":") && !/\.(?:local|internal|lan|corp|test|home|arpa|svc|cluster)$/i.test(obsHost)) {
         const targetHosts = new Set(
-          store.getActiveTargets().map((t) => t.replace(/^https?:\/\//i, "").split("/")[0].split(":")[0].toLowerCase()),
+          store.getActiveTargets().map((t) => t.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0].toLowerCase()),
         );
         if (!targetHosts.has(obsHost)) {
           return { accepted: false, reason: "off_scope_public_host" };

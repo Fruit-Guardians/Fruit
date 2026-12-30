@@ -20,7 +20,7 @@ import type { ChallengeStateStore } from "./state_store.js";
 import type { Challenge, PreflightResult } from "./types.js";
 
 export type { WorkerTurnOutcome };
-export type CollabMemberStatus = "running" | "idle" | "closed" | "error";
+export type CollabMemberStatus = "running" | "idle" | "closing" | "closed" | "close_unconfirmed" | "error";
 
 export interface CollabMemberSnapshot {
   worker_id: string;
@@ -42,6 +42,7 @@ export interface CollabMemberSnapshot {
   artifact_path?: string;
   artifact_lines?: number;
   session_file?: string;
+  close_error?: string;
 }
 
 export type CollabEventKind =
@@ -358,7 +359,8 @@ export interface ManagedTeamMember {
   artifactLines?: number;
   closeRequested: boolean;
   closeReason?: string;
-  /** 物理关闭进行中标记：cleanupWorker 真正完成前仍计入物理热池上限 maxWarmWorkers（R2-5） */
+  closeError?: string;
+  /** 物理关闭进行中标记：cleanupWorker 真正确认退出前仍计入物理热池上限 maxWarmWorkers（R2-5） */
   closing: boolean;
   closingPromise: Promise<void> | null;
   pendingWakeMessages: string[];
@@ -390,6 +392,7 @@ export function toCollabMemberSnapshot(
     ...(m.artifactPath ? { artifact_path: m.artifactPath } : {}),
     ...(typeof m.artifactLines === "number" ? { artifact_lines: m.artifactLines } : {}),
     ...(m.sessionFile ? { session_file: m.sessionFile } : {}),
+    ...(m.status === "close_unconfirmed" && m.closeError ? { close_error: m.closeError } : {}),
   };
 }
 

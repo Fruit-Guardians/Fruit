@@ -737,3 +737,138 @@ test("formatLeadBudgetSuffix emits solo-stagnation hint only when solo Lead stal
     "Near deadline (<= 3m) must not encourage spawning new teammates",
   );
 });
+
+test("LocalLlmProxy /internal/vision forwards images over isolated L0 vision channel, enforces challengeDir containment, and logs role=vision usage", async () => {
+  const dir = makeTempDir("fruit-vision-");
+  const outsideDir = makeTempDir("fruit-vision-outside-");
+  const workerDir = path.join(dir, "workers", "w1");
+  const controlDir = path.join(dir, ".control");
+  fs.mkdirSync(workerDir, { recursive: true });
+  fs.mkdirSync(controlDir, { recursive: true });
+
+  // Minimal valid 1x1 PNG bytes
+  const pngBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+    "base64",
+  );
+  const imgPath = path.join(workerDir, "qr_crop.png");
+  const outsideImg = path.join(outsideDir, "secret.png");
+  const controlImg = path.join(controlDir, "leak.png");
+  fs.writeFileSync(imgPath, pngBytes);
+  fs.writeFileSync(outsideImg, pngBytes);
+  fs.writeFileSync(controlImg, pngBytes);
+
+  const receivedRequests: Array<{ auth: string; model: string; hasImageUrl: boolean }> = [];
+  const visionServer = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+      model: string;
+      messages: Array<{ role: string; content: unknown }>;
+    };
+    const userContent = body.messages.find((m) => m.role === "user")?.content;
+    const hasImageUrl =
+      Array.isArray(userContent) &&
+      userContent.some(
+        (p) =>
+          p &&
+          typeof p === "object" &&
+          (p as { type?: string; image_url?: { url?: string } }).type === "image_url" &&
+          String((p as { image_url?: { url?: string } }).image_url?.url ?? "").startsWith("data:image/png;base64,"),
+      );
+    receivedRequests.push({
+      auth: String(req.headers.authorization ?? ""),
+      model: body.model,
+      hasImageUrl,
+    });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        choices: [{ message: { content: "Bottom-left contains a horizontally stretched QR code." } }],
+        usage: { prompt_tokens: 320, completion_tokens: 24, prompt_tokens_details: { cached_tokens: 64 } },
+      }),
+    );
+  });
+  await new Promise<void>((r) => visionServer.listen(0, "127.0.0.1", () => r()));
+  const visionPort = (visionServer.address() as { port: number }).port;
+
+  const proxyLogPath = path.join(dir, "llm_proxy.jsonl");
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: "http://127.0.0.1:9/v1",
+    apiKeys: ["main-key"],
+    visionBaseUrl: `http://127.0.0.1:${visionPort}/v1`,
+    visionApiKey: "vision-secret-key",
+    visionModel: "workbuddy/hy4.1-flash",
+    hosted: false,
+  });
+  const port = await proxy.start();
+
+  try {
+    proxy.registerWorker({
+      workerId: "w1",
+      workerToken: "tok-vis",
+      challengeCode: "ch-vis",
+      challengeDir: dir,
+      proxyLogPath,
+      pass: 2,
+      deadlineMs: Date.now() + 60_000,
+      contextResetTokens: 200_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    // 1. Valid image inside workerDir succeeds and logs role="vision" usage
+    const okRes = await fetch(`http://127.0.0.1:${port}/internal/vision`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-token": "tok-vis" },
+      body: JSON.stringify({ path: "qr_crop.png", cwd: workerDir }),
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as { ok: boolean; configured: boolean; model: string; description: string };
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.configured, true);
+    assert.equal(okJson.model, "workbuddy/hy4.1-flash");
+    assert.match(okJson.description, /QR code/);
+    assert.equal(receivedRequests.length, 1);
+    assert.equal(receivedRequests[0].auth, "Bearer vision-secret-key");
+    assert.equal(receivedRequests[0].model, "workbuddy/hy4.1-flash");
+    assert.equal(receivedRequests[0].hasImageUrl, true);
+
+    const logLines = fs.readFileSync(proxyLogPath, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(logLines[0].role, "vision");
+    assert.equal(logLines[0].model, "workbuddy/hy4.1-flash");
+    assert.equal(logLines[0].prompt_tokens, 320);
+    assert.equal(logLines[0].pass, 2);
+    assert.equal(proxy.getChallengeUsage("ch-vis").prompt, 320);
+
+    // 2. Escape outside challengeDir MUST be rejected without calling upstream
+    const escRes = await fetch(`http://127.0.0.1:${port}/internal/vision`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-token": "tok-vis" },
+      body: JSON.stringify({ path: outsideImg, cwd: workerDir }),
+    });
+    const escJson = (await escRes.json()) as { ok: boolean; error: string };
+    assert.equal(escJson.ok, false);
+    assert.match(escJson.error, /outside_challenge_dir/);
+
+    // 3. Internal .control/ path MUST be rejected without calling upstream
+    const ctlRes = await fetch(`http://127.0.0.1:${port}/internal/vision`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-token": "tok-vis" },
+      body: JSON.stringify({ path: controlImg, cwd: workerDir }),
+    });
+    const ctlJson = (await ctlRes.json()) as { ok: boolean; error: string };
+    assert.equal(ctlJson.ok, false);
+    assert.match(ctlJson.error, /forbidden_internal_path/);
+    assert.equal(receivedRequests.length, 1, "Blocked paths must never hit upstream vision provider");
+  } finally {
+    proxy.unregisterWorker("tok-vis");
+    await proxy.stop();
+    visionServer.closeAllConnections?.();
+    await new Promise<void>((r) => visionServer.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});

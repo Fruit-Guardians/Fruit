@@ -64,6 +64,7 @@ export interface BannerMeta {
   model: string;
   plannerModel: string;
   heterogeneousPlanner: boolean;
+  visionModel?: string;
   maxConcurrency: number;
   hosted: boolean;
   offline?: boolean;
@@ -751,6 +752,7 @@ export class TerminalUI {
     if (meta.heterogeneousPlanner || (meta.plannerModel && meta.plannerModel !== meta.model)) {
       parts2.push(`planner ${meta.plannerModel}`);
     }
+    if (meta.visionModel) parts2.push(`vision ${meta.visionModel}`);
     if (meta.hosted) parts2.push("Hosted");
     if (meta.offline) parts2.push("Offline (no-internet)");
     if (meta.resumedCount && meta.resumedCount > 0) {

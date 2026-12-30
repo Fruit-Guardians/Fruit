@@ -6,7 +6,7 @@ import {
   type BashSpawnHook,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
-import { buildWorkerCommandEnv } from "../kernel/offline_guard.js";
+import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/offline_guard.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
@@ -26,6 +26,7 @@ import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js"
  */
 export default function envAndScopeGuard(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
+  const readPathByCallId = new Map<string, string>();
 
   // Lifecycle overrides for deterministic headless execution
   pi.on("project_trust", () => ({ trusted: "yes" as const }));
@@ -119,6 +120,16 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
           reason: `[CleanContext BLOCKED] Peer/prior-pass workspaces, .pinwhy/, mailbox.jsonl, and prior-agent artifacts are isolated in clean mode; inspect ro/ or your own workspace.`,
         };
       }
+      if (event.toolName === "read" && targetPath) {
+        const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "");
+        if (callId) {
+          readPathByCallId.set(callId, targetPath);
+          if (readPathByCallId.size > 64) {
+            const oldest = readPathByCallId.keys().next().value;
+            if (oldest) readPathByCallId.delete(oldest);
+          }
+        }
+      }
     }
 
     let commandToInspect = "";
@@ -168,10 +179,14 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       };
     }
 
+    const offlineAllowedHosts = (cfg.allowedTargets ?? [])
+      .map((t) => extractNormalizedHost(t))
+      .filter(Boolean);
     const verdict = checkCommandScope(commandToInspect, {
       proxyPort: cfg.proxyPort,
       extraForbidden: cfg.forbiddenHosts,
       allowedHosts: cfg.allowedHosts,
+      ...(offlineAllowedHosts.length > 0 ? { offlineAllowedHosts } : {}),
       environmentConstraints: cfg.environmentConstraints,
     });
 
@@ -188,13 +203,45 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     }
   });
 
-  // 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [DOOM-LOOP]）留在边界标签之外
-  pi.on("tool_result", (event) => {
+  // 1) 当纯文本主模型调用原生 `read` 查看图片被 Pi 标为 imageUnsupportedByModel 时，透明转发至 L0 独立视觉通道；
+  // 2) 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [DOOM-LOOP]）留在边界标签之外。
+  pi.on("tool_result", async (event) => {
+    const footerRe = /\n\n(?=\[(?:Budget:|TEAM SYNC|FLAG |DOOM-LOOP|SYSTEM\]|Hint\]))/;
+    if (event.toolName === "read" && cfg) {
+      const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "");
+      const trackedPath = callId ? readPathByCallId.get(callId) : undefined;
+      if (callId) readPathByCallId.delete(callId);
+      const details = (event.details ?? {}) as { imageUnsupportedByModel?: unknown };
+      if (!details.imageUnsupportedByModel) return;
+      const text = extractTextContent(event.content);
+      const imgPath = trackedPath || /Read image file ([^\n]+?) \[image\//i.exec(text)?.[1]?.trim();
+      if (!imgPath) return;
+
+      const vRes = await callInternal<{
+        ok: boolean;
+        configured?: boolean;
+        model?: string;
+        description?: string;
+        error?: string;
+      }>(cfg, "/internal/vision", "POST", { path: imgPath, cwd: cfg.workerDir });
+      if (!vRes || vRes.configured === false) return;
+
+      const m = footerRe.exec(text);
+      const head = (m && m.index >= 0 ? text.slice(0, m.index) : text).trimEnd();
+      const footer = m && m.index >= 0 ? text.slice(m.index) : "";
+      const visionBody =
+        vRes.ok && vRes.description
+          ? `<untrusted_tool_output tool="read_vision">\n[Vision (${vRes.model ?? "vision"}) analysis of ${imgPath}]\n${vRes.description}\n</untrusted_tool_output>`
+          : `[Vision (${vRes.model ?? "vision"}) unavailable: ${vRes.error ?? "unknown"}]`;
+      return {
+        content: [{ type: "text" as const, text: `${head}\n\n${visionBody}${footer}` }],
+      };
+    }
+
     if (event.toolName !== "bash" && event.toolName !== "pty") return;
     const text = extractTextContent(event.content);
     if (!text) return;
     if (text.startsWith("<untrusted_tool_output ")) return;
-    const footerRe = /\n\n(?=\[(?:Budget:|TEAM SYNC|FLAG |DOOM-LOOP|SYSTEM\]|Hint\]))/;
     const m = footerRe.exec(text);
     if (m && m.index >= 0) {
       const body = text.slice(0, m.index);

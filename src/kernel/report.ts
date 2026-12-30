@@ -122,6 +122,8 @@ export function writeRunSummary(
 
   const diagnostics = buildRunDiagnostics(runsDir, summaries, meta);
 
+  const isTeamTable =
+    meta.effectiveProfile?.orchestration === "team" || (diagnostics.team?.sessions ?? 0) > 0;
   const lines: string[] = [
     `# Fruit Run Summary`,
     "",
@@ -132,7 +134,9 @@ export function writeRunSummary(
     `- **Prompt Cache Hit Rate**: ${cacheRate}% (${totalCached.toLocaleString()} / ${totalPrompt.toLocaleString()} prompt tokens; ${totalCompletion.toLocaleString()} completion)`,
     `- **Failure Tags**: ${tagBreakdown}`,
     "",
-    `| Code | Domain | Flags | Time (s) | Resets | Hot-Fork | Tokens | Failure Tags |`,
+    isTeamTable
+      ? `| Code | Domain | Flags | Time (s) | Teammates | Parallel | Tokens | Failure Tags |`
+      : `| Code | Domain | Flags | Time (s) | Resets | Hot-Fork | Tokens | Failure Tags |`,
     `| :--- | :--- | :--- | ---: | ---: | :---: | ---: | :--- |`,
   ];
 

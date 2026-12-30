@@ -39,7 +39,20 @@ const DOMAIN_CLI_BINS: Record<ChallengeDomain, string[]> = {
 };
 
 const ALL_PROBED_BINS = Array.from(new Set(Object.values(DOMAIN_CLI_BINS).flat()));
-const PROBED_PY_LIBS = ["requests", "bs4", "jwt", "Crypto", "cryptography", "boto3", "PIL", "pwn", "z3", "yaml"];
+const PROBED_PY_LIBS = [
+  "requests",
+  "bs4",
+  "jwt",
+  "Crypto",
+  "cryptography",
+  "boto3",
+  "PIL",
+  "pwn",
+  "z3",
+  "sympy",
+  "gmpy2",
+  "yaml",
+];
 const PYTHON_CANDIDATES = ["python3", "python3.14", "python3.13", "python3.12", "python3.11"];
 
 let cachedCapabilities: ToolCapabilities | null = null;
@@ -215,7 +228,7 @@ export function formatDomainToolsForBriefing(
   }
 
   if (caps.availablePyLibs.length > 0) {
-    parts.push(`py=${caps.availablePyLibs.slice(0, 6).join(",")}`);
+    parts.push(`py=${caps.availablePyLibs.slice(0, 12).join(",")}`);
   }
 
   return parts;

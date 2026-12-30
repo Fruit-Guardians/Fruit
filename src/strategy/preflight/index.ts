@@ -4,23 +4,83 @@ import dgram from "node:dgram";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import tls from "node:tls";
 import type { ChallengeStateStore } from "../../kernel/state_store.js";
 import type { Challenge, ChallengeDomain, PreflightResult, StartResult } from "../../kernel/types.js";
 import { formatDomainToolsForBriefing, probeToolCapabilities } from "./capabilities.js";
 
 const PREFLIGHT_TIMEOUT_MS = 25_000;
+const ROOT_HTTP_PROBE_TIMEOUT_MS = 4_000;
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_BRIEFING_BYTES = 1500;
 
 const STATIC_PATHS = ["/robots.txt", "/.git/HEAD", "/swagger.json", "/openapi.json", "/actuator"];
-const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|jar|war|elf|bin)$/i;
+const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|jar|war|elf|bin)$/i;
 const ATTACHMENT_PATH_RE = /(?:\/attachment[^"'\s<>]*|\/source[^"'\s<>]*|\/app\.zip|\/chall[^"'\s<>]*)/i;
 
-function parseHostPort(addr: string): { host: string; port: number } | null {
-  const clean = addr.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+function parseHostPort(addr: string): { host: string; port: number; explicitProto?: string } | null {
+  const trimmed = addr.trim();
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed);
+  const rawScheme = schemeMatch?.[1]?.toLowerCase();
+  const explicitProto = rawScheme === "ssl" ? "tls" : rawScheme;
+  const clean = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").replace(/\/.*$/, "");
   const m = /^(\[?[a-zA-Z0-9.:-]+\]?):(\d+)$/.exec(clean);
-  if (!m) return null;
-  return { host: m[1].replace(/^\[|\]$/g, ""), port: Number(m[2]) };
+  if (m) {
+    return { host: m[1].replace(/^\[|\]$/g, ""), port: Number(m[2]), explicitProto };
+  }
+  if (clean && (explicitProto === "http" || explicitProto === "https")) {
+    return {
+      host: clean.replace(/^\[|\]$/g, ""),
+      port: explicitProto === "https" ? 443 : 80,
+      explicitProto,
+    };
+  }
+  return null;
+}
+
+/**
+ * 纯被动 TLS+SNI 握手探测（不发送任何应用层载荷）：
+ * 区分云端 TLS-SNI 封装的 TCP 交互服务（如 `ncat --ssl` / Python `ssl`）与普通明文 TCP，
+ * 避免模型在无回显端口上误判协议、空耗多轮试探或误查内部日志。
+ */
+export function tlsBannerProbe(
+  host: string,
+  port: number,
+  timeoutMs = 2500,
+): Promise<{ ok: boolean; banner: string; alpn?: string }> {
+  return new Promise((resolve) => {
+    let banner = "";
+    let alpn: string | undefined;
+    let settled = false;
+    let bannerTimer: NodeJS.Timeout | undefined;
+    const socket = tls.connect({
+      host,
+      port,
+      servername: net.isIP(host) === 0 ? host : undefined,
+      rejectUnauthorized: false,
+    });
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (bannerTimer) clearTimeout(bannerTimer);
+      socket.destroy();
+      resolve({ ok, banner: banner.trim().slice(0, 120), alpn });
+    };
+    socket.setTimeout(timeoutMs, () => finish(false));
+    socket.on("error", () => finish(false));
+    socket.on("secureConnect", () => {
+      if (typeof socket.alpnProtocol === "string" && socket.alpnProtocol) {
+        alpn = socket.alpnProtocol;
+      }
+      // 握手成功后短暂等待服务端主动吐出首包 banner（零发包）
+      bannerTimer = setTimeout(() => finish(true), 250);
+      bannerTimer.unref();
+    });
+    socket.on("data", (chunk) => {
+      banner += chunk.toString("utf-8");
+      if (banner.length >= 120) finish(true);
+    });
+  });
 }
 
 function tcpBannerProbeOnce(host: string, port: number, timeoutMs = 1500): Promise<{ open: boolean; banner: string }> {
@@ -79,12 +139,26 @@ function detectProto(port: number, banner: string): string {
 }
 
 /**
- * 安全压缩包解压（支持 `.zip` / `.tar.gz` / `.tgz`）：解压前先列出全部条目并严格拦截绝对路径与 `..` 路径穿越（防 ZipSlip/TarSlip）。
+ * 安全压缩包解压（支持 `.zip` / `.tar.gz` / `.tgz` / `.tar.xz` / `.txz` / 单文件 `.xz`）：
+ * 解压前先列出全部条目并严格拦截绝对路径与 `..` 路径穿越（防 ZipSlip/TarSlip）；
+ * 单文件 `.xz`（如 `libc.so.6.xz`）流式解压并强制校验解压体积上限，防止压缩炸弹撑爆磁盘。
  */
 export function safeExtractArchive(archivePath: string, destDir: string): string[] {
   const extracted: string[] = [];
   const absDest = path.resolve(destDir);
   fs.mkdirSync(absDest, { recursive: true });
+
+  const validateEntries = (entries: string[], kind: string): void => {
+    for (const entry of entries) {
+      if (entry.startsWith("/") || entry.split(/[\\/]/).includes("..")) {
+        throw new Error(`${kind} blocked: unsafe archive entry "${entry}"`);
+      }
+      const target = path.resolve(absDest, entry);
+      if (!target.startsWith(absDest + path.sep) && target !== absDest) {
+        throw new Error(`${kind} blocked: entry "${entry}" escapes destination`);
+      }
+    }
+  };
 
   if (archivePath.endsWith(".zip")) {
     const listOut = execFileSync("unzip", ["-Z1", archivePath], {
@@ -92,15 +166,7 @@ export function safeExtractArchive(archivePath: string, destDir: string): string
       timeout: 8000,
     });
     const entries = listOut.split("\n").map((s) => s.trim()).filter(Boolean);
-    for (const entry of entries) {
-      if (entry.startsWith("/") || entry.split(/[\\/]/).includes("..")) {
-        throw new Error(`ZipSlip blocked: unsafe archive entry "${entry}"`);
-      }
-      const target = path.resolve(absDest, entry);
-      if (!target.startsWith(absDest + path.sep) && target !== absDest) {
-        throw new Error(`ZipSlip blocked: entry "${entry}" escapes destination`);
-      }
-    }
+    validateEntries(entries, "ZipSlip");
     execFileSync("unzip", ["-qo", archivePath, "-d", absDest], { timeout: 10_000 });
     extracted.push(...entries.slice(0, 30));
   } else if (archivePath.endsWith(".tar.gz") || archivePath.endsWith(".tgz")) {
@@ -109,17 +175,31 @@ export function safeExtractArchive(archivePath: string, destDir: string): string
       timeout: 8000,
     });
     const entries = listOut.split("\n").map((s) => s.trim()).filter(Boolean);
-    for (const entry of entries) {
-      if (entry.startsWith("/") || entry.split(/[\\/]/).includes("..")) {
-        throw new Error(`TarSlip blocked: unsafe archive entry "${entry}"`);
-      }
-      const target = path.resolve(absDest, entry);
-      if (!target.startsWith(absDest + path.sep) && target !== absDest) {
-        throw new Error(`TarSlip blocked: entry "${entry}" escapes destination`);
-      }
-    }
+    validateEntries(entries, "TarSlip");
     execFileSync("tar", ["-xzf", archivePath, "-C", absDest], { timeout: 10_000 });
     extracted.push(...entries.slice(0, 30));
+  } else if (archivePath.endsWith(".tar.xz") || archivePath.endsWith(".txz")) {
+    const listOut = execFileSync("tar", ["-tJf", archivePath], {
+      encoding: "utf-8",
+      timeout: 8000,
+    });
+    const entries = listOut.split("\n").map((s) => s.trim()).filter(Boolean);
+    validateEntries(entries, "TarSlip");
+    execFileSync("tar", ["-xJf", archivePath, "-C", absDest], { timeout: 10_000 });
+    extracted.push(...entries.slice(0, 30));
+  } else if (archivePath.endsWith(".xz")) {
+    const rawName = path.basename(archivePath, ".xz").replace(/[^a-zA-Z0-9._-]/g, "_");
+    const outName = rawName && rawName !== "." && rawName !== ".." ? rawName : "extracted.bin";
+    const outPath = path.resolve(absDest, outName);
+    if (!outPath.startsWith(absDest + path.sep)) {
+      throw new Error(`XzSlip blocked: entry "${outName}" escapes destination`);
+    }
+    const buf = execFileSync("xz", ["-dc", archivePath], {
+      maxBuffer: MAX_DOWNLOAD_BYTES,
+      timeout: 10_000,
+    });
+    fs.writeFileSync(outPath, buf);
+    extracted.push(outName);
   }
   return extracted;
 }
@@ -228,25 +308,62 @@ export async function runPreflight(
         return;
       }
 
-      const proto = detectProto(hp.port, tcp.banner);
-      store.upsertService({
-        target_alias: alias,
-        host: hp.host,
-        port: hp.port,
-        proto,
-        banner: tcp.banner || undefined,
-      });
+      const formatTlsNote = (tlsRes: { banner: string }): string =>
+        `${alias} (${addr}): TLS+SNI service (connect via openssl s_client -servername ${hp.host} -connect ${hp.host}:${hp.port} or Python ssl with server_hostname="${hp.host}")${tlsRes.banner ? ` banner="${tlsRes.banner}"` : ""}`;
+
+      // 显式声明 tls:// 的目标直接做被动 TLS+SNI 探测，跳过无效明文 HTTP 等待
+      if (hp.explicitProto === "tls") {
+        const tlsRes = await tlsBannerProbe(hp.host, hp.port);
+        store.upsertService({
+          target_alias: alias,
+          host: hp.host,
+          port: hp.port,
+          proto: tlsRes.ok ? "tls" : "tcp",
+          banner: (tlsRes.ok ? tlsRes.banner : tcp.banner) || undefined,
+        });
+        notes.push(
+          tlsRes.ok
+            ? formatTlsNote(tlsRes)
+            : `${alias} (${addr}): TCP open (TLS handshake failed${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
+        );
+        return;
+      }
+
+      if (hp.explicitProto === "tcp") {
+        store.upsertService({
+          target_alias: alias,
+          host: hp.host,
+          port: hp.port,
+          proto: "tcp",
+          banner: tcp.banner || undefined,
+        });
+        notes.push(`${alias} (${addr}): tcp${tcp.banner ? ` banner="${tcp.banner}"` : ""}`);
+        return;
+      }
+
+      const proto =
+        hp.explicitProto === "https" || hp.explicitProto === "http"
+          ? hp.explicitProto
+          : detectProto(hp.port, tcp.banner);
 
       if (proto !== "http" && proto !== "https") {
+        store.upsertService({
+          target_alias: alias,
+          host: hp.host,
+          port: hp.port,
+          proto,
+          banner: tcp.banner || undefined,
+        });
         notes.push(`${alias} (${addr}): ${proto}${tcp.banner ? ` banner="${tcp.banner}"` : ""}`);
         return;
       }
 
       const base = `${proto}://${hp.host}:${hp.port}`;
       const targetSignal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS);
+      const rootProbeSignal = AbortSignal.timeout(ROOT_HTTP_PROBE_TIMEOUT_MS);
       let targetWafDetected = false;
       try {
-        const rootRes = await fetch(`${base}/`, { signal: targetSignal });
+        const rootRes = await fetch(`${base}/`, { signal: rootProbeSignal });
         const serverHdr = rootRes.headers.get("server") ?? "";
         const poweredBy = rootRes.headers.get("x-powered-by") ?? "";
         const html = (await rootRes.text()).slice(0, 65_536);
@@ -322,7 +439,30 @@ export async function runPreflight(
           }
         }
       } catch {
-        notes.push(`${alias} (${addr}): TCP open (non-HTTP or slow response)`);
+        // 明文 HTTP（或标准证书 HTTPS）探活失败后，补做一次被动 TLS+SNI 握手探测，
+        // 准确区分 TLS 封装交互端口与纯明文 TCP，绝不再把非 HTTP 端口误标为 proto="http"。
+        const tlsRes = await tlsBannerProbe(hp.host, hp.port);
+        if (tlsRes.ok) {
+          store.upsertService({
+            target_alias: alias,
+            host: hp.host,
+            port: hp.port,
+            proto: proto === "https" ? "https" : "tls",
+            banner: tlsRes.banner || undefined,
+          });
+          notes.push(formatTlsNote(tlsRes));
+        } else {
+          store.upsertService({
+            target_alias: alias,
+            host: hp.host,
+            port: hp.port,
+            proto: "tcp",
+            banner: tcp.banner || undefined,
+          });
+          notes.push(
+            `${alias} (${addr}): TCP open (non-HTTP, non-TLS${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
+          );
+        }
       }
     }),
   );
@@ -338,7 +478,13 @@ export async function runPreflight(
       if (saved.endsWith(".jar") || saved.endsWith(".war")) detectedJava = true;
     }
 
-    if (saved.endsWith(".zip") || saved.endsWith(".tar.gz") || saved.endsWith(".tgz")) {
+    if (
+      saved.endsWith(".zip") ||
+      saved.endsWith(".tar.gz") ||
+      saved.endsWith(".tgz") ||
+      saved.endsWith(".tar.xz") ||
+      saved.endsWith(".txz")
+    ) {
       try {
         const subDir = path.join(store.roDir, `${path.basename(saved)}_extracted`);
         const entries = safeExtractArchive(saved, subDir);
@@ -346,6 +492,19 @@ export async function runPreflight(
         if (entries.some((e) => e.endsWith(".jar") || e.endsWith(".java"))) detectedJava = true;
       } catch (err) {
         notes.push(`archive extraction skipped (${path.basename(saved)}): ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else if (saved.endsWith(".xz")) {
+      try {
+        const entries = safeExtractArchive(saved, store.roDir);
+        const extractedName = entries[0];
+        if (extractedName) {
+          const extractedPath = path.join(store.roDir, extractedName);
+          const extractedKind = inspectLocalFile(extractedPath);
+          if (/ELF/i.test(extractedKind)) detectedBinary = true;
+          notes.push(`extracted ${path.basename(saved)} -> ro/${extractedName} (${extractedKind})`);
+        }
+      } catch (err) {
+        notes.push(`downloaded ${path.basename(saved)} (${kind}) -> ro/ (xz extract skipped: ${err instanceof Error ? err.message : String(err)})`);
       }
     } else {
       notes.push(`downloaded ${path.basename(saved)} (${kind}) -> ro/`);

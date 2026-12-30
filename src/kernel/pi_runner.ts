@@ -4,6 +4,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildGitCeilingDirectories } from "./offline_guard.js";
 import { killPtyServer } from "./pty_tool.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
@@ -162,6 +163,9 @@ export function writeIsolatedModelsJson(
       ? Math.floor(envContextWindow)
       : defaultContextWindow;
 
+  const envModelVision = (process.env.FRUIT_MODEL_VISION ?? "").trim().toLowerCase();
+  const supportsImageInput = envModelVision === "true" || envModelVision === "1";
+
   const modelsConfig = {
     providers: {
       deepseek: {
@@ -179,7 +183,7 @@ export function writeIsolatedModelsJson(
             name: `Model (${modelId})`,
             contextWindow,
             maxTokens,
-            input: ["text"],
+            input: supportsImageInput ? ["text", "image"] : ["text"],
             cost: {
               input: 0,
               output: 0,
@@ -472,10 +476,18 @@ export class PiRpcWorker {
       ...extensionPaths.flatMap((p) => ["-e", p]),
     ];
 
-    // 洁净室子进程环境：物理剥离全部真实平台 Token 与 LLM 密钥，同时确保 127.0.0.1 绕过任何外部代理
+    // 洁净室子进程环境：物理剥离全部真实平台 Token 与 LLM 密钥，锁死 Git 目录天花板防向上修改宿主仓库，并确保 127.0.0.1 绕过外部代理
     const childEnv: NodeJS.ProcessEnv = stripSensitiveEnv(process.env);
     childEnv.FRUIT_WORKER_CONFIG = this.workerConfigPath;
     childEnv.NO_PROXY = childEnv.NO_PROXY ? `${childEnv.NO_PROXY},127.0.0.1,localhost` : "127.0.0.1,localhost";
+    const gitCeiling = buildGitCeilingDirectories(
+      this.options.challengeDir,
+      this.options.workerDir,
+      childEnv.GIT_CEILING_DIRECTORIES,
+    );
+    if (gitCeiling) {
+      childEnv.GIT_CEILING_DIRECTORIES = gitCeiling;
+    }
 
     const piBin = resolvePiBinary(this.options.piBinary);
     this.child = spawn(piBin, args, {
