@@ -28,6 +28,7 @@ import {
   writeLeadHandoffArtifact,
 } from "./evidence_index.js";
 import { buildFrontierCoverage, buildLiveWorkerPrompt, formatConciseResultPreview } from "./wave_context.js";
+import { isFlagGoalComplete } from "./utils.js";
 
 export { buildLiveWorkerPrompt };
 
@@ -59,6 +60,8 @@ export interface LiveWorkerPoolOptions {
   maxTotalSpawns?: number;
   getDeadlineMs: () => number;
   pass2ForceSniper?: boolean;
+  /** 可选外部中止信号（如平台提前切题或外部取消），触发时立刻唤醒 waitEvents 并安全停池 */
+  externalAbortSignal?: AbortSignal;
   callbacks: LiveWorkerSpawnCallbacks;
 }
 
@@ -122,7 +125,7 @@ export class LiveWorkerPool implements LivePoolHandle {
     workerId?: string,
   ): void {
     this.pushEvent({ kind, summary, worker_id: workerId });
-    if (kind === "all_flags_captured" || this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+    if (kind === "all_flags_captured" || this.isAllFlagsCaptured()) {
       for (const entry of this.entries.values()) {
         if (entry.status === "running" && entry.worker?.isRunning()) {
           entry.stopRequested = true;
@@ -190,6 +193,17 @@ export class LiveWorkerPool implements LivePoolHandle {
     for (const wake of Array.from(this.waiters)) {
       wake();
     }
+  }
+
+  private isAllFlagsCaptured(): boolean {
+    return isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count);
+  }
+
+  /** 允许外部控制面（如动态比赛提示、人工插话或新环境线索）向运行中 Lead 注入高优先级唤醒事件 */
+  injectExternalDirective(message: string): void {
+    const cleaned = message.trim();
+    if (!cleaned) return;
+    this.pushEvent({ kind: "external_directive", summary: cleaned });
   }
 
   private pushEvent(ev: Omit<LivePoolEvent, "seq" | "ts">): void {
@@ -325,11 +339,11 @@ export class LiveWorkerPool implements LivePoolHandle {
         spawned.push({ ok: false, title, error: "Empty task description." });
         continue;
       }
-      if (this.shuttingDown) {
+      if (this.shuttingDown || this.opts.externalAbortSignal?.aborted) {
         spawned.push({ ok: false, title, error: "Pool is shutting down." });
         continue;
       }
-      if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+      if (this.isAllFlagsCaptured()) {
         spawned.push({ ok: false, title, error: "All flags already accepted." });
         continue;
       }
@@ -446,7 +460,7 @@ export class LiveWorkerPool implements LivePoolHandle {
           } catch (err) {
             hadError = true;
             finishReason = err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
-            if (!entry.stopRequested && this.opts.store.acceptedFlagCount() < this.opts.challenge.flag_count) {
+            if (!entry.stopRequested && !this.isAllFlagsCaptured() && !this.opts.externalAbortSignal?.aborted) {
               this.opts.callbacks.onWorkerErrorTag?.();
             }
             if (w.isRunning()) await w.abort().catch(() => undefined);
@@ -464,7 +478,7 @@ export class LiveWorkerPool implements LivePoolHandle {
               entry.artifactPath = artPath;
               entry.artifactLines = countSafeFileLines(this.opts.challengeDir, artPath);
             }
-            const allSolved = this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
+            const allSolved = this.isAllFlagsCaptured();
             if (!allSolved && !this.shuttingDown && (!entry.stopRequested || entry.turns >= 2)) {
               const concludeTask = this.opts.callbacks
                 .concludeWorker(w, workerId, entry.stopRequested ? `lead_stop:${entry.stopReason ?? "stopped"}` : "live_worker_done")
@@ -574,8 +588,11 @@ export class LiveWorkerPool implements LivePoolHandle {
       };
     };
 
-    if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+    if (this.isAllFlagsCaptured()) {
       return finishWait("all_flags_captured", drainUnread());
+    }
+    if (this.opts.externalAbortSignal?.aborted) {
+      return finishWait("timeout", drainUnread());
     }
 
     // 零丢事件保证：若在 Lead 翻文件期间已有新事件到达，mode="any" 立刻返回
@@ -595,16 +612,22 @@ export class LiveWorkerPool implements LivePoolHandle {
 
     const wokeReason = await new Promise<"events" | "all_done" | "all_flags_captured" | "timeout">((resolve) => {
       let settled = false;
+      const onExternalAbort = () => done("timeout");
       const done = (r: "events" | "all_done" | "all_flags_captured" | "timeout") => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
         this.waiters.delete(check);
+        this.opts.externalAbortSignal?.removeEventListener("abort", onExternalAbort);
         resolve(r);
       };
       const check = () => {
-        if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+        if (this.isAllFlagsCaptured()) {
           done("all_flags_captured");
+          return;
+        }
+        if (this.opts.externalAbortSignal?.aborted) {
+          done("timeout");
           return;
         }
         if (mode === "any") {
@@ -626,6 +649,7 @@ export class LiveWorkerPool implements LivePoolHandle {
       };
       const timer = setTimeout(() => done("timeout"), waitMs);
       timer.unref?.();
+      this.opts.externalAbortSignal?.addEventListener("abort", onExternalAbort, { once: true });
       this.waiters.add(check);
       check();
     });
@@ -850,6 +874,7 @@ export async function executeLeadSessionOnPool(opts: {
       slotId: poolOptions.slotId,
       pass,
       hasUnstartedChallenges,
+      externalAbortSignal: poolOptions.externalAbortSignal,
       onLeadEvent: (action, data) => {
         recordEvent("INFO", ch.unique_code, action, "lead", { pass, action, ...(data ?? {}) });
       },
@@ -859,7 +884,9 @@ export async function executeLeadSessionOnPool(opts: {
     hotForked = stats.maxConcurrent > 1;
 
     const accepted = store.acceptedFlagCount();
-    const claimConflict = res.status === "done" && accepted < ch.flag_count;
+    const isFlagMode = ch.flag_count > 0;
+    const allSolved = isFlagGoalComplete(accepted, ch.flag_count);
+    const claimConflict = isFlagMode && res.status === "done" && accepted < ch.flag_count;
     recordEvent("INFO", ch.unique_code, `lead_finish status=${res.status} spawns=${stats.totalSpawns} maxK=${stats.maxConcurrent}`, "lead", {
       pass,
       action: "lead_finish",
@@ -873,8 +900,18 @@ export async function executeLeadSessionOnPool(opts: {
       ...(claimConflict ? { claim_conflict: true } : {}),
     });
 
-    if (accepted >= ch.flag_count) {
+    if (poolOptions.externalAbortSignal?.aborted) {
+      exitReason = "cancelled";
+    } else if (allSolved) {
       exitReason = "solved";
+    } else if (!isFlagMode) {
+      // 开放式安全评估（flag_count=0）：无外部 Flag 计数门禁，按 Lead 真实终态落盘且不泊入 Pass 2
+      exitReason =
+        res.status === "timeout"
+          ? "timeout"
+          : res.status === "error"
+            ? "error"
+            : "completed";
     } else if (claimConflict) {
       log("WARN", ch.unique_code, `[AUTHORITY-GATE] Lead claimed done with ${accepted}/${ch.flag_count} accepted -> preserving Pass 2`);
       exitReason = "reasoner_claimed_done_unverified";
@@ -894,7 +931,7 @@ export async function executeLeadSessionOnPool(opts: {
     }
 
     // Pass 未通关且已派出过 Worker 时，确定性落盘交接卡 artifacts/lead_handoff.md，让 Pass 2 Lead 首轮即从前沿接续
-    if (accepted < ch.flag_count && stats.totalSpawns > 0) {
+    if (isFlagMode && accepted < ch.flag_count && stats.totalSpawns > 0) {
       writeLeadHandoffArtifact({
         challengeDir: poolOptions.challengeDir,
         artifactsDir: store.artifactsDir,

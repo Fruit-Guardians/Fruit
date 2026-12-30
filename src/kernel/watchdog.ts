@@ -1,7 +1,11 @@
 import type { AttemptLease } from "./lifecycle.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import { killSharedPtyServer } from "./pty_tool.js";
-import type { TSecClient } from "./tsec_client.js";
+
+/** 看门狗仅需的最小远端回收句柄：兼容 `TSecClient`（`closeWithRetry`）与通用 `ArenaAdapter`（`closeTask`） */
+export type WatchdogCloseHandle =
+  | { closeWithRetry: (uniqueCode: string) => Promise<void> }
+  | { closeTask: (uniqueCode: string) => Promise<void> };
 
 export interface WatchdogCallbacks {
   onWorkerCrash?: (challengeCode: string, workerId: string, reason: string) => Promise<void>;
@@ -16,7 +20,7 @@ export interface WatchdogCallbacks {
  * - 捕获 `SIGTERM` / `SIGINT` 后在时间盒内幂等优雅退出。
  */
 export class KernelWatchdog {
-  private readonly tsecClient: TSecClient;
+  private readonly closeHandle: WatchdogCloseHandle;
   private readonly callbacks: WatchdogCallbacks;
   private activeLeases = new Map<string, AttemptLease>();
   private activeContainers = new Set<string>();
@@ -29,9 +33,17 @@ export class KernelWatchdog {
   private shutdownPromise: Promise<void> | null = null;
   private signalHandlersInstalled = false;
 
-  constructor(tsecClient: TSecClient, callbacks: WatchdogCallbacks = {}) {
-    this.tsecClient = tsecClient;
+  constructor(closeHandle: WatchdogCloseHandle, callbacks: WatchdogCallbacks = {}) {
+    this.closeHandle = closeHandle;
     this.callbacks = callbacks;
+  }
+
+  private async closeRemoteContainer(code: string): Promise<void> {
+    if ("closeTask" in this.closeHandle) {
+      await this.closeHandle.closeTask(code);
+    } else {
+      await this.closeHandle.closeWithRetry(code);
+    }
   }
 
   installSignalHandlers(): void {
@@ -182,7 +194,7 @@ export class KernelWatchdog {
         }
         const closeResults = remainingCodes.map(async (code) => {
           try {
-            await this.tsecClient.closeWithRetry(code);
+            await this.closeRemoteContainer(code);
             this.activeContainers.delete(code);
             this.unconfirmedContainers.delete(code);
           } catch {

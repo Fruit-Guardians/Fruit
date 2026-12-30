@@ -36,6 +36,8 @@ export interface MissionSpec {
   maxWaves: number;
   /** 允许热分叉时的并行宽度 */
   maxWaveWorkers: number;
+  /** 可选编排模式覆盖（支持 team / lead / deep / waves；缺省跟随 profile.orchestration 或回退 waves） */
+  orchestration?: "team" | "lead" | "deep" | "waves";
   profileName: string;
   /** Layer 2 环境约束配置（默认关闭平台 API 专有阻断外仍保守保护基础设施端口；Layer 1 永远不可关闭） */
   environmentConstraints?: EnvironmentConstraints;

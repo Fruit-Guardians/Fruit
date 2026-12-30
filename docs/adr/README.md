@@ -16,7 +16,8 @@
 | [0008](0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md) | Collab V2：全能型 Pi Lead、三态热保活池、原生 `--fork` 与策略分层双向信箱 | Accepted | `src/kernel/collab_mailbox.ts`, `src/kernel/collab_runtime.ts`, `src/pi-extensions/team-collab.ts`, `src/pi-extensions/team-member.ts`, `src/strategy/team.ts` |
 | [0009](0009-ownership-and-accounting.md) | 跨运行资源归属与只读团队对账 | Accepted | `tsec_client.ts`、`scheduler.ts`、`run_accounting.ts` |
 | [0010](0010-platform-capacity-wait-and-close-inventory-retry.md) | 平台并发容量等待与清理清单复核重试 | Accepted | `attempt_control.ts`、`scheduler.ts`、`tsec_client.ts` |
-| [0011](0011-deterministic-progress-snapshot-and-budget-renewal.md) | 确定性进展快照、预算检查点续期与 Team Pass 2 有差别继承 | Accepted | `progress_snapshot.ts`、`attempt_control.ts`、`scheduler.ts`、`team.ts`、`diagnostics.ts` |
+| [0011](0011-deterministic-progress-snapshot-and-budget-renewal.md) | 确定性进展快照、预算检查点续期与 Team Pass 2 有差别继承 | Accepted | `progress_snapshot.ts`、`attempt_control.ts`、`task_session.ts`、`team.ts`、`diagnostics.ts` |
+| [0012](0012-platform-agnostic-task-session-and-arena-adapter.md) | 平台无关单任务攻坚内核（`TaskSessionEngine`）与统一适配器契约（`ArenaAdapter`） | Accepted | `src/kernel/arena_adapter.ts`, `src/kernel/task_session.ts`, `src/kernel/scheduler.ts`, `src/runners/mission/runner.ts` |
 
 ---
 

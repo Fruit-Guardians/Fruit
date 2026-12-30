@@ -15,6 +15,7 @@ import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import { isAnnouncedNextStep } from "../kernel/stream_guards.js";
 import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult } from "../kernel/types.js";
+import { isFlagGoalComplete } from "../kernel/utils.js";
 import { buildTeamLeadSystemPrompt } from "./pacing.js";
 
 const MAX_LEAD_SEGMENTS = 3;
@@ -80,6 +81,7 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     previousArtifactPath,
   } = opts;
   const acceptedCount = store.acceptedFlagCount();
+  const isOpenAssessment = ch.flag_count <= 0;
   const isCleanReset = pass >= 2 && segment === 0;
   const fileIndex = buildChallengeFileIndex(challengeDir, {
     excludeInternalLogs: true,
@@ -88,7 +90,9 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
   });
 
   const lines: string[] = [
-    `Challenge: ${ch.unique_code} — ${ch.name} (${acceptedCount}/${ch.flag_count} flags accepted)`,
+    isOpenAssessment
+      ? `Mission: ${ch.unique_code} — ${ch.name} (open security assessment)`
+      : `Challenge: ${ch.unique_code} — ${ch.name} (${acceptedCount}/${ch.flag_count} flags accepted)`,
     `Role: Full-Capability Team Lead (Pass ${pass}, Segment ${segment + 1}/${MAX_LEAD_SEGMENTS})`,
     `Read-only shared files: ${store.roDir}`,
     `Your isolated writable workspace: ${workerDir}`,
@@ -191,14 +195,18 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     fileIndex,
     "",
     "## Team Lead Operating Model (Collab V2)",
-    "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `submit_flag`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`).",
+    isOpenAssessment
+      ? "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `record_finding`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`)."
+      : "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `submit_flag`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`).",
     "- **Work directly when a task is single-threaded and fast**: do initial recon, inspect key source files, or verify a direct lead yourself with zero telephone-game overhead.",
     "- **Fork yourself (`team_fork(source='self', ...)`) when branching**: after gathering shared baseline context, fork yourself into a `team` mode teammate onto competing hypotheses or parallel modules so the branch inherits completed prior turns directly without telephone-game loss (for clean-room isolation, use `team_spawn(mode='clean')`).",
     "- **Spawn fresh teammates (`team_spawn`) when you need orthogonal exploration**: use `mode='team'` (default) for collaborative teammates that can coordinate directly and share `team_tasks`; use `mode='clean'` for an isolated fresh-eyes worker quarantined from prior assumptions (talks only to Lead).",
     "- **Persistent warm reuse**: when a teammate finishes a turn, it enters `idle` (zero cost, warm context preserved) and delivers its full natural-language report directly into your inbox. Use `team_message` to ask follow-up questions or assign the next step to the SAME warm teammate, or `team_close` to retire it.",
     "- **Passive inbox delivery**: while you execute your own tools, unread teammate reports/messages arrive automatically at the tail of your tool results as `<team_inbox>`. Use `team_wait` when you want to wait for active teammates to report back.",
     "- **Shared DAG task board (`team_tasks`)**: track multi-part work and `blocked_by` dependencies; mark independent batch tasks `claimable=true` only when teammates should self-claim the next unblocked item automatically.",
-    "- **External acceptance authority**: verify and submit every candidate flag via `submit_flag` immediately.",
+    isOpenAssessment
+      ? "- **First-hand verification**: record every empirically verified finding via `record_finding(...)` with concrete evidence; if no vulnerability exists, conclude honestly."
+      : "- **External acceptance authority**: verify and submit every candidate flag via `submit_flag` immediately.",
   );
 
   return { prompt: lines.join("\n"), isolatePeerWorkers: isCleanReset };
@@ -209,6 +217,8 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
  */
 export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<TeamSessionResult> {
   const { challenge: ch, challengeDir, store, preflight, slotId, pass } = ctx;
+  const isFlagMode = ch.flag_count > 0;
+  const allFlagsCaptured = () => isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
   const runtime = new CollabRuntime({
     challenge: ch,
     challengeDir,
@@ -219,6 +229,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
     maxActiveWorkers: ctx.maxActiveWorkers,
     maxWarmWorkers: ctx.maxWarmWorkers,
     pass2ForceSniper: ctx.pass2ForceSniper,
+    externalAbortSignal: ctx.externalAbortSignal,
     getDeadlineMs: ctx.getDeadlineMs,
     getWorkerContextTokens: ctx.getWorkerContextTokens,
     spawnWorker: (wid, wOpts) => ctx.spawnWorker(wid, wOpts),
@@ -239,7 +250,11 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
 
   try {
     for (let seg = 0; seg < MAX_LEAD_SEGMENTS; seg++) {
-      if (store.acceptedFlagCount() >= ch.flag_count) {
+      if (ctx.externalAbortSignal?.aborted) {
+        exitReason = "cancelled";
+        break;
+      }
+      if (allFlagsCaptured()) {
         exitReason = "solved";
         break;
       }
@@ -282,7 +297,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         sessionDir: leadSessionDir,
         collabRole: "lead",
         collabMode: "team",
-        systemPromptOverride: buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline }),
+        systemPromptOverride:
+          ctx.leadSystemPromptOverride ?? buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline }),
         getBudgetSuffix: () => {
           leadToolTicks += 1;
           const progressMark = store.currentEpochMilestoneCount() + store.acceptedFlagCount();
@@ -308,11 +324,12 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         let nextMessage: string | null = prompt;
         let autoWakeCount = 0;
         let announcedContinues = 0;
+        let leadTurnError: string | undefined;
 
         while (nextMessage !== null) {
           ctx.evaluateBudgetCheckpoint?.("team_turn");
           const remMs = Math.max(15_000, ctx.getDeadlineMs() - Date.now() - 8_000);
-          if (remMs <= 15_000 || store.acceptedFlagCount() >= ch.flag_count) break;
+          if (remMs <= 15_000 || allFlagsCaptured() || ctx.externalAbortSignal?.aborted) break;
 
           const msgToSend = nextMessage;
           nextMessage = null;
@@ -323,18 +340,32 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           } catch (err) {
             const isBudgetExpiry = ctx.getDeadlineMs() - Date.now() <= 20_000;
             if (isBudgetExpiry) ctx.evaluateBudgetCheckpoint?.("team_expiry");
-            if (!isBudgetExpiry && store.acceptedFlagCount() < ch.flag_count) ctx.onWorkerErrorTag();
+            const errText = err instanceof Error ? err.message : String(err);
+            if (!isBudgetExpiry && !allFlagsCaptured() && !ctx.externalAbortSignal?.aborted) {
+              ctx.onWorkerErrorTag();
+              leadTurnError = `team_lead(${leadId}): ${errText}`;
+            }
             if (leadWorker.isRunning()) await leadWorker.abort().catch(() => undefined);
             // 执行中断与随后的 Conclude 独立记账；剩余时间本身不能证明等待超时。
-            const cause = err instanceof Error && /timed out waiting for agent_settled/.test(err.message)
-              ? "settle_timeout" : "interrupted";
-            ctx.recordEvent("WARN", ch.unique_code, "team:lead_interrupted", "team",
-              { pass, action: "lead_interrupted", worker_id: leadId, cause });
+            const cause =
+              err instanceof Error && /timed out waiting for agent_settled/.test(err.message)
+                ? "settle_timeout"
+                : "interrupted";
+            ctx.recordEvent("WARN", ch.unique_code, "team:lead_interrupted", "team", {
+              pass,
+              action: "lead_interrupted",
+              worker_id: leadId,
+              cause,
+            });
             ctx.log(isBudgetExpiry ? "INFO" : "WARN", ch.unique_code, `[TEAM] Lead ${leadId} stopped: ${cause}`);
             break;
           }
 
-          if (store.acceptedFlagCount() >= ch.flag_count) {
+          if (ctx.externalAbortSignal?.aborted) {
+            exitReason = "cancelled";
+            break;
+          }
+          if (allFlagsCaptured()) {
             exitReason = "solved";
             break;
           }
@@ -362,7 +393,11 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             autoWakeCount += 1;
             // 关键不变量（R2-2）：按 max_chars 预算分页拉取，严禁对已标记消费的报告再做尾部截断；溢出报告保留未读由下轮续收
             const waited = await runtime.waitEvents({ mode: "any", timeout_sec: 120, max_chars: 9_500 });
-            if (store.acceptedFlagCount() >= ch.flag_count) {
+            if (ctx.externalAbortSignal?.aborted) {
+              exitReason = "cancelled";
+              break;
+            }
+            if (allFlagsCaptured()) {
               exitReason = "solved";
               break;
             }
@@ -392,8 +427,18 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         }
 
         const hitCtxReset = ctx.consumeContextResetFlag();
-        if (store.acceptedFlagCount() >= ch.flag_count) {
+        if (ctx.externalAbortSignal?.aborted) {
+          exitReason = "cancelled";
+          break;
+        }
+        if (allFlagsCaptured()) {
           exitReason = "solved";
+          break;
+        }
+        // 开放式评估模式（flag_count=0）遇 Lead 中途崩溃且非上下文重置时，诚实报 error 杜绝误报 completed_no_findings
+        if (!isFlagMode && leadTurnError && !hitCtxReset) {
+          ctx.onWorkerError?.(leadTurnError);
+          exitReason = "error";
           break;
         }
 
@@ -426,10 +471,12 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
     ctx.bindRuntimeHooks?.(null);
   }
 
-  if (store.acceptedFlagCount() >= ch.flag_count) {
+  if (ctx.externalAbortSignal?.aborted) {
+    exitReason = "cancelled";
+  } else if (allFlagsCaptured()) {
     exitReason = "solved";
   }
-  const shouldParkForPass2 = pass === 1 && store.acceptedFlagCount() < ch.flag_count;
+  const shouldParkForPass2 = isFlagMode && pass === 1 && !allFlagsCaptured();
   const stats = runtime.getStats();
 
   // Team 模式 Pass 1 未通关时确定性落盘交接卡，供 Pass 2 首轮挂载“前沿 + 已排雷方向”

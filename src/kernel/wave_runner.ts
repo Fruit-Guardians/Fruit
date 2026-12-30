@@ -10,6 +10,7 @@ import type { RunEventKind } from "./report.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { Challenge, PreflightResult, ProfileConfig, ProgressVerdict, StrategyHooks } from "./types.js";
 import type { LogLevel } from "./ui.js";
+import { isFlagGoalComplete } from "./utils.js";
 import { buildStage1InitialPrompt, buildWaveExplorerPrompt } from "./wave_context.js";
 
 export interface LegacyWavesRunnerOptions {
@@ -21,6 +22,7 @@ export interface LegacyWavesRunnerOptions {
   strategy?: StrategyHooks;
   slotId: number;
   pass: 1 | 2;
+  mode?: "benchmark" | "mission";
   isMultiFlag: boolean;
   hasUnstartedChallenges: boolean;
   sniperModelCount: number;
@@ -31,6 +33,12 @@ export interface LegacyWavesRunnerOptions {
   reportProgressVerdict?: (verdict: ProgressVerdict | undefined) => void;
   /** 立即按确定性增量证据评估 judge breakthrough 续期（无确定性证据则拒绝） */
   evaluateProgressRenewalNow?: (trigger: string) => void;
+  externalAbortSignal?: AbortSignal;
+  intentionalAbortWorkers?: Set<string>;
+  workerErrors?: string[];
+  stage1PromptOverride?: (ctx: { workerId: string; store: ChallengeStateStore; preflight: PreflightResult }) => string;
+  maxWavesOverride?: number;
+  maxWaveWorkersOverride?: number;
   spawnWorker: (
     workerId: string,
     opts?: {
@@ -55,43 +63,57 @@ export interface LegacyWavesResult {
   shouldParkForPass2: boolean;
   hotForked: boolean;
   resets: number;
+  wavesExecuted: number;
 }
 
 export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promise<LegacyWavesResult> {
   const { challenge: ch, challengeDir, store, preflight, profile, strategy, slotId, pass, isMultiFlag } = opts;
+  const mode = opts.mode ?? "benchmark";
+  const isFlagMode = mode === "benchmark" && ch.flag_count > 0;
+  const allFlagsCaptured = () => isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
+  const workerErrors = opts.workerErrors ?? [];
   let exitReason = "completed";
   let shouldParkForPass2 = false;
   let hotForked = false;
   let resets = 0;
+  let wavesExecuted = 0;
+  let phaseAFailed = false;
   let recentWaveArtifacts: string[] = [];
   let previousPlanSummary = "";
 
   if (pass === 1) {
     const w1 = await opts.spawnWorker(`s${slotId}-p1-w1`, {
-      stallTurnLimit: profile.stage1StallTurns ?? 60,
+      stallTurnLimit: isFlagMode ? (profile.stage1StallTurns ?? 60) : undefined,
       maxTurns: 45,
     });
     try {
-      const initialPrompt = buildStage1InitialPrompt({
-        challenge: ch,
-        store,
-        workerId: w1.workerId,
-        briefing: preflight.briefing,
-      });
-      await opts.runWorker(w1, initialPrompt).catch(async () => {
-        if (store.acceptedFlagCount() < ch.flag_count) opts.onWorkerErrorTag();
+      const initialPrompt = opts.stage1PromptOverride
+        ? opts.stage1PromptOverride({ workerId: w1.workerId, store, preflight })
+        : buildStage1InitialPrompt({
+            challenge: ch,
+            store,
+            workerId: w1.workerId,
+            briefing: preflight.briefing,
+          });
+      await opts.runWorker(w1, initialPrompt).catch(async (err) => {
+        if (!allFlagsCaptured()) opts.onWorkerErrorTag();
+        if (!opts.intentionalAbortWorkers?.has(w1.workerId) && !opts.externalAbortSignal?.aborted) {
+          phaseAFailed = true;
+          const errText = err instanceof Error ? err.message : String(err);
+          workerErrors.push(`phase_a(${w1.workerId}): ${errText}`);
+        }
         if (w1.isRunning()) await w1.abort();
       });
-      if (store.acceptedFlagCount() < ch.flag_count) {
+      if (!allFlagsCaptured() && !opts.externalAbortSignal?.aborted) {
         opts.onUiPhase("Conclude", "warm summary");
-        await opts.concludeWorker(w1, w1.workerId, "phase_a_complete");
+        await opts.concludeWorker(w1, w1.workerId, phaseAFailed ? "phase_a_error" : "phase_a_complete");
       }
       const phaseAArt = exportWorkerTraceArtifact({
         challengeDir,
         artifactsDir: store.artifactsDir,
         tracePath: store.tracePath,
         workerId: w1.workerId,
-        label: "phase_a",
+        label: mode === "mission" ? "mission_phase_a" : "phase_a",
       });
       if (phaseAArt) recentWaveArtifacts = [phaseAArt];
     } finally {
@@ -99,15 +121,18 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
     }
   }
 
-  let maxWaves = isMultiFlag ? 6 : pass === 2 ? 5 : 3;
+  let maxWaves = opts.maxWavesOverride ?? (isMultiFlag ? 6 : pass === 2 ? 5 : 3);
   let extraWavesGranted = 0;
   let wave = 0;
   let staleWaves = 0;
   let prevFallbackGoal = computeChallengeProgress(store).goalScore;
 
   while (
-    store.acceptedFlagCount() < ch.flag_count &&
-    (wave < maxWaves || (wave === maxWaves && extraWavesGranted < 2 && opts.getDeadlineMs() - Date.now() > 90_000)) &&
+    !(mode === "mission" && phaseAFailed) &&
+    !opts.externalAbortSignal?.aborted &&
+    !allFlagsCaptured() &&
+    (wave < maxWaves ||
+      (isFlagMode && wave === maxWaves && extraWavesGranted < 2 && opts.getDeadlineMs() - Date.now() > 90_000)) &&
     staleWaves < 2 &&
     opts.getDeadlineMs() - Date.now() > 25_000 &&
     strategy?.reason
@@ -157,7 +182,7 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
       else opts.grantSingleFlagMilestoneBonus("judge_breakthrough");
     }
     if (gate.logMessage) opts.log(gate.logLevel ?? "INFO", ch.unique_code, gate.logMessage);
-    if (gate.shouldParkForPass2) shouldParkForPass2 = true;
+    if (gate.shouldParkForPass2 && isFlagMode) shouldParkForPass2 = true;
     if (gate.shouldBreak) {
       if (gate.exitReason) exitReason = gate.exitReason;
       break;
@@ -165,10 +190,11 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
     const isContextResetContinuation = wave === 0 && lastRunHitContextReset;
 
     wave += 1;
+    wavesExecuted = wave;
     resets += 1;
     previousPlanSummary = `Wave ${wave}: action=${decision.action}, investment=${decision.investment ?? "auto"}, intents=[${decision.intents.map((i) => i.title).join(" | ")}]`;
 
-    const maxK = Math.max(1, pass === 2 ? profile.pass2Workers : profile.hotForkWorkers);
+    const maxK = opts.maxWaveWorkersOverride ?? Math.max(1, pass === 2 ? profile.pass2Workers : profile.hotForkWorkers);
     const isFocusedSingle =
       decision.investment === "focus" ||
       (!decision.investment && decision.action === "continue") ||
@@ -185,7 +211,7 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
     const runExplorer = async (idx: number): Promise<void> => {
       const baseWid = wave === 1 ? `s${slotId}-p${pass}-ex${idx + 1}` : `s${slotId}-p${pass}-w${wave}-ex${idx + 1}`;
       for (let laneRun = 0; laneRun < 2; laneRun++) {
-        if (store.acceptedFlagCount() >= ch.flag_count) return;
+        if (allFlagsCaptured() || opts.externalAbortSignal?.aborted) return;
         if (laneRun > 0 && opts.getDeadlineMs() - Date.now() <= 45_000) return;
         const wid = laneRun === 0 ? baseWid : `${baseWid}-s${laneRun + 1}`;
         const intent = store.claimNextOpenIntent(wid);
@@ -208,15 +234,19 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
           role: wantsSniper ? "sniper" : "executor",
           laneIndex: idx,
           isolatePeerWorkers: isCleanMode,
-          stallTurnLimit: profile.waveStallTurns ?? 80,
+          stallTurnLimit: isFlagMode ? (profile.waveStallTurns ?? 80) : undefined,
           maxTurns: 36,
         });
         try {
-          await opts.runWorker(w, explorerPrompt).catch(async () => {
-            if (store.acceptedFlagCount() < ch.flag_count) opts.onWorkerErrorTag();
+          await opts.runWorker(w, explorerPrompt).catch(async (err) => {
+            if (!allFlagsCaptured()) opts.onWorkerErrorTag();
+            if (!opts.intentionalAbortWorkers?.has(wid) && !opts.externalAbortSignal?.aborted) {
+              const errText = err instanceof Error ? err.message : String(err);
+              workerErrors.push(`wave_${wave}(${wid}): ${errText}`);
+            }
             if (w.isRunning()) await w.abort();
           });
-          if (store.acceptedFlagCount() < ch.flag_count) {
+          if (!allFlagsCaptured() && !opts.externalAbortSignal?.aborted) {
             await opts.concludeWorker(w, wid, `wave_${wave}_explorer_${idx + 1}_r${laneRun + 1}_done`);
           }
           const artPath = exportWorkerTraceArtifact({
@@ -224,7 +254,7 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
             artifactsDir: store.artifactsDir,
             tracePath: store.tracePath,
             workerId: wid,
-            label: `wave_${wave}`,
+            label: mode === "mission" ? `mission_wave_${wave}` : `wave_${wave}`,
           });
           if (artPath) waveArtifacts.push(artPath);
           if (intent) store.finishIntent(intent.id, "done", `Completed by ${wid}`);
@@ -237,12 +267,12 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
     await Promise.all(Array.from({ length: k }, (_, i) => runExplorer(i)));
     recentWaveArtifacts = waveArtifacts;
 
-    if (!effectiveVerdict) {
+    if (!effectiveVerdict && isFlagMode) {
       const nextGoal = computeChallengeProgress(store).goalScore;
       if (nextGoal > prevFallbackGoal) {
         staleWaves = 0;
         prevFallbackGoal = nextGoal;
-        if (wave >= maxWaves && extraWavesGranted < 2 && store.acceptedFlagCount() < ch.flag_count && opts.getDeadlineMs() - Date.now() > 90_000) {
+        if (wave >= maxWaves && extraWavesGranted < 2 && !allFlagsCaptured() && opts.getDeadlineMs() - Date.now() > 90_000) {
           extraWavesGranted += 1;
           maxWaves += 1;
         }
@@ -255,21 +285,29 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
     }
   }
 
-  if (store.acceptedFlagCount() >= ch.flag_count) {
+  if (opts.externalAbortSignal?.aborted) {
+    exitReason = "cancelled";
+  } else if (allFlagsCaptured()) {
     exitReason = "solved";
+  } else if (mode === "mission" && workerErrors.length > 0) {
+    exitReason = opts.getDeadlineMs() - Date.now() <= 25_000 ? "timeout" : "error";
   } else if (exitReason === "completed") {
-    exitReason =
-      staleWaves >= 2
-        ? "converged"
-        : opts.getDeadlineMs() - Date.now() <= 25_000
-          ? "timeout"
-          : wave >= maxWaves
-            ? "max_waves"
-            : "stopped";
+    if (isFlagMode) {
+      exitReason =
+        staleWaves >= 2
+          ? "converged"
+          : opts.getDeadlineMs() - Date.now() <= 25_000
+            ? "timeout"
+            : wave >= maxWaves
+              ? "max_waves"
+              : "stopped";
+    } else {
+      exitReason = opts.getDeadlineMs() - Date.now() <= 25_000 ? "timeout" : "completed";
+    }
   }
-  if (pass === 1 && store.acceptedFlagCount() < ch.flag_count) {
+  if (isFlagMode && pass === 1 && !allFlagsCaptured()) {
     shouldParkForPass2 = true;
   }
 
-  return { exitReason, shouldParkForPass2, hotForked, resets };
+  return { exitReason, shouldParkForPass2, hotForked, resets, wavesExecuted };
 }

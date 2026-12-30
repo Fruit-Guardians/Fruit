@@ -35,6 +35,7 @@ import {
   type CloseMemberResult,
   type WaitWakeReason,
 } from "./collab_ipc.js";
+import { isFlagGoalComplete } from "./utils.js";
 import {
   CollabMailbox,
   formatTeamInboxBlock,
@@ -163,13 +164,28 @@ export class CollabRuntime {
   }
 
   notifyExternalEvent(
-    kind: "flag_accepted" | "all_flags_captured" | "milestone" | "credential" | "pivot" | "worker_loop_alert",
+    kind:
+      | "flag_accepted"
+      | "all_flags_captured"
+      | "finding_recorded"
+      | "external_directive"
+      | "milestone"
+      | "credential"
+      | "pivot"
+      | "worker_loop_alert",
     summary: string,
     workerId?: string,
   ): void {
     const alias = workerId ? this.runtimeIdToAlias.get(workerId) ?? workerId : undefined;
-    this.events.push({ kind, summary, worker_id: alias });
-    if (kind === "all_flags_captured" || this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+    // external_directive 同步写入 Lead 信箱并以 message_seq 绑定事件总线，保证忙时被动收信与阻塞 waitEvents 均单次直达
+    const ctrlMsg = kind === "external_directive" ? this.mailbox.postControlMessageToLead(summary) : null;
+    this.events.push({
+      kind,
+      summary,
+      worker_id: alias,
+      ...(ctrlMsg ? { message_seq: ctrlMsg.seq, message: ctrlMsg } : {}),
+    });
+    if (kind === "all_flags_captured" || isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count)) {
       for (const m of this.members.values()) {
         if (m.status === "running" && m.worker?.isRunning()) {
           m.closeRequested = true;
@@ -364,11 +380,11 @@ export class CollabRuntime {
         } catch (err) {
           member.turns = Math.max(member.turns, (member.priorTurns ?? 0) + w.getTurnCount());
           this.refreshArtifacts(member);
-          if (!member.closeRequested && !this.shuttingDown) {
+          if (!member.closeRequested && !this.shuttingDown && !this.opts.externalAbortSignal?.aborted) {
             const errMsg = err instanceof Error ? err.message : String(err);
             member.status = "error";
             member.lastReport = `Error: ${errMsg.slice(0, 400)}`;
-            if (this.opts.store.acceptedFlagCount() < this.opts.challenge.flag_count) this.opts.onWorkerErrorTag?.();
+            if (!isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count)) this.opts.onWorkerErrorTag?.();
             const cleanupStatus = await this.finalizeWorkerCleanup(member, w, this.closeBudgetMs);
             if (cleanupStatus === "closed") member.status = "error";
             this.flushPendingWakeQueue();
@@ -429,8 +445,8 @@ export class CollabRuntime {
     taskId?: string;
   }): Promise<{ ok: true; member: ManagedTeamMember; seq: number } | { ok: false; error: string }> {
     return this.withCapacityLock(async () => {
-      if (this.shuttingDown) return { ok: false, error: "Runtime is shutting down." };
-      if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+      if (this.shuttingDown || this.opts.externalAbortSignal?.aborted) return { ok: false, error: "Runtime is shutting down." };
+      if (isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count)) {
         return { ok: false, error: "All required flags already accepted." };
       }
       if (this.opts.getDeadlineMs() - Date.now() <= 20_000) {
@@ -457,7 +473,7 @@ export class CollabRuntime {
       try {
         await this.ensureWarmCapacityLocked();
         if (this.shuttingDown) return { ok: false, error: "Runtime is shutting down." };
-        if (this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count) {
+        if (isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count)) {
           return { ok: false, error: "All required flags already accepted." };
         }
         if (this.liveWarmMembers().length + this.reservedWarmSlots > this.maxWarmWorkers) {
@@ -800,7 +816,7 @@ export class CollabRuntime {
   }> {
     const mode = opts?.mode === "all" ? "all" : "any";
     const filterIds = opts?.worker_ids?.length ? new Set(opts.worker_ids) : null;
-    const isSolved = () => this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
+    const isSolved = () => isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count);
     const hasRunningTargets = () =>
       this.runningMembers().some((m) => !filterIds || filterIds.has(m.workerId)) ||
       this.pendingWakeQueue.some((id) => !filterIds || filterIds.has(id));
@@ -845,6 +861,7 @@ export class CollabRuntime {
     };
 
     if (isSolved()) return finish("all_flags_captured");
+    if (this.opts.externalAbortSignal?.aborted) return finish("timeout");
     if (mode === "any" && this.hasPendingLeadUpdates()) return finish("events");
     if (!hasRunningTargets()) return finish(this.hasPendingLeadUpdates() ? "events" : "no_running_workers");
 
@@ -853,6 +870,7 @@ export class CollabRuntime {
     const wokeReason = await this.events.wait({
       mode, waitMs: Math.min(reqMs, remMs), isSolved, hasRunningTargets,
       hasUnreadLeadMail: () => this.mailbox.hasUnread("lead"),
+      externalAbortSignal: this.opts.externalAbortSignal,
     });
     return finish(wokeReason);
   }

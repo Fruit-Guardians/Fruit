@@ -7,8 +7,9 @@ import type { PiRpcWorker } from "./pi_runner.js";
 import type { RunEventKind } from "./report.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { TSecClient } from "./tsec_client.js";
-import type { Challenge, ChallengeDomain, FlagAsset } from "./types.js";
+import type { Challenge, ChallengeDomain, FlagAsset, SubmitResult } from "./types.js";
 import { shortWorkerLabel, type LogLevel } from "./ui.js";
+import { isFlagGoalComplete } from "./utils.js";
 
 type InFlightFlagVerdict = FlagAsset["status"] | "error";
 
@@ -31,7 +32,9 @@ export interface WorkerIpcContext {
   effectiveDomain: ChallengeDomain;
   isMultiFlag: boolean;
   store: ChallengeStateStore;
-  client: TSecClient;
+  /** 兼容旧调用方的 TSecClient 注入；新调用方优先通过平台无关的 `submitFlag` 回调解耦 */
+  client?: Pick<TSecClient, "submitFlag">;
+  submitFlag?: (uniqueCode: string, flag: string) => Promise<SubmitResult>;
   proxyPort: number;
   benchmarkHost?: string;
   siblingTargetIps: () => string[];
@@ -68,11 +71,21 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
 } {
   const { challenge: ch, store, worker, workerId } = ctx;
   const inFlightMap = getInFlightMap(ctx.submittingFlags);
+  const submitFlagFn =
+    ctx.submitFlag ??
+    (ctx.client
+      ? (code: string, flag: string) => ctx.client!.submitFlag(code, flag)
+      : async (unique_code: string, flag: string): Promise<SubmitResult> => ({
+          unique_code,
+          flag,
+          correct: false,
+          message: "flag submission is not configured for this task mode",
+        }));
 
   const onFlag = async (flag: string, source: string) => {
     const prevStatus = store.getFlagStatus(flag);
     if (prevStatus === "accepted" || prevStatus === "duplicate") {
-      return { accepted: false, duplicate: true, completed: store.acceptedFlagCount() >= ch.flag_count };
+      return { accepted: false, duplicate: true, completed: isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count) };
     }
     if (prevStatus === "rejected") {
       // 曾被平台明确拒收的诱饵/错误串仍做本地去重免重复打平台，但严禁伪装成 duplicate("already accepted") 误导 Agent/Lead 提前放弃
@@ -80,7 +93,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
         accepted: false,
         duplicate: false,
         previouslyRejected: true,
-        completed: store.acceptedFlagCount() >= ch.flag_count,
+        completed: isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count),
       };
     }
 
@@ -88,7 +101,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
     if (pending || ctx.submittingFlags.has(flag)) {
       if (pending) {
         const resolvedStatus = await pending.catch(() => "error" as const);
-        const completedNow = store.acceptedFlagCount() >= ch.flag_count;
+        const completedNow = isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
         if (resolvedStatus === "accepted" || resolvedStatus === "duplicate") {
           return { accepted: false, duplicate: true, completed: completedNow };
         }
@@ -98,7 +111,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
         }
         return { accepted: false, duplicate: false, previouslyRejected: true, completed: completedNow };
       }
-      return { accepted: false, duplicate: true, completed: store.acceptedFlagCount() >= ch.flag_count };
+      return { accepted: false, duplicate: true, completed: isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count) };
     }
 
     ctx.submittingFlags.add(flag);
@@ -111,7 +124,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
     let sub;
     let status: InFlightFlagVerdict = "error";
     try {
-      sub = await ctx.client.submitFlag(ch.unique_code, flag);
+      sub = await submitFlagFn(ch.unique_code, flag);
       // 关键不变量（R2-7）：HTTP 5xx/429/408 或容器 invalid_state 不是平台业务拒收，严禁持久化为 rejected
       if (sub.transient_error || sub.invalid_state) {
         status = "error";
@@ -136,7 +149,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
         accepted: false,
         duplicate: false,
         transientError: true,
-        completed: store.acceptedFlagCount() >= ch.flag_count,
+        completed: isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count),
       };
     }
 
@@ -154,7 +167,7 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       ctx.onGraphChanged?.();
       ctx.extendMultiFlagDeadline();
     }
-    const completed = store.acceptedFlagCount() >= ch.flag_count;
+    const completed = isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
     if (completed) {
       ctx.abortAllChallengeWorkers();
     }

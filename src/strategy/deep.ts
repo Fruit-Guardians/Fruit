@@ -10,6 +10,7 @@ import { exportWorkerTraceArtifact } from "../kernel/evidence_index.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { Challenge, DeepSessionContext, DeepSessionResult, PreflightResult } from "../kernel/types.js";
+import { isFlagGoalComplete } from "../kernel/utils.js";
 
 const MAX_DEEP_SEGMENTS = 3;
 const DEEP_WORKER_MAX_TURNS = 200;
@@ -43,10 +44,13 @@ export function buildDeepInitialPrompt(opts: DeepPromptOptions): {
   const { challenge: ch, store, preflight, workerId, pass, segment, isContextResetRelay, previousArtifactPath } = opts;
   const workerDir = store.ensureWorkerDir(workerId);
   const acceptedCount = store.acceptedFlagCount();
+  const isOpenAssessment = ch.flag_count <= 0;
   const isCleanReset = (pass >= 2 && segment === 0) || (segment > 0 && !isContextResetRelay);
 
   const lines: string[] = [
-    `Challenge: ${ch.unique_code} — ${ch.name} (${acceptedCount}/${ch.flag_count} flags accepted)`,
+    isOpenAssessment
+      ? `Mission: ${ch.unique_code} — ${ch.name} (open security assessment)`
+      : `Challenge: ${ch.unique_code} — ${ch.name} (${acceptedCount}/${ch.flag_count} flags accepted)`,
     `Mode: Deep Continuous Session (Pass ${pass}, Segment ${segment + 1}/${MAX_DEEP_SEGMENTS})`,
     `Read-only shared files: ${store.roDir}`,
     `Your isolated writable workspace: ${workerDir}`,
@@ -114,10 +118,14 @@ export function buildDeepInitialPrompt(opts: DeepPromptOptions): {
   lines.push(
     "",
     "## Deep Continuous Operating Contract",
-    "- You have a long continuous context window and direct access to all local execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `delegate`, `submit_flag`).",
+    isOpenAssessment
+      ? "- You have a long continuous context window and direct access to all local execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `delegate`, `record_finding`)."
+      : "- You have a long continuous context window and direct access to all local execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `delegate`, `submit_flag`).",
     "- Work systematically from first-hand evidence: inspect available source/config/responses thoroughly, build clean reproducible scripts in your workspace, and verify each assumption empirically.",
     "- When multiple independent components or hypotheses warrant parallel work—or when you want an unanchored second opinion—use `delegate` (supports single, parallel `tasks: [...]`, or `chain: [...]`, including `advisor` / `reverser` / `scout`).",
-    "- External platform verification via `submit_flag` is the sole proof of completion; verify and submit every candidate flag immediately.",
+    isOpenAssessment
+      ? "- Record each empirically verified vulnerability with `record_finding(...)` and concrete first-hand evidence; if no vulnerability exists, conclude honestly."
+      : "- External platform verification via `submit_flag` is the sole proof of completion; verify and submit every candidate flag immediately.",
   );
 
   return { prompt: lines.join("\n"), isolatePeerWorkers: isCleanReset };
@@ -128,6 +136,8 @@ export function buildDeepInitialPrompt(opts: DeepPromptOptions): {
  */
 export async function runDeepOrchestrator(ctx: DeepSessionContext): Promise<DeepSessionResult> {
   const { challenge: ch, challengeDir, store, preflight, slotId, pass } = ctx;
+  const isFlagMode = ch.flag_count > 0;
+  const allFlagsCaptured = () => isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
   let segmentsRun = 0;
   let hotForked = false;
   let exitReason = "completed";
@@ -135,7 +145,11 @@ export async function runDeepOrchestrator(ctx: DeepSessionContext): Promise<Deep
   let lastArtifactPath: string | undefined;
 
   for (let seg = 0; seg < MAX_DEEP_SEGMENTS; seg++) {
-    if (store.acceptedFlagCount() >= ch.flag_count) {
+    if (ctx.externalAbortSignal?.aborted) {
+      exitReason = "cancelled";
+      break;
+    }
+    if (allFlagsCaptured()) {
       exitReason = "solved";
       break;
     }
@@ -178,15 +192,30 @@ export async function runDeepOrchestrator(ctx: DeepSessionContext): Promise<Deep
     });
     segmentsRun += 1;
 
+    let segError: string | undefined;
     try {
-      await ctx.runWorker(worker, prompt).catch(async () => {
-        if (store.acceptedFlagCount() < ch.flag_count) ctx.onWorkerErrorTag();
+      await ctx.runWorker(worker, prompt).catch(async (err) => {
+        if (!allFlagsCaptured()) ctx.onWorkerErrorTag();
+        const isBudgetExpiry = ctx.getDeadlineMs() - Date.now() <= 25_000;
+        if (!isBudgetExpiry && !ctx.externalAbortSignal?.aborted) {
+          segError = `deep_seg${seg + 1}(${workerId}): ${err instanceof Error ? err.message : String(err)}`;
+        }
         if (worker.isRunning()) await worker.abort();
       });
 
       const hitCtxReset = ctx.consumeContextResetFlag();
-      if (store.acceptedFlagCount() >= ch.flag_count) {
+      if (ctx.externalAbortSignal?.aborted) {
+        exitReason = "cancelled";
+        break;
+      }
+      if (allFlagsCaptured()) {
         exitReason = "solved";
+        break;
+      }
+      // 开放式评估模式（flag_count=0）遇非上下文重置/非预算耗尽的中途执行崩溃时诚实报 error，绝不伪装为 completed_no_findings
+      if (!isFlagMode && segError && !hitCtxReset) {
+        ctx.onWorkerError?.(segError);
+        exitReason = "error";
         break;
       }
 
@@ -212,7 +241,7 @@ export async function runDeepOrchestrator(ctx: DeepSessionContext): Promise<Deep
         continue;
       }
 
-      if (seg === 0 && remainingAfter > MIN_REMAINING_CLEAN_RETRY_MS) {
+      if (isFlagMode && seg === 0 && remainingAfter > MIN_REMAINING_CLEAN_RETRY_MS) {
         // 首段自主收敛但剩余预算充裕时，执行 1 次纯净无偏见视角重置再查一遍
         lastSegmentHitContextReset = false;
         hotForked = true;
@@ -232,10 +261,12 @@ export async function runDeepOrchestrator(ctx: DeepSessionContext): Promise<Deep
   }
 
   // 外部平台验收是唯一终态权威；Pass 1 未拿齐全部 Flag 时统一泊车进入 Pass 2 纯净重置
-  if (store.acceptedFlagCount() >= ch.flag_count) {
+  if (ctx.externalAbortSignal?.aborted) {
+    exitReason = "cancelled";
+  } else if (allFlagsCaptured()) {
     exitReason = "solved";
   }
-  const shouldParkForPass2 = pass === 1 && store.acceptedFlagCount() < ch.flag_count;
+  const shouldParkForPass2 = isFlagMode && pass === 1 && !allFlagsCaptured();
 
   ctx.recordEvent(
     "INFO",

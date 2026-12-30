@@ -82,3 +82,12 @@ export function atomicWriteFileSync(filePath: string, content: string): void {
     throw err;
   }
 }
+
+/**
+ * 统一判定夺旗类外部验收目标是否已全部完成（单一事实源）：
+ * 仅当 `flagCount > 0` 且 `acceptedFlags >= flagCount` 时返回 true；
+ * 防止无 Flag 语义的开放式安全评估（`flagCount === 0`）因 `0 >= 0` 误触发短路或假完成。
+ */
+export function isFlagGoalComplete(acceptedFlags: number, flagCount: number): boolean {
+  return flagCount > 0 && acceptedFlags >= flagCount;
+}

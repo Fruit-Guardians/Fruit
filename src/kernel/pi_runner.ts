@@ -101,6 +101,30 @@ export function resolvePiBinary(explicit?: string): string {
 }
 
 /**
+ * 解析跨平台实际 spawn 命令与前置参数：
+ * - 非 Windows 保持直接执行 `piBin`；
+ * - Windows 下原生 `spawn()` 无法直接执行无扩展名的 POSIX shim（`node_modules/.bin/pi`）或 `.mjs`/`.js` 测试桩，
+ *   因此自动解析为 `process.execPath`（Node）加载真实 JS 入口，避免 `ENOENT` 且无需开启不安全的 `shell: true`。
+ */
+export function resolvePiSpawnTarget(explicit?: string): { command: string; prefixArgs: string[] } {
+  const resolved = resolvePiBinary(explicit);
+  if (process.platform !== "win32") {
+    return { command: resolved, prefixArgs: [] };
+  }
+  if (/\.(?:mjs|cjs|js)$/i.test(resolved)) {
+    return { command: process.execPath, prefixArgs: [resolved] };
+  }
+  const bundledCli = path.join(REPO_ROOT, "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
+  if (!explicit && fs.existsSync(bundledCli)) {
+    return { command: process.execPath, prefixArgs: [bundledCli] };
+  }
+  if (fs.existsSync(`${resolved}.cmd`)) {
+    return { command: `${resolved}.cmd`, prefixArgs: [] };
+  }
+  return { command: resolved, prefixArgs: [] };
+}
+
+/**
  * 解析 Pi 1.11.0 内置 `codemode` 扩展入口，以便在开启 `--no-extensions` 洁净室隔离的前提下，
  * 仍能通过显式 `-e` 按需加载 codemode。
  */
@@ -516,9 +540,9 @@ export class PiRpcWorker {
       childEnv.GIT_CEILING_DIRECTORIES = gitCeiling;
     }
 
-    const piBin = resolvePiBinary(this.options.piBinary);
+    const { command: piCmd, prefixArgs } = resolvePiSpawnTarget(this.options.piBinary);
     // 优先经 Linux user+PID namespace 隔离启动；POSIX 下始终 detached 自成进程组，shutdown 按 -pid 整树清理防孤儿残留
-    const isolationLaunch = buildWorkerIsolationLaunch(piBin, args, pidIsolated);
+    const isolationLaunch = buildWorkerIsolationLaunch(piCmd, [...prefixArgs, ...args], pidIsolated);
     this.child = spawn(isolationLaunch.command, isolationLaunch.args, {
       cwd: this.options.workerDir,
       env: childEnv,

@@ -16,7 +16,7 @@ import type {
   ReasonIntentSpec,
   ReasonRunMeta,
 } from "../kernel/types.js";
-import { sleep } from "../kernel/utils.js";
+import { isFlagGoalComplete, sleep } from "../kernel/utils.js";
 import { normalizeFailureClass } from "../kernel/evidence_gate.js";
 
 const MAX_JUDGE_INSPECT_ROUNDS = 5;
@@ -283,7 +283,7 @@ export async function runReasoner(
   const isMultiFlag = ch.flag_count > 1;
   const flagsCaptured = store.acceptedFlagCount();
 
-  if (flagsCaptured >= ch.flag_count) {
+  if (isFlagGoalComplete(flagsCaptured, ch.flag_count)) {
     return {
       action: "done",
       investment: "stop",
