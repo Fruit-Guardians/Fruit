@@ -14,7 +14,7 @@ ADR-0001 引入的无 `bash` 只读 Lead + `LiveWorkerPool` 虽然打破了固�
 4. **Pi 原生会话分叉未利用**：`--no-session` 丢弃了 Pi 1.11.0 原生 `--session-dir` / `--fork` 能力，无法实现字节级前缀复用的零传话分支并行。
 
 ## 决策（Decision）
-引入 **Collab V2（`--orchestration team`，显式启用并保留 `config/profiles.yaml` 默认为稳定基线 `lead` 以便真实题库 A/B 对照）**，构建下一代多智能体协作内核：
+引入 **Collab V2（`--orchestration team`，设为 `config/profiles.yaml` 全档位默认编排架构，并正式退役移除旧版 V1 `src/strategy/lead.ts` 与 `src/kernel/worker_pool.ts`，仅在 CLI 层将 `--orchestration lead` 平滑告警映射至 `team` 并保留历史 `runs/` 只读报表兼容）**，构建统一多智能体协作内核：
 1. **全能型 Pi Lead**：Lead 本身即长寿命 `PiRpcWorker`（持全套执行工具 + `650k/1M` 上下文 + `team-collab.ts` 团队编排工具），单链可直接亲手推进，多面随时拉起团队并行；
 2. **三态热保活池（`running ↔ idle → closing → closed | close_unconfirmed`）+ 显式回合终态 + 原子容量准入与物理关闭计数**：Worker 回合结束前区分 `turn_outcome: completed | max_turns | aborted | empty`（绝不把打满轮次、异常中断或空回复伪装为正常完成），正常回合原子排空尾部未读消息后进入 `idle` 保活；所有启停/分叉/恢复入口共享 `withCapacityLock` 原子槽位预留与物理占槽计数；`team_close` 采用确定性 `abort -> settle -> cleanup` 确认状态机——`withBoundedTimeout` 显式区分 `ok | timeout | error`，仅当 `cleanupWorker` 正常返回且 `!worker.isRunning()` 时才进入 `closed` 并解除 `AttemptLease`/`Watchdog` 追踪；超时、抛错或进程仍存活必须落入 `close_unconfirmed`，保留热池占槽与外层追踪（后台清理稍晚自然收敛后再异步转正为 `closed`），彻底消除假关闭与进程泄漏；
 3. **原生上下文分叉（`team_fork`，仅限 `mode="team"`）**：为 Team Lead 与 Teammate 启用 `--session-dir` 会话持久化；分叉时先经 `prepareCleanForkSnapshot()` 确定性裁掉源会话末尾未闭环的在途 `toolCall`，再用 Pi 原生 `--fork` 拉起新队友继承已闭环历史（因 Lead 与 Member 工具定义不同，实测首轮缓存命中约 0%–2%，Turn 2 起升至 95%+，不作首轮高缓存承诺）；为守住认知隔离边界，`team_fork` 在 L0 明确拒绝 `mode="clean"`，洁净室视角必须走全新 `team_spawn(mode="clean")`；
@@ -39,4 +39,4 @@ ADR-0001 引入的无 `bash` 只读 Lead + `LiveWorkerPool` 虽然打破了固�
 
 ## 后果与演进边界（Consequences）
 - **收益**：同一架构无缝覆盖「单主控深挖」与「多队友热协作 + 零传话分叉并行」两类场景；Lead 与 Worker 沟通回归自然语言一手汇报 + 文件指针核验，彻底消除机械进度猜谜。
-- **已知代价与边界**：热保活 `idle` 进程会占用少量常驻 Node/Pi 内存，由 `maxWarmWorkers`（默认 8）与 LRU 自动回收控顶；保留 `--orchestration lead` / `deep` / `waves` 便于线上 A/B 对比，待稳定验证后再评估是否精简旧 `lead` 路径。
+- **已知代价与边界**：热保活 `idle` 进程会占用少量常驻 Node/Pi 内存，由 `maxWarmWorkers`（默认 8）与 LRU 自动回收控顶；旧版无 `bash` 只读 `lead`（ADR-0001）已彻底移除消除冗余维护面，保留 `--orchestration deep`（单兵基线）与 `--orchestration waves`（经典批处理）。

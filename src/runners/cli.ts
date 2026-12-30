@@ -105,7 +105,7 @@ Mission Options (for \`mission\` command):
   --repo <path>             Local codebase directory/file to mount read-only into ro/
   --goal <text>             Security assessment objective (required)
   --domain <name>           web | binary_pwn | java_audit | intranet_pivot | cloud_k8s | waf_evasion
-  --orchestration <mode>    Orchestration mode: lead | team (Collab V2) | deep | waves
+  --orchestration <mode>    Orchestration mode: team (default, Collab V2) | deep | waves
   --allow-host <h1,h2,...>  Additional explicitly authorized hostnames
   --deny-host <h1,h2,...>   Explicitly denied hostnames (Deny Overrides)
   --budget-sec <N>          Time budget in seconds (default 900)
@@ -120,8 +120,8 @@ Options:
   --run-id <id>             Custom run directory name under runs/
   --runs-dir <path>         Explicit absolute/relative output directory
   --max-concurrency <N>     Override profile maxConcurrency slots
-  --orchestration <mode>    Orchestration mode: lead (default) | team (Collab V2 full-cap Lead) | deep | waves
-  --max-live-workers <N>    Max concurrent workers per challenge in lead mode
+  --orchestration <mode>    Orchestration mode: team (default, Collab V2 full-cap Lead) | deep | waves
+  --max-live-workers <N>    Max concurrent teammates per challenge in team mode
   --base-url <url>          Override BENCHMARK_BASE_URL
   --token <token>           Override BENCHMARK_TOKEN
   --offline, --no-internet  Offline evaluation mode: block worker public internet egress (env FRUIT_OFFLINE=true)
@@ -146,6 +146,17 @@ Examples:
   npm run report -- runs/www
 `;
   process.stdout.write(help.trimStart());
+}
+
+/** 解析 CLI/环境变量编排模式；旧版 `--orchestration lead` 已由 Collab V2 `team` 取代，平滑告警映射避免存量脚本报错 */
+function resolveOrchestrationOption(raw: string): "team" | "deep" | "waves" | undefined {
+  const v = raw.trim().toLowerCase();
+  if (v === "team" || v === "deep" || v === "waves") return v;
+  if (v === "lead") {
+    console.warn("[Fruit] --orchestration lead has been retired; routing to default Collab V2 'team' mode.");
+    return "team";
+  }
+  return undefined;
 }
 
 // 解析配置档：以 config/profiles.yaml 为基线，允许环境变量覆盖模型、上下文重置阈值与 Hint 策略
@@ -551,14 +562,9 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     envOffline === "true" ||
     envOffline === "1";
 
-  const rawMissionOrch = (flags.orchestration || process.env.FRUIT_ORCHESTRATION || "").trim().toLowerCase();
-  const missionOrchestration =
-    rawMissionOrch === "team" ||
-    rawMissionOrch === "lead" ||
-    rawMissionOrch === "deep" ||
-    rawMissionOrch === "waves"
-      ? rawMissionOrch
-      : undefined;
+  const missionOrchestration = resolveOrchestrationOption(
+    flags.orchestration || process.env.FRUIT_ORCHESTRATION || "",
+  );
 
   const spec: MissionSpec = {
     missionId,
@@ -709,9 +715,9 @@ async function main(): Promise<void> {
     const n = Number(rawConcurrency);
     if (Number.isFinite(n) && n >= 1) profile.maxConcurrency = Math.floor(n);
   }
-  const rawOrch = (args.orchestration || process.env.FRUIT_ORCHESTRATION || "").trim().toLowerCase();
-  if (rawOrch === "team" || rawOrch === "lead" || rawOrch === "deep" || rawOrch === "waves") {
-    profile.orchestration = rawOrch;
+  const parsedOrch = resolveOrchestrationOption(args.orchestration || process.env.FRUIT_ORCHESTRATION || "");
+  if (parsedOrch) {
+    profile.orchestration = parsedOrch;
   }
   const rawLiveWorkers = args["max-live-workers"] || process.env.FRUIT_MAX_LIVE_WORKERS;
   if (rawLiveWorkers) {

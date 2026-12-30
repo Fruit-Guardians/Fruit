@@ -214,8 +214,6 @@ export interface DelegateHandlerContext {
   log: (level: LogLevel, scope: string, message: string) => void;
   recordEvent?: (level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>) => void;
   onAction: (action: string) => void;
-  /** Lead 编排模式下关闭 Worker 内部 parallel 扇出，防止双层并发叠加打爆单容器靶机 */
-  disableParallelFanout?: boolean;
   spawnSubagent: (
     subId: string,
     opts: { maxTurns: number; systemPromptOverride: string; isolatePeerWorkers?: boolean },
@@ -511,23 +509,6 @@ export function createDelegateHandler(
     }
 
     if (Array.isArray(req.tasks) && req.tasks.length > 0) {
-      if (ctx.disableParallelFanout) {
-        ctx.recordEvent?.(
-          "INFO",
-          ctx.challenge.unique_code,
-          `[DELEGATE] ${ctx.workerId} blocked parallel fan-out under lead orchestration`,
-          "delegate",
-          { worker: ctx.workerId, mode: "parallel", role: "batch", ok: false, blocked: "parallel_disabled_under_lead" },
-        );
-        return {
-          ok: false,
-          mode: "parallel",
-          role: "batch",
-          summary:
-            "Parallel subagent fan-out (`tasks: [...]`) is disabled under Lead orchestration because Lead coordinates multi-worker parallelism at the pool level to avoid overloading the target. Continue directly or use a single `delegate({ role: 'advisor'|'reverser'|'scout', task })` for focused help.",
-          error: "parallel_disabled_under_lead",
-        };
-      }
       const items = req.tasks.slice(0, Math.min(3, remaining));
       const seqs = items.map(() => ++delegateCount);
       // 使用 Promise.allSettled 确保单路子任务抛错不会丢弃兄弟任务成果

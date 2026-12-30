@@ -14,7 +14,6 @@ import type {
   Challenge,
   ChallengeDomain,
   ChallengeRunSummary,
-  LivePoolEvent,
   PreflightResult,
   ProfileConfig,
   ProgressEndClass,
@@ -23,7 +22,6 @@ import type {
 } from "./types.js";
 import type { LogLevel, TerminalUI } from "./ui.js";
 import type { KernelWatchdog } from "./watchdog.js";
-import type { LiveWorkerPool } from "./worker_pool.js";
 
 export interface OfflineTargetRegistry {
   addAllowedHost: (host: string) => void;
@@ -116,7 +114,10 @@ export interface TaskSessionSharedRegistries {
 export interface CustomAssetInterceptResult {
   handled: boolean;
   result?: { accepted: boolean; reason?: string; [k: string]: unknown };
-  poolEvent?: { kind: LivePoolEvent["kind"]; summary: string };
+  poolEvent?: {
+    kind: "finding_recorded" | "external_directive" | "milestone" | "credential" | "pivot";
+    summary: string;
+  };
 }
 
 export interface CollabExternalHooks {
@@ -189,8 +190,7 @@ export interface TaskSessionOptions {
   ) => Promise<CustomAssetInterceptResult>;
   /** 可选：外部控制面中止信号（如平台提前切题或外部取消） */
   externalAbortSignal?: AbortSignal;
-  /** 可选：Lead 池或 Collab V2 运行时生命周期钩子，供外层实时注入高优外部指令 */
-  onPoolReady?: (pool: LiveWorkerPool | null) => void;
+  /** 可选：Collab V2 运行时生命周期钩子，供外层实时注入高优外部指令 */
   onCollabHooksReady?: (hooks: CollabExternalHooks | null) => void;
   /** 可选：释放状态回传槽位 */
   releaseStatusSink?: Map<string, ReleaseStatus>;

@@ -18,12 +18,12 @@ Fruit 早期演进中，`DualTrackScheduler` 同时耦合了「跨题多槽排�
    - 抽象出极简生命周期接口（`listTasks` / `startTask` / `submitFlag` / `closeTask` 及可选 `getHint` / `listCleanupCandidates` / `pollTaskState` / `resetTask`），严格遵循 [ADR-0009](0009-ownership-and-accounting.md) 的只读盘点与自有实例释放权边界；
    - 提供开箱即用的 `createTSecArenaAdapter(client)` 与 `createStaticTargetAdapter(...)`；`KernelWatchdog` 同步泛化为 `WatchdogCloseHandle`，`challenge_ipc.ts` 支持直接注入 `submitFlag` 回调。
 2. **抽离平台无关单任务引擎 `TaskSessionEngine`（`src/kernel/task_session.ts`）**：
-   - 单一事实源托管目标启动（仅 `started.reused === false` 才登记 `AttemptLease` 关闭权）、只读侦察、Worker 派生与 IPC、四类编排分流（`team` / `lead` / `deep` / `waves`）、温热总结与单点幂等 `AttemptLease`；
-   - `DualTrackScheduler` 瘦身为纯跨题双轨并发队列调度器（保留共享 503 背压退避、`PLATFORM_ERROR` 标签与 `AttemptIdentity` 审计对账）；`MissionRunner` 直接复用 `runTaskSession()`，解锁全部四种编排模式与统一代理配置（`createLocalProxyFromEnv`）；
-   - 原生支持外部控制面中止信号（`externalAbortSignal`，贯穿 `AttemptLease`、`LiveWorkerPool.waitEvents`、`CollabEventBus.wait` 与各编排主循环）以及实时高优指令注入（`LiveWorkerPool.injectExternalDirective` 与 `CollabMailbox.postControlMessageToLead` + `message_seq` 单消费态联动）。
+   - 单一事实源托管目标启动（仅 `started.reused === false` 才登记 `AttemptLease` 关闭权）、只读侦察、Worker 派生与 IPC、编排分流（`team` 默认 / `deep` / `waves`；旧版 V1 `lead` 已由 ADR-0008 取代并移除）、温热总结与单点幂等 `AttemptLease`；
+   - `DualTrackScheduler` 瘦身为纯跨题双轨并发队列调度器（保留共享 503 背压退避、`PLATFORM_ERROR` 标签与 `AttemptIdentity` 审计对账）；`MissionRunner` 直接复用 `runTaskSession()`，默认启用 Collab V2 `team` 并共享统一代理配置（`createLocalProxyFromEnv`）；
+   - 原生支持外部控制面中止信号（`externalAbortSignal`，贯穿 `AttemptLease`、`CollabEventBus.wait` 与各编排主循环）以及实时高优指令注入（`onCollabHooksReady` + `CollabMailbox.postControlMessageToLead` + `message_seq` 单消费态联动）。
 3. **统一目标达成判定与无 Flag 模式崩溃诚实性**：
    - 新增单一事实源 `isFlagGoalComplete(acceptedFlags, flagCount)`（`flagCount > 0 && acceptedFlags >= flagCount`），彻底根除 `flag_count = 0` 短路；
-   - 在 `waves` / `deep` / `team` / `lead` 四种模式下均确保自主评估中途 Worker/Lead 异常崩溃诚实上报 `error`，绝不伪装为 `completed_no_findings`；补齐 `mapExitReasonToTerminationReason` 对 `lead_error` / `lead_park` / `lead_exhausted` 的映射；
+   - 在 `team` / `deep` / `waves` 模式下均确保自主评估中途 Worker/Lead 异常崩溃诚实上报 `error`，绝不伪装为 `completed_no_findings`；
    - 为 `mission + team` 模式提供专用无 Flag 静态提示词 `buildMissionTeamLeadSystemPrompt`。
 
 ## 放弃的备选（Alternatives Considered）

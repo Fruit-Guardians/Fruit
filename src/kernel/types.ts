@@ -185,9 +185,9 @@ export interface ProfileConfig {
   multiFlagMaxTimeoutSec: number;
   hotForkWorkers: number;
   pass2Workers: number;
-  /** 编排模式：team（Collab V2 全能型 Pi Lead + 热池/分叉/双向信箱，默认）、lead（纯只读 Lead）、deep（单主控连续上下文）或 waves（传统波次） */
-  orchestration?: "team" | "lead" | "deep" | "waves";
-  /** Lead 活协作模式下单题允许同时运行的执行 Worker 硬上限（默认 5） */
+  /** 编排模式：team（默认，Collab V2 全能型 Pi Lead + 热池/分叉/双向信箱）、deep（单主控连续上下文）或 waves（传统波次） */
+  orchestration?: "team" | "deep" | "waves";
+  /** Team 协作模式下单题允许同时运行的执行队友硬上限（默认 5） */
   maxLiveWorkers?: number;
   /** Collab V2 Team Lead 默认档位（可选 "sniper" 让强模型统筹拆解与核验、默认主模型执行队友，环境变量 FRUIT_TEAM_LEAD_TIER 可覆盖） */
   teamLeadTier?: "executor" | "sniper";
@@ -445,16 +445,6 @@ export interface ReasonRunMeta {
   previousPlanSummary?: string;
 }
 
-export interface LiveWorkerSpawnSpec {
-  title: string;
-  task: string;
-  context_mode?: DelegateContextMode;
-  boundaries?: string;
-  focus_files?: string[];
-  tier?: "fast" | "sniper";
-  max_turns?: number;
-}
-
 export interface WorkerExecutionReceipt {
   tool_calls: number;
   /** 本 Worker 实际触达的路由/命令与状态分布（确定性从 trace 提取，零 LLM 成本） */
@@ -476,117 +466,6 @@ export interface FrontierCoverageSummary {
   anomalous_surfaces: string[];
   verified_credentials: number;
   shared_ptys: string[];
-}
-
-export interface LiveWorkerStatusSnapshot {
-  worker_id: string;
-  title: string;
-  status: "running" | "completed" | "stopped" | "error";
-  tier: "fast" | "sniper";
-  context_mode: DelegateContextMode;
-  turns: number;
-  /** 本 Worker 当前真实 Prompt 上下文消耗（Token 客观计数） */
-  context_tokens?: number;
-  /** 仅在触发物理逐字死循环提醒（exact_loop）时出现（>0） */
-  exact_loop_steers?: number;
-  elapsed_sec: number;
-  last_action?: string;
-  /** 最近 3 条真实工具动作摘要 */
-  recent_actions?: string[];
-  /** 最后一次工具调用的真实输出微摘要（<=140字） */
-  last_result_preview?: string;
-  /** 运行中 Worker 的实时最近 6 步轨迹文件（可用 read_file 直接透视） */
-  live_trace_path?: string;
-  /** 已结束 Worker 的单行回执精华 */
-  receipt_highlight?: string;
-  artifact_path?: string;
-  artifact_lines?: number;
-  finish_reason?: string;
-}
-
-export interface LivePoolEvent {
-  seq: number;
-  ts: number;
-  kind:
-    | "worker_finished"
-    | "worker_loop_alert"
-    | "flag_accepted"
-    | "finding_recorded"
-    | "external_directive"
-    | "milestone"
-    | "credential"
-    | "pivot"
-    | "all_flags_captured";
-  worker_id?: string;
-  summary: string;
-  artifact_path?: string;
-  /** worker_finished 时附带的零 LLM 成本结构化执行回执，让 Lead 先看清干了什么再决定是否 read_file */
-  receipt?: WorkerExecutionReceipt;
-}
-
-export interface LivePoolHandle {
-  maxActiveWorkers: number;
-  maxTotalSpawns: number;
-  spawnWorkers: (specs: LiveWorkerSpawnSpec[]) => Promise<{
-    spawned: Array<{ ok: boolean; worker_id?: string; title: string; error?: string }>;
-    active_count: number;
-    total_spawns: number;
-  }>;
-  waitEvents: (opts?: {
-    mode?: "any" | "all";
-    timeout_sec?: number;
-    worker_ids?: string[];
-  }) => Promise<{
-    woke_by: "events" | "all_done" | "all_flags_captured" | "timeout" | "no_active_workers";
-    events: LivePoolEvent[];
-    workers: LiveWorkerStatusSnapshot[];
-    external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
-    frontier_coverage?: FrontierCoverageSummary;
-  }>;
-  steerWorker: (opts: {
-    worker_id: string;
-    instruction: string;
-    attach_files?: string[];
-  }) => Promise<{ ok: boolean; worker_id: string; status: string; message: string }>;
-  stopWorker: (opts: {
-    worker_id: string;
-    reason?: string;
-  }) => Promise<{
-    ok: boolean;
-    worker_id: string;
-    status: string;
-    artifact_path?: string;
-    receipt?: WorkerExecutionReceipt;
-    message: string;
-  }>;
-  listWorkers: () => LiveWorkerStatusSnapshot[];
-  getExternalStatus: () => { accepted_flags: number; flag_count: number; remaining_sec: number };
-  getStats: () => {
-    totalSpawns: number;
-    maxConcurrent: number;
-    steersDelivered: number;
-    earlyStops: number;
-  };
-}
-
-export interface LiveLeadContext {
-  challenge: Challenge;
-  store: ChallengeStateStore;
-  preflight: PreflightResult;
-  pool: LivePoolHandle;
-  slotId?: number;
-  pass: 1 | 2 | 3;
-  hasUnstartedChallenges: boolean;
-  /** 可选外部中止信号（如平台提前切题或外部取消），触发后 Lead 与池内 Worker 立即安全收口 */
-  externalAbortSignal?: AbortSignal;
-  onLeadEvent?: (action: string, data?: Record<string, unknown>) => void;
-}
-
-export interface LiveLeadResult {
-  status: "done" | "park" | "exhausted" | "timeout" | "error";
-  rationale: string;
-  files_inspected: string[];
-  turns: number;
 }
 
 export interface DeepSessionContext {
@@ -743,8 +622,6 @@ export interface StrategyHooks {
     hasUnstartedChallenges: boolean,
     meta?: ReasonRunMeta,
   ) => Promise<ReasonDecision>;
-  /** 持续在线 Lead 活协作入口（由 Lead 自主驱动 spawn / wait / steer / stop / read_file） */
-  runLeadSession?: (ctx: LiveLeadContext) => Promise<LiveLeadResult>;
   /** 长程单主控连续上下文入口（直接持全套执行工具 + 650k 连续上下文 + 原生 delegate 按需并行） */
   runDeepSession?: (ctx: DeepSessionContext) => Promise<DeepSessionResult>;
   /** Collab V2 团队协作入口（全能型 Pi Lead + 三态热保活池 + 原生 --fork + 策略分层双向信箱 + 共享 DAG 任务板） */

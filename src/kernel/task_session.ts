@@ -11,7 +11,7 @@
  * 3. 原生支持 `mode="benchmark"`（`submit_flag` + `ProgressTracker` 能力阶梯续期 + `preflight.ready` 就绪门禁）
  *    与 `mode="mission"`（`record_finding` + `flag_count=0`，绝不短路）；
  * 4. 完整透传离线出网隔离（`offlineProxyPort` / `offlineTargetRegistry`）、L0 内部鉴权（`proxyAuthToken`）
- *    与外部控制面钩子（`externalAbortSignal` / `onPoolReady` / `onCollabHooksReady`）。
+ *    与外部控制面钩子（`externalAbortSignal` / `onCollabHooksReady`）。
  */
 import path from "node:path";
 import {
@@ -53,7 +53,6 @@ import type {
 import { formatToolAction, shortWorkerLabel, type LogLevel } from "./ui.js";
 import { isFlagGoalComplete } from "./utils.js";
 import { runLegacyWavesLoop } from "./wave_runner.js";
-import { executeLeadSessionOnPool, type LiveWorkerPool } from "./worker_pool.js";
 
 export type {
   CollabExternalHooks,
@@ -65,7 +64,7 @@ export type {
 
 /**
  * 平台无关的通用单任务攻坚内核：
- * 统一封装目标启动、只读侦察与就绪门禁、Worker 派生与 IPC、四类编排模式、温热总结与单点幂等释放。
+ * 统一封装目标启动、只读侦察与就绪门禁、Worker 派生与 IPC、编排模式（team / deep / waves）、温热总结与单点幂等释放。
  */
 export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSessionResult> {
   const ch = opts.challenge;
@@ -327,7 +326,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
 
       const abortAllChallengeWorkers = () => lease.abortAllWorkers();
       let lastRunHitContextReset = false;
-      let activeLivePool: LiveWorkerPool | null = null;
       let activeCollabHooks: CollabExternalHooks | null = null;
       const submittingFlags = new Set<string>();
       const platformHost = opts.adapter.getPlatformHost();
@@ -406,24 +404,11 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                     action,
                     contextTokens: opts.proxy.getWorkerContextTokens(workerId),
                   });
-                  activeLivePool?.updateWorkerActivity(workerId, action);
                   workerOpts?.onToolActivity?.(toolName, action);
-                } else if (rec.type === "message_end") {
-                  const msg = rec.message as
-                    | { role?: string; toolName?: string; isError?: boolean; content?: Array<{ type?: string; text?: string }> }
-                    | undefined;
-                  if (activeLivePool && msg?.role === "toolResult" && Array.isArray(msg.content)) {
-                    const txt = msg.content
-                      .filter((b) => b?.type === "text" && typeof b.text === "string")
-                      .map((b) => b.text)
-                      .join("\n");
-                    if (txt) activeLivePool.recordToolResult(workerId, String(msg.toolName ?? "tool"), txt, Boolean(msg.isError));
-                  }
                 } else if (rec.type === "turn_end") {
                   slotTurnCount += 1;
                   turnsSinceMilestone += 1;
                   const ctxTok = opts.proxy.getWorkerContextTokens(workerId);
-                  activeLivePool?.updateWorkerActivity(workerId, undefined, worker.getTurnCount(), ctxTok);
                   peakCtxTokens = Math.max(peakCtxTokens, ctxTok);
                   opts.ui?.updateSlot(slotId, { turnCount: slotTurnCount, contextTokens: ctxTok });
                   syncSlotGraphStats();
@@ -487,7 +472,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                 getDeadlineMs: () => budget.getDeadlineMs(),
                 isCancelled: () =>
                   Boolean(opts.watchdog?.isShuttingDown() || opts.externalAbortSignal?.aborted || !worker.isRunning()),
-                disableParallelFanout: opts.profile.orchestration === "lead" && Boolean(opts.strategy?.runLeadSession),
                 log: (level, scope, msg) => emitLog(level, scope, msg),
                 recordEvent: (level, scope, msg, kind, data) => emitRecordEvent(level, scope, msg, kind, data),
                 onAction: (action) =>
@@ -528,7 +512,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             emitRecordEvent(level, scope, msg, kind, data);
             if (kind === "guard" && data?.guard === "doom_steer") {
               const detail = String(data.detail ?? "exact_loop");
-              activeLivePool?.recordDoomSteer(workerId, detail);
               activeCollabHooks?.onExternalEvent("worker_loop_alert", `${workerId} hit verbatim loop (${detail})`, workerId);
             }
           },
@@ -536,14 +519,12 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             opts.ui?.updateSlot(slotId, { flagsCollected: collected });
             const evKind = isFlagGoalComplete(collected, ch.flag_count) ? "all_flags_captured" : "flag_accepted";
             const evSummary = `Platform accepted flag (${collected}/${ch.flag_count}) via ${workerId}`;
-            activeLivePool?.notifyExternalEvent(evKind, evSummary, workerId);
             activeCollabHooks?.onExternalEvent(evKind, evSummary, workerId);
           },
           onGraphChanged: syncSlotGraphStats,
           onMilestoneResetStall: (mKind) => {
             turnsSinceMilestone = 0;
             const mSum = `Milestone (${mKind ?? "generic"}) observed on ${workerId}`;
-            activeLivePool?.notifyExternalEvent("milestone", mSum, workerId);
             activeCollabHooks?.onExternalEvent("milestone", mSum, workerId);
           },
           extendMultiFlagDeadline,
@@ -568,16 +549,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
               if (custom.handled) {
                 if (custom.poolEvent) {
                   turnsSinceMilestone = 0;
-                  activeLivePool?.notifyExternalEvent(custom.poolEvent.kind, custom.poolEvent.summary, workerId);
-                  if (
-                    custom.poolEvent.kind === "finding_recorded" ||
-                    custom.poolEvent.kind === "external_directive" ||
-                    custom.poolEvent.kind === "milestone" ||
-                    custom.poolEvent.kind === "credential" ||
-                    custom.poolEvent.kind === "pivot"
-                  ) {
-                    activeCollabHooks?.onExternalEvent(custom.poolEvent.kind, custom.poolEvent.summary, workerId);
-                  }
+                  activeCollabHooks?.onExternalEvent(custom.poolEvent.kind, custom.poolEvent.summary, workerId);
                 }
                 syncSlotGraphStats();
                 return custom.result ?? { accepted: true };
@@ -589,7 +561,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             const res = await onAsset(payload);
             const kind = String(payload.kind ?? "");
             if (res.accepted && (kind === "credential" || kind === "pivot")) {
-              activeLivePool?.notifyExternalEvent(kind, `Verified ${kind} observed on ${workerId}`, workerId);
               activeCollabHooks?.onExternalEvent(kind, `Verified ${kind} observed on ${workerId}`, workerId);
             }
             return res;
@@ -755,37 +726,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
         });
         ({ exitReason, shouldParkForPass2, hotForked } = teamRes);
         resets = Math.max(0, teamRes.spawns);
-        wavesExecuted = resets;
-      } else if (opts.profile.orchestration === "lead" && opts.strategy?.runLeadSession) {
-        const leadRes = await executeLeadSessionOnPool({
-          poolOptions: {
-            challenge: ch,
-            challengeDir,
-            store,
-            preflight,
-            slotId,
-            pass,
-            pass2ForceSniper,
-            maxActiveWorkers: opts.profile.maxLiveWorkers ?? Math.max(4, opts.profile.pass2Workers + 1),
-            getDeadlineMs: () => budget.getDeadlineMs(),
-            externalAbortSignal: opts.externalAbortSignal,
-            callbacks: {
-              ...workerCallbacks,
-              spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, { ...wOpts, stallTurnLimit: undefined }),
-            },
-          },
-          hasUnstartedChallenges,
-          runLeadSession: opts.strategy.runLeadSession,
-          setActivePool: (p) => {
-            activeLivePool = p;
-            opts.onPoolReady?.(p);
-          },
-          onUiPhase,
-          log: logFn,
-          recordEvent: recFn,
-        });
-        ({ exitReason, shouldParkForPass2, hotForked } = leadRes);
-        resets = Math.max(0, leadRes.spawns - 1);
         wavesExecuted = resets;
       } else if (opts.profile.orchestration === "deep" && opts.strategy?.runDeepSession) {
         const deepRes = await opts.strategy.runDeepSession({

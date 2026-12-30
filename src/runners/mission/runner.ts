@@ -145,7 +145,7 @@ export interface RunMissionDependencies {
   runId: string;
   strategy?: Pick<
     StrategyHooks,
-    "warmConclude" | "fallbackConclude" | "reason" | "runLeadSession" | "runDeepSession" | "runTeamSession"
+    "warmConclude" | "fallbackConclude" | "reason" | "runDeepSession" | "runTeamSession"
   >;
   piBinary?: string;
   externalAbortSignal?: AbortSignal;

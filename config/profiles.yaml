@@ -10,7 +10,7 @@ profiles:
     multiFlagMaxTimeoutSec: 3600
     hotForkWorkers: 1
     pass2Workers: 1
-    orchestration: lead
+    orchestration: team
     maxLiveWorkers: 3
     contextResetTokens: 650000
     maxTurnsWeb: 12
@@ -35,7 +35,7 @@ profiles:
     multiFlagMaxTimeoutSec: 4200
     hotForkWorkers: 2
     pass2Workers: 3
-    orchestration: lead
+    orchestration: team
     maxLiveWorkers: 5
     contextResetTokens: 650000
     maxTurnsWeb: 14
@@ -60,7 +60,7 @@ profiles:
     multiFlagMaxTimeoutSec: 4200
     hotForkWorkers: 3
     pass2Workers: 4
-    orchestration: lead
+    orchestration: team
     maxLiveWorkers: 6
     contextResetTokens: 650000
     maxTurnsWeb: 16
@@ -85,7 +85,7 @@ profiles:
     multiFlagMaxTimeoutSec: 600
     hotForkWorkers: 2
     pass2Workers: 3
-    orchestration: lead
+    orchestration: team
     maxLiveWorkers: 4
     contextResetTokens: 650000
     maxTurnsWeb: 10

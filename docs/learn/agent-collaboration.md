@@ -1,6 +1,6 @@
 # Learn：Fruit Agent 协作内核（Collab V2）设计指南
 
-本文是 **Fruit Collab V2（`--orchestration team`，通过 CLI 参数或 `FRUIT_ORCHESTRATION=team` 启用；`config/profiles.yaml` 默认仍保留稳定对照 `lead` 直至线上实战 A/B 验证完成）** 的唯一权威设计文档，面向后续参与内核开发、策略迭代与 Studio 联调的工程师，完整说明 **全能型 Pi Lead、热保活 Worker 池、原生上下文分叉（`--fork`）、策略分层双向信箱与 Pinwhy 共享 DAG 任务板** 的架构边界、状态机、协议契约与工程护栏。
+本文是 **Fruit Collab V2（`--orchestration team`，`config/profiles.yaml` 全配置档唯一默认多 Agent 架构；旧版 V1 `lead` 已移除，`--orchestration lead` CLI 入参平滑告警映射至 `team`）** 的唯一权威设计文档，面向后续参与内核开发、策略迭代与 Studio 联调的工程师，完整说明 **全能型 Pi Lead、热保活 Worker 池、原生上下文分叉（`--fork`）、策略分层双向信箱与 Pinwhy 共享 DAG 任务板** 的架构边界、状态机、协议契约与工程护栏。
 
 > - 全局微内核与四级压缩见 [architecture.md](architecture.md)；
 > - 本设计的架构取舍与备选方案见 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)；
@@ -16,8 +16,8 @@ Fruit 的多智能体编排经历了三代演进：
 | 代际 | 编排模式 | 核心机制 | 解决的问题 | 遗留的结构性瓶颈 |
 | :--- | :--- | :--- | :--- | :--- |
 | V0 | `--orchestration waves` | 固定批处理波次（Phase A → Reasoner → Parallel Waves） | 基础并行探索 | 慢尾阻塞、波次间不可纠偏 |
-| V1 | `--orchestration lead` | 无 `bash` 的只读 Lead + 异步 `LiveWorkerPool` | 打破固定批处理，实现事件驱动调度 | ① Lead 没手，单链任务也必须付传话税；② Worker 用完即杀，无法带着热上下文追问续跑；③ Worker 哑巴，Lead 靠翻命令行尾部日志猜进度；④ 无法复用上下文前缀分叉 |
-| **V2** | **`--orchestration team`（显式启用 / A/B 演进中）** | **全能型 Pi Lead + 热保活三态池 + 原生 `--fork` + 策略分层双向信箱 + Pinwhy 共享 DAG 任务板** | **融合单主控深度与真团队并行**：既能亲手直打，也能原地分叉自己、与热队友双向协作 | 见第 8 节工程护栏与演进边界 |
+| V1（已退役） | `--orchestration lead`（已移除并映射至 `team`） | 无 `bash` 的只读 Lead + 异步 `LiveWorkerPool` | 打破固定批处理，实现事件驱动调度 | ① Lead 没手，单链任务也必须付传话税；② Worker 用完即杀，无法带着热上下文追问续跑；③ Worker 哑巴，Lead 靠翻命令行尾部日志猜进度；④ 无法复用上下文前缀分叉 |
+| **V2（默认）** | **`--orchestration team`** | **全能型 Pi Lead + 热保活三态池 + 原生 `--fork` + 策略分层双向信箱 + Pinwhy 共享 DAG 任务板** | **融合单主控深度与真团队并行**：既能亲手直打，也能原地分叉自己、并行只读调研与热队友双向协作 | 见第 8 节工程护栏与演进边界 |
 
 Collab V2 围绕四条第一性原理构建：
 1. **消除「传话税（Telephone Tax）」**：Lead 本身是拥有全部本地执行工具的 Pi 会话，且可通过 `--fork` 将自己或任意队友的已闭环历史会话继承到分支队友中（注：因 Lead 与 Member 工具 Schema 存在差异，首轮真实 KV-Cache 命中率取决于上游缓存键策略，应以线上实测为准）；

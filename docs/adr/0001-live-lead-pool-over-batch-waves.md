@@ -1,8 +1,8 @@
 # ADR-0001：用持续在线 Lead + LiveWorkerPool 取代固定批处理 Waves
 
-- **状态**：Accepted
+- **状态**：Superseded by [ADR-0008](0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)（已于 2026-12-30 移除旧版 `src/strategy/lead.ts` 与 `src/kernel/worker_pool.ts`，默认统一由 Collab V2 `--orchestration team` 承接；旧 `--orchestration lead` CLI 参数平滑告警映射至 `team`）
 - **日期**：2026-12-27
-- **代码锚点**：`src/strategy/lead.ts`、`src/strategy/deep.ts`、`src/kernel/worker_pool.ts`、`src/kernel/evidence_index.ts`
+- **代码锚点**：原 `src/strategy/lead.ts` / `src/kernel/worker_pool.ts`（已退役）；保留 `src/strategy/deep.ts`、`src/kernel/evidence_index.ts` 与 `diagnostics.ts` 历史只读统计
 - **验证测试**：`tests/harness_invariants.test.ts`（`P1-10`、`P1-11`、`P1-14`、`P1-15`、`P1-16`、`P1-18`、`P1-19`、`P1-20`、`P1-21`、`P1-23`、`P1-24`、`P1-26`、`P1-27`、`P1-28`、`P1-29`、`P1-30`、`P1-31`、`P1-32`）
 
 ## 背景（Context）

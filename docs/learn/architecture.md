@@ -48,18 +48,17 @@ flowchart TD
 
 随后各角色按「**静态前缀不变（保护 Prefix Cache）+ 按需装配动态载荷**」构造上下文：
 
-### Lead 的上下文（`src/strategy/lead.ts`）
-- **静态前缀**：`LEAD_SYSTEM_PROMPT` + 固定 8 工具 Schema（`list_dir` / `read_file` / `grep_files` / `spawn_workers` / `wait_events` / `steer_worker` / `stop_worker` / `finish_session`）。
-- **初始 User 消息**：题目描述 + 外部验收计数 + 池容量/剩余时间 + Preflight 简报 + `buildChallengeFileIndex(..., { workerView })` **客观文件索引**（按 `workerDir` 对齐 `../../ro/`、`../../artifacts/`、`../../assets.json` 等相对路径、大小与行数，不灌正文，由 Lead 按需调用 `read` / `grep` 查阅）。
+### Team Lead 的上下文（`src/strategy/team.ts` + `src/strategy/pacing.ts` / `mission_prompt.ts`）
+- **静态前缀**：`TEAM_LEAD_SYSTEM_PROMPT`（或 Mission 模式 `MISSION_TEAM_LEAD_SYSTEM_PROMPT`）+ 领域方法论 `skills/<domain>.md` + 固定原生执行工具与 6 个团队协作工具（`team_spawn` / `team_fork` / `team_message` / `team_wait` / `team_close` / `team_tasks`）。
+- **初始 User 消息**：题目/任务目标 + 外部验收计数 + 热池容量 + Preflight 简报 + `buildChallengeFileIndex(..., { workerView })` **客观文件索引**（按 `workerDir` 对齐相对路径、大小与行数，不灌正文）。
 
-### Execution Worker 的上下文（`src/strategy/pacing.ts` + `src/kernel/worker_pool.ts`）
-- **静态前缀**：`BASE_SYSTEM_PROMPT` + 领域方法论 `skills/<domain>.md`（硬限 `<= 1536` 字节，绝不含动态时间/状态）+ 固定工具 Schema。启动 Pi 时强传 `--no-session --no-skills --no-prompt-templates --no-context-files --no-extensions` 锁定洁净前缀。
-- **初始 User 消息按 `context_mode` 三分**：
-  - **`clean`（独立探索默认）**：注入目标头、`roDir`、独占 `workerDir`、Preflight 简报、任务目标、`boundaries` 与最多 6 份 `focus_files` 切片；**刻意不挂载 Pinwhy 主观图谱**并开启 `isolatePeerWorkers: true` 物理拦截兄弟 `workers/<other>` 与 `.pinwhy/`，但解耦透传当前 Epoch 的**客观基础设施**（已验有效凭据、立足点与共享 PTY 隧道名），实现零认知偏见 + 零重复登录/重搭隧道。
-  - **`assets_only`（去锚定中间态）**：仅挂载客观硬资产、最高能力前沿、阻塞异常（`blocking_anomalies`）与带 `excluded_scope` 的已试手段，剔除低价值端点与泛化死路叙事。
-  - **`shared_facts`（接力利用/多旗横移）**：额外挂载 `store.renderCompactSnapshot(2800)`（由第 2 节 Cold-Graph 渲染的已确认事实与硬资产快照）。
-- **Pass 间交接卡（`artifacts/lead_handoff.md`）**：Pass 1 结束未通关时，L0 确定性落盘已派 Worker 回执精华、全局覆盖账本与 Lead 结语（`team` 模式同样落盘）；`lead` 与 `team` 的 Pass 2 首轮都自动挂载该交接卡，`team` 还执行“有差别继承”——保留已验证 `fact`、有效凭据/客观基建与死胡同清单，只隔离未验证 `hypothesis` 与主观叙事。
-- **无损切片指针（`src/kernel/evidence_index.ts`）**：`read_file` 返回头自动带 `[Ref: <relPath>:<start>-<end>]`；`focus_files` 与 `attach_files` 统一经 `judgeReadFileRef()` 解析精确行切片，未标行号的 `exec_*.md` / `live_*.md` / `*.log` / `*.jsonl` 默认挂载**尾部 100 行**（避免头部截断丢掉关键结论）。
+### Teammate / Execution Worker 的上下文（`src/strategy/pacing.ts` + `src/kernel/collab_context.ts`）
+- **静态前缀**：`BASE_SYSTEM_PROMPT`（或 Mission 提示词）+ 领域方法论 `skills/<domain>.md`（硬限 `<= 1536` 字节，绝不含动态时间/状态）+ 固定工具 Schema（`read_only=true` 调研队友物理裁剪为 `read/grep/find/ls + send_message`）。
+- **初始 User 消息按协作模式区分**：
+  - **`clean`（独立探索 / 零偏见审计）**：注入目标头、`roDir`、独占 `workerDir`（只读成员标注只读范围）、Preflight 简报、任务目标、`boundaries` 与最多 6 份 `focus_files` 切片；**刻意不挂载 Pinwhy 主观图谱**并开启 `isolatePeerWorkers: true` 物理拦截兄弟 `workers/<other>`、`.pinwhy/` 与 `mailbox.jsonl`，但解耦透传当前 Epoch 的**客观基础设施**（已验有效凭据、立足点与共享 PTY 隧道名），实现零认知偏见 + 零重复登录/重搭隧道。
+  - **`team`（协作联调 / `team_fork` 分叉）**：在共享只读 `ro/` 与客观基础设施基础上挂载可见团队花名册与共享 DAG 任务板；通过 `team_fork` 拉起的分支直接经 Pi 原生 `--fork` 继承已闭环历史会话。
+- **Pass 间交接卡（`artifacts/lead_handoff.md`）**：Pass 1 结束未通关时，L0 确定性落盘已派队友结项报告预览/路径指针、轨迹指针与 Lead 结语；Pass 2 首轮自动挂载该交接卡，并执行“有差别继承”——保留已验证 `fact`、有效凭据/客观基建与死胡同清单，只隔离未验证 `hypothesis` 与主观叙事。
+- **无损切片指针（`src/kernel/evidence_index.ts`）**：`focus_files` 与信箱 `attachments` 统一经 `judgeReadFileRef()` 解析精确行切片，未标行号的 `exec_*.md` / `live_*.md` / `*.log` / `*.jsonl` 默认挂载**尾部 100 行**（避免头部截断丢掉关键结论）。
 
 ### Depth=1 Subagent 的上下文（`src/kernel/delegation.ts`）
 - `scout` / `reverser`：独立 `PiRpcWorker`（`isSubagent=true`，物理剥离 `delegate` 与 `codemode`），按 `clean`/`shared_facts` + `boundaries` + 最多 6 份 `focus_paths`（文本合计 ≤4KB，`realpathSync` 防穿越且 `clean` 模式物理封锁 `workers/` 与 `.pinwhy/`）组装；`chain` 模式将前步摘要注入 `{previous}`。
@@ -109,39 +108,14 @@ flowchart LR
 
 ## 6. Agent 协作循环与双轨调度
 
-### 题内活协作（稳定默认 `--orchestration lead` 见 [ADR-0001](../adr/0001-live-lead-pool-over-batch-waves.md)；下一代 `--orchestration team` Collab V2 见 [agent-collaboration.md](agent-collaboration.md) 与 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)）
+### 题内团队协作（默认 `--orchestration team` Collab V2 见 [agent-collaboration.md](agent-collaboration.md) 与 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)；旧版 V1 `lead` 已退役）
 
-```mermaid
-sequenceDiagram
-    participant Lead as Lead (长会话)
-    participant Pool as LiveWorkerPool (L0)
-    participant W1 as Worker 1 (clean)
-    participant W2 as Worker 2 (shared_facts)
-
-    Lead->>Pool: spawn_workers(单面 1-2 个起步，多面扩至 maxLiveWorkers)
-    Lead->>Pool: wait_events(mode="any", timeout_sec=60..120)
-    alt 触发物理逐字死循环 (exact_loop)
-        W1-->>Pool: worker_loop_alert + 刷新 artifacts/live_w1.md (最近 6 步)
-        Pool-->>Lead: 早醒 + 客观运行态(turns / elapsed_sec / context_tokens / last_result_preview)
-        Lead->>Pool: steer_worker(热纠偏+切片) 或 stop_worker(提前止损)
-    else 完成 / 里程碑 / Flag
-        W1-->>Pool: worker_finished (温热 Conclude -> exec_live_w1.md + artifact_lines)
-        Pool-->>Lead: 唤醒
-        Lead->>Pool: spawn_workers([W2(shared_facts, focus_files=["...:180-240"])])
-    end
-    Lead->>Pool: finish_session -> [AUTHORITY-GATE] 校验外部验收
-```
-
-- **四条受控协作通道**：
-  1. **纵向切片派工（`Lead → Worker`）**：`spawn_workers` 指定 `context_mode`、`boundaries`、`focus_files` 与 `tier`（`fast`/`sniper`）；单题总派生上限按目标数动态缩放（`24 + (flag_count - 1) × 8`），Lead 轮次上限同步缩放（`min(280, 140 + (flag_count - 1) × 40)`，每新增验收 1 枚目标再顺延 `+30` 至硬上限 `360`）；Pass 2 首轮内联 `lead_handoff.md`（<=3.6KB）与 `Pinwhy + Assets` 精炼快照；L0 不再对 Lead 的文件查阅施加机械轮次门禁，也不再对 Worker 施加正则 `stall_reset` 强杀；
-  2. **客观运行态感知 + 确定性回执（`Worker ↔ L0 ↔ Lead`）**：L0 仅向 Lead 暴露纯客观运行态（`turns`、`elapsed_sec`、`context_tokens`、`last_result_preview`、`live_trace_path`）与客观事件（`worker_finished`、`worker_loop_alert`、外部验收/凭据/立足点/里程碑），把「是否有进展、是否纠偏或止损」完全交给 Lead 自主判断；Worker 结束或 `stop_worker` 时，L0 零 LLM 成本提取结构化 **`worker_receipt`**（实测路由、独有异常 `unique_anomalies`、新建脚本、门禁入库增量），同时在 `wait_events` 中压缩历史已结束 Worker 为单行索引、附带全局 **`frontier_coverage`** 覆盖账本与 `lead_budget.idle_slots`；快照顶部为多目标任务置顶 `Accepted Objectives` 台账，同时被动 HTTP 嗅探过滤非目标外部公网域名防污染 `Discovered Endpoints`；
-  3. **横向去耦合同步（`Worker ↔ Worker`）**：**刻意禁止 Worker 间直接私聊**（防信息级联与群体思维），跨 Worker 仅通过经门禁校验的 `[TEAM SYNC]` 游标广播、第 2 节共享底座与 `pty(scope="shared")` 保活隧道协作；
-  4. **局部同步委派（`Worker → Depth=1 Subagent`）**：`delegate` 支持 `single` / `chain({previous})`（Waves 模式下另支持 `parallel(2..3)`；**Lead 模式下禁止 Worker 内部 `parallel` 扇出**，将横向并发统一收归 Lead 防双层并发打爆靶机），并发上限 3、单 Worker 累计上限 10，返回摘要与原始观测 Artifact 指针。
-- **兼容与专用形态**：
-  - 单任务完整执行闭环已沉淀为平台无关的 **`TaskSessionEngine`（`src/kernel/task_session.ts`）+ `ArenaAdapter`（`src/kernel/arena_adapter.ts`）**，统一托管 `team` / `lead` / `deep` / `waves` 四类编排，并支持外部提前切题中止（`externalAbortSignal`）与实时指令注入（`injectExternalDirective`）；
+- **Collab V2 核心流**：全能型 Pi Lead 亲手处理单链与快检；多面/多假设时经 `team_spawn`（支持 `mode="clean", read_only=true` 物理只读并行调研，两阶段 `Promise.all` 真并发启动）或 `team_fork(source="self")` 原地分叉热保活队友；队友完成后进入零成本 `idle` 态并直报 4 锚点结果，Lead 增量先验后信并通过 `team_message` 原地追问；后台长跑期间由心跳感知反应式 `AUTO-WAKE` 零 Token 静默等待。
+- **统一内核与专用形态**：
+  - 单任务完整执行闭环沉淀为平台无关的 **`TaskSessionEngine`（`src/kernel/task_session.ts`）+ `ArenaAdapter`（`src/kernel/arena_adapter.ts`）**，统一托管 `team` / `deep` / `waves` 三类编排，并支持外部提前切题中止（`externalAbortSignal`）与实时指令注入（`onCollabHooksReady`）；
   - `--orchestration deep`（长程连续模式，`src/strategy/deep.ts`）：单主控 `PiRpcWorker` 直接持有完整执行工具与 650k/1M 连续上下文（启用原生 `delegate` single/parallel/chain，关闭粗粒度 `stall_reset` 强杀），触达 650k 窗口时温热交接续航，Pass 2 执行纯净无偏见视角重置；
   - `--orchestration waves`（`src/kernel/wave_runner.ts`）保留为经典批处理模式（`Stage 1 → 温热 Conclude → 文件探索型 Judge Reasoner → Parallel Waves`）；
-  - `mission` 复用同一 `TaskSessionEngine` 脱离评测平台独立运行，原生支持 `--orchestration <team|lead|deep|waves>` 并诚实报告 `completed_no_findings`；`ask` 提供零工具纯只读侧问通道（上下文裹 `<untrusted_workspace_context>`）。
+  - `mission` 复用同一 `TaskSessionEngine` 脱离评测平台独立运行，原生支持 `--orchestration <team|deep|waves>`（默认 `team`）并诚实报告 `completed_no_findings`；`ask` 提供零工具纯只读侧问通道（上下文裹 `<untrusted_workspace_context>`）。
 
 ### 跨题双轨调度与幂等生命周期（`scheduler.ts` + `task_session.ts` + `lifecycle.ts`）
 - **Pass 1 / Pass 2 双轨**：最多占 `maxConcurrency` 个容器槽；单旗题遇阻且仍有未开始题目排队时 Park 让槽，**多旗题（`flag_count > 1`）绝不中途 `/close`** 并随进展动态续命；Pass 2 对未拿齐 Flag 题目复攻，配置 `FRUIT_SNIPER_MODELS` 时自动强制路由跨家族 Sniper 模型池。

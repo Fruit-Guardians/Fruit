@@ -13,10 +13,13 @@ import { createDelegateHandler, readSafeFocusAttachments } from "../src/kernel/d
 import {
   buildChallengeFileIndex,
   exportLiveWorkerTailArtifact,
+  extractWorkerExecutionReceipt,
+  formatReceiptHighlight,
   judgeReadFile,
   judgeReadFileRef,
   writeLeadHandoffArtifact,
 } from "../src/kernel/evidence_index.js";
+import { buildTeammateInitialPrompt, CollabRuntime } from "../src/kernel/collab_runtime.js";
 import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker, resolveThinkingLevel, writeIsolatedModelsJson } from "../src/kernel/pi_runner.js";
 import { loadProfile } from "../src/runners/cli.js";
@@ -33,21 +36,16 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge, ChallengeRunSummary } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
-import { buildLiveWorkerPrompt, LiveWorkerPool } from "../src/kernel/worker_pool.js";
 import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
 import { extractHttpObservations, isOffScopePublicEndpointHost } from "../src/pi-extensions/flag-sniffer.js";
 import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES, shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
 import { WARM_CONCLUDE_STOP_TIMEOUT_MS, WARM_CONCLUDE_TIMEOUT_MS } from "../src/strategy/conclude.js";
 import {
   buildDeepInitialPrompt,
+  buildTeamLeadInitialPrompt,
   createDefaultStrategyHooks,
   runDeepOrchestrator,
-  runLeadOrchestrator,
 } from "../src/strategy/index.js";
-import {
-  computeLeadTurnBudget,
-  readLeadChatCompletionResponse,
-} from "../src/strategy/lead.js";
 import { parseReasonDecision, runReasoner } from "../src/strategy/reasoner.js";
 import { makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
@@ -863,327 +861,6 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
   }
 });
 
-test("P1-10: Live Lead Studio Collaboration E2E fans out 3 workers, wakes on first finisher, reads artifact, stops slow peer, steers live worker to capture flag, and logs diagnostics", async () => {
-  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-lead-live-"));
-  const mockTsec = new MockTSecServer("lead-live-token");
-  const tsecUrl = await mockTsec.start();
-
-  let leadTurn = 0;
-  let w1ArtifactPath = "";
-  let w3SawLeadSteer = false;
-
-  const mockLlm = new MockLlmServer([], {
-    onRoleRequest: (_role, messages) => {
-      const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
-      const last = messages.at(-1);
-      const lastText = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
-      const isLead = String(messages[0]?.content ?? "").includes("Lead Orchestrator");
-
-      if (isLead) {
-        leadTurn += 1;
-        if (leadTurn === 1) {
-          // Turn 1: Lead sees multi-surface challenge and immediately fans out 3 concurrent workers (no rigid Phase A!)
-          return {
-            toolCalls: [
-              {
-                id: "lead_spawn_1",
-                name: "spawn_workers",
-                arguments: {
-                  workers: [
-                    { title: "Fast Recon A", task: "Discover internal endpoint quickly", context_mode: "clean", boundaries: "Only recon A" },
-                    { title: "Slow Probe B", task: "Run slow scan on secondary port", context_mode: "clean", boundaries: "Only port B" },
-                    { title: "Exploit Partner C", task: "Stand by for endpoint exploit", context_mode: "clean", boundaries: "Wait and exploit" },
-                  ],
-                },
-              },
-            ],
-            promptTokens: 800,
-            cachedTokens: 0,
-            completionTokens: 80,
-          };
-        }
-        if (leadTurn === 2) {
-          return {
-            toolCalls: [{ id: "lead_wait_1", name: "wait_events", arguments: { mode: "any", timeout_sec: 30 } }],
-            promptTokens: 900,
-            cachedTokens: 700,
-            completionTokens: 20,
-          };
-        }
-        if (leadTurn === 3) {
-          // Extract w1's archived artifact path from wait_events result
-          const m = lastText.match(/artifacts\/exec_live_s1-p1-w1\.md/);
-          w1ArtifactPath = m ? m[0] : "artifacts/exec_live_s1-p1-w1.md";
-          return {
-            toolCalls: [
-              { id: "lead_read_1", name: "read_file", arguments: { path: w1ArtifactPath, start_line: 1, end_line: 60 } },
-              { id: "lead_stop_2", name: "stop_worker", arguments: { worker_id: "s1-p1-w2", reason: "slow dead branch" } },
-              {
-                id: "lead_steer_3",
-                name: "steer_worker",
-                arguments: {
-                  worker_id: "s1-p1-w3",
-                  instruction: "Switch immediately to /secret-flag discovered by Fast Recon A and submit the flag.",
-                  attach_files: [w1ArtifactPath],
-                },
-              },
-            ],
-            promptTokens: 1100,
-            cachedTokens: 850,
-            completionTokens: 70,
-          };
-        }
-        if (leadTurn === 4 || (leadTurn <= 6 && !lastText.includes(`"accepted_flags":1`))) {
-          return {
-            toolCalls: [{ id: `lead_wait_${leadTurn}`, name: "wait_events", arguments: { mode: "any", timeout_sec: 20 } }],
-            promptTokens: 1300,
-            cachedTokens: 1000,
-            completionTokens: 20,
-          };
-        }
-        return {
-          toolCalls: [
-            {
-              id: "lead_done",
-              name: "finish_session",
-              arguments: { status: "done", rationale: "Verified platform accepted 1/1 flag after live steer." },
-            },
-          ],
-          promptTokens: 1400,
-          cachedTokens: 1100,
-          completionTokens: 30,
-        };
-      }
-
-      if (lastText.includes("STOP calling any tools")) {
-        return {
-          content: JSON.stringify({ confirmed_facts: [], credentials: [], internal_hosts: [], dead_ends: [], open_leads: [], artifact_refs: [] }),
-          promptTokens: 600,
-          cachedTokens: 400,
-          completionTokens: 20,
-        };
-      }
-
-      // Worker 1: fast recon finishes right away with concrete evidence
-      if (joined.includes("Assigned Mission: Fast Recon A")) {
-        if (!joined.includes("FOUND_ADMIN_ENDPOINT")) {
-          return {
-            toolCalls: [{ id: "w1_b1", name: "bash", arguments: { command: `echo "FOUND_ADMIN_ENDPOINT=/secret-flag"` } }],
-            promptTokens: 500,
-            cachedTokens: 0,
-            completionTokens: 20,
-          };
-        }
-        return { content: "Recon A complete: FOUND_ADMIN_ENDPOINT=/secret-flag", promptTokens: 550, cachedTokens: 400, completionTokens: 15 };
-      }
-
-      // Worker 2: slow probe so it is still running when Lead calls stop_worker
-      if (joined.includes("Assigned Mission: Slow Probe B")) {
-        if (!joined.includes("SLOW_DONE")) {
-          return {
-            toolCalls: [{ id: "w2_b1", name: "bash", arguments: { command: `sleep 6 && echo "SLOW_DONE"` } }],
-            promptTokens: 500,
-            cachedTokens: 0,
-            completionTokens: 20,
-          };
-        }
-        return { content: "Slow probe finished.", promptTokens: 550, cachedTokens: 400, completionTokens: 10 };
-      }
-
-      // Worker 3: alive long enough to receive Lead's live steer + attached artifact excerpt, then submits flag!
-      if (joined.includes("Assigned Mission: Exploit Partner C")) {
-        if (joined.includes("[LEAD LIVE STEER") && joined.includes("FOUND_ADMIN_ENDPOINT=/secret-flag")) {
-          w3SawLeadSteer = true;
-          if (!joined.includes("[FLAG ACCEPTED]") && !joined.includes("FLAG ACCEPTED")) {
-            return {
-              toolCalls: [{ id: "w3_submit", name: "submit_flag", arguments: { flag: "flag{e2e_plain_ok_42}" } }],
-              promptTokens: 700,
-              cachedTokens: 500,
-              completionTokens: 20,
-            };
-          }
-          return { content: "Submitted flag after live steer.", promptTokens: 750, cachedTokens: 600, completionTokens: 10 };
-        }
-        return {
-          toolCalls: [{ id: `w3_wait_${messages.length}`, name: "bash", arguments: { command: `sleep 1 && echo "PROBE_TICK_${messages.length}"` } }],
-          promptTokens: 500,
-          cachedTokens: 300,
-          completionTokens: 20,
-        };
-      }
-
-      return { content: "Done.", promptTokens: 400, cachedTokens: 200, completionTokens: 10 };
-    },
-  });
-
-  const llmUrl = await mockLlm.start();
-  const client = new TSecClient({ baseUrl: tsecUrl, token: "lead-live-token", hosted: false, closeBackoffMs: [10] });
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["sk-test"], hosted: false });
-  await proxy.start();
-  const watchdog = new KernelWatchdog(client);
-
-  try {
-    const profile = makeTestProfile({
-      model: "fast-worker",
-      plannerModel: "fast-worker",
-      orchestration: "lead",
-      maxLiveWorkers: 4,
-      singleFlagWebTimeoutSec: 120,
-    });
-    const scheduler = new DualTrackScheduler({
-      client,
-      proxy,
-      watchdog,
-      profile,
-      runsDir,
-      onlyCodes: ["web-01"],
-      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
-    });
-
-    const summaries = await scheduler.runAll();
-    assert.equal(summaries.length, 1);
-    assert.equal(summaries[0].accepted_flags, 1, "Live steered worker must capture and submit the flag");
-    assert.equal(summaries[0].hot_forked, true, "Parallel 3-worker fan-out must set hot_forked=true");
-    assert.equal(w3SawLeadSteer, true, "Running worker w3 must receive Lead's live steer + attached w1 artifact excerpt");
-    assert.ok(w1ArtifactPath.includes("exec_live_s1-p1-w1.md"));
-
-    const summaryPath = writeRunSummary(runsDir, summaries, {
-      profile: "balanced",
-      model: profile.model,
-      effectiveProfile: { ...profile },
-      status: "completed",
-    });
-    const diag = buildRunDiagnostics(runsDir, summaries, { effectiveProfile: { ...profile } });
-    assert.equal(diag.lead.sessions, 1);
-    assert.equal(diag.lead.spawns, 3);
-    assert.ok(diag.lead.maxConcurrent >= 2, `Expected maxConcurrent>=2, got ${diag.lead.maxConcurrent}`);
-    assert.ok(diag.lead.steersDelivered >= 1, `Expected steersDelivered>=1, got ${diag.lead.steersDelivered}`);
-    assert.ok(diag.lead.earlyStops >= 1, `Expected earlyStops>=1, got ${diag.lead.earlyStops}`);
-    assert.ok(diag.lead.filesInspected >= 1, `Expected filesInspected>=1, got ${diag.lead.filesInspected}`);
-    const summaryMd = fs.readFileSync(summaryPath, "utf-8");
-    assert.match(summaryMd, /Lead Collaboration/);
-  } finally {
-    await proxy.stop();
-    await mockLlm.stop();
-    await mockTsec.stop();
-    fs.rmSync(runsDir, { recursive: true, force: true });
-  }
-});
-
-test("P1-11: Live Lead mode enforces external acceptance authority gate on false done claim and isolates clean workers", async () => {
-  const runsDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-lead-auth-"));
-  const mockTsec = new MockTSecServer("lead-auth-token");
-  const tsecUrl = await mockTsec.start();
-
-  // Pre-seed a sibling worker directory to verify clean-mode physical isolation inside LiveWorkerPool
-  const siblingDir = path.join(runsDir, "web-01", "workers", "s1-p1-peer");
-  fs.mkdirSync(siblingDir, { recursive: true });
-  fs.writeFileSync(path.join(siblingDir, "secret.txt"), "SHOULD_BE_BLOCKED_IN_CLEAN_MODE\n");
-
-  let leadTurn = 0;
-  let sawCleanBlocked = false;
-
-  const mockLlm = new MockLlmServer([], {
-    onRoleRequest: (_role, messages) => {
-      const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
-      const isLead = String(messages[0]?.content ?? "").includes("Lead Orchestrator");
-      if (isLead) {
-        leadTurn += 1;
-        if (leadTurn === 1) {
-          return {
-            toolCalls: [
-              {
-                id: "auth_spawn",
-                name: "spawn_workers",
-                arguments: { workers: [{ title: "Clean Isolation Check", task: "Check isolation", context_mode: "clean" }] },
-              },
-            ],
-            promptTokens: 500,
-            cachedTokens: 0,
-            completionTokens: 40,
-          };
-        }
-        if (leadTurn === 2) {
-          return {
-            toolCalls: [{ id: "auth_wait", name: "wait_events", arguments: { mode: "all", timeout_sec: 20 } }],
-            promptTokens: 600,
-            cachedTokens: 400,
-            completionTokens: 20,
-          };
-        }
-        // Lead falsely claims done even though external_acceptance is 0/1!
-        return {
-          toolCalls: [
-            {
-              id: "auth_false_done",
-              name: "finish_session",
-              arguments: { status: "done", rationale: "False claim without accepted flag" },
-            },
-          ],
-          promptTokens: 700,
-          cachedTokens: 500,
-          completionTokens: 25,
-        };
-      }
-
-      if (joined.includes("[CleanContext BLOCKED]")) {
-        sawCleanBlocked = true;
-        return { content: "Blocked as expected.", promptTokens: 500, cachedTokens: 300, completionTokens: 10 };
-      }
-      if (joined.includes("Assigned Mission: Clean Isolation Check")) {
-        return {
-          toolCalls: [{ id: "clean_cat", name: "bash", arguments: { command: "cat ../s1-p1-peer/secret.txt" } }],
-          promptTokens: 450,
-          cachedTokens: 0,
-          completionTokens: 20,
-        };
-      }
-      return { content: "Done.", promptTokens: 400, cachedTokens: 200, completionTokens: 10 };
-    },
-  });
-
-  const llmUrl = await mockLlm.start();
-  const client = new TSecClient({ baseUrl: tsecUrl, token: "lead-auth-token", hosted: false, closeBackoffMs: [10] });
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["sk-test"], hosted: false });
-  await proxy.start();
-  const watchdog = new KernelWatchdog(client);
-
-  try {
-    const profile = makeTestProfile({
-      model: "fast-worker",
-      plannerModel: "fast-worker",
-      orchestration: "lead",
-      maxLiveWorkers: 3,
-      singleFlagWebTimeoutSec: 90,
-    });
-    const scheduler = new DualTrackScheduler({
-      client,
-      proxy,
-      watchdog,
-      profile,
-      runsDir,
-      strategy: createDefaultStrategyHooks({ proxyPort: () => proxy.getPort(), modelId: profile.model }),
-    });
-
-    const list = await client.listChallenges();
-    const web = list.find((c) => c.unique_code === "web-01")!;
-    const res = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, true);
-
-    assert.equal(sawCleanBlocked, true, "LiveWorkerPool clean worker must physically block sibling worker dir");
-    assert.equal(res.summary.accepted_flags, 0);
-    assert.equal(res.exitReason, "reasoner_claimed_done_unverified", "L0 Authority Gate must catch Lead false done claim");
-    assert.equal(res.shouldParkForPass2, true, "Pass 1 false done claim must preserve Pass 2 parking");
-
-    const diag = buildRunDiagnostics(runsDir, [res.summary], { effectiveProfile: { ...profile } });
-    assert.equal(diag.lead.claimConflicts, 1);
-  } finally {
-    await proxy.stop();
-    await mockLlm.stop();
-    await mockTsec.stop();
-    fs.rmSync(runsDir, { recursive: true, force: true });
-  }
-});
-
 test("P1-12: clean-mode bash guard allows own workerDir & target /workers URLs while blocking peers/.pinwhy/.control", () => {
   const own = "s1-p1-w1";
   // Must ALLOW own workspace, ro/, and HTTP target /workers/ routes
@@ -1295,179 +972,14 @@ test("P1-14: judgeReadFileRef supports path:start-end slices, defaults trace ref
   }
 });
 
-test("P1-15: LiveWorkerPool exposes pure objective telemetry (context_tokens, last_result_preview, exact_loop_steers) and wakes only on real verbatim loops, not mechanical turn counts", async () => {
-  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-vitals-"));
-  const ch: Challenge = {
-    unique_code: "web-vitals",
-    name: "Vitals Test",
-    description: "Test objective runtime telemetry",
-    flag_count: 1,
-    correct_flag_count: 0,
-    is_completed: false,
-  };
-  const store = new ChallengeStateStore(chDir, ch);
-
-  let releaseWorker!: () => void;
-  const holdWorker = new Promise<void>((r) => {
-    releaseWorker = r;
-  });
-
-  const pool = new LiveWorkerPool({
-    challenge: ch,
-    challengeDir: chDir,
-    store,
-    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-    slotId: 1,
-    pass: 1,
-    maxActiveWorkers: 3,
-    getDeadlineMs: () => Date.now() + 120_000,
-    callbacks: {
-      spawnWorker: async (wid) =>
-        ({
-          workerId: wid,
-          isRunning: () => true,
-          getTurnCount: () => 0,
-          abort: async () => releaseWorker(),
-          steer: async () => undefined,
-        }) as unknown as PiRpcWorker,
-      runWorker: async () => holdWorker,
-      concludeWorker: async () => undefined,
-      cleanupWorker: async () => undefined,
-    },
-  });
-
-  try {
-    const sp = await pool.spawnWorkers([{ title: "Deep audit worker", task: "Inspect service" }]);
-    const wid = sp.spawned[0].worker_id!;
-    assert.ok(wid);
-
-    // High turn count without regex milestones MUST NOT emit any mechanical stall/struggling event
-    pool.updateWorkerActivity(wid, "bash: python3 analyze.py", 45, 182_000);
-    pool.recordToolResult(
-      wid,
-      "bash",
-      `<untrusted_tool_output tool="bash">\nHTTP/1.1 403 Forbidden\nAccess denied\n</untrusted_tool_output>\n\n[Budget: 5m left]`,
-      false,
-    );
-    const snapBeforeLoop = pool.listWorkers().find((w) => w.worker_id === wid)!;
-    assert.equal(snapBeforeLoop.turns, 45);
-    assert.equal(snapBeforeLoop.context_tokens, 182_000);
-    assert.match(snapBeforeLoop.last_result_preview ?? "", /HTTP\/1\.1 403 Forbidden/);
-    assert.doesNotMatch(snapBeforeLoop.last_result_preview ?? "", /Budget:/);
-
-    // Only a genuine physical verbatim loop alert wakes Lead with worker_loop_alert
-    pool.recordDoomSteer(wid, "exact_loop");
-    const woke = await pool.waitEvents({ mode: "any", timeout_sec: 10 });
-    assert.equal(woke.woke_by, "events");
-    assert.ok(woke.events.some((e) => e.kind === "worker_loop_alert" && e.worker_id === wid));
-    assert.equal(woke.events.length, 1, "No synthetic halfway/turn-count alerts should be emitted");
-    const snap = woke.workers.find((w) => w.worker_id === wid)!;
-    assert.equal(snap.exact_loop_steers, 1);
-    assert.equal(snap.context_tokens, 182_000);
-  } finally {
-    releaseWorker();
-    await pool.shutdownAll();
-    fs.rmSync(chDir, { recursive: true, force: true });
-  }
-});
-
-test("P1-16: stop_worker archives trace before warmConclude and immediately frees concurrency slot without blocking replacement spawn", async () => {
-  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-16-"));
-  const ch: Challenge = {
-    unique_code: "stop-race-01",
-    name: "Stop Race",
-    description: "Verify stop_worker archives artifact and frees slot before conclude finishes",
-    difficulty: "medium",
-    flag_count: 1,
-    correct_flag_count: 0,
-    is_completed: false,
-  };
-  const store = new ChallengeStateStore(chDir, ch);
-
-  let releaseW1!: () => void;
-  const holdW1 = new Promise<void>((r) => { releaseW1 = r; });
-  let releaseConclude!: () => void;
-  const holdConclude = new Promise<void>((r) => { releaseConclude = r; });
-  let releaseW2!: () => void;
-  const holdW2 = new Promise<void>((r) => { releaseW2 = r; });
-
-  const pool = new LiveWorkerPool({
-    challenge: ch,
-    challengeDir: chDir,
-    store,
-    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-    slotId: 1,
-    pass: 1,
-    maxActiveWorkers: 1,
-    getDeadlineMs: () => Date.now() + 120_000,
-    callbacks: {
-      spawnWorker: async (wid) =>
-        ({
-          workerId: wid,
-          isRunning: () => true,
-          getTurnCount: () => 3,
-          abort: async () => {
-            if (wid.endsWith("-w1")) releaseW1();
-            else releaseW2();
-          },
-          steer: async () => undefined,
-        }) as unknown as PiRpcWorker,
-      runWorker: async (w) => {
-        if (w.workerId.endsWith("-w1")) {
-          fs.appendFileSync(
-            store.tracePath,
-            `${JSON.stringify({ workerId: w.workerId, type: "tool_execution_start", toolName: "bash", args: { command: "curl http://127.0.0.1:8080/dead" } })}\n`,
-          );
-          await holdW1;
-        } else {
-          await holdW2;
-        }
-      },
-      concludeWorker: async (_w, wid) => {
-        if (wid.endsWith("-w1")) await holdConclude;
-      },
-      cleanupWorker: async () => undefined,
-    },
-  });
-
-  try {
-    const sp1 = await pool.spawnWorkers([{ title: "Dead branch", task: "Test /dead" }]);
-    const w1 = sp1.spawned[0].worker_id!;
-    assert.ok(w1);
-
-    // Trigger stop_worker while w1's warmConclude is intentionally slow
-    const stopPromise = pool.stopWorker({ worker_id: w1, reason: "dead_end" });
-    // Even while concludeWorker is still running, the slot must already be freed for replacement spawn!
-    await new Promise((r) => setTimeout(r, 30));
-    const sp2 = await pool.spawnWorkers([{ title: "Fresh branch", task: "Test /live" }]);
-    assert.equal(sp2.spawned[0].ok, true, `Expected replacement spawn to succeed immediately, got: ${sp2.spawned[0].error}`);
-
-    // Trace artifact must already be exported before warmConclude finishes
-    const artFile = path.join(store.artifactsDir, `exec_live_${w1}.md`);
-    assert.equal(fs.existsSync(artFile), true, "Expected exec_live artifact to exist before conclude completes");
-
-    releaseConclude();
-    const stopped = await stopPromise;
-    assert.equal(stopped.ok, true);
-    assert.equal(stopped.status, "stopped");
-    assert.ok(stopped.artifact_path?.includes(`exec_live_${w1}.md`));
-  } finally {
-    releaseW1();
-    releaseConclude();
-    releaseW2();
-    await pool.shutdownAll();
-    fs.rmSync(chDir, { recursive: true, force: true });
-  }
-});
-
-test("P1-17: Lead preserves reasoning_content across turns and registerChallengeLog routes pre-spawn Lead telemetry without cross-challenge bleed", async () => {
+test("P1-17: registerChallengeLog routes pre-spawn Lead telemetry cleanly without cross-challenge bleed", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-17-"));
   const chADir = path.join(tmpDir, "ch-a");
   const chBDir = path.join(tmpDir, "ch-b");
   const chA: Challenge = {
     unique_code: "ch-a",
     name: "Challenge A",
-    description: "Lead pre-spawn telemetry & reasoning_content",
+    description: "Pre-spawn telemetry isolation",
     difficulty: "medium",
     flag_count: 1,
     correct_flag_count: 0,
@@ -1476,65 +988,17 @@ test("P1-17: Lead preserves reasoning_content across turns and registerChallenge
   const chB: Challenge = { ...chA, unique_code: "ch-b", name: "Challenge B" };
   const storeA = new ChallengeStateStore(chADir, chA);
   const storeB = new ChallengeStateStore(chBDir, chB);
-  fs.writeFileSync(path.join(storeA.roDir, "app.py"), "print('hello')\n", "utf-8");
 
-  let callCount = 0;
-  let secondReqMessages: Array<Record<string, unknown>> = [];
-  const upstream = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
-      callCount += 1;
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { messages: Array<Record<string, unknown>> };
-      if (callCount === 1) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            id: "cmpl-1",
-            object: "chat.completion",
-            choices: [
-              {
-                index: 0,
-                finish_reason: "tool_calls",
-                message: {
-                  role: "assistant",
-                  content: null,
-                  reasoning_content: "Inspect ro/app.py first to map the surface.",
-                  tool_calls: [
-                    { id: "tc-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "ro/app.py" }) } },
-                  ],
-                },
-              },
-            ],
-            usage: { prompt_tokens: 500, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 0 } },
-          }),
-        );
-      } else {
-        secondReqMessages = body.messages;
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            id: "cmpl-2",
-            object: "chat.completion",
-            choices: [
-              {
-                index: 0,
-                finish_reason: "tool_calls",
-                message: {
-                  role: "assistant",
-                  content: null,
-                  reasoning_content: "Ready to park.",
-                  tool_calls: [
-                    { id: "tc-2", type: "function", function: { name: "finish_session", arguments: JSON.stringify({ status: "park", rationale: "inspected" }) } },
-                  ],
-                },
-              },
-            ],
-            usage: { prompt_tokens: 600, completion_tokens: 30, prompt_tokens_details: { cached_tokens: 450 } },
-          }),
-        );
-      }
-    });
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: "cmpl-1",
+        object: "chat.completion",
+        choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+        usage: { prompt_tokens: 500, completion_tokens: 40, prompt_tokens_details: { cached_tokens: 0 } },
+      }),
+    );
   });
 
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
@@ -1543,7 +1007,6 @@ test("P1-17: Lead preserves reasoning_content across turns and registerChallenge
   const proxyPort = await proxy.start();
 
   try {
-    // Register an active worker ONLY on Challenge B, while Challenge A has ONLY registerChallengeLog (pre-spawn Lead!)
     proxy.registerWorker({
       workerId: "s1-p1-w1",
       workerToken: "tok-ch-b",
@@ -1560,45 +1023,22 @@ test("P1-17: Lead preserves reasoning_content across turns and registerChallenge
     });
     proxy.registerChallengeLog("ch-a", storeA.proxyLogPath, 1);
 
-    const dummyPool = {
-      maxActiveWorkers: 3,
-      maxTotalSpawns: 12,
-      spawnWorkers: async () => ({ spawned: [], active_count: 0, total_spawns: 0 }),
-      waitEvents: async () => ({
-        woke_by: "no_active_workers" as const,
-        events: [],
-        workers: [],
-        external_acceptance: { accepted_flags: 0, flag_count: 1, remaining_sec: 300 },
-      }),
-      steerWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      stopWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      listWorkers: () => [],
-      getExternalStatus: () => ({ accepted_flags: 0, flag_count: 1, remaining_sec: 300 }),
-      getStats: () => ({ totalSpawns: 0, maxConcurrent: 0, steersDelivered: 0, earlyStops: 0 }),
-    };
-
-    const res = await runLeadOrchestrator(
-      {
-        challenge: chA,
-        store: storeA,
-        preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: ["ro/app.py"] },
-        pool: dummyPool,
-        slotId: 2,
-        pass: 1,
-        hasUnstartedChallenges: true,
+    const r = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-fruit-worker-id": "s2-p1-lead",
+        "x-fruit-challenge-code": "ch-a",
+        "x-fruit-role": "executor",
       },
-      { proxyPort, modelId: "deepseek-reasoner" },
-    );
-    assert.equal(res.status, "park");
+      body: JSON.stringify({ model: "deepseek-reasoner", messages: [{ role: "user", content: "ping" }] }),
+    });
+    assert.equal(r.status, 200);
+    await r.json();
 
-    // 1. reasoning_content from Turn 1 MUST be preserved on Turn 2 assistant message
-    const assistantTurn1 = secondReqMessages.find((m) => m.role === "assistant");
-    assert.equal(assistantTurn1?.reasoning_content, "Inspect ro/app.py first to map the surface.");
-
-    // 2. Challenge A's pre-spawn Lead turns MUST be logged to ch-a/llm_proxy.jsonl (with s2-p1-lead) and NEVER bleed into ch-b
-    assert.equal(fs.existsSync(storeA.proxyLogPath), true, "Expected ch-a/llm_proxy.jsonl to record pre-spawn Lead turns");
+    assert.equal(fs.existsSync(storeA.proxyLogPath), true, "Expected ch-a/llm_proxy.jsonl to record pre-spawn Lead turn");
     const linesA = fs.readFileSync(storeA.proxyLogPath, "utf-8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
-    assert.equal(linesA.length, 2);
+    assert.equal(linesA.length, 1);
     assert.equal(linesA[0].workerId, "s2-p1-lead");
     assert.equal(linesA[0].pass, 1);
     assert.equal(fs.existsSync(storeB.proxyLogPath), false, "Challenge A Lead turns must NEVER bleed into Challenge B proxy log");
@@ -1610,209 +1050,53 @@ test("P1-17: Lead preserves reasoning_content across turns and registerChallenge
   }
 });
 
-test("P1-18: Lead orchestration disables nested parallel delegate fan-out while preserving single delegate", async () => {
-  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-18-"));
-  const ch: Challenge = {
-    unique_code: "del-lead-01",
-    name: "Delegate Lead Guard",
-    description: "Prevent 2-layer parallel fanout explosion under Lead",
-    difficulty: "medium",
-    flag_count: 1,
-    correct_flag_count: 0,
-    is_completed: false,
-  };
-  const store = new ChallengeStateStore(chDir, ch);
-  let spawnCalls = 0;
-
-  try {
-    const handler = createDelegateHandler({
-      workerId: "s1-p1-w1",
-      challenge: ch,
-      store,
-      profile: makeTestProfile({ orchestration: "lead" }),
-      systemPrompt: "sys",
-      proxyPort: 1,
-      getDeadlineMs: () => Date.now() + 120_000,
-      disableParallelFanout: true,
-      log: () => undefined,
-      onAction: () => undefined,
-      spawnSubagent: async (subId) => {
-        spawnCalls += 1;
-        return {
-          workerId: subId,
-          promptAndWait: async () => "Single scout result",
-          getLastAssistantText: () => "Single scout result",
-          isRunning: () => true,
-          abort: async () => undefined,
-          shutdown: async () => undefined,
-        } as unknown as PiRpcWorker;
-      },
-      cleanupSubagent: async () => undefined,
-    });
-
-    const parallelRes = await handler({
-      tasks: [
-        { role: "scout", task: "Scan A" },
-        { role: "scout", task: "Scan B" },
-      ],
-    });
-    assert.equal(parallelRes.ok, false);
-    assert.equal(parallelRes.error, "parallel_disabled_under_lead");
-    assert.equal(spawnCalls, 0);
-
-    const singleRes = await handler({ role: "scout", task: "Inspect ro/app.py" });
-    assert.equal(singleRes.ok, true);
-    assert.equal(spawnCalls, 1);
-  } finally {
-    fs.rmSync(chDir, { recursive: true, force: true });
-  }
-});
-
-test("P1-19: worker_finished emits deterministic WorkerExecutionReceipt (surfaces, unique anomalies, created files, delta) and compacts finished workers in wait_events", async () => {
+test("P1-19: extractWorkerExecutionReceipt deterministically extracts surfaces, unique anomalies, created files, and delta highlights", () => {
   const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-19-"));
   const ch: Challenge = {
     unique_code: "receipt-01",
-    name: "Receipt & Compact Wait",
-    description: "Verify deterministic receipt and anti-echo compact wait_events",
+    name: "Receipt Extractor",
+    description: "Verify deterministic trace receipt extraction",
     difficulty: "medium",
     flag_count: 1,
     correct_flag_count: 0,
     is_completed: false,
   };
   const store = new ChallengeStateStore(chDir, ch);
-
-  const pool = new LiveWorkerPool({
-    challenge: ch,
-    challengeDir: chDir,
-    store,
-    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-    slotId: 1,
-    pass: 1,
-    maxActiveWorkers: 3,
-    getDeadlineMs: () => Date.now() + 120_000,
-    callbacks: {
-      spawnWorker: async (wid) =>
-        ({
-          workerId: wid,
-          isRunning: () => false,
-          getTurnCount: () => 4,
-          abort: async () => undefined,
-          steer: async () => undefined,
-        }) as unknown as PiRpcWorker,
-      runWorker: async (w) => {
-        const wDir = store.ensureWorkerDir(w.workerId);
-        fs.writeFileSync(path.join(wDir, "probe_sqli.py"), "print('test')\n", "utf-8");
-        store.recordAttempt({ endpoint: "/api/search", method: "POST", status: 500, outcome: "HTTP 500", source: w.workerId });
-        store.recordValidatedNode({
-          type: "fact",
-          title: "Search endpoint leaks SQLite syntax error",
-          status: "confirmed",
-          evidence_artifact: "HTTP 500 sqlite3.OperationalError near quote",
-          author: w.workerId,
-        });
-        const events = [
-          { workerId: w.workerId, type: "tool_execution_start", toolName: "bash", args: { command: "curl -sS -i -X POST -d \"q='\" http://127.0.0.1:8080/api/search" } },
-          {
-            workerId: w.workerId,
-            type: "message_end",
-            message: {
-              role: "toolResult",
-              toolName: "bash",
-              content: [{ type: "text", text: "HTTP/1.1 500 Internal Server Error\nsqlite3.OperationalError: unrecognized token" }],
-            },
-          },
-        ];
-        fs.appendFileSync(store.tracePath, `${events.map((e) => JSON.stringify(e)).join("\n")}\n`);
+  try {
+    const wid = "s1-p1-w1";
+    const wDir = store.ensureWorkerDir(wid);
+    fs.writeFileSync(path.join(wDir, "probe_sqli.py"), "print('test')\n", "utf-8");
+    const events = [
+      { workerId: wid, type: "tool_execution_start", toolName: "bash", args: { command: "curl -sS -i -X POST -d \"q='\" http://127.0.0.1:8080/api/search" } },
+      {
+        workerId: wid,
+        type: "message_end",
+        message: {
+          role: "toolResult",
+          toolName: "bash",
+          content: [{ type: "text", text: "HTTP/1.1 500 Internal Server Error\nsqlite3.OperationalError: unrecognized token" }],
+        },
       },
-      concludeWorker: async () => undefined,
-      cleanupWorker: async () => undefined,
-    },
-  });
-
-  try {
-    const sp = await pool.spawnWorkers([{ title: "Probe search SQLi", task: "Test /api/search" }]);
-    const wid = sp.spawned[0].worker_id!;
-    pool.updateWorkerActivity(wid, "bash: curl /api/search", 2);
-    pool.recordToolResult(wid, "bash", "HTTP/1.1 500 Internal Server Error", false);
-
-    const waited = await pool.waitEvents({ mode: "all", timeout_sec: 10 });
-    const fin = waited.events.find((e) => e.kind === "worker_finished" && e.worker_id === wid);
-    assert.ok(fin?.receipt, "Expected worker_finished event to carry deterministic receipt");
-    assert.equal(fin.receipt.tool_calls, 1);
-    assert.ok(fin.receipt.tested_surfaces.some((s) => s.includes("POST /api/search")));
-    assert.ok(fin.receipt.unique_anomalies.some((a) => /500|sqlite3/i.test(a)));
-    assert.ok(fin.receipt.created_files.some((f) => f.endsWith("probe_sqli.py")));
-    assert.ok(fin.receipt.delta_findings.some((d) => d.includes("confirmed fact")));
-
-    // wait_events must compact finished workers (no verbose recent_actions / last_result_preview, has receipt_highlight)
-    const snap = waited.workers.find((w) => w.worker_id === wid)!;
-    assert.equal(snap.status, "completed");
-    assert.equal(snap.recent_actions, undefined);
-    assert.equal(snap.last_result_preview, undefined);
-    assert.ok(snap.receipt_highlight && snap.receipt_highlight.length > 0);
-    // Global Stigmergy frontier_coverage must surface tested_endpoints & anomalous_surfaces
-    assert.ok(waited.frontier_coverage?.tested_endpoints.some((e) => e.includes("POST /api/search")));
-    assert.ok(waited.frontier_coverage?.anomalous_surfaces.some((a) => a.includes(wid)));
+    ];
+    fs.appendFileSync(store.tracePath, `${events.map((e) => JSON.stringify(e)).join("\n")}\n`);
+    const receipt = extractWorkerExecutionReceipt({
+      challengeDir: chDir,
+      tracePath: store.tracePath,
+      workerId: wid,
+      workerDir: wDir,
+      deltaFindings: ["confirmed fact: SQLite syntax error"],
+    });
+    assert.equal(receipt.tool_calls, 1);
+    assert.ok(receipt.tested_surfaces.some((s) => s.includes("POST /api/search")));
+    assert.ok(receipt.unique_anomalies.some((a) => /500|sqlite3/i.test(a)));
+    assert.ok(receipt.created_files.some((f) => f.endsWith("probe_sqli.py")));
+    assert.match(formatReceiptHighlight(receipt), /SQLite syntax error/);
   } finally {
-    await pool.shutdownAll();
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });
 
-test("P1-20: LiveWorkerPool reports objective worker completions without injecting mechanical zero-progress hints", async () => {
-  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-20-"));
-  const ch: Challenge = {
-    unique_code: "objective-20",
-    name: "Objective Pool Reporting",
-    description: "Verify pool reports objective completions without mechanical zero-progress heuristics",
-    difficulty: "hard",
-    flag_count: 1,
-    correct_flag_count: 0,
-    is_completed: false,
-  };
-  const store = new ChallengeStateStore(chDir, ch);
-
-  const pool = new LiveWorkerPool({
-    challenge: ch,
-    challengeDir: chDir,
-    store,
-    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-    slotId: 1,
-    pass: 1,
-    maxActiveWorkers: 4,
-    getDeadlineMs: () => Date.now() + 120_000,
-    callbacks: {
-      spawnWorker: async (wid) =>
-        ({
-          workerId: wid,
-          isRunning: () => false,
-          getTurnCount: () => 5,
-          abort: async () => undefined,
-          steer: async () => undefined,
-        }) as unknown as PiRpcWorker,
-      runWorker: async () => undefined,
-      concludeWorker: async () => undefined,
-      cleanupWorker: async () => undefined,
-    },
-  });
-
-  try {
-    await pool.spawnWorkers([
-      { title: "Angle A", task: "Test A" },
-      { title: "Angle B", task: "Test B" },
-      { title: "Angle C", task: "Test C" },
-    ]);
-    const waited = await pool.waitEvents({ mode: "all", timeout_sec: 10 });
-    assert.equal(waited.workers.length, 3);
-    assert.ok(waited.workers.every((w) => w.status === "completed"));
-    assert.equal("representation_reset_hint" in waited, false, "L0 must not inject mechanical zero-progress hints");
-  } finally {
-    await pool.shutdownAll();
-    fs.rmSync(chDir, { recursive: true, force: true });
-  }
-});
-
-test("P1-21: clean mode mounts verified objective credentials without Pinwhy bias, and Pass 2 Lead mounts artifacts/lead_handoff.md", async () => {
+test("P1-21: clean teammate mounts verified objective credentials without Pinwhy bias, and Pass 2 Team Lead mounts artifacts/lead_handoff.md", () => {
   const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-21-"));
   const ch: Challenge = {
     unique_code: "handoff-01",
@@ -1824,125 +1108,75 @@ test("P1-21: clean mode mounts verified objective credentials without Pinwhy bia
     is_completed: false,
   };
   const store = new ChallengeStateStore(chDir, ch);
-
-  // Add both a subjective Pinwhy hypothesis AND a verified objective credential
-  store.recordValidatedNode({
-    type: "hypothesis",
-    title: "SUBJECTIVE_BIAS_HYPOTHESIS_ONLY_SQLI",
-    status: "open",
-    confidence: "suspected",
-    author: "s1-p1-w1",
-  });
-  store.upsertCredential(
-    { kind: "password", principal: "alice", secret: "AlicePass123!", scope: "target_0/login", source: "conclude:s1-p1-w1" },
-    "s1-p1-w1",
-  );
-
-  // 1. clean mode MUST include verified objective cred while strictly omitting Pinwhy subjective hypothesis!
-  const { prompt, isCleanMode } = buildLiveWorkerPrompt({
-    challenge: ch,
-    challengeDir: chDir,
-    store,
-    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-    workerId: "s1-p1-w2",
-    spec: { title: "Fresh angle", task: "Audit /export", context_mode: "clean" },
-    tier: "fast",
-  });
-  assert.equal(isCleanMode, true);
-  assert.match(prompt, /Verified Objective Access Infrastructure/);
-  assert.match(prompt, /AlicePass123!/);
-  assert.doesNotMatch(prompt, /SUBJECTIVE_BIAS_HYPOTHESIS_ONLY_SQLI/);
-
-  // 2. Write Pass 1 lead_handoff.md and verify Pass 2 Lead receives it on Turn 1!
-  const handoffRel = writeLeadHandoffArtifact({
-    challengeDir: chDir,
-    artifactsDir: store.artifactsDir,
-    pass: 1,
-    acceptedFlags: 0,
-    flagCount: 1,
-    leadStatus: "park",
-    rationale: "Ruled out /login; /api/export returned 500 on template payload.",
-    workers: [
-      {
-        worker_id: "s1-p1-w1",
-        title: "Probe export",
-        tier: "fast",
-        status: "completed",
-        turns: 12,
-        artifact_path: "artifacts/exec_live_s1-p1-w1.md",
-        artifact_lines: 180,
-      },
-    ],
-  });
-  assert.equal(handoffRel, "artifacts/lead_handoff.md");
-
-  let capturedPass2Prompt = "";
-  const upstream = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { messages: Array<{ role: string; content: string }> };
-      capturedPass2Prompt = body.messages.find((m) => m.role === "user")?.content ?? "";
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: "p2-1",
-          object: "chat.completion",
-          choices: [
-            {
-              index: 0,
-              finish_reason: "tool_calls",
-              message: {
-                role: "assistant",
-                content: null,
-                tool_calls: [{ id: "tc-p2", type: "function", function: { name: "finish_session", arguments: JSON.stringify({ status: "exhausted", rationale: "checked handoff" }) } }],
-              },
-            },
-          ],
-          usage: { prompt_tokens: 400, completion_tokens: 20 },
-        }),
-      );
-    });
-  });
-  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
-  const upPort = (upstream.address() as AddressInfo).port;
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"] });
-  const proxyPort = await proxy.start();
-
   try {
-    const dummyPool = {
-      maxActiveWorkers: 3,
-      maxTotalSpawns: 12,
-      spawnWorkers: async () => ({ spawned: [], active_count: 0, total_spawns: 0 }),
-      waitEvents: async () => ({
-        woke_by: "no_active_workers" as const,
-        events: [],
-        workers: [],
-        external_acceptance: { accepted_flags: 0, flag_count: 1, remaining_sec: 300 },
-      }),
-      steerWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      stopWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      listWorkers: () => [],
-      getExternalStatus: () => ({ accepted_flags: 0, flag_count: 1, remaining_sec: 300 }),
-      getStats: () => ({ totalSpawns: 0, maxConcurrent: 0, steersDelivered: 0, earlyStops: 0 }),
-    };
-    await runLeadOrchestrator(
-      {
-        challenge: ch,
-        store,
-        preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-        pool: dummyPool,
-        slotId: 1,
-        pass: 2,
-        hasUnstartedChallenges: false,
-      },
-      { proxyPort, modelId: "glm-5" },
+    store.recordValidatedNode({
+      type: "hypothesis",
+      title: "SUBJECTIVE_BIAS_HYPOTHESIS_ONLY_SQLI",
+      status: "open",
+      confidence: "suspected",
+      author: "s1-p1-w1",
+    });
+    store.upsertCredential(
+      { kind: "password", principal: "alice", secret: "AlicePass123!", scope: "target_0/login", source: "conclude:s1-p1-w1" },
+      "s1-p1-w1",
     );
-    assert.match(capturedPass2Prompt, /Prior Pass Lead Handoff/);
-    assert.match(capturedPass2Prompt, /\/api\/export returned 500/);
+
+    const cleanPrompt = buildTeammateInitialPrompt({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+      workerId: "w2",
+      workerDir: store.ensureWorkerDir("s1-p1-w2"),
+      spec: { title: "Fresh angle", task: "Audit /export", mode: "clean" },
+      mode: "clean",
+      tier: "fast",
+      roster: [],
+      tasks: [],
+    });
+    assert.match(cleanPrompt, /Verified Objective Infrastructure/);
+    assert.match(cleanPrompt, /AlicePass123!/);
+    assert.doesNotMatch(cleanPrompt, /SUBJECTIVE_BIAS_HYPOTHESIS_ONLY_SQLI/);
+
+    const handoffRel = writeLeadHandoffArtifact({
+      challengeDir: chDir,
+      artifactsDir: store.artifactsDir,
+      pass: 1,
+      acceptedFlags: 0,
+      flagCount: 1,
+      leadStatus: "completed",
+      rationale: "Ruled out /login; /api/export returned 500 on template payload.",
+      workers: [
+        {
+          worker_id: "w1",
+          title: "Probe export",
+          tier: "fast",
+          status: "idle",
+          turns: 12,
+          report_preview: "Verdict: /api/export 500 on {{7*7}}",
+          artifact_path: "artifacts/exec_team_s1-p1-w1.md",
+          artifact_lines: 180,
+        },
+      ],
+    });
+    assert.equal(handoffRel, "artifacts/lead_handoff.md");
+
+    const { prompt: pass2Prompt } = buildTeamLeadInitialPrompt({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
+      workerDir: store.ensureWorkerDir("s1-p2-lead"),
+      pass: 2,
+      segment: 0,
+      maxActiveWorkers: 4,
+      maxWarmWorkers: 8,
+      isContextResetRelay: false,
+    });
+    assert.match(pass2Prompt, /Prior Pass Lead Handoff/);
+    assert.match(pass2Prompt, /\/api\/export returned 500/);
+    assert.match(pass2Prompt, /\{\{7\*7\}\}/);
   } finally {
-    await proxy.stop();
-    await new Promise<void>((r) => upstream.close(() => r()));
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });
@@ -2020,286 +1254,6 @@ test("P1-22: LocalLlmProxy applies sticky L2 observation masking to Lead session
   }
 });
 
-test("P1-23: Lead turn/spawn budgets scale with flag_count, extend on progress, and Pass 2 inlines prior Pinwhy snapshot + lead_budget", async () => {
-  assert.deepEqual(computeLeadTurnBudget(1), { baseMaxTurns: 140, progressBonusTurns: 30, hardCapTurns: 360 });
-  assert.deepEqual(computeLeadTurnBudget(3), { baseMaxTurns: 220, progressBonusTurns: 30, hardCapTurns: 360 });
-  assert.deepEqual(computeLeadTurnBudget(4), { baseMaxTurns: 260, progressBonusTurns: 30, hardCapTurns: 360 });
-  assert.deepEqual(computeLeadTurnBudget(5), { baseMaxTurns: 280, progressBonusTurns: 30, hardCapTurns: 360 });
-  assert.equal(computeLeadTurnBudget(10).baseMaxTurns, 280);
-
-  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-23-"));
-  const ch: Challenge = {
-    unique_code: "multi-01",
-    name: "Multi Objective Workspace",
-    description: "Four-stage environment",
-    flag_count: 4,
-    target_info: { target_0: "127.0.0.1:8080" },
-  };
-  const store = new ChallengeStateStore(chDir, ch);
-  store.upsertCredential({ kind: "password", principal: "ops", secret: "s3cr3t", scope: "app", source: "w1", epoch: 1 });
-
-  // LiveWorkerPool auto-scales maxTotalSpawns by flag_count (4 -> 48)
-  const scaledPool = new LiveWorkerPool({
-    challenge: ch,
-    challengeDir: chDir,
-    store,
-    preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-    slotId: 1,
-    pass: 2,
-    maxActiveWorkers: 4,
-    getDeadlineMs: () => Date.now() + 600_000,
-    callbacks: {
-      spawnWorker: async () => {
-        throw new Error("not spawned");
-      },
-      runWorker: async () => undefined,
-      concludeWorker: async () => undefined,
-      cleanupWorker: async () => undefined,
-    },
-  });
-  assert.equal(scaledPool.maxTotalSpawns, 48);
-
-  let reqIdx = 0;
-  let acceptedNow = 1;
-  let capturedUserPrompt = "";
-  let capturedToolMessages: Array<{ role: string; content: string }> = [];
-  const leadEvents: Array<{ action: string; data?: Record<string, unknown> }> = [];
-
-  const upstream = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
-        messages: Array<{ role: string; content: string }>;
-      };
-      reqIdx += 1;
-      if (reqIdx === 1) {
-        capturedUserPrompt = body.messages.find((m) => m.role === "user")?.content ?? "";
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            id: "r1",
-            object: "chat.completion",
-            choices: [
-              {
-                index: 0,
-                finish_reason: "tool_calls",
-                message: {
-                  role: "assistant",
-                  content: null,
-                  tool_calls: [
-                    {
-                      id: "tc-spawn",
-                      type: "function",
-                      function: {
-                        name: "spawn_workers",
-                        arguments: JSON.stringify({ workers: [{ title: "probe", task: "check service" }] }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-            usage: { prompt_tokens: 500, completion_tokens: 20 },
-          }),
-        );
-        // Simulate external acceptance increasing 1 -> 2 before Turn 2!
-        acceptedNow = 2;
-        return;
-      }
-      capturedToolMessages = body.messages.filter((m) => m.role === "tool");
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: "r2",
-          object: "chat.completion",
-          choices: [
-            {
-              index: 0,
-              finish_reason: "tool_calls",
-              message: {
-                role: "assistant",
-                content: null,
-                tool_calls: [
-                  {
-                    id: "tc-fin",
-                    type: "function",
-                    function: { name: "finish_session", arguments: JSON.stringify({ status: "park", rationale: "done check" }) },
-                  },
-                ],
-              },
-            },
-          ],
-          usage: { prompt_tokens: 600, completion_tokens: 20 },
-        }),
-      );
-    });
-  });
-
-  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
-  const upPort = (upstream.address() as AddressInfo).port;
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"] });
-  const proxyPort = await proxy.start();
-
-  try {
-    const dummyPool = {
-      maxActiveWorkers: 4,
-      maxTotalSpawns: 48,
-      spawnWorkers: async () => ({
-        spawned: [{ worker_id: "s1-p2-w1", title: "probe", tier: "sniper" as const, context_mode: "clean" as const, status: "running" as const }],
-        active_count: 1,
-        total_spawns: 1,
-      }),
-      waitEvents: async () => ({
-        woke_by: "no_active_workers" as const,
-        events: [],
-        workers: [],
-        external_acceptance: { accepted_flags: acceptedNow, flag_count: 4, remaining_sec: 1200 },
-      }),
-      steerWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      stopWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      listWorkers: () => [],
-      getExternalStatus: () => ({ accepted_flags: acceptedNow, flag_count: 4, remaining_sec: 1200 }),
-      getStats: () => ({ totalSpawns: 1, maxConcurrent: 1, steersDelivered: 0, earlyStops: 0 }),
-    };
-
-    await runLeadOrchestrator(
-      {
-        challenge: ch,
-        store,
-        preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-        pool: dummyPool,
-        slotId: 1,
-        pass: 2,
-        hasUnstartedChallenges: false,
-        onLeadEvent: (action, data) => leadEvents.push({ action, data }),
-      },
-      { proxyPort, modelId: "deepseek-flash" },
-    );
-
-    assert.match(capturedUserPrompt, /max_lead_turns=260/);
-    assert.match(capturedUserPrompt, /Verified Prior State Snapshot \(Pinwhy \+ Assets\)/);
-    assert.match(capturedUserPrompt, /ops/);
-    const spawnRes = JSON.parse(capturedToolMessages[0].content) as {
-      lead_budget?: { turn: number; max_turns: number; max_total_spawns: number; idle_slots: number };
-    };
-    assert.equal(spawnRes.lead_budget?.turn, 1);
-    assert.equal(spawnRes.lead_budget?.max_turns, 260);
-    assert.equal(spawnRes.lead_budget?.max_total_spawns, 48);
-    assert.equal(spawnRes.lead_budget?.idle_slots, 4);
-    assert.ok(
-      leadEvents.some((e) => e.action === "lead_budget_extended" && e.data?.max_turns === 290),
-      "external flag progress must extend Lead turn budget by +30",
-    );
-  } finally {
-    await proxy.stop();
-    await new Promise<void>((r) => upstream.close(() => r()));
-    fs.rmSync(chDir, { recursive: true, force: true });
-  }
-});
-
-test("P1-24: Lead inspects workspace files freely without L0 hijacking read_file via mechanical idle-read pacing gates", async () => {
-  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-24-"));
-  const ch: Challenge = {
-    unique_code: "pacing-01",
-    name: "Unrestricted Lead Read Test",
-    description: "Verify Lead can inspect files freely without mechanical read gates",
-    flag_count: 1,
-    target_info: { target_0: "127.0.0.1:8080" },
-  };
-  const store = new ChallengeStateStore(chDir, ch);
-  fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
-  fs.writeFileSync(path.join(chDir, "ro", "notes.txt"), "line1\nline2\nline3\n", "utf-8");
-
-  let step = 0;
-  const toolOutputsByTurn: string[] = [];
-
-  const upstream = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => {
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
-        messages: Array<{ role: string; content: string }>;
-      };
-      const toolMsgs = body.messages.filter((m) => m.role === "tool");
-      if (toolMsgs.length > 0) {
-        toolOutputsByTurn.push(toolMsgs[toolMsgs.length - 1].content);
-      }
-      step += 1;
-
-      const tc =
-        step <= 12
-          ? {
-              id: `tc-${step}`,
-              type: "function" as const,
-              function: { name: "read_file", arguments: JSON.stringify({ path: "ro/notes.txt", start_line: 1, end_line: 3 }) },
-            }
-          : {
-              id: `tc-${step}`,
-              type: "function" as const,
-              function: { name: "finish_session", arguments: JSON.stringify({ status: "park", rationale: "reads complete" }) },
-            };
-
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: `pace-${step}`,
-          object: "chat.completion",
-          choices: [{ index: 0, finish_reason: "tool_calls", message: { role: "assistant", content: null, tool_calls: [tc] } }],
-          usage: { prompt_tokens: 500, completion_tokens: 20 },
-        }),
-      );
-    });
-  });
-
-  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
-  const upPort = (upstream.address() as AddressInfo).port;
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"] });
-  const proxyPort = await proxy.start();
-
-  try {
-    const dummyPool = {
-      maxActiveWorkers: 3,
-      maxTotalSpawns: 24,
-      spawnWorkers: async () => ({ spawned: [], active_count: 0, total_spawns: 0 }),
-      waitEvents: async () => ({
-        woke_by: "no_active_workers" as const,
-        events: [],
-        workers: [],
-        external_acceptance: { accepted_flags: 0, flag_count: 1, remaining_sec: 600 },
-      }),
-      steerWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      stopWorker: async () => ({ ok: false, worker_id: "", status: "unknown", message: "" }),
-      listWorkers: () => [],
-      getExternalStatus: () => ({ accepted_flags: 0, flag_count: 1, remaining_sec: 600 }),
-      getStats: () => ({ totalSpawns: 0, maxConcurrent: 0, steersDelivered: 0, earlyStops: 0 }),
-    };
-
-    await runLeadOrchestrator(
-      {
-        challenge: ch,
-        store,
-        preflight: { domain: "web", briefing: "Target: http://127.0.0.1:8080", downloadedFiles: [] },
-        pool: dummyPool,
-        slotId: 1,
-        pass: 1,
-        hasUnstartedChallenges: false,
-      },
-      { proxyPort, modelId: "deepseek-flash" },
-    );
-
-    assert.equal(toolOutputsByTurn.length, 12);
-    for (const out of toolOutputsByTurn) {
-      assert.match(out, /line1/);
-      assert.doesNotMatch(out, /\[Lead Pacing/);
-    }
-  } finally {
-    await proxy.stop();
-    await new Promise<void>((r) => upstream.close(() => r()));
-    fs.rmSync(chDir, { recursive: true, force: true });
-  }
-});
-
 test("P1-25: Lead observation masking folds historical uid/root slices with [Ref: ...] while Workers preserve them; DeepSeek 1M window & 500k reset threshold", () => {
   const msgs: Array<Record<string, unknown>> = [
     { role: "system", content: "sys" },
@@ -2354,7 +1308,7 @@ test("P1-25: Lead observation masking folds historical uid/root slices with [Ref
   }
 });
 
-test("P1-26: StateStore deduplicates repeated flag_file listings and LiveWorkerPool never passes mechanical stallTurnLimit or wall-clock struggling interrupts", async () => {
+test("P1-26: StateStore deduplicates repeated flag_file listings and CollabRuntime never passes mechanical stallTurnLimit", async () => {
   const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-26-"));
   const ch: Challenge = {
     unique_code: "multi-26",
@@ -2373,7 +1327,7 @@ test("P1-26: StateStore deduplicates repeated flag_file listings and LiveWorkerP
 
   let receivedSpawnOpts: Record<string, unknown> | undefined;
   let releaseWorker: (() => void) | null = null;
-  const pool = new LiveWorkerPool({
+  const runtime = new CollabRuntime({
     challenge: ch,
     challengeDir: chDir,
     store,
@@ -2382,41 +1336,42 @@ test("P1-26: StateStore deduplicates repeated flag_file listings and LiveWorkerP
     pass: 1,
     maxActiveWorkers: 4,
     getDeadlineMs: () => Date.now() + 600_000,
-    callbacks: {
-      spawnWorker: async (wid, opts) => {
-        receivedSpawnOpts = opts as unknown as Record<string, unknown>;
-        return {
-          workerId: wid,
-          isRunning: () => Boolean(releaseWorker),
-          getTurnCount: () => 50,
-          abort: async () => { releaseWorker?.(); },
-          shutdown: async () => undefined,
-        } as unknown as PiRpcWorker;
-      },
-      runWorker: async () => {
-        await new Promise<void>((resolve) => { releaseWorker = resolve; });
-      },
-      concludeWorker: async () => undefined,
-      cleanupWorker: async () => undefined,
+    getWorkerContextTokens: () => 240_000,
+    spawnWorker: async (wid, opts) => {
+      receivedSpawnOpts = opts as unknown as Record<string, unknown>;
+      let running = true;
+      return {
+        workerId: wid,
+        isRunning: () => running,
+        getTurnCount: () => 50,
+        getSessionFile: () => path.join(opts.sessionDir, `${wid}.jsonl`),
+        getLastAssistantText: () => "deep analysis done",
+        promptAndWait: async () => {
+          await new Promise<void>((resolve) => { releaseWorker = resolve; });
+          return "deep analysis done";
+        },
+        steer: async () => undefined,
+        abort: async () => { releaseWorker?.(); },
+        shutdown: async () => { running = false; },
+      } as unknown as PiRpcWorker;
     },
+    cleanupWorker: async (w) => w.shutdown(),
   });
 
   try {
-    await pool.spawnWorkers([{ title: "long worker", task: "deep analysis", context_mode: "clean" }]);
-    assert.equal("stallTurnLimit" in (receivedSpawnOpts ?? {}), false, "LiveWorkerPool must not pass mechanical stallTurnLimit");
-    pool.updateWorkerActivity("s1-p1-w1", "bash: python3 deep_check.py", 50, 240_000);
-    const liveSnap = pool.listWorkers().find((w) => w.worker_id === "s1-p1-w1")!;
+    await runtime.spawnMembers([{ title: "long worker", task: "deep analysis", mode: "clean" }]);
+    assert.equal("stallTurnLimit" in (receivedSpawnOpts ?? {}), false, "CollabRuntime must not pass mechanical stallTurnLimit");
+    const liveSnap = runtime.listMemberSnapshots().find((w) => w.worker_id === "w1")!;
     assert.equal(liveSnap.turns, 50);
     assert.equal(liveSnap.context_tokens, 240_000);
 
-    // Release worker -> waitEvents must contain ONLY worker_finished (zero synthetic struggling/wall-idle alerts)
     releaseWorker?.();
-    const wait1 = await pool.waitEvents({ mode: "all", timeout_sec: 5 });
+    const wait1 = await runtime.waitEvents({ mode: "all", timeout_sec: 5 });
     assert.equal(wait1.events.length, 1);
-    assert.equal(wait1.events[0].kind, "worker_finished");
+    assert.equal(wait1.events[0].kind, "worker_idle");
   } finally {
     releaseWorker?.();
-    await pool.shutdownAll();
+    await runtime.shutdownAll();
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });
@@ -2547,151 +1502,6 @@ test("P1-28: previously rejected decoy flag NEVER returns duplicate=true (sequen
   } finally {
     await new Promise<void>((r) => srv.close(() => r()));
     fs.rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("P1-29: Lead SSE streaming survives long active thinking streams, assembles fragmented tool_calls/reasoning, and times out on true silence", async () => {
-  // 1. Active slow stream whose total time (180ms) exceeds idleTimeoutMs (90ms) MUST succeed when chunks keep arriving
-  const encoder = new TextEncoder();
-  const slowChunks = [
-    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "第一段思考—" } }] })}\n\n`,
-    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "第二段推理" } }] })}\n\n`,
-    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "finish_session", arguments: "{\"status\":\"park\"," } }] } }] })}\n\n`,
-    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "\"rationale\":\"中文说明\"}" } }] }, finish_reason: "tool_calls" }] })}\n\n`,
-    `data: [DONE]\n\n`,
-  ];
-  const activeStream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      for (const c of slowChunks) {
-        await new Promise((r) => setTimeout(r, 45));
-        controller.enqueue(encoder.encode(c));
-      }
-      controller.close();
-    },
-  });
-  const parsed = await readLeadChatCompletionResponse(
-    new Response(activeStream, { status: 200, headers: { "content-type": "text/event-stream" } }),
-    { idleTimeoutMs: 100, totalTimeoutMs: 2_000 },
-  );
-  const msg = (parsed.choices as Array<{ message: Record<string, unknown> }>)[0].message;
-  assert.equal(msg.reasoning_content, "第一段思考—第二段推理");
-  const tcs = msg.tool_calls as Array<{ id: string; function: { name: string; arguments: string } }>;
-  assert.equal(tcs.length, 1);
-  assert.equal(tcs[0].id, "call_1");
-  assert.equal(tcs[0].function.name, "finish_session");
-  assert.deepEqual(JSON.parse(tcs[0].function.arguments), { status: "park", rationale: "中文说明" });
-
-  // 2. Truly silent HTTP SSE stream MUST abort promptly once idleTimeoutMs elapses
-  let abortedFlag = false;
-  const openSilentResponses: http.ServerResponse[] = [];
-  const silentSrv = http.createServer((_req, res) => {
-    openSilentResponses.push(res);
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: "start..." } }] })}\n\n`);
-  });
-  await new Promise<void>((r) => silentSrv.listen(0, "127.0.0.1", () => r()));
-  const silentPort = (silentSrv.address() as AddressInfo).port;
-  const silentAbort = new AbortController();
-  try {
-    const silentRes = await fetch(`http://127.0.0.1:${silentPort}/stream`, { signal: silentAbort.signal });
-    await assert.rejects(
-      readLeadChatCompletionResponse(silentRes, {
-        idleTimeoutMs: 80,
-        totalTimeoutMs: 2_000,
-        onTimeout: (reason) => {
-          abortedFlag = true;
-          silentAbort.abort(new Error(reason));
-        },
-      }),
-      /lead_stream_idle_timeout/,
-    );
-    assert.equal(abortedFlag, true);
-  } finally {
-    for (const r of openSilentResponses) r.destroy();
-    await new Promise<void>((r) => silentSrv.close(() => r()));
-  }
-
-  // 3. End-to-end runLeadOrchestrator over LocalLlmProxy sends stream:true and preserves reasoning_content across turns
-  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-29-"));
-  const seenStreams: boolean[] = [];
-  const seenReasoningInTurn2: string[] = [];
-  let reqCount = 0;
-  const upstream = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      reqCount += 1;
-      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
-        stream?: boolean;
-        messages?: Array<Record<string, unknown>>;
-      };
-      seenStreams.push(Boolean(body.stream));
-      if (reqCount === 1) {
-        res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "checking workspace" } }] })}\n\n`);
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "tc_ls", type: "function", function: { name: "list_dir", arguments: "{\"path\":\".\"}" } }] }, finish_reason: "tool_calls" }] })}\n\n`);
-        res.end("data: [DONE]\n\n");
-      } else {
-        for (const m of body.messages ?? []) {
-          if (m.role === "assistant" && typeof m.reasoning_content === "string") {
-            seenReasoningInTurn2.push(m.reasoning_content);
-          }
-        }
-        res.writeHead(200, { "content-type": "text/event-stream" });
-        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "tc_fin", type: "function", function: { name: "finish_session", arguments: "{\"status\":\"park\",\"rationale\":\"sse ok\"}" } }] }, finish_reason: "tool_calls" }] })}\n\n`);
-        res.end("data: [DONE]\n\n");
-      }
-    });
-  });
-  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
-  const upPort = (upstream.address() as AddressInfo).port;
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"] });
-  const proxyPort = await proxy.start();
-  try {
-    const ch: Challenge = {
-      unique_code: "sse-29",
-      name: "Lead SSE",
-      description: "SSE test",
-      flag_count: 1,
-      target_info: { target_0: "127.0.0.1:8080" },
-    };
-    const store = new ChallengeStateStore(chDir, ch);
-    const pool = new LiveWorkerPool({
-      challenge: ch,
-      challengeDir: chDir,
-      store,
-      preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
-      slotId: 1,
-      pass: 1,
-      maxActiveWorkers: 2,
-      getDeadlineMs: () => Date.now() + 300_000,
-      callbacks: {
-        spawnWorker: async () => {
-          throw new Error("not spawned");
-        },
-        concludeWorker: async () => undefined,
-        cleanupWorker: async () => undefined,
-      },
-    });
-    const out = await runLeadOrchestrator(
-      {
-        challenge: ch,
-        store,
-        pool,
-        preflight: { domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
-        pass: 1,
-        slotId: 1,
-        hasUnstartedChallenges: false,
-      },
-      { proxyPort, modelId: "deepseek-reasoner" },
-    );
-    assert.equal(out.status, "park");
-    assert.deepEqual(seenStreams, [true, true], "Lead MUST send stream:true to prevent non-streaming thinking timeouts");
-    assert.deepEqual(seenReasoningInTurn2, ["checking workspace"], "Lead MUST echo SSE reasoning_content back verbatim");
-  } finally {
-    await proxy.stop();
-    await new Promise<void>((r) => upstream.close(() => r()));
-    fs.rmSync(chDir, { recursive: true, force: true });
   }
 });
 

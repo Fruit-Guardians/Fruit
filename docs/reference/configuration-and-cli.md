@@ -8,8 +8,8 @@
 
 | 命令 | 支持参数 | 用途 |
 | :--- | :--- | :--- |
-| `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <team\|lead\|deep\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--base-url <url>` `--token <tok>` `--offline` / `--no-internet` `--plain` | 运行评测批次（默认 `balanced` + 稳定基线 `lead`；可通过 `--orchestration team` 启用 Collab V2 全能型 Lead，或选 `deep` / `waves`；`--offline` 严格禁止 Worker 出公网） |
-| `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--orchestration <team\|lead\|deep\|waves>` `--max-live-workers <N>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--offline` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域，原生支持全部四类编排） |
+| `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <team\|deep\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--base-url <url>` `--token <tok>` `--offline` / `--no-internet` `--plain` | 运行评测批次（默认 `balanced` + Collab V2 `team` 全能型 Lead，可选 `deep` / `waves`；旧 `--orchestration lead` 自动告警映射至 `team`；`--offline` 严格禁止 Worker 出公网） |
+| `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--orchestration <team\|deep\|waves>` `--max-live-workers <N>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--offline` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域，默认 `team`，兼容 `deep` / `waves`） |
 | `npm run ask -- [opts]` | `--question "<text>"` `--model <id>` `--profile <name>`，或通过 stdin 传入 JSON `{ question, history?, contextSummary?, model? }` | 零工具纯只读分析通道（供 CLI 与 Studio Chat 调用） |
 | `npm run doctor` | `[--base-url <url>] [--token <tok>] [--plain]` | 6 项起跑前体检（Node 22、Pi/codemode、tmux/微传感器、LLM 连通性、平台与孤儿预警） |
 | `npm run clean-orphans` | `[--base-url <url>] [--token <tok>]` | 只读列出活跃/启动中候选及跳过原因；不发送关闭请求 |
@@ -25,7 +25,7 @@
 | 字段 | `eco` | `balanced`（默认） | `max` | `debug` |
 | :--- | :---: | :---: | :---: | :---: |
 | `model` / `plannerModel` | `deepseek-flash` / `deepseek-flash` | `deepseek-flash` / `deepseek-flash` | `deepseek-flash` / `deepseek-v4-pro` | `deepseek-flash` / `deepseek-flash` |
-| `orchestration` / `maxLiveWorkers` | `lead` / `3` | `lead` / `5` | `lead` / `6` | `lead` / `4` |
+| `orchestration` / `maxLiveWorkers` | `team` / `3` | `team` / `5` | `team` / `6` | `team` / `4` |
 | `maxConcurrency` | `3` | `3` | `3` | `2` |
 | `hotForkWorkers` / `pass2Workers`（Waves） | `1` / `1` | `2` / `3` | `3` / `4` | `2` / `3` |
 | `singleFlagWebTimeoutSec` / `Binary` | `1200` / `1800` | `1800` / `2400` | `1800` / `2400` | `180` / `240` |
@@ -56,7 +56,7 @@
 | `FRUIT_FALLBACK_BASE_URL` / `FRUIT_FALLBACK_API_KEY` / `FRUIT_FALLBACK_MODEL` | 首字节前无损 Failover 备用上游（遇 `401/402/429/5xx` 或 Header 超时切换） |
 | `FRUIT_VISION_MODEL` / `FRUIT_VISION_BASE_URL` / `FRUIT_VISION_API_KEY` | 可选独立视觉理解通道（纯文本主模型调 `read` 看图时经 L0 `/internal/vision` 透明转发并记账，兼容 `--offline` 与密钥洁净室；省略 URL/Key 时复用主上游） |
 | `FRUIT_MODEL_VISION` | `false`；主模型自身原生支持多模态图像输入时设 `true` 放开 `models.json` 的 `input: ["text", "image"]` |
-| `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式（`team\|lead\|deep\|waves`）、活 Worker 上限与并发槽数 |
+| `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式（`team\|deep\|waves`，默认 `team`；旧值 `lead` 自动告警映射至 `team`）、活队友上限与并发槽数 |
 | `FRUIT_TEAM_LEAD_TIER` | 可选异构 Team Lead 路由（`executor` 默认 \| `sniper`）；设为 `sniper` 时 Pass 1 与 Mission 的 Team Lead 路由至强模型池，队友默认仍走低成本 `executor`（按需单路 `tier="sniper"` 升级） |
 | `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；DeepSeek 默认 `high`） |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |

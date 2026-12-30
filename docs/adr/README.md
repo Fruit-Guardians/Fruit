@@ -6,7 +6,7 @@
 
 | 编号 | 决策主题 | 状态 | 核心代码锚点 |
 | :--- | :--- | :--- | :--- |
-| [0001](0001-live-lead-pool-over-batch-waves.md) | 用持续在线 Lead + `LiveWorkerPool` 取代固定批处理 Waves | Accepted | `src/strategy/lead.ts`, `src/kernel/worker_pool.ts`, `src/kernel/evidence_index.ts` |
+| [0001](0001-live-lead-pool-over-batch-waves.md) | 用持续在线 Lead + `LiveWorkerPool` 取代固定批处理 Waves | Superseded by 0008 | 原 `lead.ts` / `worker_pool.ts` 已退役；保留 `deep.ts`, `evidence_index.ts` |
 | [0002](0002-worker-zero-bookkeeping-and-authority-separation.md) | Worker 零记账、外部验收唯一权威与禁止 Worker 间私聊 | Accepted | `src/strategy/conclude.ts`, `src/kernel/scheduler.ts`, `src/kernel/lifecycle.ts` |
 | [0003](0003-prefix-cache-first-and-four-tier-compression.md) | Prefix Cache First 与四级确定性上下文压缩（禁用内置 compact） | Accepted | `src/kernel/llm_proxy.ts`, `src/pi-extensions/output-and-pacing.ts`, `src/pi-extensions/env-and-scope-guard.ts` |
 | [0004](0004-single-source-of-truth-and-evidence-gate.md) | Pinwhy + `assets.json` 双投影、统一证据门禁与进展/知识解耦 | Accepted | `src/kernel/state_store.ts`, `src/kernel/evidence_gate.ts`, `src/kernel/snapshot_renderer.ts`, `src/kernel/mission_accounting.ts` |
@@ -27,8 +27,7 @@
 
 | 改动区域 | 必须检查同步的文档 | 何时必须新增 / 修订 ADR |
 | :--- | :--- | :--- |
-| `src/strategy/team.ts`、`src/kernel/collab_runtime.ts`、`src/kernel/collab_mailbox.ts`、`src/pi-extensions/team-*.ts` | [Agent Collaboration](../learn/agent-collaboration.md)、[Learn](../learn/architecture.md) | 变更团队协作拓扑、热池状态机、`--fork` 策略、信箱投递或共享任务板契约 |
-| `src/strategy/lead.ts`、`src/kernel/worker_pool.ts`、`src/kernel/delegation.ts` | [Learn](../learn/architecture.md) | 变更 Agent 角色边界、通信通道、早醒策略或并发隔离模型 |
+| `src/strategy/team.ts`、`src/kernel/collab_runtime.ts`、`src/kernel/collab_mailbox.ts`、`src/pi-extensions/team-*.ts`、`src/kernel/delegation.ts` | [Agent Collaboration](../learn/agent-collaboration.md)、[Learn](../learn/architecture.md) | 变更团队协作拓扑、热池状态机、`--fork` 策略、信箱投递、共享任务板或 Depth=1 委派契约 |
 | `src/kernel/llm_proxy.ts`、`sse_bridge.ts`、`stream_guards.ts`、`pi_runner.ts` | [Learn](../learn/architecture.md)、[Reference](../reference/configuration-and-cli.md) | 变更压缩水位线/策略、扩展加载顺序、Failover 或流控契约 |
 | `src/kernel/state_store.ts`、`evidence_gate.ts`、`scope_policy.ts` | [Learn](../learn/architecture.md) | 变更图谱存储契约、证据门禁或三层安全策略 |
 | `src/runners/cli.ts`、`config/profiles.yaml`、`.env.example`、`report.ts` | [Reference](../reference/configuration-and-cli.md) | 新增运行模式或修改落盘协议时 |

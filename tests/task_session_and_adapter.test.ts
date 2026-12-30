@@ -3,8 +3,8 @@
  * 1. `isFlagGoalComplete` 单一事实源：正确区分夺旗模式（flagCount > 0）与开放评估模式（flagCount = 0）；
  * 2. 自定义 `ArenaAdapter` 驱动 `DualTrackScheduler`（完全不依赖 TSecClient）；
  * 3. `externalAbortSignal` 提前切题中止与 `AttemptLease` 幂等释放；
- * 4. `LiveWorkerPool.injectExternalDirective()` 外部/人类高优指令实时唤醒 Lead；
- * 5. `runSecurityMission` 原生支持 `orchestration="lead"`（flag_count=0 下不触发 0>=0 误判或假 done 冲突）。
+ * 4. `onCollabHooksReady` 外部/人类高优指令实时唤醒 Collab V2 Team Lead；
+ * 5. `runSecurityMission` 原生支持默认 `orchestration="team"`（flag_count=0 下不触发 0>=0 误判或假 done 冲突）。
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -17,15 +17,15 @@ import { mapExitReasonToTerminationReason } from "../src/kernel/lifecycle.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
+import type { CollabExternalHooks } from "../src/kernel/scheduler_support.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { runTaskSession } from "../src/kernel/task_session.js";
 import type { Challenge } from "../src/kernel/types.js";
 import { isFlagGoalComplete } from "../src/kernel/utils.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
-import type { LiveWorkerPool } from "../src/kernel/worker_pool.js";
+import { loadProfile } from "../src/runners/cli.js";
 import { runSecurityMission } from "../src/runners/mission/runner.js";
 import { runDeepOrchestrator } from "../src/strategy/deep.js";
-import { runLeadOrchestrator } from "../src/strategy/lead.js";
 import { buildMissionTeamLeadSystemPrompt } from "../src/strategy/mission_prompt.js";
 import { runTeamOrchestrator } from "../src/strategy/team.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
@@ -122,7 +122,12 @@ test("DualTrackScheduler runs end-to-end via custom ArenaAdapter without TSecCli
   }
 });
 
-test("TaskSessionEngine supports externalAbortSignal interruption & external directive wakeup on LiveWorkerPool", async () => {
+test("TaskSessionEngine supports externalAbortSignal interruption, external directive hooks on team mode, and default team profile", async () => {
+  assert.equal(loadProfile("balanced").orchestration, "team", "Default balanced profile must use Collab V2 team orchestration");
+  assert.equal(loadProfile("eco").orchestration, "team");
+  assert.equal(loadProfile("max").orchestration, "team");
+  assert.equal(loadProfile("debug").orchestration, "team");
+
   const tmp = makeTempDir("fruit-session-ctrl-");
   const ch: Challenge = {
     unique_code: "ctrl-01",
@@ -143,7 +148,7 @@ test("TaskSessionEngine supports externalAbortSignal interruption & external dir
 
   const abortCtrl = new AbortController();
   const seenEvents: string[] = [];
-  let capturedPool: LiveWorkerPool | null = null;
+  let capturedHooks: CollabExternalHooks | null = null;
 
   const proxy = new LocalLlmProxy({ upstreamBaseUrl: "http://127.0.0.1:9/v1", apiKeys: ["k-test"], hosted: false });
   await proxy.start();
@@ -153,23 +158,25 @@ test("TaskSessionEngine supports externalAbortSignal interruption & external dir
       challenge: ch,
       adapter,
       proxy,
-      profile: makeTestProfile({ orchestration: "lead", enableCodemode: false }),
+      profile: makeTestProfile({ orchestration: "team", enableCodemode: false }),
       runsDir: tmp,
       externalAbortSignal: abortCtrl.signal,
-      onPoolReady: (pool) => {
-        if (pool) capturedPool = pool;
+      onCollabHooksReady: (hooks) => {
+        if (hooks) capturedHooks = hooks;
       },
       strategy: {
-        runLeadSession: async (ctx) => {
-          // 1. 注入高优先级外部指令并确认 waitEvents 立即收到 external_directive 事件
-          assert.ok(capturedPool, "onPoolReady must expose LiveWorkerPool");
-          capturedPool!.injectExternalDirective("Focus on /admin/debug endpoint");
-          const evRes = await ctx.pool.waitEvents({ mode: "any", timeout_sec: 10 });
-          for (const e of evRes.events) seenEvents.push(`${e.kind}:${e.summary}`);
+        runTeamSession: async (ctx) => {
+          ctx.bindRuntimeHooks?.({
+            onExternalEvent: (kind, summary) => seenEvents.push(`${kind}:${summary}`),
+          });
+          // 1. 注入高优先级外部指令并确认 onCollabHooksReady 立即转发 external_directive 事件
+          assert.ok(capturedHooks, "onCollabHooksReady must expose CollabExternalHooks");
+          capturedHooks!.onExternalEvent("external_directive", "Focus on /admin/debug endpoint");
 
           // 2. 触发外部提前切题中止信号
           abortCtrl.abort();
-          return { status: "exhausted", rationale: "cut over by arena", files_inspected: [], turns: 1 };
+          ctx.bindRuntimeHooks?.(null);
+          return { exitReason: "cancelled", shouldParkForPass2: false, spawns: 0, forks: 0, messages: 0, hotForked: false };
         },
       },
     });
@@ -194,7 +201,7 @@ test("TaskSessionEngine supports externalAbortSignal interruption & external dir
         },
       },
       proxy,
-      profile: makeTestProfile({ orchestration: "lead", enableCodemode: false }),
+      profile: makeTestProfile({ orchestration: "team", enableCodemode: false }),
       runsDir: tmp,
       externalAbortSignal: preAborted.signal,
     });
@@ -221,158 +228,16 @@ test("TaskSessionEngine supports externalAbortSignal interruption & external dir
       challenge: { ...ch, unique_code: "ext-reused-01" },
       adapter: reusedAdapter,
       proxy,
-      profile: makeTestProfile({ orchestration: "lead", enableCodemode: false }),
+      profile: makeTestProfile({ orchestration: "team", enableCodemode: false }),
       runsDir: tmp,
       strategy: {
-        runLeadSession: async () => ({ status: "exhausted", rationale: "done", files_inspected: [], turns: 1 }),
+        runTeamSession: async () => ({ exitReason: "completed", shouldParkForPass2: false, spawns: 0, forks: 0, messages: 0, hotForked: false }),
       },
     });
     assert.equal(reusedClosedCount, 0, "reused container must NEVER be closed by non-owning run (ADR-0009)");
     assert.equal(reusedRes.releaseStatus, "not_started");
   } finally {
     await proxy.stop();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("MissionRunner E2E with Lead live orchestration: flag_count=0 never short-circuits and records verified finding", async () => {
-  const tmp = makeTempDir("fruit-mission-lead-");
-  const repoDir = path.join(tmp, "repo");
-  const runDir = path.join(tmp, "run-lead");
-  fs.mkdirSync(repoDir, { recursive: true });
-  fs.writeFileSync(path.join(repoDir, "vuln.js"), "export const sql = (u) => 'SELECT * FROM users WHERE name=' + u;\n", "utf-8");
-
-  let leadTurn = 0;
-  let workerTurn = 0;
-  let sawFindingEventInLead = false;
-
-  const mockLlm = new MockLlmServer([], {
-    onRoleRequest: (_role, messages) => {
-      // L0 本地代理会剥离内部 x-fruit-* 请求头，因此按首条 system prompt 区分 Lead 编排者与执行 Worker
-      const firstSys = String(messages[0]?.content ?? "");
-      const isLeadReq = firstSys.includes("spawn_workers") || firstSys.includes("Lead Orchestrator");
-      if (isLeadReq) {
-        const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
-        if (joined.includes("finding_recorded") || joined.includes("SQL Injection")) {
-          sawFindingEventInLead = true;
-        }
-        leadTurn += 1;
-        if (leadTurn === 1) {
-          return {
-            toolCalls: [
-              {
-                id: "lead_spawn_1",
-                name: "spawn_workers",
-                arguments: {
-                  workers: [
-                    {
-                      title: "Audit vuln.js",
-                      task: "Inspect ro/repo/vuln.js and record verified vulnerabilities via record_finding.",
-                      context_mode: "clean",
-                      focus_files: ["ro/repo/vuln.js"],
-                    },
-                  ],
-                },
-              },
-            ],
-            promptTokens: 400,
-            cachedTokens: 0,
-            completionTokens: 40,
-          };
-        }
-        if (leadTurn === 2) {
-          return {
-            toolCalls: [{ id: "lead_wait_1", name: "wait_events", arguments: { mode: "all", timeout_sec: 30 } }],
-            promptTokens: 500,
-            cachedTokens: 350,
-            completionTokens: 20,
-          };
-        }
-        return {
-          toolCalls: [
-            {
-              id: "lead_done_1",
-              name: "finish_session",
-              arguments: { status: "done", rationale: "Audited ro/repo/vuln.js and recorded verified SQLi finding." },
-            },
-          ],
-          promptTokens: 650,
-          cachedTokens: 480,
-          completionTokens: 30,
-        };
-      }
-
-      // Worker role
-      workerTurn += 1;
-      if (workerTurn === 1) {
-        return {
-          toolCalls: [
-            {
-              id: "w_find_1",
-              name: "record_finding",
-              arguments: {
-                title: "SQL Injection in vuln.js",
-                severity: "high",
-                confidence: "static-confirmed",
-                target: "ro/repo/vuln.js:1",
-                summary: "Direct string concatenation builds SQL query from untrusted input.",
-                reproduction: "Pass `' OR '1'='1` as `u` parameter.",
-                evidence_artifact: "ro/repo/vuln.js",
-              },
-            },
-          ],
-          promptTokens: 300,
-          cachedTokens: 0,
-          completionTokens: 45,
-        };
-      }
-      return { content: "Recorded verified SQL injection finding.", promptTokens: 380, cachedTokens: 220, completionTokens: 15 };
-    },
-  });
-
-  const llmUrl = await mockLlm.start();
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k-test"], hosted: false });
-  await proxy.start();
-
-  try {
-    const res = await runSecurityMission(
-      {
-        missionId: "audit-lead-01",
-        goal: "Audit repo for SQL injection",
-        domain: "web",
-        targets: [],
-        allowedHosts: [],
-        deniedHosts: [],
-        repoPath: repoDir,
-        budgetSec: 120,
-        maxWaves: 1,
-        maxWaveWorkers: 2,
-        orchestration: "lead",
-        profileName: "debug",
-      },
-      {
-        proxy,
-        profile: makeTestProfile({ orchestration: "lead", maxLiveWorkers: 2, enableCodemode: false }),
-        runDir,
-        runId: "mission-lead-e2e",
-        strategy: {
-          runLeadSession: (ctx) =>
-            runLeadOrchestrator(ctx, { proxyPort: proxy.getPort(), modelId: "deepseek-flash" }),
-        },
-        log: () => undefined,
-      },
-    );
-
-    assert.equal(res.executionState, "finished");
-    assert.equal(res.terminationReason, "normal");
-    assert.equal(res.assessmentOutcome, "completed_with_findings");
-    assert.equal(res.releaseStatus, "confirmed");
-    assert.equal(res.verifiedFindings.length, 1);
-    assert.equal(res.verifiedFindings[0].title, "SQL Injection in vuln.js");
-    assert.equal(sawFindingEventInLead, true, "Lead must observe finding_recorded live pool event");
-  } finally {
-    await proxy.stop();
-    await mockLlm.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
