@@ -700,7 +700,8 @@ export class DualTrackScheduler {
         !isSubagent && workerOpts?.collabRole !== "lead" && workerOpts?.collabRole !== "member"
           ? createDelegateHandler({
             workerId, challenge: ch, store, profile: this.opts.profile, systemPrompt,
-            proxyPort: this.opts.proxy.getPort(), getDeadlineMs: () => budget.getDeadlineMs(),
+            proxyPort: this.opts.proxy.getPort(), proxyAuthToken: this.opts.proxy.getInternalLlmToken(),
+            getDeadlineMs: () => budget.getDeadlineMs(),
             disableParallelFanout: this.opts.profile.orchestration === "lead",
             log: (level, scope, msg) => this.log(level, scope, msg),
             recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),

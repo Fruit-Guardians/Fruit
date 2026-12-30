@@ -5,6 +5,7 @@
  *    跨波次/跨 Explorer 持久保活隧道与立足点 Shell，仅在整题 `/close` 时由 `killSharedPtyServer` 统一清理。
  * 2. 宽终端防折行：统一 `-x 220 -y 60` 与 `capture-pane -J`，避免长 Flag/JWT/Token 因终端 80 列折行被截断。
  */
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -15,8 +16,13 @@ import { loadWorkerConfig } from "./worker_config.js";
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 
+/** 规范化 tmux 会话/Socket 令牌：去除前导 `-` 防选项注入；超长或清洗后发生字符折叠时追加 6 位哈希防 UUID 前缀碰撞 */
 function sanitizeToken(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 32) || "default";
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^-+/, "");
+  if (!cleaned) return "default";
+  if (cleaned.length <= 24 && cleaned === raw) return cleaned;
+  const hash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 6);
+  return `${cleaned.slice(0, 24)}_${hash}`;
 }
 
 export function tmuxSocketName(challengeCode: string, workerId: string): string {
@@ -88,7 +94,7 @@ export function listSharedPtySessions(challengeCode: string): SharedPtyInfo[] {
     const command = (cmdRaw ?? "").trim() || "sh";
     let preview = "";
     try {
-      const pane = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", name, "-S", "-8"], 1_500));
+      const pane = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", `=${name}:`, "-S", "-8"], 1_500));
       const nonEmpty = pane
         .split("\n")
         .map((l) => l.trim())
@@ -118,11 +124,12 @@ function inspectPaneState(
   sess: string,
   env?: NodeJS.ProcessEnv,
 ): { exists: boolean; dead: boolean; exitCode?: string } {
-  const exactTarget = `=${sess}`;
+  // tmux pane/window 命令必须带尾冒号 `=<sess>:`，否则 `=<sess>` 会被当成窗口名匹配
+  const paneTarget = `=${sess}:`;
   try {
     const raw = runTmux(
       socket,
-      ["list-panes", "-t", exactTarget, "-F", "#{pane_dead}:#{pane_dead_status}"],
+      ["list-panes", "-t", paneTarget, "-F", "#{pane_dead}:#{pane_dead_status}"],
       5_000,
       env,
     )
@@ -161,16 +168,21 @@ export async function executePtyAction(
   }
 
   const sess = sanitizeToken(params.session ?? "default");
+  // 所有 tmux `-t` 目标统一加 `=` 前缀执行精确匹配，杜绝 `"ssh"` 前缀匹配误杀活隧道 `"ssh1"`：
+  // 会话级命令（kill-session）用 `=<sess>`，窗口/窗格级命令（set-option/capture-pane/send-keys）用 `=<sess>:`
+  const sessionTarget = `=${sess}`;
+  const paneTarget = `=${sess}:`;
 
   if (params.action === "open") {
-    const startCmd = params.cmd?.trim() || "/bin/bash";
+    const rawCmd = params.cmd?.trim() || "/bin/bash";
+    // 独立 `";"` 会被 tmux CLI 解析为命令分隔符，兜底交由 bash 处理
+    const startCmd = rawCmd === ";" ? "/bin/bash" : rawCmd;
     try {
-      runTmux(socket, ["kill-session", "-t", sess], 10_000, env);
+      runTmux(socket, ["kill-session", "-t", sessionTarget], 10_000, env);
     } catch {
       // Session didn't exist yet
     }
-    // 在同一 tmux 命令序列内原子启用 `remain-on-exit on`，确保即使短命命令在毫秒内退出或崩溃，
-    // 窗格和最后输出也完整保留，杜绝 `no server running` 丢失报错现场。
+    // 在同一 tmux 命令序列内原子启用 `remain-on-exit on` 并用 `--` 阻断命令首字符 `-` 触发选项注入
     runTmux(
       socket,
       [
@@ -184,11 +196,12 @@ export async function executePtyAction(
         "220",
         "-y",
         "60",
+        "--",
         startCmd,
         ";",
         "set-option",
         "-t",
-        sess,
+        paneTarget,
         "remain-on-exit",
         "on",
       ],
@@ -201,7 +214,7 @@ export async function executePtyAction(
     if (!state.exists) {
       return `[pty open:${sess}] session exited immediately before output could be captured.`;
     }
-    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", "-120"], 10_000, env));
+    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", paneTarget, "-S", "-120"], 10_000, env));
     const suffix = state.dead
       ? `\n[pty session exited${state.exitCode !== undefined ? ` with code ${state.exitCode}` : ""}]`
       : "";
@@ -215,19 +228,25 @@ export async function executePtyAction(
     }
     const lines = Math.min(Math.max(params.lines ?? 120, 20), 500);
     if (beforeState.dead) {
-      const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`], 10_000, env));
+      const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", paneTarget, "-S", `-${lines}`], 10_000, env));
       return `[pty send:${sess}] session already exited${beforeState.exitCode !== undefined ? ` (code ${beforeState.exitCode})` : ""}; final output:\n${out.trimEnd()}`;
     }
     const text = params.input ?? "";
-    runTmux(socket, ["send-keys", "-t", sess, "-l", text], 10_000, env);
-    runTmux(socket, ["send-keys", "-t", sess, "Enter"], 10_000, env);
+    if (text === ";") {
+      // 独立 `;` 会被 tmux 当作子命令分隔符，使用十六进制字面量安全送入
+      runTmux(socket, ["send-keys", "-t", paneTarget, "-H", "3b"], 10_000, env);
+    } else if (text.length > 0) {
+      // `--` 终止选项解析，确保 `-1`/`--help`/`-R` 等输入不会触发 tmux 选项错误或选项注入
+      runTmux(socket, ["send-keys", "-t", paneTarget, "-l", "--", text], 10_000, env);
+    }
+    runTmux(socket, ["send-keys", "-t", paneTarget, "Enter"], 10_000, env);
     const waitMs = Math.min(Math.max(params.wait_ms ?? 500, 50), 15_000);
     await sleep(waitMs);
     const afterState = inspectPaneState(socket, sess, env);
     if (!afterState.exists) {
       return `[pty send:${sess}] session closed during execution.`;
     }
-    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`], 10_000, env));
+    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", paneTarget, "-S", `-${lines}`], 10_000, env));
     const suffix = afterState.dead
       ? `\n[pty session exited${afterState.exitCode !== undefined ? ` with code ${afterState.exitCode}` : ""}]`
       : "";
@@ -243,7 +262,7 @@ export async function executePtyAction(
       return `[pty read:${sess}] session not found (closed or never opened). Use action='list' or action='open'.`;
     }
     const lines = Math.min(Math.max(params.lines ?? 120, 20), 500);
-    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", sess, "-S", `-${lines}`], 10_000, env));
+    const out = stripAnsi(runTmux(socket, ["capture-pane", "-p", "-J", "-t", paneTarget, "-S", `-${lines}`], 10_000, env));
     const suffix = state.dead
       ? `\n[pty session exited${state.exitCode !== undefined ? ` with code ${state.exitCode}` : ""}]`
       : "";
@@ -252,7 +271,7 @@ export async function executePtyAction(
 
   if (params.action === "close") {
     try {
-      runTmux(socket, ["kill-session", "-t", sess]);
+      runTmux(socket, ["kill-session", "-t", sessionTarget], 10_000, env);
     } catch {
       // Already closed
     }

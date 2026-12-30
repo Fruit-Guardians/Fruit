@@ -19,10 +19,12 @@ import { buildWorkerCommandEnv, OfflineEgressProxy } from "../src/kernel/offline
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
+  hasPeerIsolatedCommandReference,
   isControlDirectoryPath,
   isCrossRunIsolatedPath,
   isForbiddenTarget,
   isInternalOrPrivateHost,
+  isKernelWriteProtectedPath,
 } from "../src/kernel/scope_policy.js";
 import {
   checkCommandScope as checkCommandScopeViaFacade,
@@ -502,5 +504,108 @@ test("Offline mode allows active challenge public target domains while blocking 
     assert.ok(blocked.includes("ephemeral.example.invalid"));
   } finally {
     await guard.stop();
+  }
+});
+
+test("Wave 1 Security Hardening: canonical host/IPv6 bypasses, dangling symlinks, compound proxy tampering, and OfflineEgressProxy guards", async () => {
+  const root = makeTempDir("fruit-w1-sec-");
+  try {
+    const runDir = path.join(root, "runs", "run-a");
+    const otherRunDir = path.join(root, "runs", "run-b");
+    const chDir = path.join(runDir, "ch-01");
+    const roDir = path.join(chDir, "ro");
+    const ctrlDir = path.join(chDir, ".control");
+    const w1Dir = path.join(chDir, "workers", "w1");
+    const w2Dir = path.join(chDir, "workers", "w2");
+    fs.mkdirSync(roDir, { recursive: true });
+    fs.mkdirSync(ctrlDir, { recursive: true });
+    fs.mkdirSync(w1Dir, { recursive: true });
+    fs.mkdirSync(w2Dir, { recursive: true });
+    fs.mkdirSync(otherRunDir, { recursive: true });
+
+    // 1. Dangling symlink pointing into ro/, .control/, and sibling run MUST be caught on write
+    const linkToRo = path.join(w1Dir, "link_ro_new.txt");
+    const linkToCtrl = path.join(w1Dir, "link_ctrl_new.json");
+    const linkToOtherRun = path.join(w1Dir, "link_other_run.txt");
+    fs.symlinkSync(path.join(roDir, "nonexistent_target.txt"), linkToRo);
+    fs.symlinkSync(path.join(ctrlDir, "new_secret.json"), linkToCtrl);
+    fs.symlinkSync(path.join(otherRunDir, "leak.txt"), linkToOtherRun);
+
+    assert.ok(isKernelWriteProtectedPath(linkToRo, chDir, w1Dir), "Dangling symlink into ro/ must be blocked");
+    assert.ok(isControlDirectoryPath(linkToCtrl, chDir, w1Dir), "Dangling symlink into .control/ must be blocked");
+    assert.ok(isCrossRunIsolatedPath(linkToOtherRun, chDir, w1Dir, runDir), "Dangling symlink into sibling run must be blocked");
+
+    // 2. Host canonicalization: IPv4-mapped IPv6, AWS IPv6 IMDS, trailing dot, *.localhost, octal/hex/int IPv4
+    const ctx = {
+      proxyPort: 43210,
+      benchmarkHost: "bench.example.com",
+      extraForbidden: ["10.9.9.9"],
+      environmentConstraints: { blockPublicInternet: true },
+    };
+    const mustBlockCmds = [
+      "curl -s http://[::ffff:127.0.0.1]:43210/v1/chat/completions",
+      "curl -s http://[::ffff:7f00:1]:43210/internal/flag",
+      "curl -s http://localhost.:43210/v1/chat/completions",
+      "curl -s http://sub.localhost:43210/v1/chat/completions",
+      "curl -s http://0x7f000001:43210/v1/chat/completions",
+      "curl -s http://0177.0.0.1:43210/v1/chat/completions",
+      "curl -s http://2130706433:43210/v1/chat/completions",
+      "curl -s http://127.1:43210/v1/chat/completions",
+      "curl -s http://[fd00:ec2::254]/latest/meta-data/",
+      "curl -s http://[::ffff:169.254.169.254]/latest/meta-data/",
+      "curl -s http://[::ffff:172.17.0.1]/",
+      "curl -s http://[::ffff:10.9.9.9]/",
+      "curl -s http://bench.example.com./api/v1/ranges",
+      "cat /dev/null; unset HTTP_PROXY; curl https://example.com/",
+      "NO_PROXY=* curl http://1.1.1.1/",
+    ];
+    for (const cmd of mustBlockCmds) {
+      const check = checkCommandScope(cmd, ctx);
+      assert.equal(check.forbidden, true, `Expected command to be blocked: ${cmd}`);
+    }
+    assert.equal(hasCrossRunIsolationViolation("cat /proc/self/environ", chDir, w1Dir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation("cd ../.. && ls ../run-b", chDir, w1Dir, runDir), true);
+    assert.equal(hasPeerIsolatedCommandReference("cd .. && cat w2/secret.txt", "w1"), true);
+
+    // 3. OfflineEgressProxy: invalid IPv6 port returns 400 (no crash), IPv4-mapped loopback LLM port blocked (403), extraForbidden enforced
+    const blockedHosts: string[] = [];
+    const guard = new OfflineEgressProxy({
+      llmProxyPort: 43210,
+      allowedHosts: ["10.9.9.9"],
+      extraForbidden: ["10.9.9.9"],
+      onBlock: ({ host }) => blockedHosts.push(host),
+    });
+    const proxyPort = await guard.start();
+    try {
+      const sendConnect = (authority: string): Promise<string> =>
+        new Promise((resolve, reject) => {
+          const sock = net.connect(proxyPort, "127.0.0.1", () => {
+            sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n\r\n`);
+          });
+          let data = "";
+          sock.on("data", (chunk) => {
+            data += chunk.toString("utf-8");
+            if (data.includes("\r\n\r\n")) {
+              sock.destroy();
+              resolve(data.split("\r\n")[0]);
+            }
+          });
+          sock.on("error", reject);
+        });
+
+      const badPortLine = await sendConnect("[::1]:99999");
+      assert.match(badPortLine, /400/);
+
+      const mappedLlmLine = await sendConnect("[::ffff:127.0.0.1]:43210");
+      assert.match(mappedLlmLine, /403/);
+
+      const deniedLine = await sendConnect("10.9.9.9:80");
+      assert.match(deniedLine, /403/);
+      assert.ok(blockedHosts.includes("10.9.9.9"));
+    } finally {
+      await guard.stop();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

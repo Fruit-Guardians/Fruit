@@ -1,11 +1,12 @@
 import fs from "node:fs";
+import path from "node:path";
 
 /**
  * 内核共享基础工具（单一事实源，禁止在各模块重复实现）：
  * - 敏感环境变量识别与物理洁净室剥离（供 PiRpcWorker 与 BashSpawnHook 共用）
  * - 异步等待 sleep
  * - 有界文件尾部读取（供崩溃兜底总结与失败归因共用）
- * - 原子写文件（临时文件 + rename，避免中途崩溃留下半截 JSON/Markdown）
+ * - 原子写文件（临时文件 + rename，失败自动清理临时文件，避免中途崩溃留下半截或孤儿 `.tmp` 文件）
  */
 
 const SENSITIVE_ENV_PREFIXES = [
@@ -24,6 +25,8 @@ const SENSITIVE_ENV_PREFIXES = [
   "PISEC_WORKER_CONFIG",
   "PISEC_WORKER_TOKEN",
 ] as const;
+
+let atomicTmpSeq = 0;
 
 export function isSensitiveEnvKey(key: string): boolean {
   if (key.startsWith("FRUIT_") && key.endsWith("_API_KEY")) return true;
@@ -64,7 +67,18 @@ export function readTailText(filePath: string, maxBytes: number): string {
 }
 
 export function atomicWriteFileSync(filePath: string, content: string): void {
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, content, "utf-8");
-  fs.renameSync(tmp, filePath);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  atomicTmpSeq = (atomicTmpSeq + 1) % 1_000_000;
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${atomicTmpSeq}`;
+  try {
+    fs.writeFileSync(tmp, content, "utf-8");
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failure
+    }
+    throw err;
+  }
 }

@@ -449,7 +449,7 @@ function refreshPinwhySnapshotFile(ctx: LiveLeadContext): void {
 
 export async function runLeadOrchestrator(
   ctx: LiveLeadContext,
-  llmCfg: { proxyPort: number; modelId: string },
+  llmCfg: { proxyPort: number; modelId: string; proxyAuthToken?: string },
 ): Promise<LiveLeadResult> {
   const { challenge: ch, store, preflight, pool } = ctx;
   const inspectedPaths = new Set<string>();
@@ -527,7 +527,7 @@ export async function runLeadOrchestrator(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: "Bearer local-proxy",
+            authorization: `Bearer ${llmCfg.proxyAuthToken || "local-proxy"}`,
             "x-fruit-worker-id": leadWorkerId,
             "x-fruit-role": "reasoner",
             "x-fruit-challenge-code": ch.unique_code,

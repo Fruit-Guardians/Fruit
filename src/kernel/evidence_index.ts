@@ -7,8 +7,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { readBoundedLineRange, readBoundedTailLines, scanJsonlFile } from "./jsonl_stream.js";
 import type { FrontierCoverageSummary, WorkerExecutionReceipt } from "./types.js";
 import { sanitizeInlineText } from "./ui.js";
+import { atomicWriteFileSync } from "./utils.js";
 
 const MAX_READ_BYTES = 8192;
 const MAX_GREP_HITS = 40;
@@ -68,56 +70,52 @@ export function exportWorkerTraceArtifact(opts: {
     let totalBytes = 0;
     const MAX_ARCHIVE_BYTES = 48_000;
 
-    const lines = fs.readFileSync(opts.tracePath, "utf-8").split("\n");
-    for (const line of lines) {
-      if (!line.includes(opts.workerId)) continue;
-      let rec: Record<string, unknown>;
-      try {
-        rec = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue;
-      }
-      if (rec.workerId !== opts.workerId) continue;
-      const t = String(rec.type ?? "");
-      let block = "";
-      if (t === "tool_execution_start") {
-        toolCalls += 1;
-        const toolName = String(rec.toolName ?? rec.name ?? "tool");
-        const argsStr = JSON.stringify(rec.args ?? {}).slice(0, 320);
-        block = `### Step ${toolCalls} — CALL \`${toolName}\`\n\`${argsStr}\``;
-      } else if (t === "message_end") {
-        const msg = rec.message as Record<string, unknown> | undefined;
-        if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
-          const txt = msg.content
-            .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
-            .map((b) => b.text)
-            .join("\n")
-            .trim()
-            .slice(0, 1200);
-          if (txt) {
-            block = `**RESULT (${String(msg.toolName ?? "tool")})**:\n\`\`\`\n${txt}\n\`\`\``;
-          }
-        } else if (msg?.role === "assistant" && Array.isArray(msg.content)) {
-          const txt = msg.content
-            .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
-            .map((b) => b.text)
-            .join("\n")
-            .trim()
-            .slice(0, 800);
-          if (txt) {
-            block = `**ASSISTANT (${String(msg.stopReason ?? "stop")})**: ${txt}`;
+    scanJsonlFile<Record<string, unknown>>(
+      opts.tracePath,
+      (rec) => {
+        if (rec.workerId !== opts.workerId) return;
+        const t = String(rec.type ?? "");
+        let block = "";
+        if (t === "tool_execution_start") {
+          toolCalls += 1;
+          const toolName = String(rec.toolName ?? rec.name ?? "tool");
+          const argsStr = JSON.stringify(rec.args ?? {}).slice(0, 320);
+          block = `### Step ${toolCalls} — CALL \`${toolName}\`\n\`${argsStr}\``;
+        } else if (t === "message_end") {
+          const msg = rec.message as Record<string, unknown> | undefined;
+          if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
+            const txt = msg.content
+              .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+              .map((b) => b.text)
+              .join("\n")
+              .trim()
+              .slice(0, 1200);
+            if (txt) {
+              block = `**RESULT (${String(msg.toolName ?? "tool")})**:\n\`\`\`\n${txt}\n\`\`\``;
+            }
+          } else if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+            const txt = msg.content
+              .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+              .map((b) => b.text)
+              .join("\n")
+              .trim()
+              .slice(0, 800);
+            if (txt) {
+              block = `**ASSISTANT (${String(msg.stopReason ?? "stop")})**: ${txt}`;
+            }
           }
         }
-      }
-      if (block) {
-        if (totalBytes + block.length > MAX_ARCHIVE_BYTES) {
-          entries.push("_(truncated older/excess output at 48KB archive cap; see raw trace.jsonl if needed)_");
-          break;
+        if (block) {
+          if (totalBytes + block.length > MAX_ARCHIVE_BYTES) {
+            entries.push("_(truncated older/excess output at 48KB archive cap; see raw trace.jsonl if needed)_");
+            return false;
+          }
+          entries.push(block);
+          totalBytes += block.length;
         }
-        entries.push(block);
-        totalBytes += block.length;
-      }
-    }
+      },
+      { preFilter: (raw) => raw.includes(opts.workerId), followSymlinks: true },
+    );
 
     const doc = [
       `# Execution Record: ${opts.workerId} (${opts.label})`,
@@ -126,7 +124,7 @@ export function exportWorkerTraceArtifact(opts: {
       ...(entries.length > 0 ? entries : ["_(no tool calls or messages recorded for this worker)_"]),
       "",
     ].join("\n\n");
-    fs.writeFileSync(fullPath, doc, "utf-8");
+    atomicWriteFileSync(fullPath, doc);
     return path.relative(opts.challengeDir, fullPath);
   } catch {
     return undefined;
@@ -206,7 +204,7 @@ export function exportLiveWorkerTailArtifact(opts: {
       ...recent,
       "",
     ].join("\n\n");
-    fs.writeFileSync(fullPath, doc, "utf-8");
+    atomicWriteFileSync(fullPath, doc);
     return path.relative(opts.challengeDir, fullPath);
   } catch {
     return undefined;
@@ -397,7 +395,7 @@ export function judgeListDir(challengeDir: string, relDir = "."): string {
   }
 }
 
-/** 只读工具：按行范围安全读取 challengeDir 内文件（上限 8KB/次） */
+/** 只读工具：流式有界按行范围安全读取 challengeDir 内文件（上限 8KB/次，杜绝大文件 OOM） */
 export function judgeReadFile(
   challengeDir: string,
   relPath: string,
@@ -409,19 +407,14 @@ export function judgeReadFile(
   try {
     const st = fs.statSync(safe.absPath);
     if (!st.isFile()) return `Error: not a regular file: ${safe.relPath}`;
-    const raw = fs.readFileSync(safe.absPath, "utf-8");
-    const lines = raw.split("\n");
     const s = Math.max(1, Number.isFinite(startLine) ? Math.floor(startLine!) : 1);
-    const e = Math.min(
-      lines.length,
-      Number.isFinite(endLine) && endLine! >= s ? Math.floor(endLine!) : s + 199,
-    );
-    const slice = lines
-      .slice(s - 1, e)
-      .map((l, idx) => `${s + idx}: ${l}`)
-      .join("\n");
+    const reqEnd = Number.isFinite(endLine) && endLine! >= s ? Math.floor(endLine!) : s + 199;
+    const res = readBoundedLineRange(safe.absPath, s, reqEnd - s + 1);
+    const actualEnd = res.lines.length > 0 ? s + res.lines.length - 1 : Math.min(res.scannedLines, reqEnd);
+    const totalLabel = res.truncatedFile ? `${res.scannedLines}+` : String(res.scannedLines);
+    const slice = res.lines.map((l, idx) => `${s + idx}: ${l}`).join("\n");
     const body = slice.length > MAX_READ_BYTES ? `${slice.slice(0, MAX_READ_BYTES)}\n...[truncated at 8KB]` : slice;
-    return `File: ${safe.relPath} (lines ${s}-${e} of ${lines.length}) [Ref: ${safe.relPath}:${s}-${e}]\n${body}`;
+    return `File: ${safe.relPath} (lines ${s}-${actualEnd} of ${totalLabel}) [Ref: ${safe.relPath}:${s}-${actualEnd}]\n${body}`;
   } catch (err) {
     return `Error reading ${safe.relPath}: ${err instanceof Error ? err.message : String(err)}`;
   }
@@ -430,7 +423,7 @@ export function judgeReadFile(
 /**
  * 解析并读取带行号切片的文件指针（支持 `path:start-end`、`path:start` 或纯 `path`）：
  * - 当未指定行号且目标为执行轨迹/日志（`exec_*.md` / `live_*.md` / `*.log` / `*.jsonl`）时，
- *   默认取尾部最近 `defaultMaxLines` 行（关键结论通常在后半段），避免像旧版那样死截前 100 行丢掉突破证据。
+ *   默认取尾部最近 `defaultMaxLines` 行（大文件直接从尾部 256KB 有界读取，绝不整文件入堆）。
  */
 export function judgeReadFileRef(
   challengeDir: string,
@@ -451,8 +444,22 @@ export function judgeReadFileRef(
   const isTraceOrLog = /(?:^|\/)(?:exec_|live_)[^/]+\.md$|\.(?:log|jsonl)$/i.test(safe.relPath);
   if (isTraceOrLog) {
     const total = countSafeFileLines(challengeDir, safe.relPath);
-    if (typeof total === "number" && total > defaultMaxLines) {
-      return judgeReadFile(challengeDir, safe.relPath, total - defaultMaxLines + 1, total);
+    if (typeof total === "number") {
+      if (total > defaultMaxLines) {
+        return judgeReadFile(challengeDir, safe.relPath, total - defaultMaxLines + 1, total);
+      }
+      return judgeReadFile(challengeDir, safe.relPath, 1, defaultMaxLines);
+    }
+    try {
+      const tail = readBoundedTailLines(safe.absPath, defaultMaxLines);
+      const rawBody = tail.lines.join("\n");
+      const body =
+        rawBody.length > MAX_READ_BYTES
+          ? `${rawBody.slice(0, MAX_READ_BYTES)}\n...[truncated at 8KB]`
+          : rawBody;
+      return `File: ${safe.relPath} (tail ${tail.lines.length} lines of ${tail.fileSizeBytes}B) [Ref: ${safe.relPath}]\n${body}`;
+    } catch (err) {
+      return `Error reading ${safe.relPath}: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
   return judgeReadFile(challengeDir, safe.relPath, 1, defaultMaxLines);
@@ -544,17 +551,10 @@ export function extractWorkerExecutionReceipt(opts: {
   };
 
   try {
-    if (fs.existsSync(opts.tracePath)) {
-      const lines = fs.readFileSync(opts.tracePath, "utf-8").split("\n");
-      for (const line of lines) {
-        if (!line.includes(opts.workerId)) continue;
-        let rec: Record<string, unknown>;
-        try {
-          rec = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (rec.workerId !== opts.workerId) continue;
+    scanJsonlFile<Record<string, unknown>>(
+      opts.tracePath,
+      (rec) => {
+        if (rec.workerId !== opts.workerId) return;
         const t = String(rec.type ?? "");
         if (t === "tool_execution_start") {
           toolCalls += 1;
@@ -604,8 +604,9 @@ export function extractWorkerExecutionReceipt(opts: {
             }
           }
         }
-      }
-    }
+      },
+      { preFilter: (raw) => raw.includes(opts.workerId), followSymlinks: true },
+    );
   } catch {
     // Fail-open on malformed trace
   }
@@ -704,7 +705,7 @@ export function writeLeadHandoffArtifact(opts: {
       }
     }
     const content = lines.join("\n").slice(0, 3600) + "\n";
-    fs.writeFileSync(fullPath, content, "utf-8");
+    atomicWriteFileSync(fullPath, content);
     const realFull = fs.realpathSync(fullPath);
     return path.relative(resolveChallengeRoot(opts.challengeDir), realFull);
   } catch {

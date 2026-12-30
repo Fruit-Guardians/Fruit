@@ -132,6 +132,7 @@ export function writeIsolatedModelsJson(
   workerId: string,
   role: LlmUsageRecord["role"],
   laneIndex?: number,
+  proxyAuthToken?: string,
 ): void {
   fs.mkdirSync(agentDir, { recursive: true });
   const isDeepSeek = modelId.toLowerCase().includes("deepseek");
@@ -171,7 +172,7 @@ export function writeIsolatedModelsJson(
       deepseek: {
         baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
         api: "openai-completions",
-        apiKey: "local-proxy",
+        apiKey: proxyAuthToken || "local-proxy",
         headers: {
           "x-fruit-worker-id": workerId,
           "x-fruit-role": role,
@@ -392,6 +393,7 @@ export class PiRpcWorker {
       this.workerId,
       this.options.role ?? "executor",
       this.options.laneIndex,
+      this.workerToken,
     );
 
     const workerCfg: WorkerConfigFile = {

@@ -24,6 +24,7 @@ export { runReasoner } from "./reasoner.js";
 
 export function createDefaultStrategyHooks(options: {
   proxyPort: () => number;
+  proxyAuthToken?: () => string;
   modelId: string;
   benchmarkHost?: string;
   offline?: boolean;
@@ -48,10 +49,12 @@ export function createDefaultStrategyHooks(options: {
         { proxyPort: options.proxyPort(), benchmarkHost: options.benchmarkHost },
         workerId,
         crashReason,
+        options.proxyAuthToken?.(),
       ),
     reason: async (ch, store, hasUnstartedChallenges, meta) =>
       runReasoner(ch, store, {
         proxyPort: options.proxyPort(),
+        proxyAuthToken: options.proxyAuthToken?.(),
         modelId: options.modelId,
         hasUnstartedChallenges,
         meta,
@@ -59,6 +62,7 @@ export function createDefaultStrategyHooks(options: {
     runLeadSession: async (ctx) =>
       runLeadOrchestrator(ctx, {
         proxyPort: options.proxyPort(),
+        proxyAuthToken: options.proxyAuthToken?.(),
         modelId: options.modelId,
       }),
     runDeepSession: async (ctx) => runDeepOrchestrator(ctx),

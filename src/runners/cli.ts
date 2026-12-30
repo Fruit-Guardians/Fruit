@@ -506,11 +506,13 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     visionBaseUrl,
     visionApiKey,
     visionModel,
+    requireV1Auth: true,
   });
 
   await proxy.start();
   const strategy = createDefaultStrategyHooks({
     proxyPort: () => proxy.getPort(),
+    proxyAuthToken: () => proxy.getInternalLlmToken(),
     modelId: profile.model,
   });
 
@@ -754,6 +756,7 @@ async function main(): Promise<void> {
     visionBaseUrl,
     visionApiKey,
     visionModel,
+    requireV1Auth: true,
   });
 
   const ui = new TerminalUI({
@@ -839,6 +842,7 @@ async function main(): Promise<void> {
 
   const strategy = createDefaultStrategyHooks({
     proxyPort: () => proxy.getPort(),
+    proxyAuthToken: () => proxy.getInternalLlmToken(),
     modelId: profile.model,
     benchmarkHost,
     offline: Boolean(profile.offline),

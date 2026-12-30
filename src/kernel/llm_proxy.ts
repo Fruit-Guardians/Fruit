@@ -1,6 +1,19 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import {
+  applyObservationMasking,
+  extractBearerToken,
+  extractUsageFromJson,
+  isLeadWorkerId,
+  MAX_ERROR_BODY_BYTES,
+  MAX_PROXY_RESPONSE_BYTES,
+  readBoundedResponseBuffer,
+  readRequestBody,
+  resolveObservationMaskWatermark,
+  validateV1ForwardRequest,
+} from "./proxy_helpers.js";
 import {
   forwardSseStream,
   transformNonStreamingCompletion,
@@ -20,6 +33,8 @@ import type {
   LlmUsageRecord,
   PacingAndSyncResponse,
 } from "./types.js";
+
+export { applyObservationMasking, resolveObservationMaskWatermark };
 
 export interface RegisteredWorkerContext {
   workerId: string;
@@ -75,132 +90,16 @@ export interface LlmProxyOptions {
   reasoningLoopOptions?: ReasoningLoopGuardOptions;
   runawayToolInputOptions?: RunawayToolInputOptions;
   retryBackoffMs?: number[];
+  /** 可选：强制 `/v1/chat/completions` 校验已注册 Worker Token 或 L0 内部令牌（默认兼容单测，生产入口可显式开启） */
+  requireV1Auth?: boolean;
   onFirstUsage?: (rawUsage: Record<string, unknown>) => void;
-}
-
-const HIGH_SIGNAL_TOOL_RE = /\[FLAG ACCEPTED\]|\[SYSTEM\]|\buid=\d+\(|root:[^:\n]*:0:0:|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/;
-/** Lead 长会话的历史 read_file 切片已带无损 [Ref: ...] 指针，仅强制豁免已验收与系统级指令，避免含 uid=/root: 的旧切片永久撑爆上下文 */
-const LEAD_CRITICAL_SIGNAL_RE = /\[FLAG ACCEPTED\]|\[SYSTEM\]/;
-const ARCHIVED_PATH_RE = /archived at ([^\s\]—]+)/;
-const SLICE_REF_RE = /\[Ref:\s*([^\]]+)\]/;
-
-/**
- * 确定性观测掩码（Observation Masking）：
- * 将 `idx < cutIndexExclusive` 的历史冗长 `tool` 返回体折叠为单行归档指针，
- * 同时保留最近输出、Assistant 推理链以及高信号突破（Worker 保留 Flag/UID/私钥；Lead 仅豁免 Flag/SYSTEM 并保留无损 `[Ref: ...]` 指针）。
- * 配合 `LocalLlmProxy` 的粘性水位线使用，可大幅延长上下文寿命且不破坏后续轮次的 KV-Cache 前缀。
- */
-export function applyObservationMasking(
-  messages: Array<Record<string, unknown>>,
-  cutIndexExclusive: number,
-  minCharsToMask = 600,
-  opts?: { leadSession?: boolean },
-): { messages: Array<Record<string, unknown>>; maskedCount: number; savedChars: number } {
-  if (cutIndexExclusive <= 0 || !Array.isArray(messages) || messages.length === 0) {
-    return { messages, maskedCount: 0, savedChars: 0 };
-  }
-
-  const keepSignalRe = opts?.leadSession ? LEAD_CRITICAL_SIGNAL_RE : HIGH_SIGNAL_TOOL_RE;
-  let maskedCount = 0;
-  let savedChars = 0;
-  const limit = Math.min(cutIndexExclusive, messages.length);
-
-  const out = messages.map((msg, idx) => {
-    if (idx >= limit || msg.role !== "tool" || typeof msg.content !== "string") {
-      return msg;
-    }
-    const content = msg.content;
-    if (
-      content.length < minCharsToMask ||
-      content.startsWith("[masked-observation:") ||
-      keepSignalRe.test(content)
-    ) {
-      return msg;
-    }
-
-    const archiveMatch = ARCHIVED_PATH_RE.exec(content);
-    const refMatch = SLICE_REF_RE.exec(content);
-    const archivePart = archiveMatch?.[1]
-      ? `; full output at ${archiveMatch[1]}`
-      : refMatch?.[1]
-        ? `; [Ref: ${refMatch[1]}]`
-        : "";
-    const teamSyncLines = content
-      .split("\n")
-      .filter((line) => line.startsWith("[TEAM SYNC]"))
-      .slice(-2);
-
-    const placeholder = [
-      `[masked-observation: ${content.length} chars omitted${archivePart}]`,
-      ...teamSyncLines,
-    ].join("\n");
-
-    maskedCount += 1;
-    savedChars += Math.max(0, content.length - placeholder.length);
-    return { ...msg, content: placeholder };
-  });
-
-  return { messages: out, maskedCount, savedChars };
-}
-
-function readRequestBody(req: http.IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (c: Buffer) => chunks.push(c));
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
-}
-
-function extractUsageFromJson(obj: Record<string, unknown>): {
-  prompt: number;
-  cached: number;
-  completion: number;
-} | null {
-  const usage = obj.usage as Record<string, unknown> | undefined;
-  if (!usage || typeof usage !== "object") return null;
-  const prompt = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
-  const completion = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
-  const details = usage.prompt_tokens_details as Record<string, unknown> | undefined;
-  const cached = Number(
-    details?.cached_tokens ??
-      details?.cached_input_tokens ??
-      usage.cached_tokens ??
-      usage.prompt_cache_hit_tokens ??
-      usage.cache_read_input_tokens ??
-      0,
-  );
-  return { prompt, cached, completion };
 }
 
 /**
  * L0 本地 127.0.0.1 HTTP 代理（控制面核心枢纽），承担两类职责：
- * 1. `/v1/*` LLM 转发面：
- *    - 物理密钥洁净室：真实 API Key 仅存本进程，Worker 仅持占位 `local-proxy` 访问本地代理。
- *    - Hosted 兼容降级（`https -> http://*.tsecbench.gw`）、多 Key 轮询与跨供应商首字节前故障转移。
- *    - 角色路由：`executor` 走主模型；`reasoner` / `advisor` / `sniper` 自动路由至强模型或异构模型池。
- *    - 流式护栏与精确遥测：委托 `sse_bridge.ts` 做工具自愈/熔断，统计 `prompt_tokens` / `cached_tokens` 并在超阈值时触发 CTX-RESET。
- * 2. `/internal/*` 受鉴权 IPC 面：
- *    - 供 Pi 扩展通过 `x-fruit-worker-token` 上报 Flag、资产、获取节奏/团队同步行以及执行 Depth=1 委派。
+ * 1. `/v1/chat/completions` LLM 转发面：严格方法/路径白名单 + Token 身份绑定 + Hosted 降级 + 流式护栏与遥测；
+ * 2. `/internal/*` 受鉴权 IPC 面：供 Pi 扩展经 `x-fruit-worker-token` 上报 Flag/资产、获取节奏同步、视觉分析与 Depth=1 委派。
  */
-/**
- * 计算每个 Worker 生效的粘性观测掩码水位线（Tokens）：
- * - 若显式配置了 `options.observationMaskWatermarkTokens` 或 `FRUIT_MASK_WATERMARK_TOKENS`，尊重显式值（含 0 禁用）；
- * - 否则按 Worker 真实 `contextResetTokens` 的 70% 动态联动（下限 120k，如 DeepSeek 650k -> 455k），
- *   避免沿用旧 200k 固定值在深度会话中途过早腰斩上下文并打穿 KV-Cache。
- */
-export function resolveObservationMaskWatermark(
-  explicitWatermark: number | undefined,
-  contextResetTokens: number | undefined,
-  modelName?: string,
-): number {
-  if (explicitWatermark !== undefined) return explicitWatermark;
-  if (typeof contextResetTokens === "number" && Number.isFinite(contextResetTokens) && contextResetTokens > 0) {
-    return Math.max(120_000, Math.round(contextResetTokens * 0.7));
-  }
-  return modelName?.toLowerCase().includes("deepseek") ? 450_000 : 200_000;
-}
-
 export class LocalLlmProxy {
   private readonly upstreamBaseUrl: string;
   private readonly apiKeys: string[];
@@ -219,6 +118,8 @@ export class LocalLlmProxy {
   private readonly reasoningLoopOptions?: ReasoningLoopGuardOptions;
   private readonly runawayToolInputOptions?: RunawayToolInputOptions;
   private readonly retryBackoffMs: number[];
+  private readonly requireV1Auth: boolean;
+  private readonly internalLlmToken = crypto.randomBytes(24).toString("hex");
   private readonly onFirstUsage?: (rawUsage: Record<string, unknown>) => void;
   private keyCursor = 0;
 
@@ -301,7 +202,12 @@ export class LocalLlmProxy {
     this.reasoningLoopOptions = options.reasoningLoopOptions;
     this.runawayToolInputOptions = options.runawayToolInputOptions;
     this.retryBackoffMs = options.retryBackoffMs ?? [500, 1500, 3000];
+    this.requireV1Auth = Boolean(options.requireV1Auth);
     this.onFirstUsage = options.onFirstUsage;
+  }
+
+  getInternalLlmToken(): string {
+    return this.internalLlmToken;
   }
 
   async start(): Promise<number> {
@@ -319,10 +225,12 @@ export class LocalLlmProxy {
   }
 
   async stop(): Promise<void> {
-    if (!this.server) return;
-    await new Promise<void>((resolve) => this.server!.close(() => resolve()));
+    const srv = this.server;
     this.server = null;
     this.port = 0;
+    if (!srv) return;
+    srv.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 
   getPort(): number {
@@ -339,14 +247,22 @@ export class LocalLlmProxy {
   }
 
   registerChallengeLog(challengeCode: string, proxyLogPath: string, pass?: number): void {
+    this.unregisteredChallenges.delete(challengeCode);
     this.challengeLogOwners.set(challengeCode, { challengeCode, proxyLogPath, pass });
   }
 
   /** 记录每道题关联的非 Worker 长会话 ID（如 s1-p1-lead），离槽时同步回收其粘性掩码状态防内存泄漏 */
   private challengeLeadIds = new Map<string, Set<string>>();
+  /** 记录已离槽题目，防止在途请求晚于 unregisterChallengeLog 返回后回填残留水位 */
+  private unregisteredChallenges = new Set<string>();
 
   unregisterChallengeLog(challengeCode: string): void {
     this.challengeLogOwners.delete(challengeCode);
+    this.unregisteredChallenges.add(challengeCode);
+    if (this.unregisteredChallenges.size > 500) {
+      const oldest = this.unregisteredChallenges.values().next().value;
+      if (oldest) this.unregisteredChallenges.delete(oldest);
+    }
     const ids = this.challengeLeadIds.get(challengeCode);
     if (ids) {
       for (const id of ids) {
@@ -543,11 +459,32 @@ export class LocalLlmProxy {
     res: http.ServerResponse,
     urlPath: string,
   ): Promise<void> {
+    const v1Check = validateV1ForwardRequest(req.method, urlPath);
+    if (!v1Check.ok) {
+      res.writeHead(v1Check.status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: v1Check.error }));
+      return;
+    }
+
+    // 校验 Bearer Token：命中已注册 workerToken 时以令牌身份为准（杜绝伪造 x-fruit-worker-id 毒化他人水位）；
+    // 开启 requireV1Auth 时拒绝未知/占位令牌
+    const bearer = extractBearerToken(req);
+    const authedWorker = bearer ? this.workersByToken.get(bearer) : undefined;
+    const isInternalAuthed = bearer.length > 0 && bearer === this.internalLlmToken;
+    if (this.requireV1Auth && !authedWorker && !isInternalAuthed) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "unauthorized_llm_proxy_request" }));
+      return;
+    }
+
     const startTs = Date.now();
     const rawBody = await readRequestBody(req);
-    const workerId = String(req.headers["x-fruit-worker-id"] ?? "unknown");
+    if (res.destroyed || res.writableEnded) return;
+    const workerId = authedWorker ? authedWorker.workerId : String(req.headers["x-fruit-worker-id"] ?? "unknown");
     const role = (String(req.headers["x-fruit-role"] ?? "executor") as LlmUsageRecord["role"]);
-    const headerChallengeCode = String(req.headers["x-fruit-challenge-code"] ?? "").trim();
+    const headerChallengeCode = authedWorker
+      ? authedWorker.challengeCode
+      : String(req.headers["x-fruit-challenge-code"] ?? "").trim();
 
     let bodyToSend = rawBody;
     let modelName = "unknown";
@@ -588,8 +525,8 @@ export class LocalLlmProxy {
 
         // 粘性水位观测掩码（KV-Cache 友好）：
         // - 对 executor / sniper / conclude：保留最近 8 条 tool 消息原貌；
-        // - 对持续在线 Lead 长会话（workerId 为 lead 或 *-lead）：保留最近 6 条 tool 消息原貌，折叠更早大段 read_file/wait_events 且保留 [Ref: ...]。
-        const isLeadSession = workerId === "lead" || workerId.endsWith("-lead");
+        // - 对持续在线 Lead 长会话（含 lead / lead-p1 / s1-p1-lead）：保留最近 6 条 tool 消息原貌，折叠更早大段切片并保留 [Ref: ...]。
+        const isLeadSession = isLeadWorkerId(workerId);
         if (
           Array.isArray(parsed.messages) &&
           (role === "executor" || role === "sniper" || role === "conclude" || isLeadSession)
@@ -597,29 +534,41 @@ export class LocalLlmProxy {
           const msgs = parsed.messages as Array<Record<string, unknown>>;
           const currentCtx = this.workerContextTokens.get(workerId) ?? 0;
           let cutIndex = this.workerMaskedCutIndex.get(workerId) ?? 0;
+          // 会话因 fork/重试变短时同步夹紧旧 cutIndex，避免把新消息全部误折
+          if (cutIndex > msgs.length) {
+            cutIndex = 0;
+            this.workerMaskedCutIndex.delete(workerId);
+            this.workerLastMaskWatermark.delete(workerId);
+          }
           const lastWatermark = this.workerLastMaskWatermark.get(workerId) ?? 0;
           const keepRecentTools = isLeadSession ? 6 : 8;
-          const regWorker = Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
+          const regWorker = authedWorker ?? Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
           const effectiveWatermark = resolveObservationMaskWatermark(
             this.explicitMaskWatermarkTokens,
             regWorker?.contextResetTokens,
             modelName,
           );
+          // 首次触达 effectiveWatermark 时触发掩码；之后若掩码后实时上下文再次回升至 effectiveWatermark 且新增足够未掩码工具消息，允许安全推进二次切点
+          const nextThreshold = lastWatermark === 0
+            ? effectiveWatermark
+            : Math.min(lastWatermark + effectiveWatermark, Math.max(effectiveWatermark, Math.round(effectiveWatermark * 1.15)));
 
           if (
             (role === "executor" || role === "sniper" || isLeadSession) &&
             effectiveWatermark > 0 &&
-            currentCtx >= lastWatermark + effectiveWatermark
+            currentCtx >= nextThreshold
           ) {
             const toolIndices: number[] = [];
             for (let i = 0; i < msgs.length; i++) {
               if (msgs[i]?.role === "tool") toolIndices.push(i);
             }
             if (toolIndices.length > keepRecentTools) {
-              const nextCut = Math.max(cutIndex, toolIndices[toolIndices.length - keepRecentTools]);
-              cutIndex = nextCut;
-              this.workerMaskedCutIndex.set(workerId, cutIndex);
-              this.workerLastMaskWatermark.set(workerId, currentCtx);
+              const candidateCut = toolIndices[toolIndices.length - keepRecentTools];
+              if (candidateCut > cutIndex) {
+                cutIndex = candidateCut;
+                this.workerMaskedCutIndex.set(workerId, cutIndex);
+                this.workerLastMaskWatermark.set(workerId, currentCtx);
+              }
             }
           }
 
@@ -731,11 +680,7 @@ export class LocalLlmProxy {
     for (let tIdx = 0; tIdx < targets.length; tIdx++) {
       const target = targets[tIdx];
       const hasNextTarget = tIdx < targets.length - 1;
-      const tNormPath =
-        target.baseUrl.endsWith("/v1") && urlPath.startsWith("/v1/")
-          ? urlPath.slice(3)
-          : urlPath;
-      const targetUrl = `${target.baseUrl}${tNormPath}`;
+      const targetUrl = `${target.baseUrl}${target.baseUrl.endsWith("/v1") ? v1Check.canonicalPath.slice(3) : v1Check.canonicalPath}`;
 
       let targetBody = bodyToSend;
       let effectiveModel = modelName;
@@ -754,6 +699,7 @@ export class LocalLlmProxy {
       }
 
       for (let attempt = 0; attempt < target.attempts; attempt++) {
+        if (res.destroyed || res.writableEnded) return;
         const keyIdx =
           target.keys === this.apiKeys
             ? (startCursor + attempt) % target.keys.length
@@ -775,9 +721,9 @@ export class LocalLlmProxy {
         headersTimer.unref();
         try {
           upstreamRes = await fetch(targetUrl, {
-            method: req.method ?? "POST",
+            method: "POST",
             headers: upstreamHeaders,
-            body: req.method === "GET" || req.method === "HEAD" ? undefined : new Uint8Array(targetBody),
+            body: new Uint8Array(targetBody),
             signal: headersAbort.signal,
           });
           clearTimeout(headersTimer);
@@ -792,6 +738,7 @@ export class LocalLlmProxy {
             reqRetries += 1;
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
             await sleep(backoff);
+            if (res.destroyed || res.writableEnded) return;
             continue;
           }
           break;
@@ -804,8 +751,19 @@ export class LocalLlmProxy {
           upstreamRes.status === 429 ||
           upstreamRes.status >= 500;
         if (retryable) {
-          res.off("close", onClientClose);
-          lastErrorText = await upstreamRes.text();
+          try {
+            const errBuf = await readBoundedResponseBuffer(upstreamRes, {
+              maxBytes: MAX_ERROR_BODY_BYTES,
+              timeoutMs: Math.min(15_000, this.streamIdleTimeoutMs),
+              externalAbort: headersAbort,
+            });
+            lastErrorText = errBuf.toString("utf-8");
+          } catch (readErr) {
+            lastErrorText = JSON.stringify({ error: readErr instanceof Error ? readErr.message : String(readErr) });
+          } finally {
+            res.off("close", onClientClose);
+          }
+          if (res.destroyed || res.writableEnded) return;
           if (target.keys === this.apiKeys) {
             this.keyCursor = (keyIdx + 1) % this.apiKeys.length;
           }
@@ -816,6 +774,7 @@ export class LocalLlmProxy {
             reqRetries += 1;
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
             await sleep(backoff);
+            if (res.destroyed || res.writableEnded) return;
             continue;
           }
           if (hasNextTarget) {
@@ -879,6 +838,7 @@ export class LocalLlmProxy {
               reqRetries += 1;
               const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
               await sleep(backoff);
+              if (res.destroyed || res.writableEnded) return;
               continue;
             }
             if (hasNextTarget) break;
@@ -888,15 +848,25 @@ export class LocalLlmProxy {
             return;
           }
         } else {
-          res.off("close", onClientClose);
-          res.writeHead(upstreamRes.status, responseHeaders);
-          const rawBuf = Buffer.from(await upstreamRes.arrayBuffer());
+          // 非流式响应必须先带超时读完并校验完整响应体，再写出 HTTP 状态头，杜绝中途报错往 200 响应吐脏数据
+          let rawBuf: Buffer;
+          try {
+            rawBuf = await readBoundedResponseBuffer(upstreamRes, {
+              maxBytes: MAX_PROXY_RESPONSE_BYTES,
+              timeoutMs: Math.max(this.streamIdleTimeoutMs, 60_000),
+              externalAbort: headersAbort,
+            });
+          } finally {
+            res.off("close", onClientClose);
+          }
+          if (res.destroyed || res.writableEnded) return;
           ttftMs = Date.now() - startTs;
           const transformed = transformNonStreamingCompletion(rawBuf, declaredTools, extractUsageFromJson);
           capturedUsage = transformed.usage;
           capturedRawUsage = transformed.rawUsage;
           capturedFinishReason = transformed.finishReason;
           for (const g of transformed.guards) reqGuards.add(g);
+          res.writeHead(upstreamRes.status, responseHeaders);
           if (!res.writableEnded) res.end(transformed.body);
         }
 
@@ -933,6 +903,10 @@ export class LocalLlmProxy {
             chUsage.completion += usageVals.completion;
             chUsage.requests += 1;
             this.usageByChallenge.set(effectiveChallengeCode, chUsage);
+            if (this.usageByChallenge.size > 500) {
+              const oldest = this.usageByChallenge.keys().next().value;
+              if (oldest && oldest !== effectiveChallengeCode) this.usageByChallenge.delete(oldest);
+            }
           }
 
           if (logOwner) {
@@ -956,34 +930,53 @@ export class LocalLlmProxy {
               ...(upstreamRes.status >= 400 ? { error: `http_${upstreamRes.status}` } : {}),
               ...(isFirstRawUsage && capturedRawUsage ? { raw_usage: capturedRawUsage } : {}),
             };
-            fs.appendFileSync(logOwner.proxyLogPath, `${JSON.stringify(logRecord)}\n`);
+            try {
+              fs.appendFileSync(logOwner.proxyLogPath, `${JSON.stringify(logRecord)}\n`);
+            } catch {
+              // Ignore proxy log write error after response was sent
+            }
           }
 
-          if (capturedUsage && (workerId === "lead" || workerId.endsWith("-lead"))) {
-            // 仅追踪 Lead 自身的 prompt_tokens 供 L2 粘性掩码使用，绝不触发执行 Worker 的 onContextThreshold
-            const prevLeadCtx = this.workerContextTokens.get(workerId) ?? 0;
-            this.workerContextTokens.set(workerId, Math.max(usageVals.prompt, prevLeadCtx));
-            if (effectiveChallengeCode) {
+          // 仅当 Lead 所属挑战未被显式离槽时更新内存上下文水位，杜绝在途请求晚于 unregister 返回时回填泄漏 Map
+          if (capturedUsage && isLeadWorkerId(workerId) && (!effectiveChallengeCode || !this.unregisteredChallenges.has(effectiveChallengeCode))) {
+            // 存储实时 prompt_tokens（非单调 Math.max），使掩码后的真实降幅与二次水位增长均准确可见
+            if (usageVals.prompt > 0) {
+              this.workerContextTokens.set(workerId, usageVals.prompt);
+              const prevWm = this.workerLastMaskWatermark.get(workerId) ?? 0;
+              if (prevWm > 0 && usageVals.prompt < prevWm) {
+                this.workerLastMaskWatermark.set(workerId, usageVals.prompt);
+              }
+            }
+            if (effectiveChallengeCode && !this.unregisteredChallenges.has(effectiveChallengeCode)) {
               const set = this.challengeLeadIds.get(effectiveChallengeCode) ?? new Set<string>();
               set.add(workerId);
               this.challengeLeadIds.set(effectiveChallengeCode, set);
             }
           }
 
-          if (capturedUsage && exactWorker && role !== "reasoner" && role !== "advisor") {
-            const effectiveCtx = Math.max(
-              usageVals.prompt,
-              this.workerContextTokens.get(exactWorker.workerId) ?? 0,
-            );
-            this.workerContextTokens.set(exactWorker.workerId, effectiveCtx);
+          if (
+            capturedUsage &&
+            exactWorker &&
+            this.workersByToken.has(exactWorker.workerToken) &&
+            role !== "reasoner" &&
+            role !== "advisor"
+          ) {
+            if (usageVals.prompt > 0) {
+              this.workerContextTokens.set(exactWorker.workerId, usageVals.prompt);
+              const prevWm = this.workerLastMaskWatermark.get(exactWorker.workerId) ?? 0;
+              if (prevWm > 0 && usageVals.prompt < prevWm) {
+                this.workerLastMaskWatermark.set(exactWorker.workerId, usageVals.prompt);
+              }
+            }
+            const liveCtx = this.workerContextTokens.get(exactWorker.workerId) ?? usageVals.prompt;
 
             if (
               exactWorker.contextResetTokens > 0 &&
-              effectiveCtx >= exactWorker.contextResetTokens &&
+              liveCtx >= exactWorker.contextResetTokens &&
               !this.contextThresholdFired.has(exactWorker.workerId)
             ) {
               this.contextThresholdFired.add(exactWorker.workerId);
-              exactWorker.onContextThreshold?.(exactWorker.workerId, effectiveCtx);
+              exactWorker.onContextThreshold?.(exactWorker.workerId, liveCtx);
             }
           }
         }

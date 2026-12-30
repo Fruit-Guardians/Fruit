@@ -872,3 +872,118 @@ test("LocalLlmProxy /internal/vision forwards images over isolated L0 vision cha
     fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+test("Wave 1 LocalLlmProxy hardening: strict /v1/chat/completions allowlist, requireV1Auth, workerToken binding, and NaN usage safety", async () => {
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as Record<string, unknown>;
+      seen.push({ url: req.url ?? "", body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: {
+            prompt_tokens: "not-a-number",
+            completion_tokens: 12,
+            prompt_tokens_details: { cached_tokens: null },
+          },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
+  const upPort = (upstream.address() as { port: number }).port;
+
+  const dir = makeTempDir("fruit-w1-proxy-");
+  const proxyLogPath = path.join(dir, "llm_proxy.jsonl");
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKeys: ["sk-up"],
+    requireV1Auth: true,
+    hosted: false,
+  });
+  const port = await proxy.start();
+  try {
+    proxy.registerWorker({
+      workerId: "w-real",
+      workerToken: "tok-real-worker",
+      challengeCode: "ch-auth",
+      challengeDir: dir,
+      proxyLogPath,
+      pass: 1,
+      deadlineMs: Date.now() + 60_000,
+      contextResetTokens: 200_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    // 1. Disallowed method / path rejected before touching upstream
+    const getModels = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+      headers: { authorization: `Bearer ${proxy.getInternalLlmToken()}` },
+    });
+    assert.equal(getModels.status, 405);
+
+    const badPath = await fetch(`http://127.0.0.1:${port}/v1/files`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${proxy.getInternalLlmToken()}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(badPath.status, 404);
+
+    const queryPath = await fetch(`http://127.0.0.1:${port}/v1/chat/completions?foo=1`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${proxy.getInternalLlmToken()}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(queryPath.status, 400);
+
+    // 2. Unauthorized caller rejected when requireV1Auth=true
+    const unauth = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: "Bearer local-proxy" },
+      body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(unauth.status, 401);
+    assert.equal(seen.length, 0);
+
+    // 3. Registered workerToken overrides spoofed x-fruit-worker-id and NaN usage never poisons totals
+    const authed = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer tok-real-worker",
+        "x-fruit-worker-id": "spoofed-victim",
+        "x-fruit-challenge-code": "spoofed-ch",
+      },
+      body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(authed.status, 200);
+    assert.equal(seen.length, 1);
+
+    const totals = proxy.getTotalUsage();
+    assert.equal(Number.isFinite(totals.prompt), true);
+    assert.equal(totals.prompt, 0);
+    assert.equal(totals.completion, 12);
+
+    const rows = fs.readFileSync(proxyLogPath, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].workerId, "w-real", "workerToken identity must override spoofed header");
+  } finally {
+    proxy.unregisterWorker("tok-real-worker");
+    await proxy.stop();
+    upstream.closeAllConnections?.();
+    await new Promise<void>((r) => upstream.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

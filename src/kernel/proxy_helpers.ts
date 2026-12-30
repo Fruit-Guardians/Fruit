@@ -1,0 +1,247 @@
+/**
+ * L0 本地 LLM 代理纯辅助函数（从 llm_proxy.ts 拆出以保持微内核单文件 < 1000 行）：
+ * - 有界请求体读取（防无限内存与断连挂死）、`/v1/*` 严格方法/路径白名单校验与 Bearer Token 解析；
+ * - 抗 `NaN` 毒化的用量提取器、兼容多段数组内容的 L2 确定性观测掩码与动态水位计算；
+ * - 带超时的上游响应体读取，避免非流式/重试错体卡死代理线程。
+ */
+import type http from "node:http";
+
+export const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024;
+export const MAX_PROXY_RESPONSE_BYTES = 32 * 1024 * 1024;
+export const MAX_ERROR_BODY_BYTES = 256 * 1024;
+
+const HIGH_SIGNAL_TOOL_RE =
+  /\[FLAG ACCEPTED\]|\[SYSTEM\]|\buid=\d+\(|root:[^:\n]*:0:0:|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/;
+/** Lead 长会话的历史 read_file 切片已带无损 [Ref: ...] 指针，仅强制豁免已验收与系统级指令，避免含 uid=/root: 的旧切片永久撑爆上下文 */
+const LEAD_CRITICAL_SIGNAL_RE = /\[FLAG ACCEPTED\]|\[SYSTEM\]/;
+const ARCHIVED_PATH_RE = /archived at ([^\s\]—]+)/;
+const SLICE_REF_RE = /\[Ref:\s*([^\]]+)\]/;
+
+/** 识别所有形态的 Lead 长会话 ID（含 `lead`、`lead-p1`、`s1-p1-lead`、`s1-p2-lead-2`） */
+export function isLeadWorkerId(workerId: string): boolean {
+  return /^(?:lead(?:(?:-p\d+)?(?:-\d+)?)?|.*-lead(?:-\d+)?)$/i.test(workerId.trim());
+}
+
+/** 从 Authorization 头提取 Bearer Token（大小写不敏感） */
+export function extractBearerToken(req: http.IncomingMessage): string {
+  const auth = String(req.headers.authorization ?? "").trim();
+  const m = /^bearer\s+(.+)$/i.exec(auth);
+  return m?.[1]?.trim() ?? "";
+}
+
+/**
+ * 严格白名单校验 `/v1/*` 转发请求：
+ * 仅允许 `POST /v1/chat/completions`（拒绝 `..` 路径穿越、查询串、`/v1/files` 等敏感端点及 `GET`/`DELETE` 等方法）。
+ */
+export function validateV1ForwardRequest(
+  method: string | undefined,
+  rawUrl: string,
+): { ok: true; canonicalPath: "/v1/chat/completions" } | { ok: false; status: number; error: string } {
+  const m = (method ?? "POST").toUpperCase();
+  if (m !== "POST") {
+    return { ok: false, status: 405, error: `method_not_allowed:${m}` };
+  }
+  if (rawUrl.includes("..") || rawUrl.includes("?") || rawUrl.includes("#") || rawUrl.includes("%")) {
+    return { ok: false, status: 400, error: "forbidden_v1_path" };
+  }
+  const normalized = rawUrl.replace(/\/+$/, "");
+  if (normalized !== "/v1/chat/completions") {
+    return { ok: false, status: 404, error: "unsupported_v1_endpoint" };
+  }
+  return { ok: true, canonicalPath: "/v1/chat/completions" };
+}
+
+/** 读取有界字节上限的 HTTP 请求体，并在客户端中止或超限时立即拒绝 */
+export function readRequestBody(req: http.IncomingMessage, maxBytes = MAX_PROXY_REQUEST_BYTES): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let done = false;
+    const finishErr = (err: Error) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    };
+    req.on("data", (c: Buffer) => {
+      if (done) return;
+      total += c.byteLength;
+      if (total > maxBytes) {
+        req.destroy();
+        finishErr(new Error(`request_body_too_large (${total} > ${maxBytes} bytes)`));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("aborted", () => finishErr(new Error("request_aborted")));
+    req.on("error", (err) => finishErr(err instanceof Error ? err : new Error(String(err))));
+  });
+}
+
+function safeNonNegInt(val: unknown): number {
+  const n = Number(val ?? 0);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+}
+
+/** 抗 `NaN` 毒化的用量提取器：非有限值统一归零，防止单次畸形上游响应污染全局累计统计 */
+export function extractUsageFromJson(obj: Record<string, unknown>): {
+  prompt: number;
+  cached: number;
+  completion: number;
+} | null {
+  const usage = obj.usage as Record<string, unknown> | undefined;
+  if (!usage || typeof usage !== "object") return null;
+  const prompt = safeNonNegInt(usage.prompt_tokens ?? usage.input_tokens);
+  const completion = safeNonNegInt(usage.completion_tokens ?? usage.output_tokens);
+  const details = usage.prompt_tokens_details as Record<string, unknown> | undefined;
+  const cached = safeNonNegInt(
+    details?.cached_tokens ??
+      details?.cached_input_tokens ??
+      usage.cached_tokens ??
+      usage.prompt_cache_hit_tokens ??
+      usage.cache_read_input_tokens,
+  );
+  return { prompt, cached, completion };
+}
+
+/** 带字节上限与超时的 fetch 响应体读取，防止上游非流式响应或错误页无限挂起或 OOM */
+export async function readBoundedResponseBuffer(
+  res: Response,
+  opts: { maxBytes: number; timeoutMs: number; externalAbort?: AbortController },
+): Promise<Buffer> {
+  const body = res.body;
+  if (!body) return Buffer.alloc(0);
+  const reader = body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    opts.externalAbort?.abort();
+    void reader.cancel().catch(() => undefined);
+  }, opts.timeoutMs);
+  timer.unref();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > opts.maxBytes) {
+          void reader.cancel().catch(() => undefined);
+          throw new Error(`upstream_response_too_large (${total} > ${opts.maxBytes} bytes)`);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    }
+    if (timedOut) {
+      throw new Error(`upstream_body_timeout (${opts.timeoutMs}ms)`);
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    clearTimeout(timer);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release failure
+    }
+  }
+}
+
+/**
+ * 计算每个 Worker 生效的粘性观测掩码水位线（Tokens）：
+ * - 若显式配置了 `observationMaskWatermarkTokens` 或 `FRUIT_MASK_WATERMARK_TOKENS`，尊重显式值（含 0 禁用）；
+ * - 否则按 Worker 真实 `contextResetTokens` 的 70% 动态联动（下限 120k）。
+ */
+export function resolveObservationMaskWatermark(
+  explicitWatermark: number | undefined,
+  contextResetTokens: number | undefined,
+  modelName?: string,
+): number {
+  if (explicitWatermark !== undefined) return explicitWatermark;
+  if (typeof contextResetTokens === "number" && Number.isFinite(contextResetTokens) && contextResetTokens > 0) {
+    return Math.max(120_000, Math.round(contextResetTokens * 0.7));
+  }
+  return modelName?.toLowerCase().includes("deepseek") ? 450_000 : 200_000;
+}
+
+function buildMaskedPlaceholder(content: string): string {
+  const archiveMatch = ARCHIVED_PATH_RE.exec(content);
+  const refMatch = SLICE_REF_RE.exec(content);
+  const archivePart = archiveMatch?.[1]
+    ? `; full output at ${archiveMatch[1]}`
+    : refMatch?.[1]
+      ? `; [Ref: ${refMatch[1]}]`
+      : "";
+  const teamSyncLines = content
+    .split("\n")
+    .filter((line) => line.startsWith("[TEAM SYNC]"))
+    .slice(-2);
+  return [`[masked-observation: ${content.length} chars omitted${archivePart}]`, ...teamSyncLines].join("\n");
+}
+
+/**
+ * 确定性观测掩码（Observation Masking）：
+ * 同时兼容字符串与数组分片形式的 `role: "tool"` 消息（保留非 text 如图片块），
+ * 将 `idx < cutIndexExclusive` 的历史冗长工具返回折为单行归档指针且不破 KV-Cache 前缀。
+ */
+export function applyObservationMasking(
+  messages: Array<Record<string, unknown>>,
+  cutIndexExclusive: number,
+  minCharsToMask = 600,
+  opts?: { leadSession?: boolean },
+): { messages: Array<Record<string, unknown>>; maskedCount: number; savedChars: number } {
+  if (cutIndexExclusive <= 0 || !Array.isArray(messages) || messages.length === 0) {
+    return { messages, maskedCount: 0, savedChars: 0 };
+  }
+
+  const keepSignalRe = opts?.leadSession ? LEAD_CRITICAL_SIGNAL_RE : HIGH_SIGNAL_TOOL_RE;
+  let maskedCount = 0;
+  let savedChars = 0;
+  const limit = Math.min(cutIndexExclusive, messages.length);
+
+  const out = messages.map((msg, idx) => {
+    if (idx >= limit || msg.role !== "tool") return msg;
+    if (typeof msg.content === "string") {
+      const content = msg.content;
+      if (content.length < minCharsToMask || content.startsWith("[masked-observation:") || keepSignalRe.test(content)) {
+        return msg;
+      }
+      const placeholder = buildMaskedPlaceholder(content);
+      maskedCount += 1;
+      savedChars += Math.max(0, content.length - placeholder.length);
+      return { ...msg, content: placeholder };
+    }
+    if (Array.isArray(msg.content)) {
+      let partMasked = false;
+      const mappedParts = msg.content.map((part) => {
+        if (
+          typeof part === "object" &&
+          part !== null &&
+          (part as Record<string, unknown>).type === "text" &&
+          typeof (part as Record<string, unknown>).text === "string"
+        ) {
+          const text = (part as { text: string }).text;
+          if (text.length >= minCharsToMask && !text.startsWith("[masked-observation:") && !keepSignalRe.test(text)) {
+            const placeholder = buildMaskedPlaceholder(text);
+            partMasked = true;
+            savedChars += Math.max(0, text.length - placeholder.length);
+            return { ...part, text: placeholder };
+          }
+        }
+        return part;
+      });
+      if (partMasked) {
+        maskedCount += 1;
+        return { ...msg, content: mappedParts };
+      }
+    }
+    return msg;
+  });
+
+  return { messages: out, maskedCount, savedChars };
+}

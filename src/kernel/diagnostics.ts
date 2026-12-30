@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { scanJsonlFile } from "./jsonl_stream.js";
 import { RunAccounting, accountingMarkdown } from "./run_accounting.js";
 import { newRuntimeHealth, readRuntimeHealth, healthMarkdown, type RuntimeHealth } from "./runtime_health.js";
 import type { RunEventRecord, RunSummaryMeta } from "./report.js";
@@ -112,6 +113,102 @@ function pushUniqueCap(arr: string[], item: string, cap = 6): void {
   if (!arr.includes(item) && arr.length < cap) arr.push(item);
 }
 
+interface CachedProxyChallengeStats {
+  mtimeMs: number;
+  size: number;
+  totalReqs: number;
+  byRole: Record<string, RoleLlmStats>;
+  peakByWorker: Array<[string, number]>;
+  streamGuards: Record<string, number>;
+}
+
+const MAX_PROXY_STATS_CACHE = 500;
+const proxyStatsCache = new Map<string, CachedProxyChallengeStats>();
+
+function createEmptyRoleStats(): RoleLlmStats {
+  return {
+    requests: 0,
+    promptTokens: 0,
+    cachedTokens: 0,
+    completionTokens: 0,
+    cacheHitPct: 0,
+    lengthTruncations: 0,
+    minTruncCompTokens: null,
+    maxTruncCompTokens: null,
+    truncatedCodes: [],
+    errors: 0,
+    retries: 0,
+    fallbacks: 0,
+  };
+}
+
+/** 按 (mtimeMs, size) 缓存单题 `llm_proxy.jsonl` 流式聚合结果，消除运行期频繁刷盘的 O(N²) 重扫 */
+function readChallengeProxyStats(proxyPath: string, code: string): CachedProxyChallengeStats | null {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(proxyPath);
+    if (!st.isFile()) return null;
+  } catch {
+    return null;
+  }
+  const hit = proxyStatsCache.get(proxyPath);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return hit;
+  }
+
+  let totalReqs = 0;
+  const byRole: Record<string, RoleLlmStats> = {};
+  const peakMap = new Map<string, number>();
+  const streamGuards: Record<string, number> = {};
+
+  scanJsonlFile<LlmUsageRecord>(proxyPath, (rec) => {
+    totalReqs += 1;
+    const role = rec.role || "executor";
+    const rs = (byRole[role] ??= createEmptyRoleStats());
+    rs.requests += 1;
+    rs.promptTokens += rec.prompt_tokens ?? 0;
+    rs.cachedTokens += rec.cached_tokens ?? 0;
+    rs.completionTokens += rec.completion_tokens ?? 0;
+    rs.retries += rec.retries ?? 0;
+    if (rec.fallback) rs.fallbacks += 1;
+    if ((rec.status ?? 0) >= 400 || rec.error) rs.errors += 1;
+
+    if (rec.finish_reason === "length") {
+      rs.lengthTruncations += 1;
+      const comp = rec.completion_tokens ?? 0;
+      if (comp > 0) {
+        rs.minTruncCompTokens = rs.minTruncCompTokens === null ? comp : Math.min(rs.minTruncCompTokens, comp);
+        rs.maxTruncCompTokens = rs.maxTruncCompTokens === null ? comp : Math.max(rs.maxTruncCompTokens, comp);
+      }
+      pushUniqueCap(rs.truncatedCodes, code);
+    }
+
+    if (role !== "reasoner" && role !== "advisor" && (rec.prompt_tokens ?? 0) > 0 && rec.workerId) {
+      const wKey = `${code}::${rec.workerId}`;
+      peakMap.set(wKey, Math.max(peakMap.get(wKey) ?? 0, rec.prompt_tokens));
+    }
+
+    for (const g of rec.guards ?? []) {
+      streamGuards[g] = (streamGuards[g] ?? 0) + 1;
+    }
+  });
+
+  const entry: CachedProxyChallengeStats = {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    totalReqs,
+    byRole,
+    peakByWorker: Array.from(peakMap.entries()),
+    streamGuards,
+  };
+  if (proxyStatsCache.size >= MAX_PROXY_STATS_CACHE) {
+    const oldest = proxyStatsCache.keys().next().value;
+    if (oldest !== undefined) proxyStatsCache.delete(oldest);
+  }
+  proxyStatsCache.set(proxyPath, entry);
+  return entry;
+}
+
 /**
  * 聚合单次 Run 目录下的全量确定性遥测并生成面向参数调优的健康度诊断与告警列表。
  */
@@ -128,25 +225,12 @@ export function buildRunDiagnostics(
 
   const ensureRole = (role: string): RoleLlmStats => {
     if (!llmByRole[role]) {
-      llmByRole[role] = {
-        requests: 0,
-        promptTokens: 0,
-        cachedTokens: 0,
-        completionTokens: 0,
-        cacheHitPct: 0,
-        lengthTruncations: 0,
-        minTruncCompTokens: null,
-        maxTruncCompTokens: null,
-        truncatedCodes: [],
-        errors: 0,
-        retries: 0,
-        fallbacks: 0,
-      };
+      llmByRole[role] = createEmptyRoleStats();
     }
     return llmByRole[role];
   };
 
-  // 1. 扫描所有题目目录的 llm_proxy.jsonl（兼容历史无 finish_reason 日志）
+  // 1. 流式 + 增量缓存扫描所有题目目录的 llm_proxy.jsonl（兼容历史无 finish_reason 日志）
   const codeSet = new Set<string>(summaries.map((s) => s.unique_code));
   if (fs.existsSync(absDir) && fs.statSync(absDir).isDirectory()) {
     for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
@@ -158,50 +242,38 @@ export function buildRunDiagnostics(
 
   for (const code of Array.from(codeSet).sort()) {
     const proxyPath = path.join(absDir, code, "llm_proxy.jsonl");
-    if (!fs.existsSync(proxyPath)) continue;
-    let lines: string[];
-    try {
-      lines = fs.readFileSync(proxyPath, "utf-8").split("\n");
-    } catch {
-      continue;
+    const stats = readChallengeProxyStats(proxyPath, code);
+    if (!stats) continue;
+    totalLlmReqs += stats.totalReqs;
+    for (const [role, src] of Object.entries(stats.byRole)) {
+      const dst = ensureRole(role);
+      dst.requests += src.requests;
+      dst.promptTokens += src.promptTokens;
+      dst.cachedTokens += src.cachedTokens;
+      dst.completionTokens += src.completionTokens;
+      dst.lengthTruncations += src.lengthTruncations;
+      if (src.minTruncCompTokens !== null) {
+        dst.minTruncCompTokens =
+          dst.minTruncCompTokens === null
+            ? src.minTruncCompTokens
+            : Math.min(dst.minTruncCompTokens, src.minTruncCompTokens);
+      }
+      if (src.maxTruncCompTokens !== null) {
+        dst.maxTruncCompTokens =
+          dst.maxTruncCompTokens === null
+            ? src.maxTruncCompTokens
+            : Math.max(dst.maxTruncCompTokens, src.maxTruncCompTokens);
+      }
+      for (const tc of src.truncatedCodes) pushUniqueCap(dst.truncatedCodes, tc);
+      dst.errors += src.errors;
+      dst.retries += src.retries;
+      dst.fallbacks += src.fallbacks;
     }
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let rec: LlmUsageRecord;
-      try {
-        rec = JSON.parse(line) as LlmUsageRecord;
-      } catch {
-        continue;
-      }
-      totalLlmReqs += 1;
-      const role = rec.role || "executor";
-      const rs = ensureRole(role);
-      rs.requests += 1;
-      rs.promptTokens += rec.prompt_tokens ?? 0;
-      rs.cachedTokens += rec.cached_tokens ?? 0;
-      rs.completionTokens += rec.completion_tokens ?? 0;
-      rs.retries += rec.retries ?? 0;
-      if (rec.fallback) rs.fallbacks += 1;
-      if ((rec.status ?? 0) >= 400 || rec.error) rs.errors += 1;
-
-      if (rec.finish_reason === "length") {
-        rs.lengthTruncations += 1;
-        const comp = rec.completion_tokens ?? 0;
-        if (comp > 0) {
-          rs.minTruncCompTokens = rs.minTruncCompTokens === null ? comp : Math.min(rs.minTruncCompTokens, comp);
-          rs.maxTruncCompTokens = rs.maxTruncCompTokens === null ? comp : Math.max(rs.maxTruncCompTokens, comp);
-        }
-        pushUniqueCap(rs.truncatedCodes, code);
-      }
-
-      if (role !== "reasoner" && role !== "advisor" && (rec.prompt_tokens ?? 0) > 0 && rec.workerId) {
-        const wKey = `${code}::${rec.workerId}`;
-        peakByWorker.set(wKey, Math.max(peakByWorker.get(wKey) ?? 0, rec.prompt_tokens));
-      }
-
-      for (const g of rec.guards ?? []) {
-        streamGuards[g] = (streamGuards[g] ?? 0) + 1;
-      }
+    for (const [wKey, peak] of stats.peakByWorker) {
+      peakByWorker.set(wKey, Math.max(peakByWorker.get(wKey) ?? 0, peak));
+    }
+    for (const [g, count] of Object.entries(stats.streamGuards)) {
+      streamGuards[g] = (streamGuards[g] ?? 0) + count;
     }
   }
 
@@ -258,129 +330,113 @@ export function buildRunDiagnostics(
   const ledger = new RunAccounting();
   const expectedMail = new Set<string>();
   const eventsPath = path.join(absDir, "events.jsonl");
-  if (fs.existsSync(eventsPath)) {
-    let lines: string[] = [];
-    try {
-      lines = fs.readFileSync(eventsPath, "utf-8").split("\n");
-    } catch {
-      lines = [];
-    }
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      let ev: RunEventRecord;
-      try {
-        ev = JSON.parse(line) as RunEventRecord;
-      } catch {
-        continue;
+  scanJsonlFile<RunEventRecord>(eventsPath, (ev) => {
+    ledger.observe(ev);
+    if (!ev.kind || !ev.data) return;
+    const d = ev.data;
+    if (ev.kind === "attempt_end") {
+      attempts += 1;
+      const pass = Number(d.pass ?? 1);
+      if (pass >= 2) pass2Attempts += 1;
+      const reason = String(d.exit_reason ?? "unknown");
+      exitReasons[reason] = (exitReasons[reason] ?? 0) + 1;
+      const elapsed = Number(d.elapsed_sec);
+      if (Number.isFinite(elapsed) && elapsed >= 0) {
+        totalActiveSec += elapsed;
+        hasAttemptElapsed = true;
       }
-      if (!ev || typeof ev !== "object") continue;
-      ledger.observe(ev);
-      if (!ev.kind || !ev.data) continue;
-      const d = ev.data;
-      if (ev.kind === "attempt_end") {
-        attempts += 1;
-        const pass = Number(d.pass ?? 1);
-        if (pass >= 2) pass2Attempts += 1;
-        const reason = String(d.exit_reason ?? "unknown");
-        exitReasons[reason] = (exitReasons[reason] ?? 0) + 1;
-        const elapsed = Number(d.elapsed_sec);
-        if (Number.isFinite(elapsed) && elapsed >= 0) {
-          totalActiveSec += elapsed;
-          hasAttemptElapsed = true;
-        }
-        const accepted = Number(d.accepted ?? 0);
-        const expected = Number(d.expected ?? 1);
-        if (pass === 1 && accepted < expected && Number.isFinite(elapsed) && elapsed >= 0) {
-          pass1UnsolvedElapsed.push(elapsed);
-        }
-        if (
-          (reason === "reasoner_done" || reason === "reasoner_claimed_done_unverified") &&
-          accepted < expected
-        ) {
-          pushUniqueCap(reasonerDoneIncompleteCodes, ev.scope);
-        }
-        const endClass = typeof d.progress_end_class === "string" ? d.progress_end_class : undefined;
-        if (endClass) {
-          progressEndClasses[endClass] = (progressEndClasses[endClass] ?? 0) + 1;
-          if (endClass === "STALLED") pushUniqueCap(stalledCodes, ev.scope);
-          else if (endClass === "APPROACHING") pushUniqueCap(approachingCodes, ev.scope);
-        }
-        const ageSec = Number(d.last_progress_age_sec);
-        if (Number.isFinite(ageSec) && ageSec >= 0) {
-          maxLastProgressAgeSec = maxLastProgressAgeSec === null ? ageSec : Math.max(maxLastProgressAgeSec, ageSec);
-        }
-      } else if (ev.kind === "progress") {
-        progressSnapshots += 1;
-        if (d.granted === true) progressRenewals += 1;
-      } else if (ev.kind === "conclude") {
-        const mode = String(d.mode ?? "warm");
-        const outcome = String(d.outcome ?? "unknown");
-        if (mode === "fallback") {
-          fallbackOutcomes[outcome] = (fallbackOutcomes[outcome] ?? 0) + 1;
-        } else {
-          if (outcome === "parse_error") health.warmParseErrors++;
-          if (typeof d.trigger === "string" && d.trigger.startsWith("team_close:")) {
-            health.closeSummaries++;
-            if (outcome !== "ok") health.closeFailures++;
-          }
-          warmOutcomes[outcome] = (warmOutcomes[outcome] ?? 0) + 1;
-          if (outcome !== "ok") {
-            nonOkCodes[outcome] ??= [];
-            pushUniqueCap(nonOkCodes[outcome], ev.scope);
-          }
-        }
-        factsWritten += Number(d.facts ?? 0) || 0;
-        downgraded += Number(d.downgraded ?? 0) || 0;
-      } else if (ev.kind === "reasoner") {
-        reasonerCalls += 1;
-        const action = String(d.action ?? "unknown");
-        reasonerActions[action] = (reasonerActions[action] ?? 0) + 1;
-        reasonerMarkDead += Number(d.mark_dead ?? 0) || 0;
-        reasonerReopened += Number(d.reopened ?? 0) || 0;
-      } else if (ev.kind === "lead") {
-        const act = String(d.action ?? "");
-        if (act === "lead_finish") {
-          leadSessions += 1;
-          const st = String(d.status ?? "unknown");
-          leadStatuses[st] = (leadStatuses[st] ?? 0) + 1;
-          leadSpawns += Number(d.total_spawns ?? 0) || 0;
-          leadMaxConcurrent = Math.max(leadMaxConcurrent, Number(d.max_concurrent ?? 0) || 0);
-          leadSteersDelivered += Number(d.steers_delivered ?? 0) || 0;
-          leadEarlyStops += Number(d.early_stops ?? 0) || 0;
-          leadFilesInspected += Number(d.files_inspected ?? 0) || 0;
-          if (d.claim_conflict) leadClaimConflicts += 1;
-        }
-      } else if (ev.kind === "team") {
-        const act = String(d.action ?? "");
-        if (act === "team_message" || act === "worker_idle") expectedMail.add(ev.scope);
-        if (act === "team_spawn") teamSpawns += 1;
-        else if (act === "team_fork") teamForks += 1;
-        else if (act === "team_message") teamMessages += 1;
-        else if (act === "worker_idle") teamIdleReports += 1;
-        else if (act === "worker_resume") teamResumes += 1;
-        else if (d.exit_reason !== undefined) teamSessions += 1;
-      } else if (ev.kind === "flag") {
-        const st = String(d.status ?? "");
-        if (st === "accepted") flagAccepted += 1;
-        else if (st === "rejected") flagRejected += 1;
-        else if (st === "duplicate") flagDuplicate += 1;
-        else if (st === "circuit_open") {
-          flagCircuitOpen.push({ code: ev.scope, source: String(d.source ?? "unknown") });
-        }
-      } else if (ev.kind === "guard") {
-        const g = String(d.guard ?? "unknown");
-        guardCounts[g] = (guardCounts[g] ?? 0) + 1;
-      } else if (ev.kind === "delegate") {
-        const role = String(d.role ?? "unknown");
-        const cur = delegateAccum.get(role) ?? { calls: 0, ok: 0, totalMs: 0, flagsFound: 0 };
-        cur.calls += 1;
-        if (d.ok) cur.ok += 1;
-        cur.totalMs += Number(d.duration_ms ?? 0) || 0;
-        cur.flagsFound += Number(d.flags_found ?? 0) || 0;
-        delegateAccum.set(role, cur);
+      const accepted = Number(d.accepted ?? 0);
+      const expected = Number(d.expected ?? 1);
+      if (pass === 1 && accepted < expected && Number.isFinite(elapsed) && elapsed >= 0) {
+        pass1UnsolvedElapsed.push(elapsed);
       }
+      if (
+        (reason === "reasoner_done" || reason === "reasoner_claimed_done_unverified") &&
+        accepted < expected
+      ) {
+        pushUniqueCap(reasonerDoneIncompleteCodes, ev.scope);
+      }
+      const endClass = typeof d.progress_end_class === "string" ? d.progress_end_class : undefined;
+      if (endClass) {
+        progressEndClasses[endClass] = (progressEndClasses[endClass] ?? 0) + 1;
+        if (endClass === "STALLED") pushUniqueCap(stalledCodes, ev.scope);
+        else if (endClass === "APPROACHING") pushUniqueCap(approachingCodes, ev.scope);
+      }
+      const ageSec = Number(d.last_progress_age_sec);
+      if (Number.isFinite(ageSec) && ageSec >= 0) {
+        maxLastProgressAgeSec = maxLastProgressAgeSec === null ? ageSec : Math.max(maxLastProgressAgeSec, ageSec);
+      }
+    } else if (ev.kind === "progress") {
+      progressSnapshots += 1;
+      if (d.granted === true) progressRenewals += 1;
+    } else if (ev.kind === "conclude") {
+      const mode = String(d.mode ?? "warm");
+      const outcome = String(d.outcome ?? "unknown");
+      if (mode === "fallback") {
+        fallbackOutcomes[outcome] = (fallbackOutcomes[outcome] ?? 0) + 1;
+      } else {
+        if (outcome === "parse_error") health.warmParseErrors++;
+        if (typeof d.trigger === "string" && d.trigger.startsWith("team_close:")) {
+          health.closeSummaries++;
+          if (outcome !== "ok") health.closeFailures++;
+        }
+        warmOutcomes[outcome] = (warmOutcomes[outcome] ?? 0) + 1;
+        if (outcome !== "ok") {
+          nonOkCodes[outcome] ??= [];
+          pushUniqueCap(nonOkCodes[outcome], ev.scope);
+        }
+      }
+      factsWritten += Number(d.facts ?? 0) || 0;
+      downgraded += Number(d.downgraded ?? 0) || 0;
+    } else if (ev.kind === "reasoner") {
+      reasonerCalls += 1;
+      const action = String(d.action ?? "unknown");
+      reasonerActions[action] = (reasonerActions[action] ?? 0) + 1;
+      reasonerMarkDead += Number(d.mark_dead ?? 0) || 0;
+      reasonerReopened += Number(d.reopened ?? 0) || 0;
+    } else if (ev.kind === "lead") {
+      const act = String(d.action ?? "");
+      if (act === "lead_finish") {
+        leadSessions += 1;
+        const st = String(d.status ?? "unknown");
+        leadStatuses[st] = (leadStatuses[st] ?? 0) + 1;
+        leadSpawns += Number(d.total_spawns ?? 0) || 0;
+        leadMaxConcurrent = Math.max(leadMaxConcurrent, Number(d.max_concurrent ?? 0) || 0);
+        leadSteersDelivered += Number(d.steers_delivered ?? 0) || 0;
+        leadEarlyStops += Number(d.early_stops ?? 0) || 0;
+        leadFilesInspected += Number(d.files_inspected ?? 0) || 0;
+        if (d.claim_conflict) leadClaimConflicts += 1;
+      }
+    } else if (ev.kind === "team") {
+      const act = String(d.action ?? "");
+      if (act === "team_message" || act === "worker_idle") expectedMail.add(ev.scope);
+      if (act === "team_spawn") teamSpawns += 1;
+      else if (act === "team_fork") teamForks += 1;
+      else if (act === "team_message") teamMessages += 1;
+      else if (act === "worker_idle") teamIdleReports += 1;
+      else if (act === "worker_resume") teamResumes += 1;
+      else if (d.exit_reason !== undefined) teamSessions += 1;
+    } else if (ev.kind === "flag") {
+      const st = String(d.status ?? "");
+      if (st === "accepted") flagAccepted += 1;
+      else if (st === "rejected") flagRejected += 1;
+      else if (st === "duplicate") flagDuplicate += 1;
+      else if (st === "circuit_open") {
+        flagCircuitOpen.push({ code: ev.scope, source: String(d.source ?? "unknown") });
+      }
+    } else if (ev.kind === "guard") {
+      const g = String(d.guard ?? "unknown");
+      guardCounts[g] = (guardCounts[g] ?? 0) + 1;
+    } else if (ev.kind === "delegate") {
+      const role = String(d.role ?? "unknown");
+      const cur = delegateAccum.get(role) ?? { calls: 0, ok: 0, totalMs: 0, flagsFound: 0 };
+      cur.calls += 1;
+      if (d.ok) cur.ok += 1;
+      cur.totalMs += Number(d.duration_ms ?? 0) || 0;
+      cur.flagsFound += Number(d.flags_found ?? 0) || 0;
+      delegateAccum.set(role, cur);
     }
-  }
+  });
 
   // 终态才读 Trace，避免每次实时刷新重复扫描。只使用运行目录的真实子目录，不信任日志里的路径。
   const terminal = meta.status !== "running";

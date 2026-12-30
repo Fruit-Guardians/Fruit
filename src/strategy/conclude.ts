@@ -195,6 +195,7 @@ export async function runFallbackConclude(
   scopeCtx: ScopeCheckContext,
   workerId: string,
   crashReason: string,
+  proxyAuthToken?: string,
 ): Promise<ConcludeReport | null> {
   const traceTail = readTailText(store.tracePath, 16_384).slice(-4096);
 
@@ -204,7 +205,7 @@ export async function runFallbackConclude(
       method: "POST",
       headers: {
         "content-type": "application/json",
-        authorization: "Bearer local-proxy",
+        authorization: `Bearer ${proxyAuthToken || "local-proxy"}`,
         "x-fruit-worker-id": workerId,
         "x-fruit-role": "conclude",
         "x-fruit-challenge-code": store.getAssets().unique_code,

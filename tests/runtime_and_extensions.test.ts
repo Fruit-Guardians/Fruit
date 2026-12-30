@@ -118,6 +118,35 @@ test("pty_tool preserves >150-char unwrapped lines (-x 220 -J) and persists shar
       input: "echo should_not_crash",
     });
     assert.match(sendDead, /session already exited \(code 7\)/);
+
+    // Wave 1 hardening: exact target matching (=sess) prevents closing "ssh" from killing "ssh1",
+    // and send-keys handles leading dashes ("-1", "--help") and standalone ";" safely without option injection.
+    await executePtyAction(workerSock, dir, { action: "open", session: "ssh1", cmd: "/bin/sh", wait_ms: 150 });
+    await executePtyAction(workerSock, dir, { action: "open", session: "ssh", cmd: "/bin/sh", wait_ms: 150 });
+    await executePtyAction(workerSock, dir, { action: "close", session: "ssh" });
+    const afterCloseList = await executePtyAction(workerSock, dir, { action: "list" });
+    assert.match(afterCloseList, /\bssh1\b/, "Closing 'ssh' MUST NOT kill prefix-matched 'ssh1'");
+
+    await executePtyAction(workerSock, dir, {
+      action: "send",
+      session: "ssh1",
+      input: "printf 'D1:%s\\n' '-1'",
+      wait_ms: 150,
+    });
+    const dashOut = await executePtyAction(workerSock, dir, {
+      action: "send",
+      session: "ssh1",
+      input: "-1",
+      wait_ms: 150,
+    });
+    assert.match(dashOut, /D1:-1/);
+    const semiOut = await executePtyAction(workerSock, dir, {
+      action: "send",
+      session: "ssh1",
+      input: ";",
+      wait_ms: 150,
+    });
+    assert.match(semiOut, /\[pty send:ssh1\]/);
     assert.match(sendDead, /SHORT_CMD_OUTPUT_99/);
 
     // Non-existent session returns friendly notice instead of raw tmux crash

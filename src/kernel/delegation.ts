@@ -213,6 +213,7 @@ export interface DelegateHandlerContext {
   profile: ProfileConfig;
   systemPrompt: string;
   proxyPort: number;
+  proxyAuthToken?: string;
   getDeadlineMs: () => number;
   log: (level: LogLevel, scope: string, message: string) => void;
   recordEvent?: (level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>) => void;
@@ -288,7 +289,7 @@ export function createDelegateHandler(
         method: "POST",
         headers: {
           "content-type": "application/json",
-          authorization: "Bearer local-proxy",
+          authorization: `Bearer ${ctx.proxyAuthToken || "local-proxy"}`,
           "x-fruit-worker-id": `${ctx.workerId}-advisor-${seq}`,
           "x-fruit-role": "advisor",
           "x-fruit-challenge-code": ctx.challenge.unique_code,

@@ -1,29 +1,23 @@
 /**
- * L0 离线评测出网守卫代理（`OfflineEgressProxy`，零依赖原生 Node `http` + `net` + `dns`）：
+ * L0 离线评测出网守卫代理（`OfflineEgressProxy`，零依赖原生 Node `http`/`https` + `net` + `dns`）：
  *
- * 为什么不能只靠 `scope_policy.ts` 静态正则拦截？
- * - Worker 可以先把公网抓取代码写进 `.py`/`.js`/`.sh` 文件再执行 `python3 fetch.py`，静态命令扫描只看得见文件名；
- * - 而若用粗暴正则封杀所有 `https://` 字面量，又会误杀发往内网靶机的 CORS `Origin`、`Referer`、`xmlns` 等合法测试负载。
- *
- * 本模块提供运行时第二道确定性防线（仅在 `--offline` / `FRUIT_OFFLINE=true` 时启用）：
- * - 在 `127.0.0.1:<ephemeral>` 启动轻量 HTTP/CONNECT 代理，仅注入 Worker 的 `bash` 与 `pty` 子进程环境变量
- *   （绝不污染 L0 主进程或 Pi 与 LLM 代理的直连通信）；
- * - 活跃靶机 IP 与 RFC1918 私网段放进 `NO_PROXY`，确保正常发往靶机的 HTTP 请求（含异常 Header / smuggling 测试）100% 直连零改写；
- * - 任何绕过 `NO_PROXY` 或发往公网的请求（含写入脚本的 Python `requests`/`urllib`、`curl`、`wget`、`git`、`pip`、`npm`）都会命中本代理：
- *   - 经 `isForbiddenTarget(..., { blockPublicInternet: true })` 与 DNS 解析后二次 IP 复核（防 DNS 重绑定绕过）；
- *   - 命中公网域名/公网 IP 或 Layer 1/2 禁区时立即返回 `HTTP 403 Forbidden` 并记录遥测事件；
- *   - 仅当目标确实为合规私网地址（如 Python `urllib` 未解析 `NO_PROXY` CIDR 时访问新发现内网 IP）才透明转发。
+ * 运行时第二道确定性防线（仅在 `--offline` / `FRUIT_OFFLINE=true` 时启用）：
+ * - 在 `127.0.0.1:<ephemeral>` 启动轻量 HTTP/CONNECT 代理，仅注入 Worker 的 `bash` 与 `pty` 子进程环境变量；
+ * - 严格规范化 IPv4-mapped IPv6 / 尾部根域点 / 变形 IPv4，并在 DNS 解析校验后将已验 IP 固定（DNS Pinning）直连，
+ *   彻底阻断 IPv6 映射穿透、DNS Rebinding TOCTOU 与 Layer 3 `extraForbidden` 绕过；
+ * - 全链路挂载异常/超时/断连双向清理与 `closeAllConnections()`，杜绝坏端口同步崩溃、TLS 隧道污染与句柄泄漏。
  */
 import dns from "node:dns/promises";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import type { Duplex } from "node:stream";
+import { canonicalizeHost } from "./host_canonical.js";
 import {
   isForbiddenTarget,
-  isInternalOrPrivateHost,
   isLoopbackHost,
   type EnvironmentConstraints,
   type ScopeCheckContext,
@@ -31,28 +25,46 @@ import {
 import type { WorkerConfigFile } from "./types.js";
 import { stripSensitiveEnv } from "./utils.js";
 
+const CONNECT_TIMEOUT_MS = 15_000;
+const TUNNEL_IDLE_TIMEOUT_MS = 120_000;
+const HTTP_UPSTREAM_TIMEOUT_MS = 30_000;
+
 export interface OfflineEgressProxyOptions {
   /** L0 LLM 代理端口（强制作为 Layer 1 不可访问端口校验，杜绝经本代理 SSRF 绕回 LLM 代理） */
   llmProxyPort: number;
   benchmarkHost?: string;
   /** 可选静态显式授权主机列表（如 Mission 模式指定的目标域名） */
   allowedHosts?: string[];
+  /** 可选 Layer 3 显式禁止主机列表（Deny Overrides 永远优先于 allowedHosts） */
+  extraForbidden?: string[];
   environmentConstraints?: EnvironmentConstraints;
   onBlock?: (info: { host: string; port: number | null; method: string; reason: string }) => void;
 }
 
-/** 归一化任意目标地址（含 `http://` / `https://` / `tls://` / `host:port`）为小写主机名 */
+/** 归一化任意目标地址（兼容 URL/userinfo/未括弧 IPv6/IPv4-mapped IPv6/host:port）为规范主机名 */
 export function extractNormalizedHost(rawTarget: string): string {
-  const cleaned = rawTarget
-    .trim()
-    .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-    .replace(/\/.*$/, "");
-  if (!cleaned) return "";
-  if (cleaned.startsWith("[")) {
-    const end = cleaned.indexOf("]");
-    return end > 1 ? cleaned.slice(1, end).toLowerCase() : "";
+  const trimmed = rawTarget.trim();
+  if (!trimmed) return "";
+  if (net.isIP(trimmed) !== 0) {
+    return canonicalizeHost(trimmed);
   }
-  return cleaned.split(":")[0]?.toLowerCase() ?? "";
+  try {
+    const withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+    const u = new URL(withProto);
+    return canonicalizeHost(u.hostname);
+  } catch {
+    const cleaned = trimmed
+      .replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
+      .replace(/^[^/@]+@/, "")
+      .replace(/\/.*$/, "");
+    if (!cleaned) return "";
+    if (cleaned.startsWith("[")) {
+      const end = cleaned.indexOf("]");
+      return end > 1 ? canonicalizeHost(cleaned.slice(1, end)) : "";
+    }
+    const bare = cleaned.split(":")[0] ?? "";
+    return canonicalizeHost(bare);
+  }
 }
 
 const PROXY_ENV_KEYS = [
@@ -68,9 +80,7 @@ const PROXY_ENV_KEYS = [
 
 /**
  * 构造 Git 目录天花板列表（`GIT_CEILING_DIRECTORIES`）：
- * 阻断 Worker 内的 `git` 命令（如 `git sparse-checkout` / `git reset` / `git clean`）顺着 `runs/` 向上逃逸并改写宿主 Fruit 仓库 `.git`；
- * 同时把天花板设在 `challengeDir` 及以上，不影响 Worker 在自身目录或子目录内正常 `git init` / `git clone`。
- * 兼容 macOS `/var -> /private/var` 符号链接，同步写入解析后的真实路径。
+ * 阻断 Worker 内的 `git` 命令顺着 `runs/` 向上逃逸并改写宿主 Fruit 仓库 `.git`。
  */
 export function buildGitCeilingDirectories(
   challengeDir?: string,
@@ -106,9 +116,8 @@ export function buildGitCeilingDirectories(
 /**
  * 为 Worker 的 `bash` 与 `pty` 子进程构造洁净室环境变量：
  * - 物理剥离所有平台 Token 与 LLM API Key；
- * - 始终注入 `GIT_CEILING_DIRECTORIES`（Layer 1 底线，无论是否离线），杜绝子进程 `git` 逃逸修改宿主仓库；
- * - 若启用了离线出网守卫代理（`cfg.offlineProxyPort`），强制将 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 指向本机守卫端口，
- *   并将回环、当前题活跃靶机 IP 与 RFC1918 私网段写入 `NO_PROXY`，确保对私网靶机直连零改写、对公网外连确定性拦截。
+ * - 始终注入 `GIT_CEILING_DIRECTORIES`（Layer 1 底线）；
+ * - 启用离线代理时将当前题合规活跃靶机与显式白名单（均须通过 Layer 1/2 禁区复核）写入 `NO_PROXY`。
  */
 export function buildWorkerCommandEnv(
   baseEnv: NodeJS.ProcessEnv,
@@ -145,11 +154,9 @@ export function buildWorkerCommandEnv(
   const forbiddenSet = new Set(
     (cfg.forbiddenHosts ?? []).map((h) => extractNormalizedHost(h)).filter(Boolean),
   );
-  // 当前题显式活跃靶机（含云端公网靶机域名，如 `*.env.ctf2.wetolink.com`）写入 NO_PROXY 直连，
-  // 同时先校验非禁区/非元数据/非 Fake-IP，确保不把危险地址误放行。
-  for (const rawTarget of cfg.allowedTargets ?? []) {
+  const addSafeNoProxyHost = (rawTarget: string): void => {
     const host = extractNormalizedHost(rawTarget);
-    if (!host || forbiddenSet.has(host)) continue;
+    if (!host || forbiddenSet.has(host)) return;
     const baseCheck = isForbiddenTarget(`http://${host.includes(":") ? `[${host}]` : host}:80/`, {
       proxyPort: 0,
       extraForbidden: cfg.forbiddenHosts,
@@ -161,13 +168,11 @@ export function buildWorkerCommandEnv(
     if (!baseCheck.forbidden) {
       noProxySet.add(host);
     }
-  }
-  for (const rawHost of cfg.allowedHosts ?? []) {
-    const host = extractNormalizedHost(rawHost);
-    if (host && !forbiddenSet.has(host)) noProxySet.add(host);
-  }
-  const noProxyVal = Array.from(noProxySet).join(",");
+  };
+  for (const rawTarget of cfg.allowedTargets ?? []) addSafeNoProxyHost(rawTarget);
+  for (const rawHost of cfg.allowedHosts ?? []) addSafeNoProxyHost(rawHost);
 
+  const noProxyVal = Array.from(noProxySet).join(",");
   clean.HTTP_PROXY = proxyUrl;
   clean.HTTPS_PROXY = proxyUrl;
   clean.ALL_PROXY = proxyUrl;
@@ -179,24 +184,39 @@ export function buildWorkerCommandEnv(
   return clean;
 }
 
+function isValidPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
 function parseConnectAuthority(raw: string): { host: string; port: number } | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith("[")) {
     const m = /^\[([^\]]+)\]:(\d+)$/.exec(trimmed);
     if (!m) return null;
-    return { host: m[1].toLowerCase(), port: Number(m[2]) };
+    const port = Number(m[2]);
+    if (!isValidPort(port)) return null;
+    return { host: m[1].toLowerCase(), port };
   }
   const idx = trimmed.lastIndexOf(":");
   if (idx <= 0) return { host: trimmed.toLowerCase(), port: 443 };
   const port = Number(trimmed.slice(idx + 1));
-  if (!Number.isFinite(port) || port <= 0 || port > 65535) return null;
+  if (!isValidPort(port)) return null;
   return { host: trimmed.slice(0, idx).toLowerCase(), port };
+}
+
+interface DestinationCheckResult {
+  allowed: boolean;
+  reason?: string;
+  /** 经 DNS 校验后的固定目标 IP 与地址族（用于 DNS Pinning，阻断二次解析重绑定 TOCTOU） */
+  resolvedAddress?: string;
+  resolvedFamily?: 4 | 6;
 }
 
 export class OfflineEgressProxy {
   private readonly opts: OfflineEgressProxyOptions;
   private readonly dynamicAllowedHosts = new Map<string, number>();
+  private readonly activeTunnels = new Set<Duplex>();
   private server: http.Server | null = null;
   private port = 0;
 
@@ -244,6 +264,7 @@ export class OfflineEgressProxy {
     return {
       proxyPort: this.opts.llmProxyPort,
       benchmarkHost: this.opts.benchmarkHost,
+      ...(this.opts.extraForbidden?.length ? { extraForbidden: this.opts.extraForbidden } : {}),
       ...(this.opts.allowedHosts?.length ? { allowedHosts: this.opts.allowedHosts } : {}),
       ...(offlineAllowedHosts.length ? { offlineAllowedHosts } : {}),
       environmentConstraints: {
@@ -254,13 +275,13 @@ export class OfflineEgressProxy {
   }
 
   /**
-   * 校验目标主机与端口是否允许转发（含名称检查与 DNS 解析后二次 IP 校验，防公网 DNS 映射/重绑定绕过）：
-   * - 对显式白名单内的云端靶机域名，DNS 解析后的真实 IP 豁免「禁止公网 IP」项，但仍强制复核 Layer 1 底线
-   *   （元数据/Fake-IP/L0 代理端口）与 Layer 2 基础设施约束（默认网关/管理端口），阻断 DNS Rebinding；
-   * - 对非白名单内网名（如 `.local`），DNS 解析后继续强制禁止解析到任意公网 IP。
+   * 校验目标主机与端口是否允许转发，并返回用于 DNS Pinning 的唯一已验 IP：
+   * - 先统一规范化 IPv4-mapped IPv6 / 尾部根域点 / 变形 IPv4，堵死 `[::ffff:127.0.0.1]` 绕过；
+   * - DNS 解析后逐条复核 Layer 1/2/3（含 `extraForbidden`），并返回首条合规记录用于直连，杜绝二次解析 TOCTOU。
    */
-  private async validateDestination(host: string, port: number): Promise<{ allowed: boolean; reason?: string }> {
-    const cleanHost = host.replace(/^\[|\]$/g, "").toLowerCase();
+  private async validateDestination(host: string, port: number): Promise<DestinationCheckResult> {
+    if (!isValidPort(port)) return { allowed: false, reason: `Invalid destination port (${port})` };
+    const cleanHost = canonicalizeHost(host, { allowBareDecimalInt: true });
     if (!cleanHost) return { allowed: false, reason: "Empty destination host" };
 
     // 严禁把本守卫代理自己当作回环转发目标造成递归死循环
@@ -274,51 +295,72 @@ export class OfflineEgressProxy {
       return { allowed: false, reason: firstPass.reason ?? `Forbidden destination ${cleanHost}:${port}` };
     }
 
-    // 若为非 IP 主机名，解析其真实 IP 再复核一次，防止外部解析指向公网、元数据 IP 或回环 L0 代理
-    if (net.isIP(cleanHost) === 0 && !isLoopbackHost(cleanHost)) {
-      const explicitAllowSet = new Set(this.getEffectiveOfflineAllowedHosts());
-      const isExplicitAllowedHost = explicitAllowSet.has(cleanHost);
-      const dnsIpCtx: ScopeCheckContext = isExplicitAllowedHost
-        ? {
-            proxyPort: ctx.proxyPort,
-            benchmarkHost: ctx.benchmarkHost,
-            environmentConstraints: {
-              ...ctx.environmentConstraints,
-              blockPublicInternet: false,
-            },
-          }
-        : ctx;
-      try {
-        const resolved = await dns.lookup(cleanHost, { all: true });
-        for (const rec of resolved) {
-          const ipVerdict = isForbiddenTarget(
-            `http://${rec.address.includes(":") ? `[${rec.address}]` : rec.address}:${port}/`,
-            dnsIpCtx,
-          );
-          if (ipVerdict.forbidden) {
-            return {
-              allowed: false,
-              reason: `Resolved IP (${rec.address}) for ${cleanHost} is forbidden: ${ipVerdict.reason ?? "offline policy"}`,
-            };
-          }
-        }
-      } catch {
-        return { allowed: false, reason: `Offline DNS resolution failed for ${cleanHost}` };
-      }
+    const ipVer = net.isIP(cleanHost);
+    if (ipVer === 4 || ipVer === 6) {
+      return { allowed: true, resolvedAddress: cleanHost, resolvedFamily: ipVer };
     }
 
-    return { allowed: true };
+    // 非 IP 主机名（含 localhost）：解析真实 IP 并逐条复核，再固定已验 IP 阻断 DNS Rebinding
+    const explicitAllowSet = new Set(this.getEffectiveOfflineAllowedHosts());
+    const isExplicitAllowedHost = explicitAllowSet.has(cleanHost);
+    const dnsIpCtx: ScopeCheckContext = isExplicitAllowedHost
+      ? {
+          proxyPort: ctx.proxyPort,
+          benchmarkHost: ctx.benchmarkHost,
+          ...(ctx.extraForbidden?.length ? { extraForbidden: ctx.extraForbidden } : {}),
+          environmentConstraints: {
+            ...ctx.environmentConstraints,
+            blockPublicInternet: false,
+          },
+        }
+      : ctx;
+    try {
+      const resolved = await dns.lookup(cleanHost, { all: true });
+      if (resolved.length === 0) {
+        return { allowed: false, reason: `Offline DNS returned empty records for ${cleanHost}` };
+      }
+      for (const rec of resolved) {
+        const canonicalIp = canonicalizeHost(rec.address);
+        if (isLoopbackHost(canonicalIp) && port === this.port) {
+          return { allowed: false, reason: `Resolved IP (${rec.address}) points to offline guard port (${port})` };
+        }
+        const ipVerdict = isForbiddenTarget(
+          `http://${canonicalIp.includes(":") ? `[${canonicalIp}]` : canonicalIp}:${port}/`,
+          dnsIpCtx,
+        );
+        if (ipVerdict.forbidden) {
+          return {
+            allowed: false,
+            reason: `Resolved IP (${rec.address}) for ${cleanHost} is forbidden: ${ipVerdict.reason ?? "offline policy"}`,
+          };
+        }
+      }
+      const primary = resolved[0];
+      const canonicalPrimary = canonicalizeHost(primary.address);
+      const fam = net.isIP(canonicalPrimary);
+      return {
+        allowed: true,
+        resolvedAddress: canonicalPrimary,
+        resolvedFamily: fam === 6 ? 6 : 4,
+      };
+    } catch {
+      return { allowed: false, reason: `Offline DNS resolution failed for ${cleanHost}` };
+    }
   }
 
   async start(): Promise<number> {
     if (this.server) return this.port;
 
     this.server = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res);
+      void this.handleHttpRequest(req, res).catch(() => {
+        if (!res.destroyed) res.destroy();
+      });
     });
 
     this.server.on("connect", (req, clientSocket, head) => {
-      void this.handleConnect(req, clientSocket, head);
+      void this.handleConnect(req, clientSocket, head).catch(() => {
+        if (!clientSocket.destroyed) clientSocket.destroy();
+      });
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -338,7 +380,16 @@ export class OfflineEgressProxy {
     const srv = this.server;
     this.server = null;
     this.port = 0;
+    for (const sock of Array.from(this.activeTunnels)) {
+      try {
+        sock.destroy();
+      } catch {
+        // Ignore socket destroy error
+      }
+    }
+    this.activeTunnels.clear();
     if (!srv) return;
+    srv.closeAllConnections?.();
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
     });
@@ -348,7 +399,7 @@ export class OfflineEgressProxy {
     let targetUrl: URL;
     try {
       const rawUrl = req.url ?? "";
-      targetUrl = rawUrl.startsWith("http://") || rawUrl.startsWith("https://")
+      targetUrl = /^https?:\/\//i.test(rawUrl)
         ? new URL(rawUrl)
         : new URL(`http://${req.headers.host ?? ""}${rawUrl}`);
     } catch {
@@ -357,12 +408,17 @@ export class OfflineEgressProxy {
       return;
     }
 
-    const host = targetUrl.hostname;
+    const host = targetUrl.hostname.replace(/^\[|\]$/g, "");
     const port = targetUrl.port ? Number(targetUrl.port) : targetUrl.protocol === "https:" ? 443 : 80;
     const check = await this.validateDestination(host, port);
+    if (res.destroyed || res.writableEnded) return;
     if (!check.allowed) {
       const reason = check.reason ?? `Public internet access to ${host} is blocked`;
-      this.opts.onBlock?.({ host, port, method: req.method ?? "GET", reason });
+      try {
+        this.opts.onBlock?.({ host, port, method: req.method ?? "GET", reason });
+      } catch {
+        // 回调日志异常绝不能打崩代理
+      }
       res.writeHead(403, { "Content-Type": "text/plain", Connection: "close" });
       res.end(`[Fruit OfflineGuard] ${reason}\n`);
       return;
@@ -372,27 +428,56 @@ export class OfflineEgressProxy {
     delete headers["proxy-connection"];
     delete headers["proxy-authorization"];
 
-    const upstream = http.request(
+    const pinnedLookup =
+      check.resolvedAddress && check.resolvedFamily
+        ? ((
+            _h: string,
+            opts: unknown,
+            cb: (err: NodeJS.ErrnoException | null, address: string | Array<{ address: string; family: number }>, family?: number) => void,
+          ) => {
+            if (typeof opts === "object" && opts !== null && (opts as { all?: boolean }).all) {
+              cb(null, [{ address: check.resolvedAddress!, family: check.resolvedFamily! }]);
+            } else {
+              cb(null, check.resolvedAddress!, check.resolvedFamily!);
+            }
+          })
+        : undefined;
+
+    const requester = targetUrl.protocol === "https:" ? https.request : http.request;
+    const upstream = requester(
       {
         hostname: host,
         port,
         method: req.method,
         path: `${targetUrl.pathname}${targetUrl.search}`,
         headers,
+        ...(pinnedLookup ? { lookup: pinnedLookup as http.RequestOptions["lookup"] } : {}),
+        ...(targetUrl.protocol === "https:" ? { rejectUnauthorized: false } : {}),
       },
       (upRes) => {
-        res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        upRes.on("error", () => {
+          if (!res.destroyed) res.destroy();
+        });
+        if (!res.headersSent) {
+          res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+        }
         upRes.pipe(res);
       },
     );
-    upstream.setTimeout(30_000, () => {
+    upstream.setTimeout(HTTP_UPSTREAM_TIMEOUT_MS, () => {
       upstream.destroy(new Error("Upstream timeout"));
     });
     upstream.on("error", (err) => {
-      if (!res.headersSent) {
+      if (!res.headersSent && !res.destroyed) {
         res.writeHead(502, { "Content-Type": "text/plain" });
+        res.end(`[Fruit OfflineGuard] Upstream error: ${err.message}\n`);
+      } else if (!res.destroyed) {
+        res.destroy();
       }
-      res.end(`[Fruit OfflineGuard] Upstream error: ${err.message}\n`);
+    });
+    req.on("error", () => upstream.destroy());
+    res.on("close", () => {
+      if (!res.writableEnded) upstream.destroy();
     });
     req.pipe(upstream);
   }
@@ -402,16 +487,37 @@ export class OfflineEgressProxy {
     clientSocket: Duplex,
     head: Buffer,
   ): Promise<void> {
+    this.activeTunnels.add(clientSocket);
+    let upstream: net.Socket | null = null;
+    let connected = false;
+    const cleanup = () => {
+      this.activeTunnels.delete(clientSocket);
+      if (upstream) {
+        this.activeTunnels.delete(upstream);
+        if (!upstream.destroyed) upstream.destroy();
+      }
+    };
+    // 必须在任何 await（DNS 解析）之前挂载 error/close 监听，杜绝客户端中途断开触发未捕获异常打崩 L0
+    clientSocket.on("error", cleanup);
+    clientSocket.on("close", cleanup);
+
     const parsed = parseConnectAuthority(req.url ?? "");
     if (!parsed) {
-      clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      if (!clientSocket.destroyed) {
+        clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      }
       return;
     }
 
     const check = await this.validateDestination(parsed.host, parsed.port);
+    if (clientSocket.destroyed) return;
     if (!check.allowed) {
       const reason = check.reason ?? `Public internet access to ${parsed.host} is blocked`;
-      this.opts.onBlock?.({ host: parsed.host, port: parsed.port, method: "CONNECT", reason });
+      try {
+        this.opts.onBlock?.({ host: parsed.host, port: parsed.port, method: "CONNECT", reason });
+      } catch {
+        // 回调日志异常绝不能打崩代理
+      }
       const body = `[Fruit OfflineGuard] ${reason}\n`;
       clientSocket.end(
         `HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
@@ -419,19 +525,44 @@ export class OfflineEgressProxy {
       return;
     }
 
-    const upstream = net.connect(parsed.port, parsed.host, () => {
-      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
-      if (head.length > 0) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
+    // DNS Pinning：直接连接已校验过的 resolvedAddress + resolvedFamily，避免二次解析重绑定
+    const connectHost = check.resolvedAddress ?? parsed.host.replace(/^\[|\]$/g, "");
+    upstream = net.connect(
+      {
+        host: connectHost,
+        port: parsed.port,
+        ...(check.resolvedFamily ? { family: check.resolvedFamily } : {}),
+      },
+      () => {
+        if (clientSocket.destroyed) {
+          upstream?.destroy();
+          return;
+        }
+        connected = true;
+        upstream?.setTimeout(TUNNEL_IDLE_TIMEOUT_MS);
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length > 0) upstream?.write(head);
+        upstream?.pipe(clientSocket);
+        clientSocket.pipe(upstream!);
+      },
+    );
+    this.activeTunnels.add(upstream);
+    upstream.setTimeout(CONNECT_TIMEOUT_MS, () => {
+      upstream?.destroy(new Error("CONNECT timeout"));
     });
     upstream.on("error", () => {
       if (!clientSocket.destroyed) {
-        clientSocket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        if (!connected) {
+          clientSocket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+        } else {
+          // 隧道建立后严禁向 TLS/二进制流注入纯文本 HTTP 502，直接销毁连接
+          clientSocket.destroy();
+        }
       }
     });
-    clientSocket.on("error", () => {
-      upstream.destroy();
+    upstream.on("close", () => {
+      this.activeTunnels.delete(upstream!);
+      if (!clientSocket.destroyed) clientSocket.destroy();
     });
   }
 }

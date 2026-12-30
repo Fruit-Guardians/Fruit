@@ -13,6 +13,7 @@ import {
   type RunDiagnostics,
 } from "./diagnostics.js";
 export { buildRunDiagnostics, formatRunDiagnosticsMarkdown, type RoleLlmStats, type RunDiagnostics };
+import { readBoundedTailLines, scanJsonlFile } from "./jsonl_stream.js";
 import type {
   AssetRegistry,
   ChallengeDomain,
@@ -27,6 +28,7 @@ import {
   sanitizeInlineText,
   shortWorkerLabel,
 } from "./ui.js";
+import { atomicWriteFileSync } from "./utils.js";
 
 export interface RunSummaryMeta {
   profile?: string;
@@ -78,13 +80,10 @@ export function appendRunEvent(runsDir: string, record: RunEventRecord): void {
 }
 
 /**
- * 原子文件写入（临时文件 + rename），确保 Ctrl+C / SIGTERM 不会留下写坏的半成品报告。
+ * 原子文件写入（委托给 `utils.ts` 单一实现，临时文件 + rename + 异常清理），确保 Ctrl+C / SIGTERM 不会留下写坏的半成品报告。
  */
 export function writeFileAtomic(filePath: string, content: string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, content, "utf-8");
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteFileSync(filePath, content);
 }
 
 export function writeRunSummary(
@@ -209,24 +208,10 @@ export function reconcileAttemptTimingFromEvents(runDir: string): Map<string, Re
   >();
   const legacyBounds = new Map<string, Array<{ ts: number; isStart: boolean }>>();
 
-  let lines: string[];
-  try {
-    lines = fs.readFileSync(eventsPath, "utf-8").split("\n");
-  } catch {
-    return result;
-  }
-
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let ev: RunEventRecord;
-    try {
-      ev = JSON.parse(line) as RunEventRecord;
-    } catch {
-      continue;
-    }
+  scanJsonlFile<RunEventRecord>(eventsPath, (ev) => {
     const code = ev.scope;
     const ts = typeof ev.ts === "number" && Number.isFinite(ev.ts) ? ev.ts : 0;
-    if (!code) continue;
+    if (!code) return;
 
     if (ev.kind === "attempt_start" && ts > 0) {
       const cur = structured.get(code) ?? { activeSec: 0, attempts: 0, resets: 0, firstTs: Infinity, lastTs: 0 };
@@ -254,7 +239,7 @@ export function reconcileAttemptTimingFromEvents(runDir: string): Map<string, Re
       list.push({ ts, isStart });
       legacyBounds.set(code, list);
     }
-  }
+  });
 
   const allCodes = new Set([...structured.keys(), ...legacyBounds.keys()]);
   for (const code of allCodes) {
@@ -352,24 +337,16 @@ export function reconstructSummariesFromRunDir(runDir: string): ChallengeRunSumm
     const workerIds = new Set<string>();
 
     const proxyPath = path.join(chDir, "llm_proxy.jsonl");
-    if (fs.existsSync(proxyPath)) {
-      for (const line of fs.readFileSync(proxyPath, "utf-8").split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const rec = JSON.parse(line) as LlmUsageRecord;
-          promptTokens += rec.prompt_tokens ?? 0;
-          cachedTokens += rec.cached_tokens ?? 0;
-          completionTokens += rec.completion_tokens ?? 0;
-          if (rec.ts) {
-            firstTs = Math.min(firstTs, rec.ts);
-            lastTs = Math.max(lastTs, rec.ts);
-          }
-          if (rec.workerId) workerIds.add(rec.workerId);
-        } catch {
-          // Ignore malformed lines
-        }
+    scanJsonlFile<LlmUsageRecord>(proxyPath, (rec) => {
+      promptTokens += rec.prompt_tokens ?? 0;
+      cachedTokens += rec.cached_tokens ?? 0;
+      completionTokens += rec.completion_tokens ?? 0;
+      if (rec.ts) {
+        firstTs = Math.min(firstTs, rec.ts);
+        lastTs = Math.max(lastTs, rec.ts);
       }
-    }
+      if (rec.workerId) workerIds.add(rec.workerId);
+    });
 
     let domain: ChallengeDomain = flagCount > 1 ? "intranet_pivot" : "web";
     const workersDir = path.join(chDir, "workers");
@@ -506,51 +483,43 @@ export function formatChallengeInspectReport(
   const proxyErrors: Array<{ ts: number; workerId: string; status: number; err: string }> = [];
 
   const proxyPath = path.join(absDir, "llm_proxy.jsonl");
-  if (fs.existsSync(proxyPath)) {
-    for (const line of fs.readFileSync(proxyPath, "utf-8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const rec = JSON.parse(line) as LlmUsageRecord;
-        reqCount += 1;
-        promptTok += rec.prompt_tokens ?? 0;
-        cachedTok += rec.cached_tokens ?? 0;
-        compTok += rec.completion_tokens ?? 0;
-        if (rec.role !== "reasoner" && rec.role !== "advisor") {
-          peakPromptTok = Math.max(peakPromptTok, rec.prompt_tokens ?? 0);
-        }
-        if (rec.finish_reason) {
-          finishCounts.set(rec.finish_reason, (finishCounts.get(rec.finish_reason) ?? 0) + 1);
-        }
-        retryCount += rec.retries ?? 0;
-        if (rec.fallback) fallbackCount += 1;
-        if (rec.status >= 400 || rec.error) {
-          errCount += 1;
-          proxyErrors.push({
-            ts: rec.ts ?? 0,
-            workerId: rec.workerId ?? "?",
-            status: rec.status ?? 0,
-            err: sanitizeInlineText(rec.error ?? `http_${rec.status}`, 80),
-          });
-        }
-        if ((rec.ttft_ms ?? 0) > 0) {
-          ttftSum += rec.ttft_ms;
-          ttftCount += 1;
-          maxTtft = Math.max(maxTtft, rec.ttft_ms);
-        }
-        if (rec.ts) {
-          firstTs = Math.min(firstTs, rec.ts);
-          lastTs = Math.max(lastTs, rec.ts);
-        }
-        for (const g of rec.guards ?? []) {
-          guardCounts.set(g, (guardCounts.get(g) ?? 0) + 1);
-        }
-      } catch {
-        // Ignore malformed lines
-      }
+  scanJsonlFile<LlmUsageRecord>(proxyPath, (rec) => {
+    reqCount += 1;
+    promptTok += rec.prompt_tokens ?? 0;
+    cachedTok += rec.cached_tokens ?? 0;
+    compTok += rec.completion_tokens ?? 0;
+    if (rec.role !== "reasoner" && rec.role !== "advisor") {
+      peakPromptTok = Math.max(peakPromptTok, rec.prompt_tokens ?? 0);
     }
-  }
+    if (rec.finish_reason) {
+      finishCounts.set(rec.finish_reason, (finishCounts.get(rec.finish_reason) ?? 0) + 1);
+    }
+    retryCount += rec.retries ?? 0;
+    if (rec.fallback) fallbackCount += 1;
+    if (rec.status >= 400 || rec.error) {
+      errCount += 1;
+      proxyErrors.push({
+        ts: rec.ts ?? 0,
+        workerId: rec.workerId ?? "?",
+        status: rec.status ?? 0,
+        err: sanitizeInlineText(rec.error ?? `http_${rec.status}`, 80),
+      });
+    }
+    if ((rec.ttft_ms ?? 0) > 0) {
+      ttftSum += rec.ttft_ms;
+      ttftCount += 1;
+      maxTtft = Math.max(maxTtft, rec.ttft_ms);
+    }
+    if (rec.ts) {
+      firstTs = Math.min(firstTs, rec.ts);
+      lastTs = Math.max(lastTs, rec.ts);
+    }
+    for (const g of rec.guards ?? []) {
+      guardCounts.set(g, (guardCounts.get(g) ?? 0) + 1);
+    }
+  });
 
-  // 2. 扫描 workers/ 目录与崩溃 stderr.log
+  // 2. 扫描 workers/ 目录与崩溃 stderr.log（有界读取尾部，避免超大 stderr OOM）
   const workersDir = path.join(absDir, "workers");
   const workerNames: string[] = [];
   const stderrWarnings: string[] = [];
@@ -559,8 +528,13 @@ export function formatChallengeInspectReport(
       workerNames.push(w);
       const errFile = path.join(workersDir, w, "stderr.log");
       if (fs.existsSync(errFile)) {
-        const snippet = sanitizeInlineText(fs.readFileSync(errFile, "utf-8").slice(-240), 100);
-        stderrWarnings.push(`${w}: ${snippet}`);
+        try {
+          const tail = readBoundedTailLines(errFile, 8, 4096).lines.join("\n").slice(-240);
+          const snippet = sanitizeInlineText(tail, 100);
+          stderrWarnings.push(`${w}: ${snippet}`);
+        } catch {
+          // Ignore unreadable stderr
+        }
       }
     }
   }
@@ -591,10 +565,11 @@ export function formatChallengeInspectReport(
         }
       }
       for (const cp of Object.values(g.checkpoints ?? {})) {
+        const cpRec = cp as { at?: number; ts?: number; summary?: string };
         timeline.push({
-          ts: cp.ts ?? 0,
+          ts: Number(cpRec.at ?? cpRec.ts ?? 0),
           tag: `CHECKPOINT`,
-          detail: sanitizeInlineText(cp.summary ?? "", 96),
+          detail: sanitizeInlineText(cpRec.summary ?? "", 96),
         });
       }
     } catch {
@@ -602,75 +577,62 @@ export function formatChallengeInspectReport(
     }
   }
 
-  // 4. 合并父目录 events.jsonl（仅筛当前题）与 trace.jsonl（快速跳过旧版流式碎片）
+  // 4. 合并父目录 events.jsonl（仅筛当前题）与 trace.jsonl（流式扫描 + 快速跳过流式碎片）
   const parentEventsPath = path.join(path.dirname(absDir), "events.jsonl");
-  if (fs.existsSync(parentEventsPath)) {
-    for (const line of fs.readFileSync(parentEventsPath, "utf-8").split("\n")) {
-      if (!line.trim() || !line.includes(code)) continue;
-      try {
-        const ev = JSON.parse(line) as RunEventRecord;
-        if (ev.scope === code) {
-          timeline.push({
-            ts: ev.ts ?? 0,
-            tag: ev.kind ? `${ev.kind.toUpperCase()}` : `EVENT:${ev.level}`,
-            detail: sanitizeInlineText(ev.message ?? "", 96),
-          });
-        }
-      } catch {
-        // Ignore
+  scanJsonlFile<RunEventRecord>(
+    parentEventsPath,
+    (ev) => {
+      if (ev.scope === code) {
+        timeline.push({
+          ts: ev.ts ?? 0,
+          tag: ev.kind ? `${ev.kind.toUpperCase()}` : `EVENT:${ev.level}`,
+          detail: sanitizeInlineText(ev.message ?? "", 96),
+        });
       }
-    }
-  }
+    },
+    { preFilter: (raw) => raw.includes(code) },
+  );
 
   const tracePath = path.join(absDir, "trace.jsonl");
-  if (fs.existsSync(tracePath)) {
-    for (const line of fs.readFileSync(tracePath, "utf-8").split("\n")) {
-      if (!line.trim()) continue;
-      // 快速路径：跳过历史大文件中的逐 token 碎片，避免 JSON.parse 耗时
-      if (line.includes('"message_update"') || line.includes('"tool_execution_update"')) continue;
-      try {
-        const rec = JSON.parse(line) as Record<string, unknown>;
-        const t = String(rec.type ?? "");
-        const wid = shortWorkerLabel(String(rec.workerId ?? "?"));
-        if (t === "tool_execution_start") {
-          const toolName = String(rec.toolName ?? rec.name ?? "tool");
-          const act = formatToolAction(toolName, rec.args as Record<string, unknown> | undefined, absDir);
-          timeline.push({
-            ts: Number(rec.ts ?? 0),
-            tag: `TOOL(${wid})`,
-            detail: sanitizeInlineText(act, 92),
-          });
-        } else if (t === "agent_settled") {
-          timeline.push({
-            ts: Number(rec.ts ?? 0),
-            tag: `SETTLED(${wid})`,
-            detail: "worker turn settled",
-          });
-        }
-      } catch {
-        // Ignore
+  scanJsonlFile<Record<string, unknown>>(
+    tracePath,
+    (rec) => {
+      const t = String(rec.type ?? "");
+      const wid = shortWorkerLabel(String(rec.workerId ?? "?"));
+      if (t === "tool_execution_start") {
+        const toolName = String(rec.toolName ?? rec.name ?? "tool");
+        const act = formatToolAction(toolName, rec.args as Record<string, unknown> | undefined, absDir);
+        timeline.push({
+          ts: Number(rec.ts ?? 0),
+          tag: `TOOL(${wid})`,
+          detail: sanitizeInlineText(act, 92),
+        });
+      } else if (t === "agent_settled") {
+        timeline.push({
+          ts: Number(rec.ts ?? 0),
+          tag: `SETTLED(${wid})`,
+          detail: "worker turn settled",
+        });
       }
-    }
-  }
+    },
+    {
+      preFilter: (raw) =>
+        !raw.includes('"message_update"') &&
+        !raw.includes('"tool_execution_update"') &&
+        (raw.includes('"tool_execution_start"') || raw.includes('"agent_settled"')),
+    },
+  );
 
   const mailboxPath = path.join(absDir, "mailbox.jsonl");
   let mailboxCount = 0;
-  if (fs.existsSync(mailboxPath)) {
-    for (const line of fs.readFileSync(mailboxPath, "utf-8").split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const m = JSON.parse(line) as { ts?: number; from?: string; to?: string; kind?: string; content?: string };
-        mailboxCount += 1;
-        timeline.push({
-          ts: Number(m.ts ?? 0),
-          tag: `MAIL(${m.from ?? "?"}->${m.to ?? "?"})`,
-          detail: `[${m.kind ?? "msg"}] ${sanitizeInlineText(m.content ?? "", 82)}`,
-        });
-      } catch {
-        // Ignore
-      }
-    }
-  }
+  scanJsonlFile<{ ts?: number; from?: string; to?: string; kind?: string; content?: string }>(mailboxPath, (m) => {
+    mailboxCount += 1;
+    timeline.push({
+      ts: Number(m.ts ?? 0),
+      tag: `MAIL(${m.from ?? "?"}->${m.to ?? "?"})`,
+      detail: `[${m.kind ?? "msg"}] ${sanitizeInlineText(m.content ?? "", 82)}`,
+    });
+  });
 
   for (const pe of proxyErrors) {
     timeline.push({

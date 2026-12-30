@@ -2,9 +2,8 @@
  * 仅在生成终态战报时核对客户端与控制面记录。只保留计数与关联元数据，
  * 不把工具正文、地址、消息或原始错误带入战报，也不反写运行时或参与调度。
  */
-import fs from "node:fs";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { scanJsonlFile } from "./jsonl_stream.js";
 
 export function newRuntimeHealth() {
   return {
@@ -29,53 +28,10 @@ interface SourceRow {
   from_principal?: string;
 }
 
-// 大 Trace 按块处理；残行或异常大行只标注数据不完整，不因单条损坏丢掉后续整份日志。
 function scan(file: string, h: RuntimeHealth, consume: (row: SourceRow) => void): boolean {
-  let fd: number | undefined;
-  try {
-    if (!fs.lstatSync(file).isFile()) return false;
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-    const buf = Buffer.alloc(128 * 1024);
-    const decoder = new StringDecoder("utf8");
-    let tail = "";
-    let skipping = false;
-    let valid = false;
-    const line = (raw: string) => {
-      if (!raw.trim()) return;
-      try {
-        const row = JSON.parse(raw);
-        if (!row || typeof row !== "object" || Array.isArray(row)) { h.skippedRecords++; return; }
-        consume(row);
-        valid = true;
-      } catch {
-        h.skippedRecords++;
-      }
-    };
-    for (;;) {
-      const count = fs.readSync(fd, buf, 0, buf.length, null);
-      if (!count) break;
-      const parts = decoder.write(buf.subarray(0, count)).split("\n");
-      for (let i = 0; i < parts.length; i++) {
-        if (!skipping) tail += parts[i];
-        if (!skipping && tail.length > 8 * 1024 * 1024) {
-          skipping = true;
-          h.skippedRecords++;
-          tail = "";
-        }
-        if (i < parts.length - 1) {
-          if (!skipping) line(tail);
-          skipping = false;
-          tail = "";
-        }
-      }
-    }
-    if (!skipping) line(tail + decoder.end());
-    return valid;
-  } catch {
-    return false;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
+  const res = scanJsonlFile<SourceRow>(file, consume);
+  h.skippedRecords += res.skippedRows;
+  return res.validRows > 0;
 }
 
 export function readRuntimeHealth(dir: string, h: RuntimeHealth, expectMailbox: boolean): void {

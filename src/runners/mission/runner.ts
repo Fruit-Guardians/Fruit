@@ -256,6 +256,7 @@ export async function runSecurityMission(
     offlineGuard = new OfflineEgressProxy({
       llmProxyPort: deps.proxy.getPort(),
       allowedHosts: spec.allowedHosts,
+      extraForbidden: spec.deniedHosts,
       environmentConstraints: envConstraints,
       onBlock: ({ host, method, reason }) => {
         appendRunEvent(deps.runDir, {
@@ -338,6 +339,7 @@ export async function runSecurityMission(
           profile: deps.profile,
           systemPrompt,
           proxyPort: deps.proxy.getPort(),
+          proxyAuthToken: deps.proxy.getInternalLlmToken(),
           getDeadlineMs: () => budget.getDeadlineMs(),
           log: (level, scope, msg) => emitLog(level, scope, msg),
           recordEvent: (level, scope, msg, kind, data) =>

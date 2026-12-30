@@ -207,6 +207,7 @@ export function parseReasonDecision(raw: string): ReasonDecision | null {
 
 export interface ReasonerContext {
   proxyPort: number;
+  proxyAuthToken?: string;
   modelId: string;
   hasUnstartedChallenges: boolean;
   meta?: ReasonRunMeta;
@@ -337,7 +338,7 @@ export async function runReasoner(
           method: "POST",
           headers: {
             "content-type": "application/json",
-            authorization: "Bearer local-proxy",
+            authorization: `Bearer ${ctx.proxyAuthToken || "local-proxy"}`,
             "x-fruit-worker-id": "reasoner",
             "x-fruit-role": "reasoner",
             "x-fruit-challenge-code": ch.unique_code,

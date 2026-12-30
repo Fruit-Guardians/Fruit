@@ -11,6 +11,55 @@ interface Balance {
   seen: boolean;
 }
 
+interface CachedGraphTaskCounts {
+  mtimeMs: number;
+  size: number;
+  done: number;
+  active: number;
+  unreadable: boolean;
+}
+
+/** 按 (.pinwhy/events.jsonl, mtimeMs, size) 缓存协作任务只读回放计数，避免长批次每题完结 O(N²) 重放历史全部图谱 */
+const graphTaskCache = new Map<string, CachedGraphTaskCounts>();
+
+function readGraphCollabTaskCounts(dir: string): { done: number; active: number; unreadable: boolean; exists: boolean } {
+  const graphDir = path.join(dir, ".pinwhy");
+  try {
+    const stat = fs.lstatSync(graphDir, { throwIfNoEntry: false });
+    if (!stat) return { done: 0, active: 0, unreadable: false, exists: false };
+    const eventsFile = path.join(graphDir, "events.jsonl");
+    const evStat = fs.lstatSync(eventsFile);
+    if (!stat.isDirectory() || !evStat.isFile()) {
+      return { done: 0, active: 0, unreadable: true, exists: true };
+    }
+    const cached = graphTaskCache.get(eventsFile);
+    if (cached && cached.mtimeMs === evStat.mtimeMs && cached.size === evStat.size) {
+      return { done: cached.done, active: cached.active, unreadable: cached.unreadable, exists: true };
+    }
+    const graph = replay(dir);
+    if (Object.values(graph.integrity).some((n) => Number(n) > 0)) {
+      const entry = { mtimeMs: evStat.mtimeMs, size: evStat.size, done: 0, active: 0, unreadable: true };
+      graphTaskCache.set(eventsFile, entry);
+      return { done: 0, active: 0, unreadable: true, exists: true };
+    }
+    let done = 0;
+    let active = 0;
+    for (const node of Object.values(graph.nodes)) {
+      if (node.type !== "intent" || node.collabTask !== true) continue;
+      if (node.status === "done") done += 1;
+      if (node.status === "active") active += 1;
+    }
+    graphTaskCache.set(eventsFile, { mtimeMs: evStat.mtimeMs, size: evStat.size, done, active, unreadable: false });
+    if (graphTaskCache.size > 1000) {
+      const oldest = graphTaskCache.keys().next().value;
+      if (oldest) graphTaskCache.delete(oldest);
+    }
+    return { done, active, unreadable: false, exists: true };
+  } catch {
+    return { done: 0, active: 0, unreadable: true, exists: true };
+  }
+}
+
 export class RunAccounting {
   private readonly balances = new Map<string, Balance>();
   private readonly endedRuns = new Set<string>();
@@ -86,29 +135,18 @@ export class RunAccounting {
       for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
         if (!entry.isDirectory() || !this.codes.has(entry.name)) continue;
         const dir = path.join(root, entry.name);
-        const graphDir = path.join(dir, ".pinwhy");
-        try {
-          const stat = fs.lstatSync(graphDir, { throwIfNoEntry: false });
-          if (!stat) continue;
-          if (!stat.isDirectory() || !fs.lstatSync(path.join(graphDir, "events.jsonl")).isFile()) {
-            result.unreadableGraphs++;
-            continue;
-          }
-          const graph = replay(dir);
-          if (Object.values(graph.integrity).some(n => Number(n) > 0)) {
-            result.unreadableGraphs++;
-            continue;
-          }
-          for (const node of Object.values(graph.nodes)) {
-            if (node.type !== "intent" || node.collabTask !== true) continue;
-            if (node.status === "done") result.doneTasks++;
-            if (node.status === "active") {
-              result.activeTasks++;
-              if (this.teamEnded.has(entry.name)) result.activeOnEnded++;
-              if (this.solved.has(entry.name)) result.activeOnSolved++;
-            }
-          }
-        } catch { result.unreadableGraphs++; }
+        const counts = readGraphCollabTaskCounts(dir);
+        if (!counts.exists) continue;
+        if (counts.unreadable) {
+          result.unreadableGraphs++;
+          continue;
+        }
+        result.doneTasks += counts.done;
+        result.activeTasks += counts.active;
+        if (counts.active > 0) {
+          if (this.teamEnded.has(entry.name)) result.activeOnEnded += counts.active;
+          if (this.solved.has(entry.name)) result.activeOnSolved += counts.active;
+        }
       }
     } catch { result.unreadableGraphs++; }
     return result;
