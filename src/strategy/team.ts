@@ -9,7 +9,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { replay } from "../../vendor/pinwhy-core/lib/core.js";
+import {
+  formatRelayTeamRosterBlock,
+  type CollabMemberSnapshot,
+  type StalledMemberInfo,
+} from "../kernel/collab_context.js";
+import type { WaitEventsResponse } from "../kernel/collab_ipc.js";
 import { CollabRuntime } from "../kernel/collab_runtime.js";
+import type { CollabTaskRecord } from "../kernel/collab_tasks.js";
 import { buildChallengeFileIndex, exportWorkerTraceArtifact, writeLeadHandoffArtifact } from "../kernel/evidence_index.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
@@ -20,7 +27,11 @@ import { buildTeamLeadSystemPrompt } from "./pacing.js";
 
 const MAX_LEAD_SEGMENTS = 3;
 const LEAD_MAX_TURNS = 240;
-const MAX_AUTO_WAKE_CYCLES = 24;
+/** 真实事件/卡死/收尾的反应式自动唤醒上限（健康长跑的心跳空切片不计入该额度） */
+const MAX_AUTO_WAKE_CYCLES = 64;
+const DEFAULT_AUTO_WAKE_POLL_SLICE_SEC = 60;
+const DEFAULT_AUTO_WAKE_STALL_THRESHOLD_MS = 300_000;
+const BUDGET_WRAP_UP_WINDOW_MS = 90_000;
 const MIN_REMAINING_START_MS = 30_000;
 const MIN_REMAINING_RELAY_MS = 60_000;
 /** Lead 连续单兵推进超过该轮数且无新里程碑/旗帜时，在 tool_result 尾部追加零缓存破坏的并发分叉提醒 */
@@ -55,6 +66,9 @@ export interface TeamLeadPromptOptions {
   maxWarmWorkers: number;
   isContextResetRelay: boolean;
   previousArtifactPath?: string;
+  /** Lead 上下文接力换段时注入当前仍在池中的队友与任务板快照，防止换段丢失在途协作状态 */
+  liveMembers?: CollabMemberSnapshot[];
+  sharedTasks?: CollabTaskRecord[];
 }
 
 /**
@@ -134,6 +148,7 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
   }
 
   if (isContextResetRelay) {
+    const relayTeamBlock = formatRelayTeamRosterBlock(opts.liveMembers ?? [], opts.sharedTasks ?? []);
     lines.push(
       "",
       "## Context Window Relay Snapshot",
@@ -141,6 +156,14 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
       ...(previousArtifactPath ? [`Previous segment raw trace pointer: ${previousArtifactPath}`] : []),
       "",
       store.renderCompactSnapshot(4500),
+      ...(relayTeamBlock
+        ? [
+            "",
+            relayTeamBlock,
+            "",
+            "Live/idle teammates listed above remain alive in your warm pool—do NOT re-spawn duplicates; inspect their reports or follow up via `team_message`.",
+          ]
+        : []),
       "",
       "Continue directly from verified facts and artifacts above without repeating completed baseline steps.",
     );
@@ -199,10 +222,10 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
       ? "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `record_finding`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`)."
       : "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `submit_flag`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`).",
     "- **Work directly when a task is single-threaded and fast**: do initial recon, inspect key source files, or verify a direct lead yourself with zero telephone-game overhead.",
-    "- **Fork yourself (`team_fork(source='self', ...)`) when branching**: after gathering shared baseline context, fork yourself into a `team` mode teammate onto competing hypotheses or parallel modules so the branch inherits completed prior turns directly without telephone-game loss (for clean-room isolation, use `team_spawn(mode='clean')`).",
-    "- **Spawn fresh teammates (`team_spawn`) when you need orthogonal exploration**: use `mode='team'` (default) for collaborative teammates that can coordinate directly and share `team_tasks`; use `mode='clean'` for an isolated fresh-eyes worker quarantined from prior assumptions (talks only to Lead).",
-    "- **Persistent warm reuse**: when a teammate finishes a turn, it enters `idle` (zero cost, warm context preserved) and delivers its full natural-language report directly into your inbox. Use `team_message` to ask follow-up questions or assign the next step to the SAME warm teammate, or `team_close` to retire it.",
-    "- **Passive inbox delivery**: while you execute your own tools, unread teammate reports/messages arrive automatically at the tail of your tool results as `<team_inbox>`. Use `team_wait` when you want to wait for active teammates to report back.",
+    "- **Orthogonal batch fan-out (`team_spawn`)**: when facing multi-module codebases, logs, configs, or distinct attack surfaces, fan out parallel teammates in one `team_spawn` call with explicit non-overlapping `boundaries`. Prefer `mode='clean', read_only=true` for zero-side-effect codebase/config/log audits (fast, strictly `read/grep/find/ls + send_message`), `mode='clean'` for fresh-eyes independent testing, and `mode='team'` when teammates must coordinate or share `team_tasks`. Serialize destructive or state-mutating operations against a shared live target (Lead executes or assigns one owner at a time).",
+    "- **Fork yourself (`team_fork(source='self', ...)`) when branching from shared context**: after gathering substantial baseline context, fork yourself into a `team` mode teammate onto competing hypotheses so the branch inherits completed prior turns without telephone-game loss.",
+    "- **Reactive auto-wake (no polling loops)**: after spawning teammates, either work on your own orthogonal slice (unread messages arrive automatically as `<team_inbox>` on tool results) or simply finish your turn — do NOT poll `team_wait` in empty loops; the runtime automatically wakes you on the first arrival (report, message, error, or genuine stall) while healthy siblings keep running.",
+    "- **Incremental Verify-Before-Trust & warm reuse**: as each branch returns its 4-anchor report (`Verdict`, `Exact Anchors`, `Artifacts`, `Unresolved / Next`), spot-check cited `path:start-end` slices or commands directly with 1–2 tool calls before accepting or discarding them while remaining siblings keep running. Follow up on the SAME warm `idle` teammate via `team_message`, or retire it with `team_close`.",
     "- **Shared DAG task board (`team_tasks`)**: track multi-part work and `blocked_by` dependencies; mark independent batch tasks `claimable=true` only when teammates should self-claim the next unblocked item automatically.",
     isOpenAssessment
       ? "- **First-hand verification**: record every empirically verified finding via `record_finding(...)` with concrete evidence; if no vulnerability exists, conclude honestly."
@@ -269,6 +292,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
       const leadSessionDir = path.join(leadDir, ".pi-sessions");
       fs.mkdirSync(leadSessionDir, { recursive: true });
 
+      const isRelay = seg > 0 && lastSegmentHitCtxReset;
       const { prompt, isolatePeerWorkers } = buildTeamLeadInitialPrompt({
         challenge: ch,
         challengeDir,
@@ -279,14 +303,18 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         segment: seg,
         maxActiveWorkers: runtime.maxActiveWorkers,
         maxWarmWorkers: runtime.maxWarmWorkers,
-        isContextResetRelay: seg > 0 && lastSegmentHitCtxReset,
+        isContextResetRelay: isRelay,
         previousArtifactPath: lastArtifactPath,
+        ...(isRelay
+          ? { liveMembers: runtime.listMemberSnapshots(), sharedTasks: runtime.taskBoard.listTasks() }
+          : {}),
       });
 
       ctx.onUiPhase(pass === 2 ? "Team (P2)" : "Team (P1)", seg === 0 ? "full-cap lead" : `ctx-reset relay #${seg + 1}`);
       ctx.log("INFO", ch.unique_code, `[TEAM] starting full-capability Lead ${leadId}`);
 
-      const leadRole: "executor" | "sniper" = pass === 2 && ctx.pass2ForceSniper ? "sniper" : "executor";
+      const leadRole: "executor" | "sniper" =
+        ctx.teamLeadTier === "sniper" || (pass === 2 && ctx.pass2ForceSniper) ? "sniper" : "executor";
       let leadToolTicks = 0;
       let lastProgressTick = 0;
       let lastProgressMark = store.currentEpochMilestoneCount() + store.acceptedFlagCount();
@@ -325,6 +353,13 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         let autoWakeCount = 0;
         let announcedContinues = 0;
         let leadTurnError: string | undefined;
+        let wrapUpWakeSent = false;
+        const lastStallAlertAtByWorker = new Map<string, number>();
+        const pollSliceMs = Math.max(
+          50,
+          Math.min(120_000, Math.round((ctx.autoWakePollSliceSec ?? DEFAULT_AUTO_WAKE_POLL_SLICE_SEC) * 1000)),
+        );
+        const stallThresholdMs = Math.max(50, ctx.autoWakeStallThresholdMs ?? DEFAULT_AUTO_WAKE_STALL_THRESHOLD_MS);
 
         while (nextMessage !== null) {
           ctx.evaluateBudgetCheckpoint?.("team_turn");
@@ -383,16 +418,68 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             continue;
           }
 
-          // 2. 自动续接：后台仍有 running 队友，或存在尚未被 Lead 消费的队友汇报/事件时，唤醒同一热 Lead 会话
-          // 关键不变量（P1-4）：仅判断 hasRunningMembers 会漏掉在 Lead 生成最终文本期间刚刚进入 idle 的最后一份报告
+          // 2. 心跳感知反应式自动续接：
+          // - 只要后台仍有 running 队友或存在未消费的队友报告/事件，就不提前结束 Lead；
+          // - 内部按心跳切片静默等待：运行中队友只要保持工具活动/心跳正常，空超时切片零 Token 续等且不扣减唤醒额度；
+          // - 仅在真实事件/消息到达、队友静默超过卡死阈值、或进入预算收尾窗口时立即唤醒同一热 Lead 会话。
           if (
             (runtime.hasRunningMembers() || runtime.hasPendingLeadUpdates()) &&
             autoWakeCount < MAX_AUTO_WAKE_CYCLES &&
             ctx.getDeadlineMs() - Date.now() > 35_000
           ) {
-            autoWakeCount += 1;
-            // 关键不变量（R2-2）：按 max_chars 预算分页拉取，严禁对已标记消费的报告再做尾部截断；溢出报告保留未读由下轮续收
-            const waited = await runtime.waitEvents({ mode: "any", timeout_sec: 120, max_chars: 9_500 });
+            let waited: WaitEventsResponse | null = null;
+            let wakeReason = "";
+            let stalledWorkers: StalledMemberInfo[] = [];
+
+            while (
+              (runtime.hasRunningMembers() || runtime.hasPendingLeadUpdates()) &&
+              !allFlagsCaptured() &&
+              !ctx.externalAbortSignal?.aborted
+            ) {
+              const remUntilCutoffMs = ctx.getDeadlineMs() - Date.now() - 10_000;
+              if (remUntilCutoffMs <= 15_000) break;
+
+              const sliceMs = Math.min(pollSliceMs, Math.max(50, remUntilCutoffMs));
+              // 关键不变量（R2-2）：按 max_chars 预算分页拉取，严禁对已消费报告二次截断；溢出项保留未读供下轮续收
+              const w = await runtime.waitEvents({ mode: "any", timeout_ms: sliceMs, max_chars: 9_500 });
+              if (ctx.externalAbortSignal?.aborted || allFlagsCaptured()) {
+                waited = w;
+                wakeReason = w.woke_by;
+                break;
+              }
+
+              const hasRealUpdate =
+                w.woke_by !== "timeout" || w.events.length > 0 || w.unread_messages.length > 0;
+              if (hasRealUpdate) {
+                waited = w;
+                wakeReason = w.woke_by;
+                break;
+              }
+
+              const nowMs = Date.now();
+              const allStalled = runtime.listStalledRunningMembers(stallThresholdMs, nowMs);
+              for (const wid of Array.from(lastStallAlertAtByWorker.keys())) {
+                if (!allStalled.some((s) => s.worker_id === wid)) lastStallAlertAtByWorker.delete(wid);
+              }
+              const newlyStalled = allStalled.filter((s) => nowMs - (lastStallAlertAtByWorker.get(s.worker_id) ?? 0) >= stallThresholdMs);
+              if (newlyStalled.length > 0) {
+                for (const s of newlyStalled) lastStallAlertAtByWorker.set(s.worker_id, nowMs);
+                waited = w;
+                wakeReason = "worker_stall";
+                stalledWorkers = newlyStalled;
+                break;
+              }
+
+              if (ctx.getDeadlineMs() - nowMs <= BUDGET_WRAP_UP_WINDOW_MS && !wrapUpWakeSent) {
+                wrapUpWakeSent = true;
+                waited = w;
+                wakeReason = "budget_wrap_up";
+                break;
+              }
+
+              ctx.evaluateBudgetCheckpoint?.("team_wait_heartbeat");
+            }
+
             if (ctx.externalAbortSignal?.aborted) {
               exitReason = "cancelled";
               break;
@@ -401,26 +488,33 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
               exitReason = "solved";
               break;
             }
+            if (!waited) break;
+
+            autoWakeCount += 1;
             const moreHint = waited.has_more_pending
               ? ` | more_pending=${waited.remaining_pending_count} (will auto-deliver next turn or on team_wait)`
               : "";
+            const wakePayload: Record<string, unknown> = {
+              events: waited.events,
+              unread_messages: waited.unread_messages,
+              has_more_pending: waited.has_more_pending,
+              remaining_pending_count: waited.remaining_pending_count,
+              members: waited.members,
+              tasks: waited.tasks,
+              external_acceptance: waited.external_acceptance,
+              ...(stalledWorkers.length > 0 ? { stalled_workers: stalledWorkers } : {}),
+            };
+            const wakeGuidance =
+              wakeReason === "worker_stall"
+                ? "Running teammate(s) exceeded the heartbeat silence threshold (see `stalled_workers`). Inspect `live_trace_path`, steer via `team_message(..., urgent=true)`, or retire/replace via `team_close` + `team_spawn`."
+                : wakeReason === "budget_wrap_up"
+                  ? "Entering final budget wrap-up window. Verify high-value anchors immediately, submit/record authoritative results, or synthesize your final summary."
+                  : "Verify-Before-Trust: spot-check cited `path:start-end` anchors or commands from returning teammates directly (1-2 tool calls) before accepting or discarding them—siblings still `running` keep working in parallel. Follow up with warm `idle` teammates via `team_message`, execute concrete actions directly, or finish your turn without `team_wait` polling to auto-wake on the next arrival.";
             nextMessage = [
-              `[TEAM AUTO-WAKE #${autoWakeCount} | woke_by=${waited.woke_by}${moreHint}]`,
-              JSON.stringify(
-                {
-                  events: waited.events,
-                  unread_messages: waited.unread_messages,
-                  has_more_pending: waited.has_more_pending,
-                  remaining_pending_count: waited.remaining_pending_count,
-                  members: waited.members,
-                  tasks: waited.tasks,
-                  external_acceptance: waited.external_acceptance,
-                },
-                null,
-                2,
-              ),
+              `[TEAM AUTO-WAKE #${autoWakeCount} | woke_by=${wakeReason}${moreHint}]`,
+              JSON.stringify(wakePayload, null, 2),
               "",
-              "Review the teammate updates above and decide your next move (execute directly, team_message an idle teammate, team_fork, team_spawn, team_close, or finish if all avenues are exhausted).",
+              wakeGuidance,
             ].join("\n");
             continue;
           }
@@ -500,6 +594,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           turns: m.turns,
           artifact_path: m.artifact_path,
           artifact_lines: m.artifact_lines,
+          report_preview: m.last_report_preview,
+          report_path: m.last_report_path,
         })),
     });
   }

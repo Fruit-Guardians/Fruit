@@ -80,6 +80,8 @@ export interface PiWorkerSpawnOptions {
   collabRole?: "lead" | "member";
   /** Collab V2 成员协作模式（team 互通 + 任务板；clean 物理隔离仅限 lead） */
   collabMode?: "team" | "clean";
+  /** 物理只读调研成员：仅挂载 read/grep/find/ls + send_message，剥离 write/edit/bash/pty/codemode 防并发踩踏 */
+  readOnly?: boolean;
   piBinary?: string;
   onEvent?: (event: Record<string, unknown>) => void;
   onExit?: (code: number | null, signal: NodeJS.Signals | null, intentional: boolean) => void;
@@ -245,12 +247,14 @@ export function resolveWorkerRuntimeSpec(opts: {
   mode?: "benchmark" | "mission";
   collabRole?: "lead" | "member";
   collabMode?: "team" | "clean";
+  readOnly?: boolean;
 }): WorkerRuntimeSpec {
   const mode = opts.mode ?? "benchmark";
   const isCollabMember = opts.collabRole === "member";
   const isCollabLead = opts.collabRole === "lead";
+  const isReadOnlyMember = Boolean(opts.readOnly && isCollabMember);
   const codemodePath =
-    !opts.isSubagent && opts.enableCodemode ? resolveCodemodeExtensionPath() : null;
+    !opts.isSubagent && !isReadOnlyMember && opts.enableCodemode ? resolveCodemodeExtensionPath() : null;
 
   const isDistRuntime = path.basename(path.dirname(__dirname)) === "dist";
   const distExtDir = path.join(REPO_ROOT, "dist/pi-extensions");
@@ -268,20 +272,32 @@ export function resolveWorkerRuntimeSpec(opts: {
       : path.join(extDir, `flag-sniffer${extSuffix}`);
   const objectiveTool = mode === "mission" ? "record_finding" : "submit_flag";
 
-  // 严格维持 5 环扩展顺序不变量；Collab V2 队友物理不加载 delegate（锁死 Depth=1），
-  // Team Lead 亦不重复加载旧 delegate，让协作工具面唯一收敛到 team_spawn/team_fork/team_message/team_wait/team_close/team_tasks
+  // 严格维持 5 环扩展顺序不变量；只读调研成员（readOnly）物理剥离 pty/objective/codemode，仅保留读工具与信箱零副作用并发
   const allowDelegate = !opts.isSubagent && !isCollabMember && !isCollabLead;
-  const extensionPaths = [
-    ptyToolPath,
-    objectiveExt,
-    path.join(extDir, `output-and-pacing${extSuffix}`),
-    path.join(extDir, `doom-loop-breaker${extSuffix}`),
-    path.join(extDir, `env-and-scope-guard${extSuffix}`),
-    ...(allowDelegate ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
-    ...(isCollabLead ? [path.join(extDir, `team-collab${extSuffix}`)] : []),
-    ...(isCollabMember ? [path.join(extDir, `team-member${extSuffix}`)] : []),
-    ...(codemodePath ? [codemodePath] : []),
-  ];
+  const extensionPaths = isReadOnlyMember
+    ? [
+        path.join(extDir, `output-and-pacing${extSuffix}`),
+        path.join(extDir, `doom-loop-breaker${extSuffix}`),
+        path.join(extDir, `env-and-scope-guard${extSuffix}`),
+        path.join(extDir, `team-member${extSuffix}`),
+      ]
+    : [
+        ptyToolPath,
+        objectiveExt,
+        path.join(extDir, `output-and-pacing${extSuffix}`),
+        path.join(extDir, `doom-loop-breaker${extSuffix}`),
+        path.join(extDir, `env-and-scope-guard${extSuffix}`),
+        ...(allowDelegate ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
+        ...(isCollabLead ? [path.join(extDir, `team-collab${extSuffix}`)] : []),
+        ...(isCollabMember ? [path.join(extDir, `team-member${extSuffix}`)] : []),
+        ...(codemodePath ? [codemodePath] : []),
+      ];
+
+  if (isReadOnlyMember) {
+    const roTools = ["read", "grep", "find", "ls", "send_message"];
+    if (opts.collabMode !== "clean") roTools.push("team_tasks");
+    return { extensionPaths, toolsList: roTools.join(",") };
+  }
 
   const baseTools = ["read", "write", "edit", "bash", "grep", "find", "ls", "pty", objectiveTool];
   if (allowDelegate) baseTools.push("delegate");
@@ -457,6 +473,7 @@ export class PiRpcWorker {
       isolatePeerWorkers: this.options.isolatePeerWorkers,
       ...(this.options.collabRole ? { collabRole: this.options.collabRole } : {}),
       ...(this.options.collabMode ? { collabMode: this.options.collabMode } : {}),
+      ...(this.options.readOnly ? { readOnly: true } : {}),
       ...(processTag ? { processTag } : {}),
       ...(pidIsolated ? { processNamespaceIsolated: true } : {}),
       maxTurns: this.options.maxTurns,
@@ -469,6 +486,7 @@ export class PiRpcWorker {
       mode: this.options.mode,
       collabRole: this.options.collabRole,
       collabMode: this.options.collabMode,
+      readOnly: this.options.readOnly,
     });
 
     const thinkingLevel = resolveThinkingLevel(this.options.modelId, this.options.thinkingLevel);

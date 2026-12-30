@@ -62,10 +62,10 @@ flowchart TB
 | :--- | :--- | :--- |
 | `src/kernel/collab_mailbox.ts` | Kernel | 持久化双向信箱（`mailbox.jsonl`，按接收者逐条确认 `deliveredSeqs` 避免非连续 `steer` 丢消息）、`team`/`clean` 路由策略与规范化路径隔离守卫（`isCleanIsolatedPath`）、聊天风暴限流 |
 | `src/kernel/collab_tasks.ts` | Kernel | 共享 DAG 任务板（无内存影子表，完全投影自 Pinwhy `intent` 单一事实源）、`blocked_by` 依赖强制校验与任务归属/字段级 L0 权限校验 |
-| `src/kernel/collab_context.ts` | Kernel | Collab V2 契约类型、干净分叉快照裁剪（`prepareCleanForkSnapshot`）与队友/分叉提示词组装 |
-| `src/kernel/collab_ipc.ts` | Kernel | `CollabEventBus` 事件队列/等待器与 `/internal/collab/*` 角色鉴权路由（物理锁死 Depth=1） |
-| `src/kernel/collab_runtime.ts` | Kernel | 热保活进程池（`running`/`idle`/`closed`）、原子容量准入锁（`withCapacityLock` + 同步槽位预留）、单调 LRU 回收与满槽唤醒队列、透明 `--session` 恢复、在途启停追踪（`inFlightLaunches`） |
-| `src/kernel/pi_runner.ts` | Kernel | 扩展 `PiRpcWorker` 支持 `sessionDir` / `forkFromSessionPath` / `resumeSessionPath`（原生 `--session-dir`、`--fork` 与 `--session`）、采集 `get_state.sessionFile`、支持按 `collabRole: "lead" | "member"` 挂载协作扩展 |
+| `src/kernel/collab_context.ts` | Kernel | Collab V2 契约类型、批量 `spawn` 入参规整（`normalizeSpawnSpecs`）、心跳静默卡死检测（`collectStalledRunningMembers`）、接力花名册格式化（`formatRelayTeamRosterBlock`）、干净分叉快照裁剪（`prepareCleanForkSnapshot`）与 4 锚点队友/分叉提示词组装 |
+| `src/kernel/collab_ipc.ts` | Kernel | `CollabEventBus` 事件队列/等待器、分页响应组装（`buildWaitEventsResponse`）与 `/internal/collab/*` 角色鉴权路由（物理锁死 Depth=1） |
+| `src/kernel/collab_runtime.ts` | Kernel | 热保活进程池（`running`/`idle`/`closed`）、原子容量准入锁（`withCapacityLock` + 同步槽位预留）、两阶段真正并发扇出（`spawnMembers`）、单调 LRU 回收与满槽唤醒队列、透明 `--session` 恢复、在途启停追踪（`inFlightLaunches`） |
+| `src/kernel/pi_runner.ts` | Kernel | 扩展 `PiRpcWorker` 支持 `sessionDir` / `forkFromSessionPath` / `resumeSessionPath`（原生 `--session-dir`、`--fork` 与 `--session`）、采集 `get_state.sessionFile`、支持按 `collabRole: "lead" | "member"` 与物理只读成员 `readOnly: true` 精确裁剪工具面与扩展链 |
 | `src/kernel/llm_proxy.ts` | Kernel | 在 `/internal/collab/*` 暴露经 `x-fruit-worker-token` 鉴权的协作路由，将请求转发给注册在 Worker 上下文上的 `onCollab` 处理器 |
 | `src/pi-extensions/team-collab.ts` | Extension | 仅挂载于 Team Lead 进程：注册 6 个团队编排工具，并在 Lead 自身任意 `tool_result` 尾部被动投递未读 `<team_inbox>` |
 | `src/pi-extensions/team-member.ts` | Extension | 仅挂载于 Teammate 进程：注册 `send_message`（与 `mode="team"` 专属 `team_tasks`），并在 `tool_result` 尾部被动投递未读 `<team_inbox>` |
@@ -119,6 +119,7 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`team`**（协作队友） | 是 | `"lead"` / 任意 `team` 队友 ID / `"all"` | 是 | 读写（查看/更新/认领 `claimable`） | 正常共享只读 `ro/` 与 `artifacts/` | 多模块联调、源码分析↔动态验证双向配合、分支接力 |
 | **`clean`**（洁净室） | 否 | **仅限 `"lead"`**（L0 物理拦截其他目标） | 否（物理屏蔽队友群聊与广播） | 否 | 物理隔离兄弟 `workers/*`、`.pinwhy/`、`mailbox.jsonl`、运行日志与既往叙事产物 | 独立视角复核、反确认偏误、避免先验污染 |
+| **`read_only: true`**（能力修饰符，可叠加 `clean`/`team`） | 同底层模式 | 同底层模式 | 同底层模式 | 仅 `team` 可用 | 物理裁剪为只读工具面（`read/grep/find/ls + send_message`），不注册 `bash/write/edit/pty/codemode`，且 `env-and-scope-guard.ts` 二次硬拦截写/执行调用 | 多路并行源码/配置/日志审计、零副作用深度只读调研，输出 4 锚点报告供 Lead 增量先验后信（Verify-Before-Trust） |
 
 ### 5.2 持久化消息契约（`challengeDir/mailbox.jsonl`）
 
@@ -188,8 +189,10 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 1. **防聊天风暴限流（Chat Storm Guard）**：
    - 每个 Worker 维护 `consecutiveMessageOnlyCalls` 与每分钟出站上限（如连续 3 次只发消息未做实质工具操作，或单 Worker 累计发送超限，L0 返回明确限流提示要求先执行实质工作再汇报）；
    - `all` 广播仅发给 `mode="team"` 成员，且同一轮内多条未读消息自动合并为单个 `<team_inbox>` 块，防打断风暴。
-2. **Lead 停下时的完整收敛唤醒（Auto-Wake Loop）**：
-   - 若 Lead 某回合输出纯文本停下（未调用 `team_wait`），只要后台仍有 `running` Teammate **或**存在尚未被 Lead 消费的协作事件/未读信箱（`hasPendingLeadUpdates()`），且未完成全部外部目标：外层 `strategy/team.ts` 立刻拉取下一批事件/汇报作为新 `prompt` 送回同一热 Lead 会话唤醒继续决策，防止最后一位队友刚进入 `idle` 时 Lead 漏读结项报告直接收工（受最大连续静默止损约束）。
+2. **心跳感知反应式自动唤醒（Heartbeat-Aware Reactive Auto-Wake）与上下文接力连续性**：
+   - Lead 结束回合时，只要后台仍有 `running` Teammate **或**存在尚未被 Lead 消费的协作事件/未读信箱（`hasPendingLeadUpdates()`），且未完成全部外部目标：外层 `strategy/team.ts` 按心跳切片静默等待，**运行中队友只要保持心跳/工具活跃，空超时切片零 Token 续等且不扣减自动唤醒额度（上限 64 次）**；仅当真实事件/首份汇报到达（`events`）、队友静默超阈值（`worker_stall`，默认 300s）或进入预算收尾窗（`budget_wrap_up`，`<= 90s`）时立即唤醒同一热 Lead 会话，并以 **Verify-Before-Trust** 契约引导 Lead 在兄弟继续并行的同时增量核验已返回分支的 4 锚点结论（`Verdict` / `Exact Anchors` / `Artifacts` / `Unresolved / Next`）。
+   - **Lead 上下文重置接力连续性（`lead-1 -> lead-2`）**：当 Lead 触及上下文上限切段时，新段首轮提示词自动挂载当前仍在热池中的活跃/`idle` 队友花名册、最新汇报预览指针与未完共享任务，避免换段丢失在途团队状态；Pass 1→2 的 `artifacts/lead_handoff.md` 同步承载队友结项报告预览与完整报告指针。
+   - **异构 Lead 模型分层（`FRUIT_TEAM_LEAD_TIER`）**：支持显式配置 `FRUIT_TEAM_LEAD_TIER=sniper` 让 Pass 1 / Mission 的 Team Lead 使用强模型（`sniper` 路由）编排与核验，同时队友默认走高性价比主模型（`executor`），按需通过 `tier="sniper"` 单路升级。
 3. **外部验收唯一权威与 Pass 2 有差别继承**：
    - 与全系统一致，无论 Lead 或 Teammate 在文本中如何声明完成，唯有平台外部验收 `accepted_flags >= flag_count` 才是终态权威；Pass 1 未拿齐全部 Flag 时统一泊入 Pass 2（Pass 2 执行纯净视角重置，不灌入 Pass 1 未验证 `hypothesis` 与主观叙事）。
    - `team` 模式 Pass 1 未通关时同样确定性落盘 `artifacts/lead_handoff.md`；Pass 2 首轮保留已验证 `fact`、有效凭据/客观基建与死胡同清单并挂载交接卡，只隔离未验证假设与叙事。

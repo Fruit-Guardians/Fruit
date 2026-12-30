@@ -23,7 +23,14 @@ ADR-0001 引入的无 `bash` 只读 Lead + `LiveWorkerPool` 虽然打破了固�
    - **写入 ≠ 送达（杜绝零送达假成功）**：`to="all"` 若无可投递的活跃 `team` 成员（例如仅存在 `clean` 成员）或直发已永久关闭目标时，拒绝写入死信并返回 `ok: false` 与明确纠偏提示；
    - **零静默截断**：任何超出 inline 上限（报告 3000 字 / 普通消息 3200 字）的正文自动落盘 `artifacts/report_*.md` 或 `artifacts/msg_*.md`，并在信箱记录与事件中附带 `truncated: true`、`raw_chars`、`full_report_path`；
    - `mailbox.jsonl` 跨 Pass 继承磁盘最大序号保证 ID 唯一；EventBus 事件绑定 `message_seq` 与 Mailbox 共享单一消费态；`waitEvents` 按字符预算逐条分页消费；`urgent: true` 采用 `claimInFlight -> steer -> commit/release` 二阶段租约；
-5. **纯粹 Pinwhy 单一事实源的共享 DAG 任务板（`collab_tasks.ts`）**：无内存影子表，持久化显示别名 `owner` 与跨 Pass 唯一主体 `owner_principal` 防止别名碰撞越权；创建拒绝未知 `blocked_by` 依赖，保护预分配 `owner` 不被抢领，握手后任务绑定失败立刻回滚清理。
+5. **纯粹 Pinwhy 单一事实源的共享 DAG 任务板（`collab_tasks.ts`）**：无内存影子表，持久化显示别名 `owner` 与跨 Pass 唯一主体 `owner_principal` 防止别名碰撞越权；创建拒绝未知 `blocked_by` 依赖，保护预分配 `owner` 不被抢领，握手后任务绑定失败立刻回滚清理；
+6. **面向真实世界复杂任务的 6 项内核增强（零新增工具面、零 Prefix Cache 膨胀）**：
+   - **物理只读调研队友（`read_only?: boolean`）**：`resolveWorkerRuntimeSpec` 将 `readOnly` 队友严格裁剪为 `read/grep/find/ls + send_message`（`team` 模式加 `team_tasks`），剥离 `bash/write/edit/pty/codemode`，并由 `env-and-scope-guard.ts` 在 `tool_call` 层做纵深二次硬拦截，实现零副作用并行源码/配置/日志审计；
+   - **两阶段真正并发扇出（`spawnMembers`）**：先在 `withCapacityLock` 下原子准入全部有效槽位（确保配额一致且同批兄弟互见），再经 `Promise.all` 并行启动所有 Pi 进程与 RPC 握手，消除顺序启动瓶颈；
+   - **心跳感知反应式 `AUTO-WAKE`**：运行中队友保持心跳/工具活跃期间空超时切片零 Token 续等且不扣减自动唤醒额度（上限提至 64），仅在真实事件/首份到达、真实静默卡死（`worker_stall`，默认 300s）或预算收尾窗（`budget_wrap_up`，`<= 90s`）时立即唤醒 Lead；
+   - **Lead 上下文重置接力连续性 + Pass 1→2 报告交接**：`lead-1 -> lead-2` 换段自动挂载当前活跃/`idle` 队友花名册、最新汇报预览与共享任务；`writeLeadHandoffArtifact` 同步记录队友 `report_preview` / `report_path`；
+   - **4 锚点汇报契约与增量 Verify-Before-Trust**：队友结项统一围绕 `Verdict` / `Exact Anchors` / `Artifacts` / `Unresolved / Next` 输出，Lead 对先到达的分支增量核验同时保持其余兄弟并行；
+   - **异构 Lead 模型分层（`FRUIT_TEAM_LEAD_TIER`）**：支持 `sniper` 强模型 Lead + `executor` 廉价并行队友的混合配比。
 
 ## 放弃的备选（Alternatives Considered）
 - **继续在无 `bash` Lead 上打补丁**：无法消除 Lead 没手导致的单链传话税，也无法支持 Lead 原地 `fork("self")` 分叉并行。

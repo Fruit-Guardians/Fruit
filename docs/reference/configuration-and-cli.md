@@ -57,6 +57,7 @@
 | `FRUIT_VISION_MODEL` / `FRUIT_VISION_BASE_URL` / `FRUIT_VISION_API_KEY` | 可选独立视觉理解通道（纯文本主模型调 `read` 看图时经 L0 `/internal/vision` 透明转发并记账，兼容 `--offline` 与密钥洁净室；省略 URL/Key 时复用主上游） |
 | `FRUIT_MODEL_VISION` | `false`；主模型自身原生支持多模态图像输入时设 `true` 放开 `models.json` 的 `input: ["text", "image"]` |
 | `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式（`team\|lead\|deep\|waves`）、活 Worker 上限与并发槽数 |
+| `FRUIT_TEAM_LEAD_TIER` | 可选异构 Team Lead 路由（`executor` 默认 \| `sniper`）；设为 `sniper` 时 Pass 1 与 Mission 的 Team Lead 路由至强模型池，队友默认仍走低成本 `executor`（按需单路 `tier="sniper"` 升级） |
 | `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；DeepSeek 默认 `high`） |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
 | `FRUIT_OFFLINE` | `false`；`true`/`1`（或 `--offline`/`--no-internet`）启用离线评测模式：静态 `scope_policy` + L0 `OfflineEgressProxy` 双层封锁 Worker 公网外连，仅放行私网靶机、当前题显式活跃靶机（`allowedTargets`）与非代理回环 |

@@ -179,10 +179,15 @@ export function loadProfile(name: string): ProfileConfig {
       ? process.env.DEEPSEEK_MODEL
       : profile.plannerModel);
 
+  const envLeadTier = (process.env.FRUIT_TEAM_LEAD_TIER ?? "").trim().toLowerCase();
+  const teamLeadTier: ProfileConfig["teamLeadTier"] =
+    envLeadTier === "sniper" || envLeadTier === "executor" ? envLeadTier : profile.teamLeadTier;
+
   return {
     ...profile,
     model: resolvedModel,
     plannerModel: resolvedPlannerModel,
+    ...(teamLeadTier ? { teamLeadTier } : {}),
     contextResetTokens,
     totalBudgetSec,
     endgameNoNewSec,

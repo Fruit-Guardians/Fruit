@@ -189,6 +189,8 @@ export interface ProfileConfig {
   orchestration?: "team" | "lead" | "deep" | "waves";
   /** Lead 活协作模式下单题允许同时运行的执行 Worker 硬上限（默认 5） */
   maxLiveWorkers?: number;
+  /** Collab V2 Team Lead 默认档位（可选 "sniper" 让强模型统筹拆解与核验、默认主模型执行队友，环境变量 FRUIT_TEAM_LEAD_TIER 可覆盖） */
+  teamLeadTier?: "executor" | "sniper";
   contextResetTokens: number;
   maxTurnsWeb: number;
   maxTurnsBinary: number;
@@ -235,6 +237,8 @@ export interface WorkerConfigFile {
   collabRole?: "lead" | "member";
   /** Collab V2 成员协作模式（team 允许点对点互通与共享任务板，clean 物理锁死仅与 lead 单线互通） */
   collabMode?: "team" | "clean";
+  /** 物理只读调研成员标志（仅暴露 read/grep/find/ls + send_message，禁用 bash/write/edit/pty/codemode，零副作用并发审计） */
+  readOnly?: boolean;
   /** Worker 专属进程标记（所有子进程继承，用于兜底校验进程归属） */
   processTag?: string;
   /** 是否已在独立 Linux user+PID namespace 中运行 */
@@ -593,6 +597,12 @@ export interface DeepSessionContext {
   slotId: number;
   pass: 1 | 2;
   pass2ForceSniper: boolean;
+  /** 可选指定 Team Lead 模型档位（"sniper" 允许 Pass 1 / mission 启用强脑 Lead + 快手队友异构分工） */
+  teamLeadTier?: "executor" | "sniper";
+  /** 反应式自动唤醒心跳停滞告警阈值（毫秒，默认 300000ms；成员无心跳/工具活动超阈才唤醒 Lead） */
+  autoWakeStallThresholdMs?: number;
+  /** 反应式自动唤醒内部事件等待切片（秒，默认 60s；成员活跃时切片超时静默续等，不烧 Lead 回合） */
+  autoWakePollSliceSec?: number;
   /** 是否开启离线评测模式（同步注入静态 System Prompt 离线约束） */
   offline?: boolean;
   externalAbortSignal?: AbortSignal;
@@ -640,6 +650,12 @@ export interface TeamSessionContext {
   maxActiveWorkers: number;
   maxWarmWorkers: number;
   pass2ForceSniper: boolean;
+  /** 可选指定 Team Lead 模型档位（"sniper" 允许 Pass 1 / mission 启用强脑 Lead + 快手队友异构分工） */
+  teamLeadTier?: "executor" | "sniper";
+  /** 反应式自动唤醒心跳停滞告警阈值（毫秒，默认 300000ms；成员无心跳/工具活动超阈才唤醒 Lead） */
+  autoWakeStallThresholdMs?: number;
+  /** 反应式自动唤醒内部事件等待切片（秒，默认 60s；成员活跃时切片超时静默续等，不烧 Lead 回合） */
+  autoWakePollSliceSec?: number;
   /** 是否开启离线评测模式（同步注入静态 System Prompt 离线约束） */
   offline?: boolean;
   externalAbortSignal?: AbortSignal;
@@ -663,6 +679,7 @@ export interface TeamSessionContext {
       resumeSessionPath?: string;
       collabRole?: "lead" | "member";
       collabMode?: "team" | "clean";
+      readOnly?: boolean;
       systemPromptOverride?: string;
       getBudgetSuffix?: () => string;
       onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;

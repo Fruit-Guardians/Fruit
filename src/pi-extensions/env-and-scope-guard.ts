@@ -39,28 +39,46 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
   pi.on("session_before_compact", () => ({ cancel: true }));
   pi.on("cache_warming_decision", () => ({ action: "stop" as const }));
 
-  // Override `bash` tool with clean-room BashSpawnHook (物理剥离密钥 + 离线模式自动注入 L0 出网守卫代理)
-  const cleanRoomHook: BashSpawnHook = (ctx) => ({
-    ...ctx,
-    env: buildWorkerCommandEnv(ctx.env, cfg),
-  });
+  // Override `bash` tool with clean-room BashSpawnHook (物理剥离密钥 + 离线模式自动注入 L0 出网守卫代理)；
+  // 物理只读成员（cfg.readOnly）绝不注册 bash 工具，保证并行只读调研零副作用
+  if (!cfg?.readOnly) {
+    const cleanRoomHook: BashSpawnHook = (ctx) => ({
+      ...ctx,
+      env: buildWorkerCommandEnv(ctx.env, cfg),
+    });
 
-  const cwd = cfg?.workerDir ?? process.cwd();
-  const baseBashTool = createBashToolDefinition(cwd, { spawnHook: cleanRoomHook });
-  // 默认 45s 防止意外卡死；显式请求允许放宽至 180s 以容纳 Crypto(Z3/Sage/LLL) 与重型逆向脚本，仍受上层 Prompt AbortSignal 约束
-  const DEFAULT_BASH_TIMEOUT_SEC = 45;
-  const MAX_BASH_TIMEOUT_SEC = 180;
-  pi.registerTool({
-    ...baseBashTool,
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const requested = typeof params.timeout === "number" && params.timeout > 0 ? params.timeout : DEFAULT_BASH_TIMEOUT_SEC;
-      const boundedTimeout = Math.min(requested, MAX_BASH_TIMEOUT_SEC);
-      return baseBashTool.execute(toolCallId, { ...params, timeout: boundedTimeout }, signal, onUpdate, ctx);
-    },
-  });
+    const cwd = cfg?.workerDir ?? process.cwd();
+    const baseBashTool = createBashToolDefinition(cwd, { spawnHook: cleanRoomHook });
+    // 默认 45s 防止意外卡死；显式请求允许放宽至 180s 以容纳 Crypto(Z3/Sage/LLL) 与重型逆向脚本，仍受上层 Prompt AbortSignal 约束
+    const DEFAULT_BASH_TIMEOUT_SEC = 45;
+    const MAX_BASH_TIMEOUT_SEC = 180;
+    pi.registerTool({
+      ...baseBashTool,
+      async execute(toolCallId, params, signal, onUpdate, ctx) {
+        const requested = typeof params.timeout === "number" && params.timeout > 0 ? params.timeout : DEFAULT_BASH_TIMEOUT_SEC;
+        const boundedTimeout = Math.min(requested, MAX_BASH_TIMEOUT_SEC);
+        return baseBashTool.execute(toolCallId, { ...params, timeout: boundedTimeout }, signal, onUpdate, ctx);
+      },
+    });
+  }
 
   pi.on("tool_call", (event) => {
     if (!cfg) return;
+    // 纵深防御：物理只读成员在 tool_call 层二次拦截一切写/执行类工具
+    if (
+      cfg.readOnly &&
+      (event.toolName === "bash" || event.toolName === "write" || event.toolName === "edit" || event.toolName === "pty")
+    ) {
+      void callInternal(cfg, "/internal/asset", "POST", {
+        kind: "telemetry_guard",
+        guard: "read_only_block",
+        detail: event.toolName,
+      });
+      return {
+        block: true,
+        reason: `[ReadOnly BLOCKED] Tool '${event.toolName}' is disabled for read-only research teammates. Use read/grep/find/ls and report exact path:line anchors to Lead.`,
+      };
+    }
     // Pass 2 洁净重置 Lead 仅隔离历史 Pass 目录与叙事，允许查看本 Pass 下属 Worker 产物；clean 队友严格锁死自身目录
     const samePassPrefix =
       cfg.collabRole === "lead" ? (/^(s\d+-p\d+-)/i.exec(cfg.workerId)?.[1] ?? undefined) : undefined;

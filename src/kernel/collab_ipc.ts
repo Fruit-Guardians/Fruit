@@ -8,10 +8,12 @@
 import type {
   CollabEventRecord,
   CollabForkSpec,
+  CollabMemberSnapshot,
   CollabMemberStatus,
   CollabSpawnSpec,
   ManagedTeamMember,
 } from "./collab_context.js";
+import { exportLiveWorkerTailArtifact } from "./evidence_index.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import {
   estimateMessagePayloadChars,
@@ -20,7 +22,7 @@ import {
   type CollabMessageKind,
   type CollabMessageRecord,
 } from "./collab_mailbox.js";
-import type { SharedTaskBoard } from "./collab_tasks.js";
+import type { CollabTaskRecord, SharedTaskBoard } from "./collab_tasks.js";
 
 export type WaitWakeReason = "events" | "all_settled" | "all_flags_captured" | "timeout" | "no_running_workers";
 
@@ -321,6 +323,72 @@ export class CollabEventBus {
       check();
     });
   }
+}
+
+export type WaitEventsResponse = {
+  woke_by: WaitWakeReason;
+  events: CollabEventRecord[];
+  unread_messages: CollabMessageRecord[];
+  has_more_pending: boolean;
+  remaining_pending_count: number;
+  members: CollabMemberSnapshot[];
+  tasks: CollabTaskRecord[];
+  external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
+};
+
+/** 组装 `waitEvents` 分页响应：先刷新运行中队友实时轨迹指针，再按字符预算消费事件与信箱 */
+export function buildWaitEventsResponse(params: {
+  wokeBy: WaitWakeReason;
+  runningMembers: ManagedTeamMember[];
+  challengeDir: string;
+  artifactsDir: string;
+  tracePath: string;
+  getMembers: () => CollabMemberSnapshot[];
+  tasks: CollabTaskRecord[];
+  acceptedFlags: number;
+  flagCount: number;
+  deadlineMs: number;
+  maxChars: number;
+  events: CollabEventBus;
+  mailbox: CollabMailbox;
+}): WaitEventsResponse {
+  for (const m of params.runningMembers) {
+    const livePath = exportLiveWorkerTailArtifact({
+      challengeDir: params.challengeDir,
+      artifactsDir: params.artifactsDir,
+      tracePath: params.tracePath,
+      workerId: m.runtimeWorkerId,
+      maxSteps: 6,
+    });
+    if (livePath) m.liveTracePath = livePath;
+  }
+  const members = params.getMembers();
+  const external_acceptance = {
+    accepted_flags: params.acceptedFlags,
+    flag_count: params.flagCount,
+    remaining_sec: Math.max(0, Math.round((params.deadlineMs - Date.now()) / 1000)),
+  };
+  const metaOverheadChars = JSON.stringify({ members, tasks: params.tasks, external_acceptance }).length + 250;
+  const page = collectBudgetedLeadUpdates({
+    events: params.events,
+    mailbox: params.mailbox,
+    maxChars: params.maxChars,
+    metaOverheadChars,
+  });
+  const effectiveWokeBy: WaitWakeReason =
+    params.wokeBy === "no_running_workers" && (page.events.length > 0 || page.unreadMessages.length > 0)
+      ? "events"
+      : params.wokeBy;
+  return {
+    woke_by: effectiveWokeBy,
+    events: page.events,
+    unread_messages: page.unreadMessages,
+    has_more_pending: page.hasMorePending,
+    remaining_pending_count: page.remainingPendingCount,
+    members,
+    tasks: params.tasks,
+    external_acceptance,
+  };
 }
 
 export interface CollabRouterTarget {

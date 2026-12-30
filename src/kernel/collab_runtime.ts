@@ -13,26 +13,28 @@ import {
   buildForkBranchPrompt,
   buildIdleSettlementPayload,
   buildTeammateInitialPrompt,
+  collectStalledRunningMembers,
+  normalizeSpawnSpecs,
   prepareCleanForkSnapshot,
   toCollabMemberSnapshot,
-  type CollabEventKind,
-  type CollabEventRecord,
   type CollabForkSpec,
   type CollabMemberSnapshot,
   type CollabMemberStatus,
   type CollabRuntimeOptions,
   type CollabSpawnSpec,
   type ManagedTeamMember,
+  type StalledMemberInfo,
 } from "./collab_context.js";
 import {
   buildCloseMemberResponse,
+  buildWaitEventsResponse,
   CollabEventBus,
-  collectBudgetedLeadUpdates,
   confirmMemberCleanup,
   dispatchMailboxRecipients,
   routeCollabInternalRequest,
   withBoundedTimeout,
   type CloseMemberResult,
+  type WaitEventsResponse,
   type WaitWakeReason,
 } from "./collab_ipc.js";
 import { isFlagGoalComplete } from "./utils.js";
@@ -46,21 +48,15 @@ import {
 import { SharedTaskBoard, type CollabTaskRecord } from "./collab_tasks.js";
 import {
   countSafeFileLines,
-  exportLiveWorkerTailArtifact,
   exportWorkerTraceArtifact,
 } from "./evidence_index.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 
-export { buildForkBranchPrompt, buildTeammateInitialPrompt, prepareCleanForkSnapshot };
-export type {
-  CollabEventKind,
-  CollabEventRecord,
-  CollabForkSpec,
-  CollabMemberSnapshot,
-  CollabMemberStatus,
-  CollabRuntimeOptions,
-  CollabSpawnSpec,
-};
+export {
+  buildForkBranchPrompt, buildTeammateInitialPrompt, prepareCleanForkSnapshot,
+  type CollabEventKind, type CollabEventRecord, type CollabForkSpec, type CollabMemberSnapshot,
+  type CollabMemberStatus, type CollabRuntimeOptions, type CollabSpawnSpec, type StalledMemberInfo,
+} from "./collab_context.js";
 
 const DEFAULT_CLOSE_BUDGET_MS = 22_000;
 const DEFAULT_WAIT_MAX_CHARS = 9_500;
@@ -203,6 +199,11 @@ export class CollabRuntime {
     );
   }
 
+  /** 返回当前静默超过 `stallThresholdMs` 的运行中队友，供反应式 AUTO-WAKE 精准区分“健康长跑”与“真实卡死” */
+  listStalledRunningMembers(stallThresholdMs: number, nowMs = Date.now()): StalledMemberInfo[] {
+    return collectStalledRunningMembers(this.members.values(), stallThresholdMs, nowMs);
+  }
+
   private touchMember(member: ManagedTeamMember): void {
     member.lastActiveAtMs = Date.now();
     member.lastActiveSeq = ++this.activitySeq;
@@ -283,6 +284,7 @@ export class CollabRuntime {
       ...extra,
       collabRole: "member" as const,
       collabMode: member.mode,
+      ...(member.readOnly ? { readOnly: true } : {}),
       onCollab: (subPath: string, body: Record<string, unknown>) => this.handleInternalRequest(member.workerId, subPath, body),
       onToolActivity: (toolName: string, action: string) => {
         member.lastAction = action.slice(0, 110);
@@ -441,6 +443,7 @@ export class CollabRuntime {
     title: string;
     mode: CollabMode;
     tier: "fast" | "sniper";
+    readOnly?: boolean;
     parentWorkerId?: string;
     taskId?: string;
   }): Promise<{ ok: true; member: ManagedTeamMember; seq: number } | { ok: false; error: string }> {
@@ -488,6 +491,7 @@ export class CollabRuntime {
         const now = Date.now();
         const member: ManagedTeamMember = {
           workerId, runtimeWorkerId, title: opts.title, mode: opts.mode, tier: opts.tier,
+          ...(opts.readOnly ? { readOnly: true } : {}),
           status: "running", workerDir, sessionDir, parentWorkerId: opts.parentWorkerId,
           currentTaskId: opts.taskId, startedAtMs: now, lastActiveAtMs: now, lastActiveSeq: ++this.activitySeq,
           turns: 0, closeRequested: false, closing: false, closingPromise: null,
@@ -581,39 +585,51 @@ export class CollabRuntime {
     );
   }
 
+  /** 两阶段真正并发扇出：先在 `withCapacityLock` 下原子准入全部有效槽位（确保配额一致且同批兄弟互见），再 `Promise.all` 并行启动所有 Pi 进程 */
   async spawnMembers(specs: CollabSpawnSpec[]): Promise<{
-    spawned: Array<{ ok: boolean; worker_id?: string; title: string; mode?: CollabMode; error?: string }>;
+    spawned: Array<{ ok: boolean; worker_id?: string; title: string; mode?: CollabMode; read_only?: boolean; error?: string }>;
     active_count: number;
     warm_count: number;
     total_spawns: number;
   }> {
-    const spawned: Array<{ ok: boolean; worker_id?: string; title: string; mode?: CollabMode; error?: string }> = [];
-    for (const raw of specs.slice(0, this.maxActiveWorkers)) {
-      const title = String(raw.title ?? raw.task ?? "Teammate").trim().slice(0, 120) || "Teammate";
-      const task = String(raw.task ?? raw.title ?? "").trim();
-      const mode: CollabMode = raw.mode === "clean" ? "clean" : "team";
-      if (!task) { spawned.push({ ok: false, title, error: "Empty task description." }); continue; }
-      const tier: "fast" | "sniper" = this.opts.pass2ForceSniper || raw.tier === "sniper" ? "sniper" : "fast";
-      const admitted = await this.admitNewMemberSlot({ title, mode, tier, taskId: raw.task_id });
-      if (!admitted.ok) { spawned.push({ ok: false, title, mode, error: admitted.error }); continue; }
+    const batch = normalizeSpawnSpecs(specs, this.maxActiveWorkers, Boolean(this.opts.pass2ForceSniper));
+    const spawned: Array<{ ok: boolean; worker_id?: string; title: string; mode?: CollabMode; read_only?: boolean; error?: string }> = new Array(batch.length);
+    const admittedBatch: Array<{ item: (typeof batch)[number]; member: ManagedTeamMember; seq: number }> = [];
 
-      const { member, seq } = admitted;
-      const initialPrompt = buildTeammateInitialPrompt({
-        challenge: this.opts.challenge, challengeDir: this.opts.challengeDir, store: this.opts.store,
-        preflight: this.opts.preflight, workerId: member.workerId, workerDir: member.workerDir,
-        spec: { ...raw, title, task, mode, tier }, mode, tier,
-        roster: this.mailbox.listVisibleRoster(member.workerId), tasks: this.taskBoard.listTasks(),
+    for (const item of batch) {
+      if (item.error) { spawned[item.index] = { ok: false, title: item.title, error: item.error }; continue; }
+      const admitted = await this.admitNewMemberSlot({
+        title: item.title, mode: item.mode, tier: item.tier, readOnly: item.readOnly, taskId: item.raw.task_id,
       });
-      const launched = await this.launchAdmittedMember({
-        member, seq, maxTurns: Math.max(8, Math.min(200, Number(raw.max_turns) || 150)), initialPrompt, isFork: false,
-      });
-      if (launched.ok) {
-        this.opts.onCollabEventLog?.("team_spawn", { worker_id: member.workerId, title, mode, tier, task_id: member.currentTaskId ?? null });
-        spawned.push({ ok: true, worker_id: member.workerId, title, mode });
-      } else {
-        spawned.push({ ok: false, title, mode, error: launched.error });
+      if (!admitted.ok) {
+        spawned[item.index] = { ok: false, title: item.title, mode: item.mode, ...(item.readOnly ? { read_only: true } : {}), error: admitted.error };
+        continue;
       }
+      admittedBatch.push({ item, member: admitted.member, seq: admitted.seq });
     }
+
+    await Promise.all(
+      admittedBatch.map(async ({ item, member, seq }) => {
+        const initialPrompt = buildTeammateInitialPrompt({
+          challenge: this.opts.challenge, challengeDir: this.opts.challengeDir, store: this.opts.store,
+          preflight: this.opts.preflight, workerId: member.workerId, workerDir: member.workerDir,
+          spec: { ...item.raw, title: item.title, task: item.task, mode: item.mode, tier: item.tier, read_only: item.readOnly },
+          mode: item.mode, tier: item.tier,
+          roster: this.mailbox.listVisibleRoster(member.workerId), tasks: this.taskBoard.listTasks(),
+        });
+        const launched = await this.launchAdmittedMember({ member, seq, maxTurns: item.maxTurns, initialPrompt, isFork: false });
+        if (launched.ok) {
+          this.opts.onCollabEventLog?.("team_spawn", {
+            worker_id: member.workerId, title: item.title, mode: item.mode, tier: item.tier,
+            read_only: item.readOnly, task_id: member.currentTaskId ?? null,
+          });
+          spawned[item.index] = { ok: true, worker_id: member.workerId, title: item.title, mode: item.mode, ...(item.readOnly ? { read_only: true } : {}) };
+        } else {
+          spawned[item.index] = { ok: false, title: item.title, mode: item.mode, ...(item.readOnly ? { read_only: true } : {}), error: launched.error };
+        }
+      }),
+    );
+
     return {
       spawned, active_count: this.runningMembers().length,
       warm_count: this.liveWarmMembers().length, total_spawns: this.launchedFreshSpawns + this.launchedForks,
@@ -803,17 +819,15 @@ export class CollabRuntime {
   /**
    * Lead 阻塞等待协作事件（预算分页 + 单消费态）：
    * 仅把本页在 `max_chars` 内实际完整装下的事件与未读消息标记为已消费，溢出项保留未读供下次拉取（R2-2）。
+   * `timeout_ms` 仅供内部反应式调度器传入细粒度心跳检测切片；外部 `team_wait` 工具沿用 `timeout_sec`（5..240s）。
    */
-  async waitEvents(opts?: { mode?: "any" | "all"; timeout_sec?: number; worker_ids?: string[]; max_chars?: number }): Promise<{
-    woke_by: WaitWakeReason;
-    events: CollabEventRecord[];
-    unread_messages: CollabMessageRecord[];
-    has_more_pending: boolean;
-    remaining_pending_count: number;
-    members: CollabMemberSnapshot[];
-    tasks: CollabTaskRecord[];
-    external_acceptance: { accepted_flags: number; flag_count: number; remaining_sec: number };
-  }> {
+  async waitEvents(opts?: {
+    mode?: "any" | "all";
+    timeout_sec?: number;
+    timeout_ms?: number;
+    worker_ids?: string[];
+    max_chars?: number;
+  }): Promise<WaitEventsResponse> {
     const mode = opts?.mode === "all" ? "all" : "any";
     const filterIds = opts?.worker_ids?.length ? new Set(opts.worker_ids) : null;
     const isSolved = () => isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count);
@@ -821,52 +835,33 @@ export class CollabRuntime {
       this.runningMembers().some((m) => !filterIds || filterIds.has(m.workerId)) ||
       this.pendingWakeQueue.some((id) => !filterIds || filterIds.has(id));
 
-    const finish = (wokeBy: WaitWakeReason) => {
-      for (const m of this.runningMembers()) {
-        const livePath = exportLiveWorkerTailArtifact({
-          challengeDir: this.opts.challengeDir, artifactsDir: this.opts.store.artifactsDir,
-          tracePath: this.opts.store.tracePath, workerId: m.runtimeWorkerId, maxSteps: 6,
-        });
-        if (livePath) m.liveTracePath = livePath;
-      }
-
-      const members = this.listMemberSnapshots();
-      const tasks = this.taskBoard.listTasks();
-      const external_acceptance = {
-        accepted_flags: this.opts.store.acceptedFlagCount(),
-        flag_count: this.opts.challenge.flag_count,
-        remaining_sec: Math.max(0, Math.round((this.opts.getDeadlineMs() - Date.now()) / 1000)),
-      };
-      const maxChars = Math.max(4_000, opts?.max_chars ?? DEFAULT_WAIT_MAX_CHARS);
-      const metaOverheadChars = JSON.stringify({ members, tasks, external_acceptance }).length + 250;
-      const page = collectBudgetedLeadUpdates({
+    const finish = (wokeBy: WaitWakeReason) =>
+      buildWaitEventsResponse({
+        wokeBy,
+        runningMembers: this.runningMembers(),
+        challengeDir: this.opts.challengeDir,
+        artifactsDir: this.opts.store.artifactsDir,
+        tracePath: this.opts.store.tracePath,
+        getMembers: () => this.listMemberSnapshots(),
+        tasks: this.taskBoard.listTasks(),
+        acceptedFlags: this.opts.store.acceptedFlagCount(),
+        flagCount: this.opts.challenge.flag_count,
+        deadlineMs: this.opts.getDeadlineMs(),
+        maxChars: Math.max(4_000, opts?.max_chars ?? DEFAULT_WAIT_MAX_CHARS),
         events: this.events,
         mailbox: this.mailbox,
-        maxChars,
-        metaOverheadChars,
       });
-      const effectiveWokeBy: WaitWakeReason =
-        wokeBy === "no_running_workers" && (page.events.length > 0 || page.unreadMessages.length > 0) ? "events" : wokeBy;
-
-      return {
-        woke_by: effectiveWokeBy,
-        events: page.events,
-        unread_messages: page.unreadMessages,
-        has_more_pending: page.hasMorePending,
-        remaining_pending_count: page.remainingPendingCount,
-        members,
-        tasks,
-        external_acceptance,
-      };
-    };
 
     if (isSolved()) return finish("all_flags_captured");
     if (this.opts.externalAbortSignal?.aborted) return finish("timeout");
     if (mode === "any" && this.hasPendingLeadUpdates()) return finish("events");
     if (!hasRunningTargets()) return finish(this.hasPendingLeadUpdates() ? "events" : "no_running_workers");
 
-    const remMs = Math.max(2_000, this.opts.getDeadlineMs() - Date.now() - 10_000);
-    const reqMs = Math.max(5_000, Math.min(240_000, (opts?.timeout_sec ?? 90) * 1000));
+    const remMs = Math.max(opts?.timeout_ms !== undefined ? 50 : 2_000, this.opts.getDeadlineMs() - Date.now() - 10_000);
+    const reqMs =
+      opts?.timeout_ms !== undefined
+        ? Math.max(50, Math.min(240_000, opts.timeout_ms))
+        : Math.max(5_000, Math.min(240_000, (opts?.timeout_sec ?? 90) * 1000));
     const wokeReason = await this.events.wait({
       mode, waitMs: Math.min(reqMs, remMs), isSolved, hasRunningTargets,
       hasUnreadLeadMail: () => this.mailbox.hasUnread("lead"),

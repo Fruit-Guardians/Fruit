@@ -674,6 +674,8 @@ export function writeLeadHandoffArtifact(opts: {
     turns: number;
     artifact_path?: string;
     artifact_lines?: number;
+    report_preview?: string;
+    report_path?: string;
     receipt?: WorkerExecutionReceipt;
   }>;
   frontier?: FrontierCoverageSummary;
@@ -688,8 +690,15 @@ export function writeLeadHandoffArtifact(opts: {
       "## Dispatched Workers & First-Hand Receipts",
     ];
     for (const w of opts.workers.slice(-12)) {
-      const ref = w.artifact_path ? `${w.artifact_path}${w.artifact_lines ? ` (${w.artifact_lines}L)` : ""}` : "n/a";
-      const hi = w.receipt ? formatReceiptHighlight(w.receipt) : "no receipt";
+      const refParts: string[] = [];
+      if (w.report_path) refParts.push(`report:${w.report_path}`);
+      if (w.artifact_path) refParts.push(`${w.artifact_path}${w.artifact_lines ? ` (${w.artifact_lines}L)` : ""}`);
+      const ref = refParts.join(", ") || "n/a";
+      const hi = w.receipt
+        ? formatReceiptHighlight(w.receipt)
+        : w.report_preview
+          ? sanitizeInlineText(w.report_preview, 180)
+          : "no receipt";
       lines.push(`- \`${w.worker_id}\` [${w.tier}/${w.status}, ${w.turns}t] **${sanitizeInlineText(w.title, 60)}** — ${hi} · ref: \`${ref}\``);
     }
     if (opts.frontier && (opts.frontier.tested_endpoints.length > 0 || opts.frontier.anomalous_surfaces.length > 0)) {

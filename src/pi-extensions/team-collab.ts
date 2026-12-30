@@ -18,6 +18,12 @@ const SpawnItemSchema = Type.Object({
   mode: Type.Optional(
     ModeSchema,
   ),
+  read_only: Type.Optional(
+    Type.Boolean({
+      description:
+        "If true, physically restricts this teammate to read-only tools (read/grep/find/ls + send_message; no bash/write/edit/pty) for zero-side-effect parallel codebase, config, or log auditing.",
+    }),
+  ),
   tier: Type.Optional(TierSchema),
   boundaries: Type.Optional(Type.String({ description: "Explicit scope boundaries (what NOT to overlap)." })),
   focus_files: Type.Optional(
@@ -118,7 +124,7 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
     name: "team_spawn",
     label: "Spawn Team Workers",
     description:
-      "Spawn 1+ persistent background teammates. Teammates stay warm in 'idle' after completing a turn (zero cost) and deliver their full natural-language report directly to your inbox. Use mode='team' (default, peer messaging + shared task board) or mode='clean' (isolated fresh-eyes worker that only talks to Lead).",
+      "Spawn 1+ persistent background teammates concurrently in parallel. Teammates stay warm in 'idle' after completing a turn (zero cost) and deliver a structured anchor-backed report directly to you. Prefer mode='clean' (with read_only=true for codebase/log/config audits) for orthogonal parallel slices without peer-chatter bias; use mode='team' when teammates must coordinate or share team_tasks. After fanning out, work on your own orthogonal slice or simply finish your turn — the runtime auto-wakes you reactively on the first arrival (no polling needed).",
     parameters: TeamSpawnParams,
     async execute(_id, rawParams) {
       const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/spawn", "POST", rawParams, 60_000);
@@ -154,7 +160,7 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
     name: "team_wait",
     label: "Wait Team Events",
     description:
-      "Wait for background teammates to go idle (with their full final reports), send messages, unblock tasks, or capture flags. Returns events, unread mailbox messages, objective member telemetry (status/turns/elapsed_sec/context_tokens/last_action), and the shared task board.",
+      "Optional explicit barrier to wait for background teammates (prefer finishing your turn to let reactive AUTO-WAKE deliver events at zero polling cost while teammates think deeply). Defaults to mode='any' (first arrival wakes immediately); avoid mode='all' unless a strict synchronization barrier is required.",
     parameters: TeamWaitParams,
     async execute(_id, rawParams) {
       const p = (rawParams ?? {}) as { timeout_sec?: number };

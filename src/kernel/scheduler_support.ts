@@ -96,6 +96,7 @@ export interface SpawnWorkerOpts {
   resumeSessionPath?: string;
   collabRole?: "lead" | "member";
   collabMode?: "team" | "clean";
+  readOnly?: boolean;
   onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onToolActivity?: (toolName: string, action: string) => void;
   maxTurns?: number;

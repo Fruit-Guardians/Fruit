@@ -27,6 +27,7 @@ export interface CollabMemberSnapshot {
   worker_id: string;
   title: string;
   mode: CollabMode;
+  read_only?: boolean;
   status: CollabMemberStatus;
   tier: "fast" | "sniper";
   turns: number;
@@ -110,6 +111,7 @@ export interface CollabRuntimeOptions {
       resumeSessionPath?: string;
       collabRole: "member";
       collabMode: CollabMode;
+      readOnly?: boolean;
       onCollab: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity: (toolName: string, action: string) => void;
     },
@@ -125,11 +127,129 @@ export interface CollabSpawnSpec {
   title: string;
   task: string;
   mode?: CollabMode;
+  read_only?: boolean;
   tier?: "fast" | "sniper";
   boundaries?: string;
   focus_files?: string[];
   task_id?: string;
   max_turns?: number;
+}
+
+export interface NormalizedSpawnItem {
+  index: number;
+  raw: CollabSpawnSpec;
+  title: string;
+  task: string;
+  mode: CollabMode;
+  tier: "fast" | "sniper";
+  readOnly: boolean;
+  maxTurns: number;
+  error?: string;
+}
+
+/** 批量规整 `team_spawn` 入参，集中处理裁剪、默认值与只读标志，供运行时两阶段并发扇出复用 */
+export function normalizeSpawnSpecs(
+  specs: CollabSpawnSpec[],
+  maxBatch: number,
+  forceSniper: boolean,
+): NormalizedSpawnItem[] {
+  return specs.slice(0, maxBatch).map((raw, index) => {
+    const title = String(raw.title ?? raw.task ?? "Teammate").trim().slice(0, 120) || "Teammate";
+    const task = String(raw.task ?? raw.title ?? "").trim();
+    const mode: CollabMode = raw.mode === "clean" ? "clean" : "team";
+    const tier: "fast" | "sniper" = forceSniper || raw.tier === "sniper" ? "sniper" : "fast";
+    const readOnly = Boolean(raw.read_only);
+    const maxTurns = Math.max(8, Math.min(200, Number(raw.max_turns) || 150));
+    return {
+      index,
+      raw,
+      title,
+      task,
+      mode,
+      tier,
+      readOnly,
+      maxTurns,
+      ...(task ? {} : { error: "Empty task description." }),
+    };
+  });
+}
+
+export interface StalledMemberInfo {
+  worker_id: string;
+  title: string;
+  silent_sec: number;
+  turns: number;
+  last_action?: string;
+}
+
+/**
+ * 识别真实静默卡死的运行中队友（综合成员活跃时间戳与底层 Pi 进程心跳）：
+ * 仅在连续无心跳/无工具输出超过 `stallThresholdMs` 时上报告警，避免健康长程任务触发无效空轮询唤醒。
+ */
+export function collectStalledRunningMembers(
+  members: Iterable<ManagedTeamMember>,
+  stallThresholdMs: number,
+  nowMs = Date.now(),
+): StalledMemberInfo[] {
+  const stalled: StalledMemberInfo[] = [];
+  for (const m of members) {
+    if (m.status !== "running" || m.closeRequested || m.closing) continue;
+    const workerBeat = typeof m.worker?.getLastHeartbeat === "function" ? m.worker.getLastHeartbeat() : 0;
+    const lastBeat = Math.max(m.lastActiveAtMs, workerBeat);
+    const silentMs = Math.max(0, nowMs - lastBeat);
+    if (silentMs >= stallThresholdMs) {
+      const turns = Math.max(m.turns, m.worker ? (m.priorTurns ?? 0) + m.worker.getTurnCount() : m.turns);
+      stalled.push({
+        worker_id: m.workerId,
+        title: m.title,
+        silent_sec: Math.max(1, Math.round(silentMs / 1000)),
+        turns,
+        ...(m.lastAction ? { last_action: m.lastAction } : {}),
+      });
+    }
+  }
+  return stalled;
+}
+
+/**
+ * 为 Lead 上下文接力段（`lead-1 -> lead-2`）渲染当前活跃/热保活队友花名册与未完共享任务：
+ * 防止 Lead 触发上下文上限换段后丢失正在运行的队友列表、最新汇报锚点与共享任务进度。
+ */
+export function formatRelayTeamRosterBlock(
+  members: CollabMemberSnapshot[],
+  tasks: CollabTaskRecord[],
+): string {
+  const liveOrWarm = members.filter((m) => m.status !== "closed");
+  const recentClosed = members
+    .filter((m) => m.status === "closed" && (m.last_report_preview || m.artifact_path))
+    .slice(-4);
+  const displayMembers = [...liveOrWarm, ...recentClosed].slice(0, 12);
+  const pendingTasks = tasks.filter((t) => t.status !== "done").slice(0, 12);
+  if (displayMembers.length === 0 && pendingTasks.length === 0) return "";
+
+  const lines: string[] = [];
+  if (displayMembers.length > 0) {
+    lines.push("## Live & Warm Team Roster (Preserved Across Relay)");
+    for (const m of displayMembers) {
+      const flags = [m.status, `mode=${m.mode}`, ...(m.read_only ? ["read_only"] : []), `tier=${m.tier}`, `${m.turns}t`].join(", ");
+      const details: string[] = [];
+      if (m.status === "running" && m.last_action) details.push(`action=${m.last_action.slice(0, 90)}`);
+      if (m.last_turn_outcome) details.push(`outcome=${m.last_turn_outcome}`);
+      if (m.last_report_preview) details.push(`report="${m.last_report_preview.replace(/\s+/g, " ").slice(0, 180)}"`);
+      if (m.last_report_path) details.push(`full_report=${m.last_report_path}`);
+      if (m.artifact_path) details.push(`trace=${m.artifact_path}`);
+      lines.push(`- \`${m.worker_id}\` [${flags}] **${m.title}**${details.length > 0 ? ` — ${details.join(" | ")}` : ""}`);
+    }
+  }
+  if (pendingTasks.length > 0) {
+    if (lines.length > 0) lines.push("");
+    lines.push("## Active Shared Task Board");
+    for (const t of pendingTasks) {
+      const deps = t.blocked_by.length > 0 ? `, blocked_by=${t.blocked_by.join(",")}` : "";
+      lines.push(`- [${t.id}] (${t.status}${t.owner ? `, owner=${t.owner}` : ""}${deps}) ${t.title}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 export interface CollabForkSpec {
@@ -260,14 +380,17 @@ export function buildTeammateInitialPrompt(opts: {
 }): string {
   const { challenge, challengeDir, store, preflight, workerId, workerDir, spec, mode, tier, roster, tasks } = opts;
   const isClean = mode === "clean";
+  const isReadOnly = Boolean(spec.read_only);
   const isOpenAssessment = challenge.flag_count <= 0;
   const lines: string[] = [
     isOpenAssessment
       ? `Mission: ${challenge.unique_code} — ${challenge.name} (open security assessment)`
       : `Challenge: ${challenge.unique_code} — ${challenge.name} (${store.acceptedFlagCount()}/${challenge.flag_count} flags accepted)`,
-    `Your Teammate ID: ${workerId} | Collaboration Mode: ${mode} | Tier: ${tier}`,
+    `Your Teammate ID: ${workerId} | Collaboration Mode: ${mode}${isReadOnly ? " (read_only)" : ""} | Tier: ${tier}`,
     `Read-only shared files: ${store.roDir}`,
-    `Your isolated writable workspace: ${workerDir}`,
+    isReadOnly
+      ? `Capability Scope: READ-ONLY RESEARCH (tools strictly limited to read/grep/find/ls + send_message${!isClean ? "/team_tasks" : ""}; bash/write/edit/pty disabled)`
+      : `Your isolated writable workspace: ${workerDir}`,
     "",
     "## Preflight Briefing",
     preflight.briefing,
@@ -313,6 +436,16 @@ export function buildTeammateInitialPrompt(opts: {
     }
   }
 
+  const reportContract = [
+    "",
+    "## Final Report Contract (4 Anchors)",
+    "Structure your final message concisely around these 4 anchors so Lead can verify immediately without re-searching:",
+    "1. **Verdict**: confirmed / ruled-out / partial / blocked (1-2 sentences).",
+    "2. **Exact Anchors**: cite concrete `path:start-end` line slices (and/or reproducible command + verbatim key output) backing every claim.",
+    "3. **Artifacts**: exact workspace paths of scripts, PoCs, or logs created (or `none`).",
+    "4. **Unresolved / Next**: open edge cases, blockers, or the highest-value next action for Lead.",
+  ];
+
   if (!isClean) {
     if (roster.length > 0) {
       lines.push("", "## Active Team Roster", ...roster.map((r) => `- ${r.memberId}: ${r.title} (${r.mode})`));
@@ -328,12 +461,18 @@ export function buildTeammateInitialPrompt(opts: {
       "",
       "## Team Collaboration Protocol",
       "- You are a persistent teammate coordinated by Lead. When you finish your current turn, your final response is delivered directly to Lead and your session stays warm (idle) so Lead can follow up with you immediately.",
-      "- Write a clear, evidence-backed final report (verified findings, ruled-out paths, exact file paths/scripts created, and any open blocker or question).",
       "- While working, you may call `send_message(to='lead' | '<peer_id>' | 'all', kind, content, attachments?)` asynchronously to share major breakthroughs or ask a teammate directly without stopping your work.",
       "- If you need Lead to answer a blocking question before continuing, call `send_message(to='lead', kind='question', ...)` and finish your turn—you will wake up automatically in this same warm context when Lead replies.",
-      isOpenAssessment
-        ? "- Record each empirically verified vulnerability with `record_finding(...)` and concrete first-hand evidence."
-        : "- Use `submit_flag` immediately whenever you obtain a candidate flag.",
+      ...(isReadOnly
+        ? [
+            "- You are in READ-ONLY mode: perform zero-side-effect codebase/config/log inspection only, cite exact `path:start-end` anchors for every claim, and never claim runtime behavior you did not directly read—Lead will execute verification and actions.",
+          ]
+        : [
+            isOpenAssessment
+              ? "- Record each empirically verified vulnerability with `record_finding(...)` and concrete first-hand evidence."
+              : "- Use `submit_flag` immediately whenever you obtain a candidate flag.",
+          ]),
+      ...reportContract,
     );
   } else {
     lines.push(
@@ -341,9 +480,16 @@ export function buildTeammateInitialPrompt(opts: {
       "## Clean-Room Independent Protocol",
       "- You are running in CLEAN mode: peer worker directories, peer chatter, and .pinwhy/ hypotheses are isolated to prevent confirmation bias.",
       "- Investigate from first principles and raw observations. You may message ONLY `lead` via `send_message(to='lead', ...)`.",
-      isOpenAssessment
-        ? "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Record verified findings via `record_finding(...)`."
-        : "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Verify any candidate flag with `submit_flag`.",
+      ...(isReadOnly
+        ? [
+            "- You are physically restricted to READ-ONLY tools (`read/grep/find/ls` + `send_message`): perform zero-side-effect static/log/config analysis, never guess unread code, and deliver exact `path:start-end` anchors so Lead can verify and act immediately.",
+          ]
+        : [
+            isOpenAssessment
+              ? "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Record verified findings via `record_finding(...)`."
+              : "- When you finish your turn, your final response is delivered verbatim to Lead and your session remains warm for follow-ups. Verify any candidate flag with `submit_flag`.",
+          ]),
+      ...reportContract,
     );
   }
 
@@ -355,6 +501,7 @@ export interface ManagedTeamMember {
   runtimeWorkerId: string;
   title: string;
   mode: CollabMode;
+  readOnly?: boolean;
   tier: "fast" | "sniper";
   status: CollabMemberStatus;
   worker?: PiRpcWorker;
@@ -401,6 +548,7 @@ export function toCollabMemberSnapshot(
     worker_id: m.workerId,
     title: m.title,
     mode: m.mode,
+    ...(m.readOnly ? { read_only: true } : {}),
     status: m.status,
     tier: m.tier,
     turns: Math.max(m.turns, liveTurns),
@@ -528,6 +676,6 @@ export function buildForkBranchPrompt(opts: {
     `## Forked Branch Mission: ${opts.title}`,
     opts.task,
     "",
-    "Do NOT repeat work already completed in the inherited context above. As a teammate you have `send_message` (and `team_tasks` in team mode), NOT `team_spawn`/`team_fork`. Execute your assigned branch and deliver a concise verified report when done.",
+    "Do NOT repeat work already completed in the inherited context above. As a teammate you have `send_message` (and `team_tasks` in team mode), NOT `team_spawn`/`team_fork`. Execute your assigned branch and end with a concise 4-anchor report: (1) Verdict, (2) Exact Anchors (`path:start-end` or reproducible cmd + verbatim output), (3) Artifacts, (4) Unresolved / Next.",
   ].join("\n");
 }

@@ -387,6 +387,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           resumeSessionPath: workerOpts?.resumeSessionPath,
           collabRole: workerOpts?.collabRole,
           collabMode: workerOpts?.collabMode,
+          ...(workerOpts?.readOnly ? { readOnly: true } : {}),
           maxTurns: workerOpts?.maxTurns,
           piBinary: opts.piBinary,
           onEvent: !isSubagent
@@ -729,6 +730,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           maxActiveWorkers,
           maxWarmWorkers: Math.max(8, maxActiveWorkers + 3),
           pass2ForceSniper,
+          ...(opts.profile.teamLeadTier ? { teamLeadTier: opts.profile.teamLeadTier } : {}),
           offline: isOfflineMode,
           externalAbortSignal: opts.externalAbortSignal,
           leadSystemPromptOverride: opts.leadSystemPromptOverride,

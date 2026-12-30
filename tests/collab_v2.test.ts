@@ -41,8 +41,11 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
+import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import outputAndPacing, { resolveNextArtifactStepOffset } from "../src/pi-extensions/output-and-pacing.js";
 import { createDefaultStrategyHooks, runTeamOrchestrator } from "../src/strategy/index.js";
+import { buildTeamLeadInitialPrompt } from "../src/strategy/team.js";
+import { buildMissionTeamLeadSystemPrompt } from "../src/strategy/mission_prompt.js";
 import { buildTeamLeadSystemPrompt } from "../src/strategy/pacing.js";
 import { runWarmConclude } from "../src/strategy/conclude.js";
 import { makeTestProfile } from "./helpers.js";
@@ -2743,6 +2746,366 @@ test("Wave 2 Collab & Lifecycle Hardening: fork strips trailing user after dangl
     await wd.gracefulShutdown(1_000);
     assert.deepEqual(closedContainers, ["ch-wd-01"], "Watchdog must still close tracked container if lease did not own/close it");
   } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("Collab V2 Real-World Upgrades: read_only physical isolation, parallel spawnMembers fan-out, heartbeat-aware reactive AUTO-WAKE, Lead relay continuity, handoff preview, and heterogeneous teamLeadTier", async () => {
+  const chDir = makeTempDir("fruit-c2-realworld-");
+  const keepAlive = setTimeout(() => undefined, 15_000);
+  try {
+    // 1. Physical read_only capability restriction (pi_runner runtime spec + env-and-scope-guard defense-in-depth)
+    const roCleanSpec = resolveWorkerRuntimeSpec({
+      isSubagent: false,
+      collabRole: "member",
+      collabMode: "clean",
+      readOnly: true,
+      enableCodemode: true,
+      mode: "benchmark",
+    });
+    assert.equal(roCleanSpec.toolsList, "read,grep,find,ls,send_message");
+    assert.equal(roCleanSpec.extensionPaths.some((p) => /pty_tool|flag-sniffer|finding-recorder|codemode|team-collab|subagent-delegate/.test(p)), false);
+    assert.equal(roCleanSpec.extensionPaths.some((p) => /team-member/.test(p)), true);
+
+    const roTeamSpec = resolveWorkerRuntimeSpec({
+      isSubagent: false,
+      collabRole: "member",
+      collabMode: "team",
+      readOnly: true,
+      enableCodemode: true,
+      mode: "mission",
+    });
+    assert.equal(roTeamSpec.toolsList, "read,grep,find,ls,send_message,team_tasks");
+
+    const cfgPath = path.join(chDir, "ro-worker-cfg.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        workerId: "s1-p1-w1",
+        workerToken: "tok-ro",
+        proxyPort: 9999,
+        challengeDir: chDir,
+        workerDir: path.join(chDir, "workers", "s1-p1-w1"),
+        collabRole: "member",
+        collabMode: "clean",
+        readOnly: true,
+      }),
+    );
+    const prevCfgEnv = process.env.FRUIT_WORKER_CONFIG;
+    process.env.FRUIT_WORKER_CONFIG = cfgPath;
+    try {
+      const registeredTools: string[] = [];
+      let toolCallHandler: ((ev: Record<string, unknown>) => unknown) | null = null;
+      const fakePi = {
+        on: (ev: string, fn: (e: Record<string, unknown>) => unknown) => {
+          if (ev === "tool_call") toolCallHandler = fn;
+        },
+        registerTool: (def: { name: string }) => {
+          registeredTools.push(def.name);
+        },
+      };
+      envAndScopeGuard(fakePi as unknown as Parameters<typeof envAndScopeGuard>[0]);
+      assert.equal(registeredTools.includes("bash"), false, "read_only teammate must NOT register bash tool");
+      assert.ok(toolCallHandler, "envAndScopeGuard must register tool_call guard");
+      const blockBash = toolCallHandler!({ toolName: "bash", input: { command: "id" } }) as { block?: boolean; reason?: string };
+      assert.equal(blockBash?.block, true);
+      assert.match(blockBash?.reason ?? "", /ReadOnly BLOCKED/);
+      const blockWrite = toolCallHandler!({ toolName: "write", input: { path: "a.txt" } }) as { block?: boolean };
+      assert.equal(blockWrite?.block, true);
+      const allowRead = toolCallHandler!({ toolName: "read", input: { path: path.join(chDir, "ro", "a.txt") } });
+      assert.equal(allowRead, undefined);
+    } finally {
+      if (prevCfgEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;
+      else process.env.FRUIT_WORKER_CONFIG = prevCfgEnv;
+    }
+
+    // 2. True parallel fan-out in CollabRuntime.spawnMembers (concurrent handshakes + preserved order + read_only + 4-anchor contract)
+    const ch: Challenge = {
+      unique_code: "rw-01",
+      name: "Real-World Parallel Audit",
+      description: "Audit auth, routing, and storage",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    const spawnedOptsByWid = new Map<string, { readOnly?: boolean; role: string }>();
+    const initialPromptsByWid = new Map<string, string>();
+    let inFlightSpawns = 0;
+    let maxConcurrentSpawns = 0;
+    let releaseBarrier!: () => void;
+    let arrivedCount = 0;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+
+    const rtParallel = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "repo at ro/", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 3,
+      getDeadlineMs: () => Date.now() + 300_000,
+      getWorkerContextTokens: () => 0,
+      spawnWorker: async (runtimeWid, opts) => {
+        spawnedOptsByWid.set(runtimeWid, { readOnly: opts.readOnly, role: opts.role });
+        inFlightSpawns += 1;
+        maxConcurrentSpawns = Math.max(maxConcurrentSpawns, inFlightSpawns);
+        arrivedCount += 1;
+        if (arrivedCount === 3) releaseBarrier();
+        // Reverse completion delay (w1 slowest, w3 fastest) to prove output order preservation
+        await barrier;
+        const delayMs = runtimeWid.endsWith("-w1") ? 45 : runtimeWid.endsWith("-w2") ? 20 : 5;
+        await new Promise((r) => setTimeout(r, delayMs));
+        inFlightSpawns -= 1;
+        let running = true;
+        return {
+          workerId: runtimeWid,
+          isRunning: () => running,
+          getTurnCount: () => 1,
+          getLastHeartbeat: () => Date.now(),
+          getSessionFile: () => path.join(opts.sessionDir, `${runtimeWid}.jsonl`),
+          getLastAssistantText: () => `Verdict: audited ${runtimeWid}`,
+          promptAndWait: async (msg: string) => {
+            initialPromptsByWid.set(runtimeWid, msg);
+            return `Verdict: audited ${runtimeWid}`;
+          },
+          steer: async () => undefined,
+          abort: async () => undefined,
+          shutdown: async () => {
+            running = false;
+          },
+        } as unknown as PiRpcWorker;
+      },
+      cleanupWorker: async (w) => w.shutdown(),
+    });
+
+    try {
+      const spRes = await rtParallel.spawnMembers([
+        { title: "Auth Audit", task: "Inspect auth middleware", mode: "clean", read_only: true },
+        { title: "Route Audit", task: "Inspect route handlers", mode: "team", read_only: true },
+        { title: "Storage Audit", task: "Inspect storage layer", mode: "team" },
+      ]);
+      assert.equal(maxConcurrentSpawns, 3, "All 3 workers in batch must enter spawnWorker concurrently");
+      assert.deepEqual(
+        spRes.spawned.map((s) => ({ ok: s.ok, wid: s.worker_id, ro: Boolean(s.read_only) })),
+        [
+          { ok: true, wid: "w1", ro: true },
+          { ok: true, wid: "w2", ro: true },
+          { ok: true, wid: "w3", ro: false },
+        ],
+      );
+      assert.equal(spawnedOptsByWid.get("s1-p1-w1")?.readOnly, true);
+      assert.equal(spawnedOptsByWid.get("s1-p1-w2")?.readOnly, true);
+      assert.equal(spawnedOptsByWid.get("s1-p1-w3")?.readOnly, undefined);
+      await rtParallel.waitEvents({ mode: "all", timeout_sec: 5 });
+
+      const w1Prompt = initialPromptsByWid.get("s1-p1-w1") ?? "";
+      const w2Prompt = initialPromptsByWid.get("s1-p1-w2") ?? "";
+      assert.match(w1Prompt, /READ-ONLY RESEARCH/);
+      assert.match(w1Prompt, /Final Report Contract \(4 Anchors\)/);
+      assert.match(w1Prompt, /Exact Anchors/);
+      assert.match(w2Prompt, /w3: Storage Audit/, "Batch team siblings must see each other in Active Team Roster");
+
+      const snaps = rtParallel.listMemberSnapshots();
+      assert.equal(snaps.find((m) => m.worker_id === "w1")?.read_only, true);
+      assert.equal(snaps.find((m) => m.worker_id === "w3")?.read_only, undefined);
+    } finally {
+      await rtParallel.shutdownAll();
+    }
+
+    // 3. Heartbeat-aware reactive AUTO-WAKE + heterogeneous teamLeadTier + Lead context-reset relay + enriched Pass 1->2 handoff
+    const orchDir = makeTempDir("fruit-c2-reactive-");
+    try {
+      const orchStore = new ChallengeStateStore(orchDir, ch);
+      const rolesByWorkerId = new Map<string, string>();
+      const leadPrompts: string[] = [];
+      let w1HeartbeatMs = Date.now();
+      let w2HeartbeatMs = Date.now();
+      let w2Frozen = false;
+      let releaseW1!: () => void;
+      let releaseW2!: () => void;
+      let heartbeatTimer: NodeJS.Timeout | null = null;
+      let ctxResetPending = false;
+      let leadSegmentCount = 0;
+
+      const res = await runTeamOrchestrator({
+        challenge: ch,
+        challengeDir: orchDir,
+        store: orchStore,
+        preflight: { ready: true, domain: "web", briefing: "http://127.0.0.1:8080", downloadedFiles: [] },
+        slotId: 1,
+        pass: 1,
+        maxActiveWorkers: 3,
+        teamLeadTier: "sniper",
+        pass2ForceSniper: false,
+        autoWakePollSliceSec: 0.06,
+        autoWakeStallThresholdMs: 160,
+        getDeadlineMs: () => Date.now() + 300_000,
+        getWorkerContextTokens: () => 50_000,
+        consumeContextResetFlag: () => {
+          const val = ctxResetPending;
+          ctxResetPending = false;
+          return val;
+        },
+        spawnWorker: async (wid, opts) => {
+          rolesByWorkerId.set(wid, opts.role ?? "executor");
+          let running = true;
+          if (opts.collabRole === "lead") {
+            leadSegmentCount += 1;
+            const segNum = leadSegmentCount;
+            let leadTurns = 0;
+            return {
+              workerId: wid,
+              isRunning: () => running,
+              getTurnCount: () => leadTurns,
+              getLastHeartbeat: () => Date.now(),
+              getSessionFile: () => path.join(opts.sessionDir!, `${wid}.jsonl`),
+              getLastAssistantText: () => "lead done",
+              getLastMessageText: () => "lead done",
+              didLastMessageCallTools: () => false,
+              wasAbortRequested: () => false,
+              promptAndWait: async (msg: string) => {
+                leadTurns += 1;
+                leadPrompts.push(msg);
+                if (segNum === 1 && leadTurns === 1) {
+                  // Fan out w1 (healthy long-running, finishes after ~180ms across 3 poll slices) and w2 (stalls silently later)
+                  await opts.onCollab!("spawn", {
+                    workers: [
+                      { title: "Fast Branch", task: "Check auth.ts", mode: "clean", read_only: true },
+                      { title: "Slow Branch", task: "Check db.ts", mode: "team", tier: "sniper" },
+                    ],
+                  });
+                  heartbeatTimer = setInterval(() => {
+                    w1HeartbeatMs = Date.now();
+                    if (!w2Frozen) w2HeartbeatMs = Date.now();
+                  }, 30);
+                  heartbeatTimer.unref?.();
+                  setTimeout(() => releaseW1(), 180).unref?.();
+                  return "Fanned out w1 and w2, waiting reactively.";
+                }
+                if (segNum === 1 && msg.includes("woke_by=events")) {
+                  // w1 arrived first -> freeze w2 to trigger worker_stall while w2 stays running
+                  w2Frozen = true;
+                  w2HeartbeatMs = Date.now() - 250;
+                  return "Verified w1 anchors; waiting for w2.";
+                }
+                if (segNum === 1 && msg.includes("woke_by=worker_stall")) {
+                  // Close stalled w2 and simulate hitting context ceiling -> relay to lead-2!
+                  await opts.onCollab!("close", { worker_id: "w2", reason: "stalled" });
+                  releaseW2();
+                  ctxResetPending = true;
+                  running = false;
+                  return "Closed stalled w2 before context reset.";
+                }
+                return "Segment 2 finished cleanly.";
+              },
+              abort: async () => {
+                running = false;
+              },
+              shutdown: async () => {
+                running = false;
+              },
+            } as unknown as PiRpcWorker;
+          }
+
+          // Teammates w1 and w2
+          const isW1 = wid.endsWith("-w1");
+          return {
+            workerId: wid,
+            isRunning: () => running,
+            getTurnCount: () => 1,
+            getLastHeartbeat: () => (isW1 ? w1HeartbeatMs : w2HeartbeatMs),
+            getSessionFile: () => path.join(opts.sessionDir!, `${wid}.jsonl`),
+            getLastAssistantText: () =>
+              isW1 ? "Verdict: confirmed bypass at ro/auth.ts:42-58" : "still working",
+            promptAndWait: async () => {
+              await new Promise<void>((resolve) => {
+                if (isW1) releaseW1 = resolve;
+                else releaseW2 = resolve;
+              });
+              return isW1 ? "Verdict: confirmed bypass at ro/auth.ts:42-58" : "stalled";
+            },
+            steer: async () => undefined,
+            abort: async () => {
+              if (!isW1) releaseW2?.();
+            },
+            shutdown: async () => {
+              running = false;
+            },
+          } as unknown as PiRpcWorker;
+        },
+        concludeWorker: async () => undefined,
+        cleanupWorker: async (w) => w.shutdown(),
+        onUiPhase: () => undefined,
+        onWorkerErrorTag: () => undefined,
+        log: () => undefined,
+        recordEvent: () => undefined,
+      });
+
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+
+      // Heterogeneous Lead tier: Pass 1 Lead = sniper, w1 default = executor, w2 explicit sniper = sniper
+      assert.equal(rolesByWorkerId.get("s1-p1-lead"), "sniper", "teamLeadTier='sniper' must route Pass 1 Lead to sniper");
+      assert.equal(rolesByWorkerId.get("s1-p1-w1"), "executor", "Default teammate must stay executor when Pass 1 Lead is sniper");
+      assert.equal(rolesByWorkerId.get("s1-p1-w2"), "sniper", "Explicit tier='sniper' teammate must route to sniper");
+
+      // Reactive AUTO-WAKE: ZERO empty timeout wakes while w1 heartbeated across 3 slices; immediate wake on events + stall!
+      assert.equal(leadPrompts.some((p) => p.includes("woke_by=timeout")), false, "Healthy heartbeating workers must NEVER trigger empty timeout auto-wakes");
+      const eventWake = leadPrompts.find((p) => p.includes("[TEAM AUTO-WAKE #1 | woke_by=events"));
+      assert.ok(eventWake, "First-arrived worker must wake Lead immediately as AUTO-WAKE #1");
+      assert.match(eventWake!, /Verify-Before-Trust/);
+      assert.match(eventWake!, /ro\/auth\.ts:42-58/);
+
+      const stallWake = leadPrompts.find((p) => p.includes("[TEAM AUTO-WAKE #2 | woke_by=worker_stall"));
+      assert.ok(stallWake, "Silently stalled worker must wake Lead with woke_by=worker_stall");
+      assert.match(stallWake!, /"stalled_workers"/);
+      assert.match(stallWake!, /"worker_id": "w2"/);
+
+      // Context-reset relay continuity: lead-2 must receive live/idle team roster with w1's report preview!
+      assert.equal(leadSegmentCount, 2, "Context reset must relay to segment 2");
+      const relayPrompt = leadPrompts[leadPrompts.length - 1];
+      assert.match(relayPrompt, /Live & Warm Team Roster \(Preserved Across Relay\)/);
+      assert.match(relayPrompt, /`w1`.*read_only.*Auth|Fast Branch/);
+      assert.match(relayPrompt, /ro\/auth\.ts:42-58/);
+
+      // Enriched Pass 1->2 lead_handoff.md includes teammate report_preview instead of "no receipt"
+      assert.equal(res.shouldParkForPass2, true);
+      const handoffMd = fs.readFileSync(path.join(orchStore.artifactsDir, "lead_handoff.md"), "utf-8");
+      assert.match(handoffMd, /ro\/auth\.ts:42-58/);
+      assert.doesNotMatch(handoffMd, /`w1`.*no receipt/);
+    } finally {
+      fs.rmSync(orchDir, { recursive: true, force: true });
+    }
+
+    // 4. Static prompt invariants (Prefix Cache safe, Mission prompt stays 100% flag/TSecBench-free)
+    const missionTeamPrompt = buildMissionTeamLeadSystemPrompt("web");
+    assert.match(missionTeamPrompt, /read_only=true/);
+    assert.match(missionTeamPrompt, /Verify-Before-Trust/);
+    assert.doesNotMatch(missionTeamPrompt, /submit_flag|tsecbench/i);
+    const benchTeamPrompt = buildTeamLeadSystemPrompt("web");
+    assert.match(benchTeamPrompt, /read_only=true/);
+    assert.match(benchTeamPrompt, /Verify-Before-Trust/);
+    // Also verify buildTeamLeadInitialPrompt relay helper handles empty team cleanly
+    const relayCheck = buildTeamLeadInitialPrompt({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+      workerDir: path.join(chDir, "workers", "lead-2"),
+      pass: 1,
+      segment: 1,
+      maxActiveWorkers: 3,
+      maxWarmWorkers: 6,
+      isContextResetRelay: true,
+      liveMembers: [],
+      sharedTasks: [],
+    });
+    assert.doesNotMatch(relayCheck.prompt, /Live & Warm Team Roster/);
+  } finally {
+    clearTimeout(keepAlive);
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });
