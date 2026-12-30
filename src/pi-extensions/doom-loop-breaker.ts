@@ -1,6 +1,12 @@
 import crypto from "node:crypto";
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
+import {
+  appendTextToContent,
+  callInternal,
+  extractTextContent,
+  loadWorkerConfig,
+  splitTrustedL0Footer,
+} from "./common.js";
 
 /** 对完整规范化命令计算 SHA-256 摘要，消除长路径前缀截断碰撞 */
 function hashCommand(raw: string): string {
@@ -8,10 +14,13 @@ function hashCommand(raw: string): string {
   return crypto.createHash("sha256").update(normalized).digest("hex");
 }
 
-/** 剥离动态 [Budget: ...] 尾部后对完整输出计算 SHA-256 摘要 */
+/** 剥离动态 L0 尾部并归一化递增归档步骤号（step_0001 -> step_N），防止 >16KB 逐字死循环因归档文件名递增而漏检 */
 function hashOutput(text: string): string {
-  const stripped = text.replace(/\n*\[Budget:[\s\S]*$/m, "").trim();
-  return crypto.createHash("sha256").update(stripped).digest("hex");
+  const body = splitTrustedL0Footer(text)
+    .body
+    .replace(/\bstep_\d+(_[a-zA-Z0-9_-]+\.log)\b/g, "step_N$1")
+    .trim();
+  return crypto.createHash("sha256").update(body).digest("hex");
 }
 
 export type DoomLoopAction =
@@ -31,6 +40,7 @@ export class DoomLoopTracker {
   private readonly maxSteersBeforeAbort: number;
 
   private pendingCmdHash: string | null = null;
+  private readonly pendingByCallId = new Map<string, string>();
   private lastPairSig: string | null = null;
   private consecutiveExactRepeats = 0;
   private turnRecordedExactLoopStep = false;
@@ -42,33 +52,49 @@ export class DoomLoopTracker {
     this.maxSteersBeforeAbort = Math.max(1, maxSteersBeforeAbort);
   }
 
-  recordToolCall(toolName: string, rawInput: string): void {
+  recordToolCall(toolName: string, rawInput: string, toolCallId?: string): void {
     if (toolName === "write" || toolName === "edit") {
       this.pendingCmdHash = null;
+      this.pendingByCallId.clear();
       this.lastPairSig = null;
       this.consecutiveExactRepeats = 0;
       return;
     }
     if ((toolName !== "bash" && toolName !== "pty") || !rawInput.trim()) {
+      if (toolCallId) this.pendingByCallId.delete(toolCallId);
       this.pendingCmdHash = null;
       return;
     }
-    this.pendingCmdHash = `${toolName}:${hashCommand(rawInput)}`;
+    const sig = `${toolName}:${hashCommand(rawInput)}`;
+    if (toolCallId) {
+      this.pendingByCallId.set(toolCallId, sig);
+      if (this.pendingByCallId.size > 32) {
+        const oldest = this.pendingByCallId.keys().next().value;
+        if (oldest) this.pendingByCallId.delete(oldest);
+      }
+    }
+    this.pendingCmdHash = sig;
   }
 
-  recordToolResult(text: string): void {
+  recordToolResult(text: string, toolCallId?: string): void {
     if (text.includes("[FLAG ACCEPTED]")) {
       this.pendingCmdHash = null;
+      this.pendingByCallId.clear();
       this.lastPairSig = null;
       this.consecutiveExactRepeats = 0;
       this.steerCount = 0;
       this.cleanTurns = 0;
       return;
     }
-    if (!this.pendingCmdHash) return;
-
-    const pairSig = `${this.pendingCmdHash}=>${hashOutput(text)}`;
+    const cmdHash =
+      toolCallId && this.pendingByCallId.has(toolCallId)
+        ? this.pendingByCallId.get(toolCallId)!
+        : this.pendingCmdHash;
+    if (toolCallId) this.pendingByCallId.delete(toolCallId);
     this.pendingCmdHash = null;
+    if (!cmdHash) return;
+
+    const pairSig = `${cmdHash}=>${hashOutput(text)}`;
 
     if (pairSig === this.lastPairSig) {
       this.consecutiveExactRepeats += 1;
@@ -119,24 +145,26 @@ export default function doomLoopBreaker(pi: ExtensionAPI): void {
   let pendingSteerNotice: string | null = null;
 
   pi.on("tool_call", (event) => {
+    const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "") || undefined;
     if (isToolCallEventType("bash", event)) {
-      tracker.recordToolCall("bash", event.input.command ?? "");
+      tracker.recordToolCall("bash", event.input.command ?? "", callId);
     } else if (event.toolName === "pty") {
-      tracker.recordToolCall("pty", JSON.stringify(event.input));
+      tracker.recordToolCall("pty", JSON.stringify(event.input), callId);
     } else if (event.toolName === "write" || event.toolName === "edit") {
-      tracker.recordToolCall(event.toolName, JSON.stringify(event.input).slice(0, 140));
+      tracker.recordToolCall(event.toolName, JSON.stringify(event.input).slice(0, 140), callId);
     }
   });
 
   pi.on("tool_result", (event) => {
     const text = extractTextContent(event.content);
-    tracker.recordToolResult(text);
+    const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "") || undefined;
+    tracker.recordToolResult(text, callId);
 
     if (pendingSteerNotice) {
       const notice = pendingSteerNotice;
       pendingSteerNotice = null;
       return {
-        content: [{ type: "text" as const, text: `${text}\n\n${notice}` }],
+        content: appendTextToContent(event.content, notice),
       };
     }
   });

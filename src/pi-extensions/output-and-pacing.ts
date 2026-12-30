@@ -2,7 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { PacingAndSyncResponse } from "../kernel/types.js";
-import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
+import {
+  callInternal,
+  extractTextContent,
+  loadWorkerConfig,
+  replaceTextInContent,
+  splitTrustedL0Footer,
+} from "./common.js";
 
 /** L1 工具输出整形阈值：适配长上下文推理窗口，保留中等体量源码/日志完整信息，同时对超大输出做无损归档与整形 */
 export const OUTPUT_MAX_BYTES = 16_384;
@@ -10,6 +16,20 @@ export const OUTPUT_MAX_LINES = 300;
 const HEAD_LINES = 80;
 const TAIL_LINES = 140;
 const LONG_LINE_SLICE_CHARS = 6_000;
+
+/** L0 控制面工具自带分页/长度预算，严禁对其执行 HTML 骨架化或 300 行截断（防止破坏 `team_wait` 24k 分页报告 JSON） */
+const CONTROL_PLANE_TOOLS = new Set([
+  "team_wait",
+  "team_spawn",
+  "team_fork",
+  "team_message",
+  "team_close",
+  "team_tasks",
+  "send_message",
+  "delegate",
+  "submit_flag",
+  "record_finding",
+]);
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
@@ -228,39 +248,47 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
 
   pi.on("tool_result", async (event) => {
     if (!cfg) return;
-    stepCounter += 1;
-
-    const workerArtifactsDir = path.join(cfg.artifactsDir, cfg.workerId);
-    fs.mkdirSync(workerArtifactsDir, { recursive: true });
-    const artifactFile = path.join(
-      workerArtifactsDir,
-      `step_${String(stepCounter).padStart(4, "0")}_${event.toolName}.log`,
-    );
 
     const rawText = extractTextContent(event.content);
-    const details = (event.details ?? {}) as Record<string, unknown>;
-    const fullOutputPath = typeof details.fullOutputPath === "string" ? details.fullOutputPath : undefined;
+    // 先剥离上游可信 L0 通知（如 flag-sniffer 追加的 [FLAG ACCEPTED]），防止大 HTML 骨架化或截断把它吃掉
+    const { body: rawBody, footer: upstreamFooter } = splitTrustedL0Footer(rawText);
+    const isControlPlaneTool = CONTROL_PLANE_TOOLS.has(event.toolName);
 
-    let savedPath: string | null = null;
-    if (fullOutputPath && fs.existsSync(fullOutputPath)) {
-      try {
-        fs.copyFileSync(fullOutputPath, artifactFile);
-        savedPath = artifactFile;
-      } catch {
-        // Fallback to writing current text
+    let shapedBody = rawBody;
+    if (!isControlPlaneTool) {
+      stepCounter += 1;
+
+      const workerArtifactsDir = path.join(cfg.artifactsDir, cfg.workerId);
+      fs.mkdirSync(workerArtifactsDir, { recursive: true });
+      const artifactFile = path.join(
+        workerArtifactsDir,
+        `step_${String(stepCounter).padStart(4, "0")}_${event.toolName}.log`,
+      );
+
+      const details = (event.details ?? {}) as Record<string, unknown>;
+      const fullOutputPath = typeof details.fullOutputPath === "string" ? details.fullOutputPath : undefined;
+
+      let savedPath: string | null = null;
+      if (fullOutputPath && fs.existsSync(fullOutputPath)) {
+        try {
+          fs.copyFileSync(fullOutputPath, artifactFile);
+          savedPath = artifactFile;
+        } catch {
+          // Fallback to writing current body
+        }
       }
+
+      const rawLines = rawBody.split("\n");
+      const exceeds = Buffer.byteLength(rawBody, "utf-8") > OUTPUT_MAX_BYTES || rawLines.length > OUTPUT_MAX_LINES;
+      if (exceeds && !savedPath) {
+        fs.writeFileSync(artifactFile, rawBody, "utf-8");
+        savedPath = artifactFile;
+      }
+
+      shapedBody = shapeToolOutput(event.toolName, rawBody, savedPath).text;
     }
 
-    const rawLines = rawText.split("\n");
-    const exceeds = Buffer.byteLength(rawText, "utf-8") > OUTPUT_MAX_BYTES || rawLines.length > OUTPUT_MAX_LINES;
-    if (exceeds && !savedPath) {
-      fs.writeFileSync(artifactFile, rawText, "utf-8");
-      savedPath = artifactFile;
-    }
-
-    const { text } = shapeToolOutput(event.toolName, rawText, savedPath);
-
-    // Piggyback [Budget] and [TEAM SYNC] at tail of tool_result
+    // Piggyback [Budget] and [TEAM SYNC] at tail of tool_result, keeping [Budget:] first and preserving upstream [FLAG ...] notices intact
     const pacing = await callInternal<PacingAndSyncResponse>(cfg, "/internal/pacing-and-sync", "GET");
     const footerLines: string[] = [];
     if (pacing) {
@@ -268,16 +296,25 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
       for (const line of pacing.teamSyncLines) {
         footerLines.push(line);
       }
+    }
+    if (upstreamFooter) {
+      footerLines.push(upstreamFooter.replace(/^\n+/, ""));
+    }
+    if (pacing) {
       if (pacing.completed) {
-        footerLines.push("[SYSTEM] All required flags have been captured. Stop immediately.");
+        footerLines.push(
+          cfg.mode === "mission"
+            ? "[SYSTEM] Mission objective completed. Stop immediately."
+            : "[SYSTEM] All required flags have been captured. Stop immediately.",
+        );
       } else if (pacing.shouldConclude) {
         footerLines.push("[SYSTEM] Context/time threshold reached; finish current action cleanly.");
       }
     }
 
-    const finalText = footerLines.length > 0 ? `${text}\n\n${footerLines.join("\n")}` : text;
+    const finalText = footerLines.length > 0 ? `${shapedBody}\n\n${footerLines.join("\n")}` : shapedBody;
     return {
-      content: [{ type: "text" as const, text: finalText }],
+      content: replaceTextInContent(event.content, finalText),
     };
   });
 }

@@ -913,6 +913,23 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   assert.match(webBrief, /python3\.14 \/opt\/tools\/browse\.py/);
   assert.match(webBrief, /cli=ffuf,jq/);
   assert.equal(webBrief.includes("gdb"), false, "Web briefing MUST NOT waste bytes listing binary-only CLI tools");
+
+  // Neutral general domain MUST expose installed tools across domains without hiding binary/forensics tools
+  const generalBrief = formatDomainToolsForBriefing("general", {
+    toolsDir: "/opt/tools",
+    pythonVersion: "Python 3.15.0",
+    sensors: {
+      "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
+      "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
+      "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: false, detail: "missing" },
+    },
+    availableBins: ["ffuf", "gdb", "r2", "jq", "tshark"],
+    availablePyLibs: ["requests", "sympy", "z3"],
+  }).join(" | ");
+  assert.match(generalBrief, /cli=.*ffuf/);
+  assert.match(generalBrief, /cli=.*gdb/);
+  assert.match(generalBrief, /cli=.*tshark/);
+  assert.match(generalBrief, /py=requests,sympy,z3/);
 });
 
 test("Asset denoising filters anonymous/stale cookies and malformed IPs while tracking monotonic pivot topology and live shared PTYs", async () => {

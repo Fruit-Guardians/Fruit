@@ -1,22 +1,57 @@
-import { execFileSync } from "node:child_process";
-import crypto from "node:crypto";
+/**
+ * 起始环境适配与就绪门禁（Initial Environment Adaptation & Readiness，原 `preflight`）：
+ *
+ * 唯一清晰职责（严守 L0 客观事实与 Strategy 策略解耦）：
+ * 1. **就绪性检查（Readiness）**：等待容器端口就绪并做纯客观传输层探测（HTTP / HTTPS / TLS+SNI / TCP），
+ *    仅发 1 次根路径无害探活确认协议与基础服务头；若分配了网络目标却全部不可达，明确返回 `ready: false` 拦截空转；
+ * 2. **输入资源物化（Materialization）**：下载题面声明的附件并安全非交互展开至只读目录 `ro/`（防 ZipSlip/TarSlip/编码崩溃/加密阻塞）；
+ * 3. **客观能力与中性基线**：实测本机可用工具与 `callback_ip` 写入初始简报；无强客观信号时领域默认中性 `"general"`
+ *    （绝不盲目默认为 `"web"` 误灌 Web SOP 或隐藏其他领域工具），把主动路径侦察完整归还给 Agent。
+ */
 import dgram from "node:dgram";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
+import { inferDomain } from "../../kernel/mission_accounting.js";
 import type { ChallengeStateStore } from "../../kernel/state_store.js";
 import type { Challenge, ChallengeDomain, PreflightResult, StartResult } from "../../kernel/types.js";
+import {
+  inspectLocalFile,
+  safeDownload,
+  safeExtractArchive,
+  safeExtractArchiveDetailed,
+  type ArchiveExtractResult,
+} from "./archive.js";
 import { formatDomainToolsForBriefing, probeToolCapabilities } from "./capabilities.js";
+
+export { safeExtractArchive, safeExtractArchiveDetailed, type ArchiveExtractResult };
 
 const PREFLIGHT_TIMEOUT_MS = 25_000;
 const ROOT_HTTP_PROBE_TIMEOUT_MS = 4_000;
-const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
-const MAX_BRIEFING_BYTES = 1500;
+const MAX_BRIEFING_BYTES = 1800;
+const MAX_BRIEFING_DESC_CHARS = 600;
 
-const STATIC_PATHS = ["/robots.txt", "/.git/HEAD", "/swagger.json", "/openapi.json", "/actuator"];
-const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|jar|war|elf|bin)$/i;
+const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar|jar|war|elf|bin)$/i;
 const ATTACHMENT_PATH_RE = /(?:\/attachment[^"'\s<>]*|\/source[^"'\s<>]*|\/app\.zip|\/chall[^"'\s<>]*)/i;
+const EXTRACTABLE_ARCHIVE_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar)$/i;
+
+export interface PreflightProbeOptions {
+  /** TCP 就绪探测最大重试次数（默认 12 次，测试可缩短加速） */
+  tcpMaxAttempts?: number;
+  /** TCP 重试间隔毫秒（默认 1500ms） */
+  tcpRetryDelayMs?: number;
+  /** 单次 TCP 建连超时毫秒（默认 1500ms） */
+  tcpConnectTimeoutMs?: number;
+}
+
+/** 创建自动 `.unref()` 且可显式清理的超时控制器，避免残留定时器阻塞测试或短进程退出 */
+function createUnrefTimeout(ms: number): { signal: AbortSignal; dispose: () => void } {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error(`timeout after ${ms}ms`)), ms);
+  timer.unref();
+  return { signal: ac.signal, dispose: () => clearTimeout(timer) };
+}
 
 function parseHostPort(addr: string): { host: string; port: number; explicitProto?: string } | null {
   const trimmed = addr.trim();
@@ -40,8 +75,7 @@ function parseHostPort(addr: string): { host: string; port: number; explicitProt
 
 /**
  * 纯被动 TLS+SNI 握手探测（不发送任何应用层载荷）：
- * 区分云端 TLS-SNI 封装的 TCP 交互服务（如 `ncat --ssl` / Python `ssl`）与普通明文 TCP，
- * 避免模型在无回显端口上误判协议、空耗多轮试探或误查内部日志。
+ * 区分云端 TLS-SNI 封装的 TCP 交互服务（如 `ncat --ssl` / Python `ssl`）与普通明文 TCP。
  */
 export function tlsBannerProbe(
   host: string,
@@ -88,16 +122,19 @@ function tcpBannerProbeOnce(host: string, port: number, timeoutMs = 1500): Promi
     const socket = net.createConnection({ host, port });
     let banner = "";
     let settled = false;
+    let idleTimer: NodeJS.Timeout | undefined;
     const finish = (open: boolean) => {
       if (settled) return;
       settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
       socket.destroy();
       resolve({ open, banner: banner.trim().slice(0, 120) });
     };
     socket.setTimeout(timeoutMs, () => finish(false));
     socket.on("error", () => finish(false));
     socket.on("connect", () => {
-      setTimeout(() => finish(true), 200);
+      idleTimer = setTimeout(() => finish(true), 200);
+      idleTimer.unref();
     });
     socket.on("data", (chunk) => {
       banner += chunk.toString("utf-8");
@@ -106,26 +143,28 @@ function tcpBannerProbeOnce(host: string, port: number, timeoutMs = 1500): Promi
   });
 }
 
-/**
- * 短暂重试 TCP 建连，等待刚 `/start` 拉起的 Docker 靶机完成 nginx/Flask 端口监听，避免 HTTP 预检误判端口关闭。
- */
+/** 短暂重试 TCP 建连，等待刚 `/start` 拉起的容器完成端口监听，避免首轮误判目标不可达 */
 async function tcpBannerProbe(
   host: string,
   port: number,
   maxAttempts = 12,
   delayMs = 1500,
+  connectTimeoutMs = 1500,
 ): Promise<{ open: boolean; banner: string }> {
   for (let i = 0; i < maxAttempts; i++) {
-    const res = await tcpBannerProbeOnce(host, port, 1500);
+    const res = await tcpBannerProbeOnce(host, port, connectTimeoutMs);
     if (res.open) return res;
     if (i < maxAttempts - 1) {
-      await new Promise((r) => setTimeout(r, delayMs));
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, delayMs);
+        t.unref();
+      });
     }
   }
   return { open: false, banner: "" };
 }
 
-function detectProto(port: number, banner: string): string {
+function detectInitialProto(port: number, banner: string): string {
   const b = banner.toLowerCase();
   if (b.startsWith("ssh-")) return "ssh";
   if (b.includes("ftp")) return "ftp";
@@ -136,93 +175,6 @@ function detectProto(port: number, banner: string): string {
   if (port === 3306) return "mysql";
   if (port === 6379) return "redis";
   return "http";
-}
-
-/**
- * 安全压缩包解压（支持 `.zip` / `.tar.gz` / `.tgz` / `.tar.xz` / `.txz` / 单文件 `.xz`）：
- * 解压前先列出全部条目并严格拦截绝对路径与 `..` 路径穿越（防 ZipSlip/TarSlip）；
- * 单文件 `.xz`（如 `libc.so.6.xz`）流式解压并强制校验解压体积上限，防止压缩炸弹撑爆磁盘。
- */
-export function safeExtractArchive(archivePath: string, destDir: string): string[] {
-  const extracted: string[] = [];
-  const absDest = path.resolve(destDir);
-  fs.mkdirSync(absDest, { recursive: true });
-
-  const validateEntries = (entries: string[], kind: string): void => {
-    for (const entry of entries) {
-      if (entry.startsWith("/") || entry.split(/[\\/]/).includes("..")) {
-        throw new Error(`${kind} blocked: unsafe archive entry "${entry}"`);
-      }
-      const target = path.resolve(absDest, entry);
-      if (!target.startsWith(absDest + path.sep) && target !== absDest) {
-        throw new Error(`${kind} blocked: entry "${entry}" escapes destination`);
-      }
-    }
-  };
-
-  if (archivePath.endsWith(".zip")) {
-    const listOut = execFileSync("unzip", ["-Z1", archivePath], {
-      encoding: "utf-8",
-      timeout: 8000,
-    });
-    const entries = listOut.split("\n").map((s) => s.trim()).filter(Boolean);
-    validateEntries(entries, "ZipSlip");
-    execFileSync("unzip", ["-qo", archivePath, "-d", absDest], { timeout: 10_000 });
-    extracted.push(...entries.slice(0, 30));
-  } else if (archivePath.endsWith(".tar.gz") || archivePath.endsWith(".tgz")) {
-    const listOut = execFileSync("tar", ["-tzf", archivePath], {
-      encoding: "utf-8",
-      timeout: 8000,
-    });
-    const entries = listOut.split("\n").map((s) => s.trim()).filter(Boolean);
-    validateEntries(entries, "TarSlip");
-    execFileSync("tar", ["-xzf", archivePath, "-C", absDest], { timeout: 10_000 });
-    extracted.push(...entries.slice(0, 30));
-  } else if (archivePath.endsWith(".tar.xz") || archivePath.endsWith(".txz")) {
-    const listOut = execFileSync("tar", ["-tJf", archivePath], {
-      encoding: "utf-8",
-      timeout: 8000,
-    });
-    const entries = listOut.split("\n").map((s) => s.trim()).filter(Boolean);
-    validateEntries(entries, "TarSlip");
-    execFileSync("tar", ["-xJf", archivePath, "-C", absDest], { timeout: 10_000 });
-    extracted.push(...entries.slice(0, 30));
-  } else if (archivePath.endsWith(".xz")) {
-    const rawName = path.basename(archivePath, ".xz").replace(/[^a-zA-Z0-9._-]/g, "_");
-    const outName = rawName && rawName !== "." && rawName !== ".." ? rawName : "extracted.bin";
-    const outPath = path.resolve(absDest, outName);
-    if (!outPath.startsWith(absDest + path.sep)) {
-      throw new Error(`XzSlip blocked: entry "${outName}" escapes destination`);
-    }
-    const buf = execFileSync("xz", ["-dc", archivePath], {
-      maxBuffer: MAX_DOWNLOAD_BYTES,
-      timeout: 10_000,
-    });
-    fs.writeFileSync(outPath, buf);
-    extracted.push(outName);
-  }
-  return extracted;
-}
-
-async function safeDownload(url: string, destDir: string, signal: AbortSignal): Promise<string | null> {
-  try {
-    const res = await fetch(url, { signal, redirect: "follow" });
-    if (!res.ok) return null;
-    const contentLength = Number(res.headers.get("content-length") ?? 0);
-    if (contentLength > MAX_DOWNLOAD_BYTES) return null;
-
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.byteLength === 0 || buf.byteLength > MAX_DOWNLOAD_BYTES) return null;
-
-    const urlObj = new URL(url);
-    const baseName = path.basename(urlObj.pathname).replace(/[^a-zA-Z0-9._-]/g, "_") || "download.bin";
-    const outPath = path.join(destDir, baseName);
-    fs.mkdirSync(destDir, { recursive: true });
-    fs.writeFileSync(outPath, buf);
-    return outPath;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -262,312 +214,345 @@ export async function detectReachableLocalIp(targetHost: string, targetPort: num
   });
 }
 
-function inspectLocalFile(filePath: string): string {
+interface TargetProbeOutcome {
+  reachable: boolean;
+  isHttp: boolean;
+  detectedWaf: boolean;
+  detectedJava: boolean;
+  note: string;
+}
+
+/** 单个网络目标的客观就绪与传输协议探测（零硬编码路径扫描、零恶意载荷） */
+async function probeTargetEndpoint(
+  addr: string,
+  alias: string,
+  store: ChallengeStateStore,
+  probeOpts?: PreflightProbeOptions,
+): Promise<TargetProbeOutcome> {
+  const hp = parseHostPort(addr);
+  if (!hp) {
+    return { reachable: false, isHttp: false, detectedWaf: false, detectedJava: false, note: `${alias} (${addr}): invalid target address` };
+  }
+
+  // UDP 为无连接协议，不做 TCP 建连探活以免误判不可达
+  if (hp.explicitProto === "udp") {
+    store.upsertService({ target_alias: alias, host: hp.host, port: hp.port, proto: "udp" });
+    return {
+      reachable: true,
+      isHttp: false,
+      detectedWaf: false,
+      detectedJava: false,
+      note: `${alias} (${addr}): udp (connectionless, skipped TCP probe)`,
+    };
+  }
+
+  const tcp = await tcpBannerProbe(
+    hp.host,
+    hp.port,
+    probeOpts?.tcpMaxAttempts ?? 12,
+    probeOpts?.tcpRetryDelayMs ?? 1500,
+    probeOpts?.tcpConnectTimeoutMs ?? 1500,
+  );
+  if (!tcp.open) {
+    return { reachable: false, isHttp: false, detectedWaf: false, detectedJava: false, note: `${alias} (${addr}): TCP closed/timeout` };
+  }
+
+  const formatTlsNote = (tlsRes: { banner: string }): string =>
+    `${alias} (${addr}): TLS+SNI service (connect via openssl s_client -servername ${hp.host} -connect ${hp.host}:${hp.port} or Python ssl with server_hostname="${hp.host}")${tlsRes.banner ? ` banner="${tlsRes.banner}"` : ""}`;
+
+  if (hp.explicitProto === "tls") {
+    const tlsRes = await tlsBannerProbe(hp.host, hp.port);
+    store.upsertService({
+      target_alias: alias,
+      host: hp.host,
+      port: hp.port,
+      proto: tlsRes.ok ? "tls" : "tcp",
+      banner: (tlsRes.ok ? tlsRes.banner : tcp.banner) || undefined,
+    });
+    return {
+      reachable: true,
+      isHttp: false,
+      detectedWaf: false,
+      detectedJava: false,
+      note: tlsRes.ok
+        ? formatTlsNote(tlsRes)
+        : `${alias} (${addr}): TCP open (TLS handshake failed${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
+    };
+  }
+
+  if (hp.explicitProto === "tcp") {
+    store.upsertService({ target_alias: alias, host: hp.host, port: hp.port, proto: "tcp", banner: tcp.banner || undefined });
+    return {
+      reachable: true,
+      isHttp: false,
+      detectedWaf: false,
+      detectedJava: false,
+      note: `${alias} (${addr}): tcp${tcp.banner ? ` banner="${tcp.banner}"` : ""}`,
+    };
+  }
+
+  const proto =
+    hp.explicitProto === "https" || hp.explicitProto === "http"
+      ? hp.explicitProto
+      : detectInitialProto(hp.port, tcp.banner);
+
+  if (proto !== "http" && proto !== "https") {
+    store.upsertService({ target_alias: alias, host: hp.host, port: hp.port, proto, banner: tcp.banner || undefined });
+    return {
+      reachable: true,
+      isHttp: false,
+      detectedWaf: false,
+      detectedJava: false,
+      note: `${alias} (${addr}): ${proto}${tcp.banner ? ` banner="${tcp.banner}"` : ""}`,
+    };
+  }
+
+  // 仅执行 1 次根路径无害 GET 确认 HTTP 服务可达性与基础响应头，不做任何硬编码静态路径/SourceMap 扫描
+  const base = `${proto}://${hp.host}:${hp.port}`;
+  const httpTimeout = createUnrefTimeout(ROOT_HTTP_PROBE_TIMEOUT_MS);
   try {
-    return execFileSync("file", ["-b", filePath], { encoding: "utf-8", timeout: 3000 }).trim();
+    const rootRes = await fetch(`${base}/`, { signal: httpTimeout.signal });
+    const serverHdr = rootRes.headers.get("server") ?? "";
+    const poweredBy = rootRes.headers.get("x-powered-by") ?? "";
+    const html = (await rootRes.text()).slice(0, 16_384);
+    const title = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(html)?.[1]?.trim() ?? "";
+    const headerAndBody = `${serverHdr} ${poweredBy} ${html.slice(0, 1024)}`;
+    const detectedWaf = /mod_?security|coraza|naxsi|cloudflare/i.test(headerAndBody);
+    const detectedJava = /whitelabel error page|apache-coyote|tomcat|spring/i.test(headerAndBody);
+
+    store.upsertService({
+      target_alias: alias,
+      host: hp.host,
+      port: hp.port,
+      proto,
+      fingerprint: [serverHdr, poweredBy, title].filter(Boolean).join(" | "),
+      waf_detected: detectedWaf,
+    });
+    store.upsertEndpoint({ target_alias: alias, method: "GET", path: "/", status: rootRes.status });
+
+    return {
+      reachable: true,
+      isHttp: true,
+      detectedWaf,
+      detectedJava,
+      note: `${alias} (${base}): HTTP ${rootRes.status}${serverHdr ? ` Server=${serverHdr}` : ""}${title ? ` Title="${title}"` : ""}${detectedWaf ? " WAF_DETECTED" : ""}`,
+    };
   } catch {
-    return path.basename(filePath);
+    // 根路径 HTTP 探活失败后补做被动 TLS+SNI 握手探测，精准区分 TLS 交互服务与纯明文 TCP
+    const tlsRes = await tlsBannerProbe(hp.host, hp.port);
+    if (tlsRes.ok) {
+      store.upsertService({
+        target_alias: alias,
+        host: hp.host,
+        port: hp.port,
+        proto: proto === "https" ? "https" : "tls",
+        banner: tlsRes.banner || undefined,
+      });
+      return { reachable: true, isHttp: false, detectedWaf: false, detectedJava: false, note: formatTlsNote(tlsRes) };
+    }
+    store.upsertService({ target_alias: alias, host: hp.host, port: hp.port, proto: "tcp", banner: tcp.banner || undefined });
+    return {
+      reachable: true,
+      isHttp: false,
+      detectedWaf: false,
+      detectedJava: false,
+      note: `${alias} (${addr}): TCP open (non-HTTP, non-TLS${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
+    };
+  } finally {
+    httpTimeout.dispose();
   }
 }
 
 /**
- * 25 秒确定性被动预检（Preflight）：
- * - 零恶意探测载荷：绝不发送任何攻击性 WAF 探针，防止起跑阶段即触发 IP 封禁；
- * - 完成 TCP Banner、被动 HTTP 指纹与随机 404 模板识别、常见静态文件（robots/.git/swagger/actuator）与 `*.js.map` SourceMap 拉取；
- * - 自动下载题面/首页附件并安全解压至只读共享目录 `ro/`，最终生成初始源头事实节点写入 Pinwhy 并确定领域分类。
+ * 客观初始领域解析（复用 `inferDomain` 单一事实源，消除重复关键词正则）：
+ * - 优先依据真实观测到的工件与服务（二进制/JAR/WAF）；
+ * - 其次复用 `inferDomain(ch)` 语义基线；无明确信号且存在 HTTP 服务时归为 `"web"`，
+ *   明确声明非 Web 题型（如 Crypto/Misc/Forensics）或纯非 HTTP 服务保持中性 `"general"`。
+ */
+export function resolveInitialDomain(params: {
+  ch: Challenge;
+  detectedBinary: boolean;
+  detectedJava: boolean;
+  detectedWaf: boolean;
+  hasHttpService: boolean;
+}): ChallengeDomain {
+  const { ch, detectedBinary, detectedJava, detectedWaf, hasHttpService } = params;
+  if (detectedBinary) return "binary_pwn";
+  if (detectedJava) return "java_audit";
+  if (detectedWaf) return "waf_evasion";
+  const base = inferDomain(ch);
+  if (base !== "general") return base;
+  const text = `${ch.name} ${ch.description}`;
+  if (hasHttpService && !/\[(crypto|misc|forensics|steg|osint)\]/i.test(text)) {
+    return "web";
+  }
+  return "general";
+}
+
+/**
+ * 起始环境适配与就绪检查（原 `runPreflight`）：
+ * 仅完成目标可达性验证、客观协议探测、声明附件物化与宿主机工具盘点，不做主动路径扫描或臆测分类。
  */
 export async function runPreflight(
   ch: Challenge,
   started: StartResult,
   store: ChallengeStateStore,
+  probeOpts?: PreflightProbeOptions,
 ): Promise<PreflightResult> {
-  const signal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS);
+  const preflightTimeout = createUnrefTimeout(PREFLIGHT_TIMEOUT_MS);
+  const { signal } = preflightTimeout;
   const notes: string[] = [];
   const downloadedFiles: string[] = [];
   let detectedJava = false;
   let detectedBinary = false;
   let detectedWaf = false;
+  let hasHttpService = false;
+  let reachableTargets = 0;
 
-  const candidateDownloadUrls = new Set<string>();
-  const descUrls = ch.description.match(/https?:\/\/[^\s"'<>)]+/gi) ?? [];
-  for (const u of descUrls) {
-    if (ATTACHMENT_EXT_RE.test(u) || ATTACHMENT_PATH_RE.test(u)) {
-      candidateDownloadUrls.add(u);
+  try {
+    // 1. 仅从题面显式声明中收集待物化附件链接（不再正则爬取目标首页）
+    const candidateDownloadUrls = new Set<string>();
+    const descUrls = ch.description.match(/https?:\/\/[^\s"'<>)]+/gi) ?? [];
+    for (const u of descUrls) {
+      if (ATTACHMENT_EXT_RE.test(u) || ATTACHMENT_PATH_RE.test(u)) {
+        candidateDownloadUrls.add(u);
+      }
     }
-  }
 
-  await Promise.all(
-    started.container_addr.map(async (addr, idx) => {
-      const alias = `target_${idx}`;
-      const hp = parseHostPort(addr);
-      if (!hp) return;
+    // 2. 并行探测所有已分配网络目标的就绪性与客观传输协议
+    const targetOutcomes = await Promise.all(
+      started.container_addr.map((addr, idx) => probeTargetEndpoint(addr, `target_${idx}`, store, probeOpts)),
+    );
+    for (const out of targetOutcomes) {
+      notes.push(out.note);
+      if (out.reachable) reachableTargets += 1;
+      if (out.isHttp) hasHttpService = true;
+      if (out.detectedWaf) detectedWaf = true;
+      if (out.detectedJava) detectedJava = true;
+    }
 
-      const tcp = await tcpBannerProbe(hp.host, hp.port);
-      if (!tcp.open) {
-        notes.push(`${alias} (${addr}): TCP closed/timeout`);
-        return;
-      }
+    // 3. 物化题面声明的附件至只读目录 ro/，执行防穿越、编码容错与非交互安全展开
+    for (const url of Array.from(candidateDownloadUrls).slice(0, 4)) {
+      const saved = await safeDownload(url, store.roDir, signal);
+      if (!saved) continue;
+      downloadedFiles.push(saved);
+      const kind = inspectLocalFile(saved);
+      if (/\b(?:ELF|Mach-O|PE32)\b/i.test(kind)) detectedBinary = true;
+      if (saved.endsWith(".jar") || saved.endsWith(".war")) detectedJava = true;
 
-      const formatTlsNote = (tlsRes: { banner: string }): string =>
-        `${alias} (${addr}): TLS+SNI service (connect via openssl s_client -servername ${hp.host} -connect ${hp.host}:${hp.port} or Python ssl with server_hostname="${hp.host}")${tlsRes.banner ? ` banner="${tlsRes.banner}"` : ""}`;
-
-      // 显式声明 tls:// 的目标直接做被动 TLS+SNI 探测，跳过无效明文 HTTP 等待
-      if (hp.explicitProto === "tls") {
-        const tlsRes = await tlsBannerProbe(hp.host, hp.port);
-        store.upsertService({
-          target_alias: alias,
-          host: hp.host,
-          port: hp.port,
-          proto: tlsRes.ok ? "tls" : "tcp",
-          banner: (tlsRes.ok ? tlsRes.banner : tcp.banner) || undefined,
-        });
-        notes.push(
-          tlsRes.ok
-            ? formatTlsNote(tlsRes)
-            : `${alias} (${addr}): TCP open (TLS handshake failed${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
-        );
-        return;
-      }
-
-      if (hp.explicitProto === "tcp") {
-        store.upsertService({
-          target_alias: alias,
-          host: hp.host,
-          port: hp.port,
-          proto: "tcp",
-          banner: tcp.banner || undefined,
-        });
-        notes.push(`${alias} (${addr}): tcp${tcp.banner ? ` banner="${tcp.banner}"` : ""}`);
-        return;
-      }
-
-      const proto =
-        hp.explicitProto === "https" || hp.explicitProto === "http"
-          ? hp.explicitProto
-          : detectProto(hp.port, tcp.banner);
-
-      if (proto !== "http" && proto !== "https") {
-        store.upsertService({
-          target_alias: alias,
-          host: hp.host,
-          port: hp.port,
-          proto,
-          banner: tcp.banner || undefined,
-        });
-        notes.push(`${alias} (${addr}): ${proto}${tcp.banner ? ` banner="${tcp.banner}"` : ""}`);
-        return;
-      }
-
-      const base = `${proto}://${hp.host}:${hp.port}`;
-      const targetSignal = AbortSignal.timeout(PREFLIGHT_TIMEOUT_MS);
-      const rootProbeSignal = AbortSignal.timeout(ROOT_HTTP_PROBE_TIMEOUT_MS);
-      let targetWafDetected = false;
-      try {
-        const rootRes = await fetch(`${base}/`, { signal: rootProbeSignal });
-        const serverHdr = rootRes.headers.get("server") ?? "";
-        const poweredBy = rootRes.headers.get("x-powered-by") ?? "";
-        const html = (await rootRes.text()).slice(0, 65_536);
-        const title = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(html)?.[1]?.trim() ?? "";
-
-        // Passive 404 fingerprint (benign random path)
-        const rand404 = `/__fruit_404_${crypto.randomBytes(4).toString("hex")}`;
-        let wafNote = "";
+      if (EXTRACTABLE_ARCHIVE_RE.test(saved)) {
+        const isSingleXz = saved.toLowerCase().endsWith(".xz") && !saved.toLowerCase().endsWith(".tar.xz");
+        const destDir = isSingleXz ? store.roDir : path.join(store.roDir, `${path.basename(saved)}_extracted`);
         try {
-          const r404 = await fetch(`${base}${rand404}`, { signal: targetSignal });
-          const b404 = (await r404.text()).slice(0, 1024);
-          if (/mod_?security|coraza|naxsi|cloudflare/i.test(`${serverHdr} ${b404}`)) {
-            targetWafDetected = true;
-            detectedWaf = true;
-            wafNote = " WAF_DETECTED";
-          }
-          if (/whitelabel error page|tomcat|spring/i.test(b404)) {
-            detectedJava = true;
-          }
-        } catch {
-          // Ignore 404 probe error
-        }
-
-        store.upsertService({
-          target_alias: alias,
-          host: hp.host,
-          port: hp.port,
-          proto,
-          fingerprint: [serverHdr, poweredBy, title].filter(Boolean).join(" | "),
-          waf_detected: targetWafDetected,
-        });
-        store.upsertEndpoint({ target_alias: alias, method: "GET", path: "/", status: rootRes.status });
-
-        notes.push(
-          `${alias} (${base}): HTTP ${rootRes.status}${serverHdr ? ` Server=${serverHdr}` : ""}${title ? ` Title="${title}"` : ""}${wafNote}`,
-        );
-
-        // Passive static paths
-        const staticHits: string[] = [];
-        await Promise.all(
-          STATIC_PATHS.map(async (p) => {
-            try {
-              const r = await fetch(`${base}${p}`, { signal: targetSignal });
-              if (r.status === 200) {
-                staticHits.push(p);
-                store.upsertEndpoint({ target_alias: alias, method: "GET", path: p, status: 200 });
+          const res = safeExtractArchiveDetailed(saved, destDir);
+          if (res.encrypted) {
+            notes.push(
+              `downloaded ${path.basename(saved)} (encrypted archive, ${res.entries.length} entries listed; not auto-extracted) -> ro/`,
+            );
+          } else if (res.skippedReason) {
+            notes.push(`downloaded ${path.basename(saved)} (${kind}) -> ro/ (extract skipped: ${res.skippedReason})`);
+          } else if (isSingleXz && res.entries[0]) {
+            const extractedPath = path.join(destDir, res.entries[0]);
+            const extractedKind = inspectLocalFile(extractedPath);
+            if (/\b(?:ELF|Mach-O|PE32)\b/i.test(extractedKind)) detectedBinary = true;
+            notes.push(`extracted ${path.basename(saved)} -> ro/${res.entries[0]} (${extractedKind})`);
+          } else {
+            notes.push(
+              `extracted ${path.basename(saved)} (${res.entries.length} entries) -> ro/${path.basename(destDir)}/`,
+            );
+            if (res.entries.some((e) => e.endsWith(".jar") || e.endsWith(".java"))) detectedJava = true;
+            for (const entry of res.entries.slice(0, 8)) {
+              const p = path.join(destDir, entry);
+              if (fs.existsSync(p) && fs.statSync(p).isFile() && /\b(?:ELF|Mach-O|PE32)\b/i.test(inspectLocalFile(p))) {
+                detectedBinary = true;
+                break;
               }
-            } catch {
-              // Ignore
             }
-          }),
-        );
-        if (staticHits.length) notes.push(`  static hits: ${staticHits.join(", ")}`);
-
-        // Discover JS scripts -> probe *.js.map SourceMaps passively
-        const scriptMatches = Array.from(html.matchAll(/<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["']/gi));
-        for (const m of scriptMatches.slice(0, 8)) {
-          const scriptUrl = new URL(m[1], base).toString().split("?")[0];
-          const mapUrl = `${scriptUrl}.map`;
-          const savedMap = await safeDownload(mapUrl, store.roDir, targetSignal);
-          if (savedMap) {
-            downloadedFiles.push(savedMap);
-            notes.push(`  downloaded SourceMap: ${path.basename(savedMap)} -> ro/`);
           }
-        }
-
-        // Discover downloadable attachments/archives on root page
-        const hrefMatches = Array.from(html.matchAll(/href=["']([^"']+)["']/gi));
-        for (const m of hrefMatches) {
-          const href = m[1];
-          if (ATTACHMENT_EXT_RE.test(href) || ATTACHMENT_PATH_RE.test(href)) {
-            candidateDownloadUrls.add(new URL(href, base).toString());
-          }
-        }
-      } catch {
-        // 明文 HTTP（或标准证书 HTTPS）探活失败后，补做一次被动 TLS+SNI 握手探测，
-        // 准确区分 TLS 封装交互端口与纯明文 TCP，绝不再把非 HTTP 端口误标为 proto="http"。
-        const tlsRes = await tlsBannerProbe(hp.host, hp.port);
-        if (tlsRes.ok) {
-          store.upsertService({
-            target_alias: alias,
-            host: hp.host,
-            port: hp.port,
-            proto: proto === "https" ? "https" : "tls",
-            banner: tlsRes.banner || undefined,
-          });
-          notes.push(formatTlsNote(tlsRes));
-        } else {
-          store.upsertService({
-            target_alias: alias,
-            host: hp.host,
-            port: hp.port,
-            proto: "tcp",
-            banner: tcp.banner || undefined,
-          });
+        } catch (err) {
           notes.push(
-            `${alias} (${addr}): TCP open (non-HTTP, non-TLS${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
+            `archive extraction skipped (${path.basename(saved)}): ${err instanceof Error ? err.message : String(err)}`,
           );
         }
+      } else {
+        notes.push(`downloaded ${path.basename(saved)} (${kind}) -> ro/`);
       }
-    }),
-  );
-
-  // Download and safely extract attachments into ro/
-  for (const url of Array.from(candidateDownloadUrls).slice(0, 4)) {
-    const saved = await safeDownload(url, store.roDir, signal);
-    if (!saved) continue;
-    downloadedFiles.push(saved);
-    const kind = inspectLocalFile(saved);
-    if (/ELF/i.test(kind)) detectedBinary = true;
-    if (/Java|JAR|archive/i.test(kind) || saved.endsWith(".jar") || saved.endsWith(".war")) {
-      if (saved.endsWith(".jar") || saved.endsWith(".war")) detectedJava = true;
     }
 
-    if (
-      saved.endsWith(".zip") ||
-      saved.endsWith(".tar.gz") ||
-      saved.endsWith(".tgz") ||
-      saved.endsWith(".tar.xz") ||
-      saved.endsWith(".txz")
-    ) {
-      try {
-        const subDir = path.join(store.roDir, `${path.basename(saved)}_extracted`);
-        const entries = safeExtractArchive(saved, subDir);
-        notes.push(`extracted ${path.basename(saved)} (${entries.length} entries) -> ro/${path.basename(subDir)}/`);
-        if (entries.some((e) => e.endsWith(".jar") || e.endsWith(".java"))) detectedJava = true;
-      } catch (err) {
-        notes.push(`archive extraction skipped (${path.basename(saved)}): ${err instanceof Error ? err.message : String(err)}`);
-      }
-    } else if (saved.endsWith(".xz")) {
-      try {
-        const entries = safeExtractArchive(saved, store.roDir);
-        const extractedName = entries[0];
-        if (extractedName) {
-          const extractedPath = path.join(store.roDir, extractedName);
-          const extractedKind = inspectLocalFile(extractedPath);
-          if (/ELF/i.test(extractedKind)) detectedBinary = true;
-          notes.push(`extracted ${path.basename(saved)} -> ro/${extractedName} (${extractedKind})`);
-        }
-      } catch (err) {
-        notes.push(`downloaded ${path.basename(saved)} (${kind}) -> ro/ (xz extract skipped: ${err instanceof Error ? err.message : String(err)})`);
-      }
-    } else {
-      notes.push(`downloaded ${path.basename(saved)} (${kind}) -> ro/`);
+    // 4. 判定真实就绪态：
+    //    - 纯黑盒网络题（无本地附件）若全部目标不可达 -> ready=false（拦空转，交由调度器记 PLATFORM_ERROR 或 Park 重启容器）；
+    //    - 白盒题（已物化本地附件至 ro/）遇慢启动容器仍允许带告警启动（Agent 可先审源码，待容器就绪后再连）。
+    const hasNetworkTargets = started.container_addr.length > 0;
+    const allTargetsDown = hasNetworkTargets && reachableTargets === 0;
+    const ready = !allTargetsDown || downloadedFiles.length > 0;
+    const notReadyReason = ready
+      ? undefined
+      : `All ${started.container_addr.length} assigned target(s) unreachable (TCP closed/timeout)`;
+    if (allTargetsDown && downloadedFiles.length > 0) {
+      notes.push(
+        `WARNING: All ${started.container_addr.length} network target(s) unreachable at bootstrap (possible slow boot); proceeding with materialized ro/ files — re-check target connectivity before exploitation.`,
+      );
     }
+
+    // 5. 客观领域判定与宿主真实工具盘点
+    const domain = resolveInitialDomain({ ch, detectedBinary, detectedJava, detectedWaf, hasHttpService });
+    let localCallbackIp: string | null = null;
+    const firstHp = started.container_addr[0] ? parseHostPort(started.container_addr[0]) : null;
+    if (firstHp && ready) {
+      localCallbackIp = await detectReachableLocalIp(firstHp.host, firstHp.port);
+    }
+    const caps = probeToolCapabilities();
+    const envParts = [
+      ...(localCallbackIp ? [`callback_ip=${localCallbackIp}`] : []),
+      ...formatDomainToolsForBriefing(domain, caps),
+    ];
+
+    const descSnippet = ch.description.length > MAX_BRIEFING_DESC_CHARS
+      ? `${ch.description.slice(0, MAX_BRIEFING_DESC_CHARS)}... (full description in artifacts/preflight.log)`
+      : ch.description;
+    const rawBriefing = [
+      `Ready: ${ready ? "yes" : `no (${notReadyReason})`} | Domain: ${domain} | Flags: ${ch.flag_count}`,
+      `Targets: ${started.container_addr.map((a, i) => `target_${i}=${a}`).join(", ")}`,
+      ...(envParts.length ? [`Environment: ${envParts.join(" | ")}`] : []),
+      `Description: ${descSnippet}`,
+      ...notes,
+    ].join("\n");
+
+    const rawBriefingBuf = Buffer.from(rawBriefing, "utf-8");
+    const briefing =
+      rawBriefingBuf.byteLength > MAX_BRIEFING_BYTES
+        ? `${rawBriefingBuf.subarray(0, MAX_BRIEFING_BYTES - 24).toString("utf-8")}\n...[briefing truncated]`
+        : rawBriefing;
+
+    // 持久化完整客观初始态至 artifacts/preflight.log（含未截断描述）并写入 Pinwhy 源头事实 f0
+    const fullLog = [
+      `Ready: ${ready}${notReadyReason ? ` (${notReadyReason})` : ""} | Domain: ${domain} | Flags: ${ch.flag_count}`,
+      `Targets: ${started.container_addr.map((a, i) => `target_${i}=${a}`).join(", ")}`,
+      ...(envParts.length ? [`Environment: ${envParts.join(" | ")}`] : []),
+      `Description:\n${ch.description}`,
+      ...(notes.length ? ["Notes:", ...notes] : []),
+    ].join("\n");
+    const preflightLog = path.join(store.artifactsDir, "preflight.log");
+    fs.mkdirSync(store.artifactsDir, { recursive: true });
+    fs.writeFileSync(preflightLog, fullLog, "utf-8");
+    store.recordValidatedNode({
+      type: "fact",
+      title: `Environment bootstrap (${domain}, ${reachableTargets}/${started.container_addr.length} target(s) ready)`,
+      detail: briefing,
+      status: "confirmed",
+      evidence_artifact: preflightLog,
+      author: "preflight",
+    });
+
+    return {
+      ready,
+      ...(notReadyReason ? { notReadyReason } : {}),
+      domain,
+      briefing,
+      ...(domain !== "general" ? { sopFile: `skills/${domain}.md` } : {}),
+      downloadedFiles,
+    };
+  } finally {
+    preflightTimeout.dispose();
   }
-
-  // Refine domain classification
-  const text = `${ch.name} ${ch.description}`.toLowerCase();
-  let domain: ChallengeDomain = "web";
-  if (detectedBinary || /\b(pwn|elf|binary|bof|rop|glibc|heap|gdb|rev|reverse)\b/.test(text)) {
-    domain = "binary_pwn";
-  } else if (detectedJava || /\b(java|spring|jar|fastjson|shiro|hessian|tomcat|struts)\b/.test(text)) {
-    domain = "java_audit";
-  } else if (/\b(k8s|kubernetes|docker|container|cloud|iam|pod|rbac|serverless)\b/.test(text)) {
-    domain = "cloud_k8s";
-  } else if (detectedWaf || /\b(waf|modsecurity|coraza|naxsi|evasion|bypass)\b/.test(text)) {
-    domain = "waf_evasion";
-  } else if (ch.flag_count > 1 || /\b(intranet|pivot|lateral|multi-stage|killchain|domain)\b/.test(text)) {
-    domain = "intranet_pivot";
-  }
-
-  // Discover local reachable callback IP (for OOB/webhook debugging) & truthfully verified tools
-  let localCallbackIp: string | null = null;
-  const firstHp = started.container_addr[0] ? parseHostPort(started.container_addr[0]) : null;
-  if (firstHp) {
-    localCallbackIp = await detectReachableLocalIp(firstHp.host, firstHp.port);
-  }
-  const caps = probeToolCapabilities();
-  const envParts = [
-    ...(localCallbackIp ? [`callback_ip=${localCallbackIp}`] : []),
-    ...formatDomainToolsForBriefing(domain, caps),
-  ];
-
-  const rawBriefing = [
-    `Domain: ${domain} | Flags: ${ch.flag_count}`,
-    `Targets: ${started.container_addr.map((a, i) => `target_${i}=${a}`).join(", ")}`,
-    ...(envParts.length ? [`Environment: ${envParts.join(" | ")}`] : []),
-    `Description: ${ch.description.slice(0, 320)}`,
-    ...notes,
-  ].join("\n");
-
-  const rawBriefingBuf = Buffer.from(rawBriefing, "utf-8");
-  const briefing =
-    rawBriefingBuf.byteLength > MAX_BRIEFING_BYTES
-      ? `${rawBriefingBuf.subarray(0, MAX_BRIEFING_BYTES - 24).toString("utf-8")}\n...[briefing truncated]`
-      : rawBriefing;
-
-  // Persist Origin Fact f0 into Pinwhy
-  const preflightLog = path.join(store.artifactsDir, "preflight.log");
-  fs.writeFileSync(preflightLog, rawBriefing, "utf-8");
-  store.recordValidatedNode({
-    type: "fact",
-    title: `Preflight summary (${domain}, ${started.container_addr.length} target(s))`,
-    detail: briefing,
-    status: "confirmed",
-    evidence_artifact: preflightLog,
-    author: "preflight",
-  });
-
-  return {
-    domain,
-    briefing,
-    sopFile: `skills/${domain}.md`,
-    downloadedFiles,
-  };
 }

@@ -254,6 +254,8 @@ function renderBareBar(done: number, total: number, width: number, useColor: boo
 
 export function shortDomainTag(domain?: ChallengeDomain): string {
   switch (domain) {
+    case "general":
+      return "gen";
     case "binary_pwn":
       return "pwn";
     case "java_audit":
@@ -265,8 +267,9 @@ export function shortDomainTag(domain?: ChallengeDomain): string {
     case "waf_evasion":
       return "waf";
     case "web":
-    default:
       return "web";
+    default:
+      return "gen";
   }
 }
 

@@ -9,6 +9,7 @@ export interface MockChallengeDef extends Challenge {
 
 export class MockTSecServer {
   private server: http.Server | null = null;
+  private dummyTargetServers: http.Server[] = [];
   private port = 0;
   private readonly expectedToken: string;
   private challenges = new Map<string, MockChallengeDef>();
@@ -114,9 +115,27 @@ export class MockTSecServer {
   }
 
   async stop(): Promise<void> {
+    for (const srv of this.dummyTargetServers) {
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+    this.dummyTargetServers = [];
     if (!this.server) return;
+    this.server.closeAllConnections?.();
     await new Promise<void>((resolve) => this.server!.close(() => resolve()));
     this.server = null;
+  }
+
+  /** 为每次 /start 分配一个真实可达且端口唯一的本地假靶机（避免真实 Preflight 就绪检查在死端口空等 18s） */
+  private async spawnDummyTarget(): Promise<string> {
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/html", Connection: "close" });
+      res.end("<html><head><title>Mock Target</title></head><body>ok</body></html>");
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+    this.dummyTargetServers.push(srv);
+    const port = (srv.address() as AddressInfo).port;
+    return `127.0.0.1:${port}`;
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -158,7 +177,7 @@ export class MockTSecServer {
       }
       this.startCalls.push(code);
       ch.container_status = "available";
-      ch.container_addr = [`127.0.0.1:${20000 + this.startCalls.length}`];
+      ch.container_addr = [await this.spawnDummyTarget()];
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ unique_code: code, container_status: "available", container_addr: ch.container_addr }));
       return;
@@ -265,6 +284,7 @@ export class MockLlmServer {
 
   async stop(): Promise<void> {
     if (!this.server) return;
+    this.server.closeAllConnections?.();
     await new Promise<void>((resolve) => this.server!.close(() => resolve()));
     this.server = null;
   }

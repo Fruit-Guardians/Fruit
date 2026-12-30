@@ -62,6 +62,25 @@ export interface QueuedTask {
   capacityWaits?: number;
 }
 
+export interface SpawnWorkerOpts {
+  isSubagent?: boolean;
+  isolatePeerWorkers?: boolean;
+  workerDir?: string;
+  sessionDir?: string;
+  forkFromSessionPath?: string;
+  resumeSessionPath?: string;
+  collabRole?: "lead" | "member";
+  collabMode?: "team" | "clean";
+  onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onToolActivity?: (toolName: string, action: string) => void;
+  maxTurns?: number;
+  stallTurnLimit?: number;
+  role?: "executor" | "subagent" | "sniper";
+  laneIndex?: number;
+  systemPromptOverride?: string;
+  getBudgetSuffix?: () => string;
+}
+
 export function extractHostname(baseUrl: string): string | undefined {
   try {
     return new URL(baseUrl).hostname;

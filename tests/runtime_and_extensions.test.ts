@@ -17,6 +17,7 @@ import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import { isSensitiveEnvKey, stripSensitiveEnv } from "../src/kernel/utils.js";
 import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
+import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import flagSniffer, {
   extractFlagsFromText,
   extractHttpObservations,
@@ -24,7 +25,7 @@ import flagSniffer, {
   isDecoyLikeFlag,
   rankFlagCandidates,
 } from "../src/pi-extensions/flag-sniffer.js";
-import { shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
+import outputAndPacing, { shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
@@ -641,4 +642,369 @@ test("extractFlagsFromText strips leading \\n/\\r/\\t/\\xNN escapes without corr
     "cratectf{har_du_testat_att_kora_zig}",
     "flag{test_my_app_9a8b}",
   ]);
+});
+
+test("flag-sniffer handles URL-encoded/unaligned/URL-safe B64/Hex, dedupes toolCallId, blocks bulk floods, and guides repeated submit_flag rejections", async () => {
+  // 1. Multi-encoding completeness: URL-encoded (with malformed %zz nearby), offset-1/offset-2/URL-safe Base64, CTF2/tsec Hex, and customPattern in Base64
+  const b64Off1 = Buffer.from(`"flag{b64_off1_ok}"`).toString("base64");
+  const b64Off2 = Buffer.from("k=flag{b64_off2_ok}").toString("base64");
+  const b64Ctf2UrlSafe = Buffer.from("CTF2{url_safe_??_ok}").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const hexCtf2 = Buffer.from("CTF2{hex_ctf2_99}").toString("hex").toUpperCase();
+  const hexTsec = Buffer.from("tsec{hex_tsec_88}").toString("hex");
+  const b64Custom = Buffer.from("flag{dummy} HTB{custom_b64_77}").toString("base64");
+  const encodedSample = [
+    "Location: /done?m=CTF2%7Burl_enc_42%7D&bad=%zz",
+    `o1=${b64Off1} o2=${b64Off2} u=${b64Ctf2UrlSafe}`,
+    `h1=${hexCtf2} h2=${hexTsec}`,
+  ].join(" ");
+  const extracted = extractFlagsFromText(encodedSample);
+  assert.ok(extracted.includes("CTF2{url_enc_42}"), "URL-encoded flag must be extracted despite nearby malformed %zz");
+  assert.ok(extracted.includes("flag{b64_off1_ok}"), "Offset-1 Base64 flag must be extracted");
+  assert.ok(extracted.includes("flag{b64_off2_ok}"), "Offset-2 Base64 flag must be extracted");
+  assert.ok(extracted.includes("CTF2{url_safe_??_ok}"), "URL-safe unpadded CTF2 Base64 flag must be extracted");
+  assert.ok(extracted.includes("CTF2{hex_ctf2_99}"), "Uppercase CTF2 Hex flag must be extracted");
+  assert.ok(extracted.includes("tsec{hex_tsec_88}"), "tsec Hex flag must be extracted");
+
+  const customExtracted = extractFlagsFromText(`c=${b64Custom}`, "HTB\\{[A-Za-z0-9_]+\\}");
+  assert.ok(customExtracted.includes("HTB{custom_b64_77}"), "customPattern must also run on Base64-decoded text");
+
+  // 2. Runtime extension guards: toolCallId dedupe, bulk flood suppression (>6 candidates), and explicit submit_flag reflection
+  const dir = makeTempDir("fruit-sniffer-complete-");
+  const prevCfgPath = process.env.FRUIT_WORKER_CONFIG;
+  const submitted: Array<{ flag: string; source: string }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8") || "{}") as Record<string, unknown>;
+      if (req.url === "/internal/flag") {
+        submitted.push({ flag: String(body.flag), source: String(body.source) });
+        const accepted = body.flag === "flag{real_final_ok_99}";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ accepted, duplicate: false, previouslyRejected: false, completed: accepted }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ accepted: true }));
+    });
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as AddressInfo).port;
+    const cfgPath = path.join(dir, "worker.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        workerId: "w-complete",
+        workerToken: "tok-complete",
+        proxyPort: port,
+        challengeDir: dir,
+        workerDir: dir,
+        roDir: dir,
+        artifactsDir: dir,
+        domain: "web",
+        allowedTargets: [],
+      }),
+      "utf-8",
+    );
+    process.env.FRUIT_WORKER_CONFIG = cfgPath;
+
+    const handlers = new Map<string, Array<(event: Record<string, unknown>) => Promise<unknown> | unknown>>();
+    let submitTool: { execute: (id: string, params: Record<string, unknown>) => Promise<{ content: Array<{ text: string }> }> } | null = null;
+    const fakePi = {
+      registerTool: (def: typeof submitTool) => { submitTool = def; },
+      on: (event: string, fn: (e: Record<string, unknown>) => Promise<unknown> | unknown) => {
+        const list = handlers.get(event) ?? [];
+        list.push(fn);
+        handlers.set(event, list);
+      },
+    } as unknown as Parameters<typeof flagSniffer>[0];
+    flagSniffer(fakePi);
+
+    const onToolResult = handlers.get("tool_result")?.[0];
+    const onToolExecEnd = handlers.get("tool_execution_end")?.[0];
+    assert.ok(onToolResult && onToolExecEnd && submitTool);
+
+    // 2a. Bulk candidate output (>6 distinct flags) MUST NOT blind-submit or trip circuit breaker
+    const bulk = Array.from({ length: 8 }, (_, i) => `flag{bulk_cand_9a8b_${i}}`).join("\n");
+    const bulkRes = (await onToolResult({
+      toolName: "bash",
+      toolCallId: "call-bulk",
+      content: [{ type: "text", text: bulk }],
+    })) as { content: Array<{ text: string }> } | undefined;
+    assert.equal(submitted.length, 0, "Bulk >6 candidates must NOT trigger blind passive auto-submit");
+    assert.match(bulkRes?.content[0]?.text ?? "", /\[FLAG CANDIDATES\] Observed 8 candidate flags/);
+
+    // 2b. Same toolCallId firing both tool_result AND tool_execution_end(isError=true) must process ONLY ONCE
+    await onToolResult({
+      toolName: "bash",
+      toolCallId: "call-err-1",
+      content: [{ type: "text", text: "stderr: flag{once_only_8877}" }],
+    });
+    await onToolExecEnd({
+      toolName: "bash",
+      toolCallId: "call-err-1",
+      isError: true,
+      result: { content: [{ type: "text", text: "stderr: flag{once_only_8877}" }] },
+    });
+    assert.equal(submitted.filter((s) => s.flag === "flag{once_only_8877}").length, 1);
+
+    // 2c. Explicit submit_flag emits reflection reminder on 5th consecutive rejection without blocking later acceptance
+    let fifthText = "";
+    for (let i = 1; i <= 5; i++) {
+      const r = await submitTool.execute(`sub-${i}`, { flag: `flag{guess_variant_${i}_abcd}` });
+      if (i === 5) fifthText = r.content[0]?.text ?? "";
+    }
+    assert.match(fifthText, /Repeated rejections \(5\): STOP guessing/);
+
+    // Subsequent valid submission STILL succeeds and stops further passive scanning once completed=true
+    const okSub = await submitTool.execute("sub-ok", { flag: "flag{real_final_ok_99}" });
+    assert.match(okSub.content[0]?.text ?? "", /\[FLAG ACCEPTED\]/);
+
+    const countBefore = submitted.length;
+    await onToolResult({
+      toolName: "bash",
+      toolCallId: "call-after-done",
+      content: [{ type: "text", text: "flag{should_ignore_after_done_77}" }],
+    });
+    assert.equal(submitted.length, countBefore, "Passive sniffer must stop after challengeCompleted=true");
+  } finally {
+    if (prevCfgPath === undefined) delete process.env.FRUIT_WORKER_CONFIG;
+    else process.env.FRUIT_WORKER_CONFIG = prevCfgPath;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pi-extensions pipeline preserves image blocks, keeps FLAG/EXACT-LOOP footers outside shaping/wrapping, skips team_wait shaping, protects write/edit, and catches >16KB doom loops", async () => {
+  const dir = makeTempDir("fruit-ext-pipeline-");
+  const challengeDir = path.join(dir, "ch-01");
+  const workerDir = path.join(challengeDir, "workers", "s1-p1-w1");
+  const peerDir = path.join(challengeDir, "workers", "s1-p1-w2");
+  const roDir = path.join(challengeDir, "ro");
+  const artifactsDir = path.join(challengeDir, "artifacts");
+  const controlDir = path.join(challengeDir, ".control");
+  fs.mkdirSync(workerDir, { recursive: true });
+  fs.mkdirSync(peerDir, { recursive: true });
+  fs.mkdirSync(roDir, { recursive: true });
+  fs.mkdirSync(artifactsDir, { recursive: true });
+  fs.mkdirSync(controlDir, { recursive: true });
+  fs.writeFileSync(path.join(roDir, "app.py"), "print('ro')\n");
+
+  let mockCompleted = false;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      if (req.url === "/internal/pacing-and-sync") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            budgetLine: "[Budget: 10m left | Ctx: 10k/180k | Flags: 0/1]",
+            teamSyncLines: [],
+            completed: mockCompleted,
+            shouldConclude: false,
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  const cfgPath = path.join(controlDir, "s1-p1-w1.json");
+  const writeCfg = (mode: "benchmark" | "mission", isolatePeerWorkers: boolean) => {
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        workerId: "s1-p1-w1",
+        workerToken: "tok-ext",
+        proxyPort: port,
+        challengeCode: "ch-01",
+        challengeDir,
+        runDir: dir,
+        workerDir,
+        roDir,
+        artifactsDir,
+        allowedTargets: ["127.0.0.1:8080"],
+        forbiddenHosts: [],
+        maxNoProgressTurns: 8,
+        isSubagent: false,
+        isolatePeerWorkers,
+        mode,
+      }),
+    );
+  };
+
+  const prevCfgEnv = process.env.FRUIT_WORKER_CONFIG;
+  process.env.FRUIT_WORKER_CONFIG = cfgPath;
+  try {
+    writeCfg("benchmark", true);
+    let opToolResult: ((e: unknown) => Promise<{ content?: Array<Record<string, unknown>> } | undefined>) | undefined;
+    outputAndPacing({
+      on(name: string, fn: (e: unknown) => Promise<{ content?: Array<Record<string, unknown>> } | undefined>) {
+        if (name === "tool_result") opToolResult = fn;
+      },
+    } as never);
+
+    let scopeToolCall: ((e: unknown) => { block?: boolean; reason?: string } | undefined) | undefined;
+    let scopeToolResult: ((e: unknown) => Promise<{ content?: Array<Record<string, unknown>> } | undefined>) | undefined;
+    envAndScopeGuard({
+      registerTool() {},
+      on(name: string, fn: never) {
+        if (name === "tool_call") scopeToolCall = fn;
+        if (name === "tool_result") scopeToolResult = fn;
+      },
+    } as never);
+    assert.ok(opToolResult && scopeToolCall && scopeToolResult);
+
+    // 1. Native multimodal read: image content block MUST survive output-and-pacing intact
+    const imgBlock = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
+    const imgOut = await opToolResult({
+      toolName: "read",
+      content: [{ type: "text", text: "Read image file ro/captcha.png [image/png]" }, imgBlock],
+    });
+    assert.equal(imgOut?.content?.length, 2, "Image block MUST NOT be stripped by output-and-pacing");
+    assert.deepEqual(imgOut?.content?.[1], imgBlock);
+    assert.match(String(imgOut?.content?.[0]?.text ?? ""), /\[Budget: 10m left/);
+
+    // 2. >16KB HTML with upstream [FLAG ACCEPTED] from flag-sniffer: notice survives HTML skeletonization & stays outside <untrusted_tool_output>
+    const hugeHtml = `<!DOCTYPE html><html><head><title>Big</title><style>${".x{color:red}\n".repeat(700)}</style></head><body><p>Body</p></body></html>\n\n[FLAG ACCEPTED] flag{big_html_survived_42}`;
+    const opHtml = await opToolResult({
+      toolName: "bash",
+      content: [{ type: "text", text: hugeHtml }],
+    });
+    const opHtmlText = String(opHtml?.content?.[0]?.text ?? "");
+    assert.match(opHtmlText, /output-governor shaped HTML/, "HTML body itself should still be shaped");
+    assert.match(opHtmlText, /\[FLAG ACCEPTED\] flag\{big_html_survived_42\}/, "FLAG ACCEPTED must survive >16KB HTML shaping");
+    const wrappedHtml = await scopeToolResult({
+      toolName: "bash",
+      content: opHtml?.content ?? [],
+    });
+    const wrappedHtmlText = String(wrappedHtml?.content?.[0]?.text ?? "");
+    const closeTagIdx = wrappedHtmlText.indexOf("</untrusted_tool_output>");
+    assert.ok(closeTagIdx > 0);
+    assert.ok(
+      wrappedHtmlText.indexOf("[FLAG ACCEPTED] flag{big_html_survived_42}") > closeTagIdx,
+      "Trusted [FLAG ACCEPTED] must stay outside <untrusted_tool_output>",
+    );
+
+    // 3. team_wait >300-line JSON containing <html> snippets MUST NOT be HTML-skeletonized or truncated
+    const waitPayload = JSON.stringify(
+      {
+        ok: true,
+        events: Array.from({ length: 120 }, (_, i) => ({
+          id: i + 1,
+          report: `<html><body>teammate finding ${i}</body></html>`,
+        })),
+      },
+      null,
+      2,
+    );
+    assert.ok(waitPayload.split("\n").length > 350);
+    const waitOut = await opToolResult({
+      toolName: "team_wait",
+      content: [{ type: "text", text: waitPayload }],
+    });
+    const waitText = String(waitOut?.content?.[0]?.text ?? "");
+    assert.ok(waitText.includes("teammate finding 60"), "Middle of team_wait paginated JSON must stay intact");
+    assert.equal(waitText.includes("output-governor"), false, "team_wait must bypass output-governor HTML/line truncation");
+
+    // 4. [EXACT-LOOP BREAKER] without [Budget:] stays outside <untrusted_tool_output>
+    const loopWrapped = await scopeToolResult({
+      toolName: "bash",
+      content: [{ type: "text", text: "raw output\n\n[EXACT-LOOP BREAKER] Change your command." }],
+    });
+    const loopText = String(loopWrapped?.content?.[0]?.text ?? "");
+    assert.ok(loopText.indexOf("[EXACT-LOOP BREAKER]") > loopText.indexOf("</untrusted_tool_output>"));
+
+    // 5. write/edit guard blocks ro/, L0 SSOT state, .control/, .pi-agent/, and clean-mode sibling workers, while allowing own workerDir
+    const blockedWrites = [
+      "../../ro/app.py",
+      "../../assets.json",
+      "../../.pinwhy/events.jsonl",
+      "../../mailbox.jsonl",
+      "../../.control/s1-p1-w1.json",
+      ".pi-agent/models.json",
+      "../s1-p1-w2/exploit.py",
+    ];
+    for (const p of blockedWrites) {
+      const wVerdict = scopeToolCall({ toolName: "write", input: { path: p, content: "x" } });
+      assert.equal(wVerdict?.block, true, `write to ${p} MUST be blocked`);
+      const eVerdict = scopeToolCall({ toolName: "edit", input: { path: p } });
+      assert.equal(eVerdict?.block, true, `edit to ${p} MUST be blocked`);
+    }
+    assert.equal(
+      scopeToolCall({ toolName: "write", input: { path: "./exploit.py", content: "print(1)" } }),
+      undefined,
+      "write inside own workerDir must be allowed",
+    );
+
+    // 6. mission mode completion notice does not leak flag semantics
+    const missionCfgPath = path.join(controlDir, "s1-p1-mission.json");
+    fs.writeFileSync(
+      missionCfgPath,
+      JSON.stringify({
+        workerId: "s1-p1-mission",
+        workerToken: "tok-ext",
+        proxyPort: port,
+        challengeCode: "ch-01",
+        challengeDir,
+        runDir: dir,
+        workerDir,
+        roDir,
+        artifactsDir,
+        allowedTargets: ["127.0.0.1:8080"],
+        forbiddenHosts: [],
+        maxNoProgressTurns: 8,
+        isSubagent: false,
+        isolatePeerWorkers: false,
+        mode: "mission",
+      }),
+    );
+    process.env.FRUIT_WORKER_CONFIG = missionCfgPath;
+    mockCompleted = true;
+    let missionOpToolResult: ((e: unknown) => Promise<{ content?: Array<Record<string, unknown>> } | undefined>) | undefined;
+    outputAndPacing({
+      on(name: string, fn: (e: unknown) => Promise<{ content?: Array<Record<string, unknown>> } | undefined>) {
+        if (name === "tool_result") missionOpToolResult = fn;
+      },
+    } as never);
+    const missionOut = await missionOpToolResult!({
+      toolName: "bash",
+      content: [{ type: "text", text: "ok" }],
+    });
+    const missionText = String(missionOut?.content?.[0]?.text ?? "");
+    assert.match(missionText, /Mission objective completed/);
+    assert.doesNotMatch(missionText, /flags have been captured/i);
+
+    // 7. DoomLoopTracker normalizes incrementing step_XXXX_bash.log archive paths & tracks parallel toolCallIds
+    const tracker = new DoomLoopTracker(4, 2);
+    for (let i = 1; i <= 4; i++) {
+      tracker.recordToolCall("bash", "curl -s http://target/big", `big-${i}`);
+      tracker.recordToolResult(
+        `head...\n... [output-governor truncated 500 lines; full output archived at /tmp/step_000${i}_bash.log] ...\ntail\n\n[Budget: ${10 - i}m left]`,
+        `big-${i}`,
+      );
+      const act = tracker.onTurnEnd();
+      if (i < 4) assert.equal(act.action, "none");
+      else assert.equal(act.action, "steer", ">16KB identical output loops with incrementing step_XXXX.log MUST trigger exact_loop");
+    }
+
+    // Parallel toolCallIds in one turn must not clobber each other
+    const parTracker = new DoomLoopTracker(2, 2);
+    parTracker.recordToolCall("bash", "cmd-A", "c1");
+    parTracker.recordToolCall("bash", "cmd-B", "c2");
+    parTracker.recordToolResult("out-A", "c1");
+    parTracker.recordToolResult("out-B", "c2");
+    assert.equal(parTracker.onTurnEnd().action, "none");
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;
+    else process.env.FRUIT_WORKER_CONFIG = prevCfgEnv;
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

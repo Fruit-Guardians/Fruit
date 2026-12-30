@@ -142,17 +142,24 @@ export function formatAttemptCompletionLine(opts: {
   return `${extras.join("  ·  ")}${tagSuffix}`;
 }
 
-/** 根据题名与描述关键词推断攻防领域（用于选择对应的 SOP 技能卡与超时配置） */
+/** 根据题名与描述的明确信号推断攻防领域；无确凿信号时返回中性 "general"，避免把 Crypto/Misc/Forensics 误归为 "web" */
 export function inferDomain(ch: Challenge): ChallengeDomain {
   const text = `${ch.name} ${ch.description}`.toLowerCase();
   if (/\b(pwn|elf|binary|bof|rop|glibc|heap|gdb|rev|reverse)\b/.test(text)) return "binary_pwn";
   if (/\b(java|spring|jar|fastjson|shiro|hessian|tomcat|struts)\b/.test(text)) return "java_audit";
   if (/\b(k8s|kubernetes|docker|container|cloud|iam|pod|rbac|serverless)\b/.test(text)) return "cloud_k8s";
-  if (/\b(waf|modsecurity|coraza|naxsi|evasion|bypass)\b/.test(text)) return "waf_evasion";
-  if (ch.flag_count > 1 || /\b(intranet|pivot|lateral|multi-stage|killchain|domain)\b/.test(text)) {
+  if (/\b(waf|modsecurity|coraza|naxsi|evasion)\b/.test(text)) return "waf_evasion";
+  if (ch.flag_count > 1 || /\b(intranet|pivot|lateral|multi-stage|killchain)\b/.test(text)) {
     return "intranet_pivot";
   }
-  return "web";
+  if (/\[(crypto|misc|forensics|steg|osint)\]/i.test(text)) return "general";
+  if (
+    /\[\s*web\s*\]|\b(web|http|https|flask|django|php|nodejs|express|nginx|apache|xss|sqli|ssrf|ssti|graphql|portal|spa)\b/.test(text) ||
+    (ch.container_addr ?? []).some((a) => /^https?:\/\//i.test(a.trim()))
+  ) {
+    return "web";
+  }
+  return "general";
 }
 
 /** 当题目未拿齐 Flag 时，综合死循环原因、上下文重置、进程崩溃与工具缺失日志进行细粒度归因 */
@@ -187,6 +194,7 @@ export function computeFailureTags(
   if (toolGapFound) tags.add("TOOL_GAP");
 
   if (
+    !tags.has("PLATFORM_ERROR") &&
     store.confirmedFactCount() === 0 &&
     store.getAssets().endpoints.length === 0 &&
     store.getAssets().credentials.length === 0

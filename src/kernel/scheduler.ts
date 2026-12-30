@@ -35,6 +35,7 @@ import {
   type AttemptIdentity,
   type QueuedTask,
   type SchedulerOptions,
+  type SpawnWorkerOpts,
 } from "./scheduler_support.js";
 export type { SchedulerOptions };
 import { ChallengeStateStore } from "./state_store.js";
@@ -491,10 +492,11 @@ export class DualTrackScheduler {
         }
       }
 
-      this.opts.ui?.updateSlot(slotId, { phase: "Preflight", lastAction: "passive recon" });
+      this.opts.ui?.updateSlot(slotId, { phase: "Preflight", lastAction: "env readiness" });
       const preflight = this.opts.strategy?.preflight
         ? await this.opts.strategy.preflight(ch, started, store)
         : {
+            ready: true,
             domain: inferDomain(ch),
             briefing: `Targets: ${started.container_addr.join(", ")}\nDescription: ${ch.description}`,
             downloadedFiles: [],
@@ -583,24 +585,7 @@ export class DualTrackScheduler {
     // 派生并注册单个 Pi Worker：组装隔离工作区、跨槽禁区、L0 代理回调与停滞监控
     const spawnAndRegisterWorker = async (
       workerId: string,
-      workerOpts?: {
-        isSubagent?: boolean;
-        isolatePeerWorkers?: boolean;
-        workerDir?: string;
-        sessionDir?: string;
-        forkFromSessionPath?: string;
-        resumeSessionPath?: string;
-        collabRole?: "lead" | "member";
-        collabMode?: "team" | "clean";
-        onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
-        onToolActivity?: (toolName: string, action: string) => void;
-        maxTurns?: number;
-        stallTurnLimit?: number;
-        role?: "executor" | "subagent" | "sniper";
-        laneIndex?: number;
-        systemPromptOverride?: string;
-        getBudgetSuffix?: () => string;
-      },
+      workerOpts?: SpawnWorkerOpts,
     ): Promise<PiRpcWorker> => {
       const isSubagent = Boolean(workerOpts?.isSubagent);
       const laneLabel = shortWorkerLabel(workerId);
@@ -872,7 +857,17 @@ export class DualTrackScheduler {
     const pass2ForceSniper = task.pass === 2 && this.opts.proxy.getSniperModelCount() >= 1;
     const consumeContextResetFlag = () => { const hit = lastRunHitContextReset; lastRunHitContextReset = false; return hit; };
 
-    if (this.opts.profile.orchestration === "team" && this.opts.strategy?.runTeamSession) {
+    // 起始环境就绪门禁：当分配了网络目标却全部不可达（ready === false）时直接诚实拦截，不派 Agent 空转烧 Token
+    if (preflight.ready === false) {
+      const reason = preflight.notReadyReason ?? "target environment not ready";
+      failureTags.add("PLATFORM_ERROR");
+      exitReason = "error";
+      shouldParkForPass2 = task.pass === 1;
+      this.log("WARN", ch.unique_code, `[BOOTSTRAP] ${reason} — skipping agent launch`, {
+        kind: "guard",
+        data: { ...identity, guard: "preflight_not_ready", reason, pass: task.pass },
+      });
+    } else if (this.opts.profile.orchestration === "team" && this.opts.strategy?.runTeamSession) {
       const maxActiveWorkers = this.opts.profile.maxLiveWorkers ?? Math.max(4, this.opts.profile.pass2Workers + 1);
       const teamRes = await this.opts.strategy.runTeamSession({
         challenge: ch, challengeDir, store, preflight, slotId, pass: task.pass,

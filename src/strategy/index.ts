@@ -18,7 +18,7 @@ export { runFallbackConclude, runWarmConclude } from "./conclude.js";
 export { buildDeepInitialPrompt, runDeepOrchestrator } from "./deep.js";
 export { runLeadOrchestrator } from "./lead.js";
 export { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "./team.js";
-export { runPreflight, safeExtractArchive } from "./preflight/index.js";
+export { runPreflight, safeExtractArchive, safeExtractArchiveDetailed } from "./preflight/index.js";
 export { formatDomainToolsForBriefing, probeToolCapabilities } from "./preflight/capabilities.js";
 export { runReasoner } from "./reasoner.js";
 

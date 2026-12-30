@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
+import { appendTextToContent, callInternal, loadWorkerConfig } from "./common.js";
 
 const ModeSchema = Type.Union([Type.Literal("team"), Type.Literal("clean")]);
 const TierSchema = Type.Union([Type.Literal("fast"), Type.Literal("sniper")]);
@@ -205,9 +205,8 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
       5_000,
     );
     if (!inbox?.ok || !inbox.count || !inbox.formatted) return;
-    const text = extractTextContent(event.content);
     return {
-      content: [{ type: "text" as const, text: `${text}\n\n${inbox.formatted}` }],
+      content: appendTextToContent(event.content, inbox.formatted),
     };
   });
 }

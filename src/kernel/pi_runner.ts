@@ -409,6 +409,7 @@ export class PiRpcWorker {
       ...(this.options.allowedHosts?.length ? { allowedHosts: this.options.allowedHosts } : {}),
       ...(this.options.environmentConstraints ? { environmentConstraints: this.options.environmentConstraints } : {}),
       ...(this.options.offlineProxyPort ? { offlineProxyPort: this.options.offlineProxyPort } : {}),
+      ...(this.options.mode ? { mode: this.options.mode } : {}),
       domain: this.options.domain,
       maxNoProgressTurns: this.options.maxNoProgressTurns,
       flagPattern: this.options.flagPattern,

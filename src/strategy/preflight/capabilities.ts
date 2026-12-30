@@ -29,7 +29,7 @@ export interface ToolCapabilities {
   availablePyLibs: string[];
 }
 
-const DOMAIN_CLI_BINS: Record<ChallengeDomain, string[]> = {
+const SPECIALIZED_CLI_BINS: Record<Exclude<ChallengeDomain, "general">, string[]> = {
   web: ["ffuf", "httpx", "sqlmap", "nuclei", "jq", "openssl"],
   waf_evasion: ["ffuf", "httpx", "sqlmap", "jq", "openssl"],
   binary_pwn: ["gdb", "lldb", "objdump", "readelf", "rizin", "r2", "strings", "binwalk", "patchelf", "frida"],
@@ -37,8 +37,14 @@ const DOMAIN_CLI_BINS: Record<ChallengeDomain, string[]> = {
   intranet_pivot: ["nmap", "chisel", "gost", "socat", "proxychains4", "sshpass", "nc"],
   cloud_k8s: ["kubectl", "aws", "docker", "jq", "openssl"],
 };
-
-const ALL_PROBED_BINS = Array.from(new Set(Object.values(DOMAIN_CLI_BINS).flat()));
+const GENERAL_EXTRA_BINS = ["tshark", "ffmpeg", "7z", "exiftool", "flatter", "sage"];
+const ALL_PROBED_BINS = Array.from(
+  new Set([...Object.values(SPECIALIZED_CLI_BINS).flat(), ...GENERAL_EXTRA_BINS]),
+);
+const DOMAIN_CLI_BINS: Record<ChallengeDomain, string[]> = {
+  general: ALL_PROBED_BINS,
+  ...SPECIALIZED_CLI_BINS,
+};
 const PROBED_PY_LIBS = [
   "requests",
   "bs4",
@@ -51,6 +57,9 @@ const PROBED_PY_LIBS = [
   "z3",
   "sympy",
   "gmpy2",
+  "fpylll",
+  "unicorn",
+  "capstone",
   "yaml",
 ];
 const PYTHON_CANDIDATES = ["python3", "python3.14", "python3.13", "python3.12", "python3.11"];
@@ -222,13 +231,15 @@ export function formatDomainToolsForBriefing(
   }
 
   const binSet = new Set(caps.availableBins);
-  const domainBins = (DOMAIN_CLI_BINS[domain] ?? []).filter((b) => binSet.has(b));
+  const domainBins = (DOMAIN_CLI_BINS[domain] ?? ALL_PROBED_BINS).filter((b) => binSet.has(b));
   if (domainBins.length > 0) {
-    parts.push(`cli=${domainBins.join(",")}`);
+    // 中性 "general" 模式全量展示已安装工具（最多 18 项），绝不因未命中领域猜测而隐藏二进制/取证/网络工具
+    const cap = domain === "general" ? 18 : 12;
+    parts.push(`cli=${domainBins.slice(0, cap).join(",")}`);
   }
 
   if (caps.availablePyLibs.length > 0) {
-    parts.push(`py=${caps.availablePyLibs.slice(0, 12).join(",")}`);
+    parts.push(`py=${caps.availablePyLibs.slice(0, 16).join(",")}`);
   }
 
   return parts;

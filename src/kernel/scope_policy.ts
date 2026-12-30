@@ -436,6 +436,37 @@ export function isHarnessInternalPath(
   }
 }
 
+/**
+ * Layer 1 写保护边界：禁止执行期 Worker/Lead 通过 `write`/`edit` 篡改只读输入目录 `ro/`、
+ * L0 独占单一事实源（`assets.json`、`.pinwhy/`、`mailbox.jsonl`）及一切框架内部文件（`isHarnessInternalPath`）。
+ */
+export function isKernelWriteProtectedPath(
+  rawTarget: string,
+  challengeDir: string,
+  baseDir: string,
+): boolean {
+  if (!rawTarget) return false;
+  if (isHarnessInternalPath(rawTarget, challengeDir, baseDir)) return true;
+  try {
+    const chRoot = resolveNearestRealPath(challengeDir);
+    const resolved = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(baseDir, rawTarget);
+    const real = resolveNearestRealPath(resolved);
+    const rel = path.relative(chRoot, real);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
+    const posixRel = rel.split(path.sep).join("/");
+    return (
+      posixRel === "ro" ||
+      posixRel.startsWith("ro/") ||
+      posixRel === ".pinwhy" ||
+      posixRel.startsWith(".pinwhy/") ||
+      posixRel === "assets.json" ||
+      posixRel === "mailbox.jsonl"
+    );
+  } catch {
+    return /(?:^|[/\\])(?:ro|\.pinwhy|assets\.json|mailbox\.jsonl)(?:[/\\]|$)/i.test(rawTarget);
+  }
+}
+
 export function isControlDirectoryPath(
   rawTarget: string,
   challengeDir: string,

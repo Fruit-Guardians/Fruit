@@ -430,6 +430,7 @@ function runInspectCommand(targetDir: string | undefined, flags: Record<string, 
 }
 
 const VALID_DOMAINS = new Set<ChallengeDomain>([
+  "general",
   "web",
   "binary_pwn",
   "java_audit",

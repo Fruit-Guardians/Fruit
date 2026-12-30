@@ -1,5 +1,3 @@
-import fs from "node:fs";
-import path from "node:path";
 import {
   createBashToolDefinition,
   isToolCallEventType,
@@ -13,9 +11,16 @@ import {
   hasPeerIsolatedCommandReference,
   isCrossRunIsolatedPath,
   isHarnessInternalPath,
+  isKernelWriteProtectedPath,
   isPeerIsolatedFilePath,
 } from "../kernel/scope_policy.js";
-import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
+import {
+  callInternal,
+  extractTextContent,
+  loadWorkerConfig,
+  replaceTextInContent,
+  splitTrustedL0Footer,
+} from "./common.js";
 
 /**
  * Pi 1.11.0 透明扩展（执行链第 4 环，最后执行 `tool_result`，参见 `pi_runner.ts` 与 `docs/postmortems/001`）：
@@ -41,8 +46,9 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
 
   const cwd = cfg?.workerDir ?? process.cwd();
   const baseBashTool = createBashToolDefinition(cwd, { spawnHook: cleanRoomHook });
+  // 默认 45s 防止意外卡死；显式请求允许放宽至 180s 以容纳 Crypto(Z3/Sage/LLL) 与重型逆向脚本，仍受上层 Prompt AbortSignal 约束
   const DEFAULT_BASH_TIMEOUT_SEC = 45;
-  const MAX_BASH_TIMEOUT_SEC = 90;
+  const MAX_BASH_TIMEOUT_SEC = 180;
   pi.registerTool({
     ...baseBashTool,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
@@ -58,7 +64,8 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     const samePassPrefix =
       cfg.collabRole === "lead" ? (/^(s\d+-p\d+-)/i.exec(cfg.workerId)?.[1] ?? undefined) : undefined;
 
-    // Layer 1 不可关闭底线：所有模式下均禁止通过文件工具写入/读取其他 run 或兄弟挑战目录
+    // Layer 1 不可关闭底线：所有模式下均禁止通过 write/edit 越界修改其他 run、只读输入 ro/、L0 独占状态/控制文件，
+    // 且 clean 模式下同步封锁兄弟/历史 Pass 工作区写入
     if (event.toolName === "write" || event.toolName === "edit") {
       const inp = event.input as Record<string, unknown>;
       const targetPath = typeof inp.path === "string" ? inp.path : "";
@@ -71,6 +78,32 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         return {
           block: true,
           reason: `[CrossRun BLOCKED] Writing files outside the current challenge workspace is strictly forbidden (Layer 1 runtime baseline).`,
+        };
+      }
+      if (targetPath && isKernelWriteProtectedPath(targetPath, cfg.challengeDir, cfg.workerDir)) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "write_protected_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[ScopeGuard BLOCKED] Modifying read-only challenge inputs (ro/) or L0 harness/state files (.control/, .pinwhy/, assets.json, mailbox.jsonl, trace.jsonl, llm_proxy.jsonl, .pi-sessions/, .pi-agent/) is strictly forbidden; write only inside your assigned worker directory.`,
+        };
+      }
+      if (
+        cfg.isolatePeerWorkers &&
+        targetPath &&
+        isPeerIsolatedFilePath(targetPath, cfg.challengeDir, cfg.workerDir, { allowWorkerPrefix: samePassPrefix })
+      ) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "clean_isolation_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[CleanContext BLOCKED] Writing into peer/prior-pass workspaces or isolated artifacts is forbidden in clean mode; write only inside your own workspace.`,
         };
       }
     }
@@ -204,9 +237,8 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
   });
 
   // 1) 当纯文本主模型调用原生 `read` 查看图片被 Pi 标为 imageUnsupportedByModel 时，透明转发至 L0 独立视觉通道；
-  // 2) 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [DOOM-LOOP]）留在边界标签之外。
+  // 2) 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [EXACT-LOOP BREAKER]）留在边界标签之外。
   pi.on("tool_result", async (event) => {
-    const footerRe = /\n\n(?=\[(?:Budget:|TEAM SYNC|FLAG |DOOM-LOOP|SYSTEM\]|Hint\]))/;
     if (event.toolName === "read" && cfg) {
       const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "");
       const trackedPath = callId ? readPathByCallId.get(callId) : undefined;
@@ -223,18 +255,17 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         model?: string;
         description?: string;
         error?: string;
-      }>(cfg, "/internal/vision", "POST", { path: imgPath, cwd: cfg.workerDir });
+      }>(cfg, "/internal/vision", "POST", { path: imgPath, cwd: cfg.workerDir }, 60_000);
       if (!vRes || vRes.configured === false) return;
 
-      const m = footerRe.exec(text);
-      const head = (m && m.index >= 0 ? text.slice(0, m.index) : text).trimEnd();
-      const footer = m && m.index >= 0 ? text.slice(m.index) : "";
+      const { body, footer } = splitTrustedL0Footer(text);
+      const head = body.trimEnd();
       const visionBody =
         vRes.ok && vRes.description
           ? `<untrusted_tool_output tool="read_vision">\n[Vision (${vRes.model ?? "vision"}) analysis of ${imgPath}]\n${vRes.description}\n</untrusted_tool_output>`
           : `[Vision (${vRes.model ?? "vision"}) unavailable: ${vRes.error ?? "unknown"}]`;
       return {
-        content: [{ type: "text" as const, text: `${head}\n\n${visionBody}${footer}` }],
+        content: replaceTextInContent(event.content, `${head}\n\n${visionBody}${footer}`),
       };
     }
 
@@ -242,26 +273,10 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     const text = extractTextContent(event.content);
     if (!text) return;
     if (text.startsWith("<untrusted_tool_output ")) return;
-    const m = footerRe.exec(text);
-    if (m && m.index >= 0) {
-      const body = text.slice(0, m.index);
-      const footer = text.slice(m.index);
-      return {
-        content: [
-          {
-            type: "text" as const,
-            text: `<untrusted_tool_output tool="${event.toolName}">\n${body}\n</untrusted_tool_output>${footer}`,
-          },
-        ],
-      };
-    }
+    const { body, footer } = splitTrustedL0Footer(text);
+    const wrapped = `<untrusted_tool_output tool="${event.toolName}">\n${body}\n</untrusted_tool_output>${footer}`;
     return {
-      content: [
-        {
-          type: "text" as const,
-          text: `<untrusted_tool_output tool="${event.toolName}">\n${text}\n</untrusted_tool_output>`,
-        },
-      ],
+      content: replaceTextInContent(event.content, wrapped),
     };
   });
 }

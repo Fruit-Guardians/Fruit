@@ -8,6 +8,7 @@ import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeStateStore } from "./state_store.js";
 
 export type ChallengeDomain =
+  | "general"
   | "web"
   | "binary_pwn"
   | "java_audit"
@@ -222,6 +223,8 @@ export interface WorkerConfigFile {
   environmentConstraints?: EnvironmentConstraints;
   /** 离线评测模式下的 L0 本机出网守卫代理端口（仅注入 Worker bash/pty 子进程环境） */
   offlineProxyPort?: number;
+  /** 运行模式：benchmark（默认夺旗评测）或 mission（自主安全评估，剥离 Flag 语义） */
+  mode?: "benchmark" | "mission";
   domain: ChallengeDomain;
   maxNoProgressTurns: number;
   flagPattern?: string;
@@ -312,8 +315,14 @@ export interface PacingAndSyncResponse {
 // --- 策略层契约：Preflight / Warm Conclude / Pinwhy 巩固指标 / Reasoner 决策 / StrategyHooks ---
 
 export interface PreflightResult {
+  /** 起始环境是否就绪：分配了网络目标时至少有 1 个目标实际可达；无网络目标（纯附件题）为 true */
+  ready?: boolean;
+  /** 当 ready === false 时的确定性未就绪原因（如全部网络目标不可达），供调度器拦截无效空转 */
+  notReadyReason?: string;
+  /** 基于客观观测判定的初始领域（无强客观信号时为中性 "general"，绝不盲目默认 "web"） */
   domain: ChallengeDomain;
   briefing: string;
+  /** 仅存在明确领域 SOP 时填写；"general" 时为 undefined */
   sopFile?: string;
   downloadedFiles: string[];
 }

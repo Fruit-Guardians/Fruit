@@ -1,41 +1,63 @@
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { MilestoneAsset } from "../kernel/types.js";
-import { callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
+import { appendTextToContent, callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
-// 直接用正则表达“合法 Flag body”：可见字符且排除空白、控制字符、反斜杠、引号、嵌套花括号与 U+FFFD 乱码；
-// 允许复合 CTF 赛事前缀（cratectf{...}/dasctf{...}/CTF2{...}/bctf2026{...}），同时严格锁死左边界拒绝 notflag{...}/\flag{...}。
-const WIDE_FLAG_RE =
-  /(?<![A-Za-z0-9_\\-])(?:(?:[A-Za-z0-9][A-Za-z0-9_-]{0,20})?ctf(?:[0-9]{1,4})?|(?:flag|tsec|pace|xbow)(?:[0-9]{1,4})?)\{[^\x00-\x20"'\\{}\x7f-\x9f\uFFFD]{4,128}\}/gi;
-// 清理 Python repr() / JSON 字符串中紧邻 Flag 前缀的字面转义（如 `\nCTF2{...}`、`\rflag{...}`、`\x00CTF2{...}`），
-// 仅在后随完整 Flag 关键词前缀时剥离转义字符，避免误伤 `\flag{...}`（应被左边界拒绝）
-const LEADING_ESCAPE_BEFORE_FLAG_RE =
-  /\\(?:[nrt0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})(?=(?:(?:[A-Za-z0-9][A-Za-z0-9_-]{0,20})?ctf(?:[0-9]{1,4})?|(?:flag|tsec|pace|xbow)(?:[0-9]{1,4})?)\{)/gi;
+// 统一 Flag 前缀文法（单一事实源，供明文扫描与前置转义清理共享）：
+// - 支持复合 CTF 赛事前缀（cratectf{...}、dasctf{...}、CTF2{...}、bctf2026{...}）与标准前缀（flag/tsec/pace/xbow）；
+// - 严格锁死左词边界，拒绝 notflag{...} 与转义前缀 \flag{...}；
+// - Body 仅接受可见非控制字符，排除空白、引号、反斜杠、嵌套花括号与 U+FFFD 乱码，同时兼容合法 UTF-8 字符（如 åäö）。
+const FLAG_PREFIX_SRC =
+  "(?:(?:[A-Za-z0-9][A-Za-z0-9_-]{0,20})?ctf(?:[0-9]{1,4})?|(?:flag|tsec|pace|xbow)(?:[0-9]{1,4})?)";
+const WIDE_FLAG_RE = new RegExp(
+  `(?<![A-Za-z0-9_\\\\-])${FLAG_PREFIX_SRC}\\{[^\\x00-\\x20"'\\\\{}\\x7f-\\x9f\\uFFFD]{4,128}\\}`,
+  "gi",
+);
+// 仅在紧邻合法 Flag 前缀前清理字面转义（\n/\r/\t/\0/\xNN/\uNNNN），不破坏 \flag{...} 或 \tsec{...} 的左边界拒绝语义
+const LEADING_ESCAPE_BEFORE_FLAG_RE = new RegExp(
+  `\\\\(?:[nrt0]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})(?=${FLAG_PREFIX_SRC}\\{)`,
+  "gi",
+);
+const URL_ENCODED_FLAG_TOKEN_RE = /[^\s"'<>`\\]*%7[bB][^\s"'<>`\\]{4,384}%7[dD]/g;
+const URL_ENCODED_BRACES_TEST = /%7[bB].*%7[dD]/s;
+
 const LOW_CONFIDENCE_BODY_RE = /test|example|placeholder|dummy|fake|decoy|sample|mock|xxxx|\.\.\./i;
 const REPEATED_CHAR_RE = /(.)\1{2,}/;
-// 题目在源码/接口中常埋诱饵词；被动嗅探自动提交前统一拦截（显式 submit_flag 不受影响）
+// 题目在源码/接口中常埋诱饵词；被动嗅探自动提交前统一拦截（显式 submit_flag 永不受影响）
 const DECOY_BODY_RE =
   /(?:^|[^a-z0-9])(?:fake|decoy|placeholder|dummy|sample|example|test|mock|debug|local|legacy|deprecated|disabled|missing|not[_-]?here|not[_-]?found|notfound|keep[_-]?looking|looking|got[_-]?it|wrong|invalid|unused|template|reconfigure|todo|change[_-]?me)(?:$|[^a-z0-9])/i;
-// 拦截显而易见的模板/自测占位 Flag（如 `{test}`、`{TESTFLAG_1234}`、`{DUMMY_...}`、`{YOUR_FLAG_HERE}`、`{REDACTED}`），
-// 避免误杀含正常词根的真实 Flag（如 `{test_my_app_9a8b}`）
+// 拦截显而易见的模板/自测占位 Flag（如 {test}、{TESTFLAG_1234}、{DUMMY_...}、{YOUR_FLAG_HERE}、{REDACTED}），
+// 避免误杀含正常词根的真实 Flag（如 {test_my_app_9a8b}）
 const FAKE_FLAG_RE =
   /\{(?:test|(?:test[_-]?flag|dummy|fake|example|sample|placeholder|redacted|your[_-]?flag)(?:[_-][a-z0-9_-]*)?|xxx+|\.\.\.)\}/i;
-// 识别通过 bash 重定向/heredoc 写本地文件或测试样本的命令（要求重定向符两侧空白且排除 `2>&1` / `=>` / HTML 标签）
-const BASH_FILE_WRITE_RE = /(?:^|[\s;|&])(?:cat\s+<<|tee\s)|\s>>?\s+[^&\s]/;
-// Base64 / Hex 嗅探同样锁死左边界并允许捕获前置 3 字节倍数前缀，避免把 dasctf{...} 的 Base64/Hex 截断成 ctf{...}
+// 识别通过 bash 重定向/heredoc/Python 写本地文件或自测样本的命令（排除 2>&1 / => / HTML 标签）
+const BASH_FILE_WRITE_RE =
+  /(?:^|[\s;|&])(?:cat\s+<<|tee\s)|(?<![0-9=])\s>>?\s*[^\s&>|;]|open\([^)]*,\s*['"][wa]|\.write\(/;
+
+// Base64（含 URL-safe `-`/`_`）与 Hex 编码嗅探：
+// - Base64 覆盖 flag{/FLAG{/tsec{/TSEC{/ctf{/CTF{/ctf2{/CTF2{ 的 0-offset，以及 flag{ 的 1/2-offset（ZsYWd7 / mbGFne）；
+// - Hex 大小写不敏感覆盖 flag{/tsec{/ctf{/ctf2{/pace{/xbow{，并允许前置 0..16 字节赛事前缀，杜绝腰斩复合前缀。
 const B64_CANDIDATE_RE =
-  /(?<![A-Za-z0-9+/])(?:[A-Za-z0-9+/]{4}){0,8}(?:ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rme[yz0123]|Q1RGe[yz0123])[A-Za-z0-9+/=]{6,220}/g;
+  /(?<![A-Za-z0-9+/_-])(?:[A-Za-z0-9+/_-]{4}){0,8}(?:ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rme[yz0123]|Q1RGe[yz0123]|Y3RmMn|Q1RGMn|[A-Za-z0-9+/_-]{2}ZsYWd7|[A-Za-z0-9+/_-]{3}mbGFne)[A-Za-z0-9+/_=-]{4,220}/g;
 const HEX_CANDIDATE_RE =
-  /(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){0,16}(?:666c61677b|464c41477b|6374667b|4354467b)[0-9a-fA-F]{8,256}/g;
-// 先做一次无分配的线性前缀探测（native regex search），没有候选前缀时跳过昂贵的全局匹配与解码
-const B64_PREFIX_TEST = /ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rme[yz0123]|Q1RGe[yz0123]/;
-const HEX_PREFIX_TEST = /666c61677b|464c41477b|6374667b|4354467b/;
-// 所有 Base64/Hex 前缀的首字符并集：输出里连这些字符都没有时，可直接跳过两条全局扫描
-const ENCODED_START_CHAR_RE = /[ZRdVYQ64]/;
-// 无自定义模式时，明文 Flag 必有 `}`，编码 Flag 必有 Z/R/d/V/Y/Q/6/4 之一；单次扫描即可排除绝大多数大输出
-const POTENTIAL_FLAG_CHAR_RE = /[}ZRdVYQ64]/;
+  /(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){0,16}(?:666c6167|464c4147|74736563|54534543|637466(?:32)?|435446(?:32)?|70616365|50414345|78626f77|58424f57)7b[0-9a-fA-F]{8,256}/gi;
+// 无分配线性前缀预探测：不命中任何前缀时直接跳过昂贵的全局匹配与解码
+const B64_PREFIX_TEST = /ZmxhZ3|RkxBR3|dHNlY3|VFNFQ3|Y3Rme[yz0123]|Q1RGe[yz0123]|Y3RmMn|Q1RGMn|ZsYWd7|mbGFne/;
+const HEX_PREFIX_TEST =
+  /(?:666c6167|464c4147|74736563|54534543|637466(?:32)?|435446(?:32)?|70616365|50414345|78626f77|58424f57)7b/i;
+const ENCODED_START_CHAR_RE = /[ZRdVYQm4567]/;
+// 明文含 `}`、URL 编码含 `%`、Base64/Hex 含前缀首字符集合；单次扫描快速排除绝大多数普通大输出
+const POTENTIAL_FLAG_CHAR_RE = /[}%ZRdVYQm4567]/;
+
 const MAX_DECODE_CACHE_ENTRIES = 2048;
-// 仅被动嗅探默认路由网关以自动加入反作弊禁区；不再对终端输出做无差别私网 IP 正则抓取（避免把扫描超时/本机 ps 噪点灌入 internal_hosts）
+/** 单次输出涌出超过该数量的去重候选 Flag 时视为批量爆破/扫描噪声，暂停盲交并提示 Agent 人工核验 */
+const MAX_PASSIVE_SUBMITS_PER_CALL = 6;
+/** 显式 submit_flag 连续被拒达到该阈值时附加结构化反思提醒（绝不阻断显式提交本身） */
+const EXPLICIT_REJECTION_WARN_STEP = 5;
+const MAX_TRACKED_SET_ENTRIES = 512;
+const MAX_HANDLED_CALL_IDS = 128;
+
+// 仅被动嗅探默认路由网关以自动加入反作弊禁区；不再对终端输出做无差别私网 IP 正则抓取
 const DEFAULT_ROUTE_GW_RE =
   /\bdefault\s+via\s+((?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}))\b/g;
 
@@ -55,6 +77,15 @@ export interface PassiveHttpObservation {
   status?: number;
   bodyLen: number;
   vulnClass?: string;
+}
+
+function addBounded(set: Set<string>, value: string, maxEntries: number): void {
+  if (set.has(value)) return;
+  if (set.size >= maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
 }
 
 /** 判定 URL 主机名是否属于非目标外部公网域名（保留 IP、单标签内网服务名、私网后缀与显式授权目标） */
@@ -166,18 +197,60 @@ const decodeCaches = {
   hex: new Map<string, readonly string[]>(),
 };
 
-function scanWideFlags(s: string, sink: Set<string>): void {
-  // 零分配快速排除：缺少任一花括号时不可能出现明文 Flag，直接跳过大文本回溯
-  if (s.indexOf("{") === -1 || s.indexOf("}") === -1) return;
+function scanPlainFlags(s: string, customRe: RegExp | null, sink: Set<string>): void {
+  const hasBraces = s.indexOf("{") !== -1 && s.indexOf("}") !== -1;
+  if (!hasBraces && !customRe) return;
   const cleaned = s.indexOf("\\") !== -1 ? s.replace(LEADING_ESCAPE_BEFORE_FLAG_RE, " ") : s;
-  WIDE_FLAG_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = WIDE_FLAG_RE.exec(cleaned)) !== null) {
-    if (!FAKE_FLAG_RE.test(m[0])) sink.add(m[0]);
+
+  if (hasBraces) {
+    WIDE_FLAG_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = WIDE_FLAG_RE.exec(cleaned)) !== null) {
+      if (!FAKE_FLAG_RE.test(m[0])) sink.add(m[0]);
+    }
+  }
+
+  if (customRe) {
+    customRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = customRe.exec(cleaned)) !== null) {
+      const val = m[0];
+      if (!val || FAKE_FLAG_RE.test(val)) continue;
+      // 自定义模式同样过滤转义噪点、空白/控制字符与乱码，但不强制要求 {...} 结构
+      let safe = true;
+      for (let i = 0; i < val.length; i++) {
+        const code = val.charCodeAt(i);
+        if (code <= 0x20 || code === 0x5c || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) {
+          safe = false;
+          break;
+        }
+      }
+      if (safe) sink.add(val);
+    }
   }
 }
 
-function scanDecoded(text: string, kind: "b64" | "hex", sink: Set<string>): void {
+function scanUrlEncodedFlags(text: string, customRe: RegExp | null, sink: Set<string>): void {
+  if (text.indexOf("%7") === -1 || !URL_ENCODED_BRACES_TEST.test(text)) return;
+  URL_ENCODED_FLAG_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = URL_ENCODED_FLAG_TOKEN_RE.exec(text)) !== null) {
+    try {
+      const decoded = decodeURIComponent(m[0]);
+      scanPlainFlags(decoded, customRe, sink);
+    } catch {
+      // Ignore malformed percent-encoding
+    }
+  }
+}
+
+function scanDecoded(
+  text: string,
+  kind: "b64" | "hex",
+  customRe: RegExp | null,
+  customKey: string,
+  sink: Set<string>,
+): void {
   const re = kind === "b64" ? B64_CANDIDATE_RE : HEX_CANDIDATE_RE;
   const cache = decodeCaches[kind];
   re.lastIndex = 0;
@@ -185,17 +258,19 @@ function scanDecoded(text: string, kind: "b64" | "hex", sink: Set<string>): void
   while ((m = re.exec(text)) !== null) {
     let token = m[0];
     if (kind === "hex" && token.length % 2 !== 0) token = token.slice(0, -1);
-    let flags = cache.get(token);
+    const cacheKey = customKey ? `${customKey}\0${token}` : token;
+    let flags = cache.get(cacheKey);
     if (!flags) {
-      const decoded = Buffer.from(token, kind === "b64" ? "base64" : "hex").toString("utf-8");
+      const normalized = kind === "b64" ? token.replace(/-/g, "+").replace(/_/g, "/") : token;
+      const decoded = Buffer.from(normalized, kind === "b64" ? "base64" : "hex").toString("utf-8");
       const tmp = new Set<string>();
-      scanWideFlags(decoded, tmp);
+      scanPlainFlags(decoded, customRe, tmp);
       flags = Array.from(tmp);
       if (cache.size >= MAX_DECODE_CACHE_ENTRIES) {
         const oldest = cache.keys().next().value;
         if (oldest !== undefined) cache.delete(oldest);
       }
-      cache.set(token, flags);
+      cache.set(cacheKey, flags);
     }
     for (const flag of flags) sink.add(flag);
   }
@@ -243,53 +318,46 @@ export function extractFlagsFromText(text: string, customPattern?: string): stri
   if (!text) return [];
   if (!customPattern && !POTENTIAL_FLAG_CHAR_RE.test(text)) return [];
 
-  scanWideFlags(text, found);
-
+  let customRe: RegExp | null = null;
+  const customKey = customPattern ?? "";
   if (customPattern) {
     try {
-      const cleaned = text.indexOf("\\") !== -1 ? text.replace(LEADING_ESCAPE_BEFORE_FLAG_RE, " ") : text;
-      const re = new RegExp(customPattern, "gi");
-      for (const m of cleaned.matchAll(re)) {
-        if (FAKE_FLAG_RE.test(m[0])) continue;
-        // 自定义模式同样过滤转义噪点与控制/乱码字符，但不强制要求 {...} 结构
-        let safe = true;
-        for (let i = 0; i < m[0].length; i++) {
-          const code = m[0].charCodeAt(i);
-          if (code <= 0x20 || code === 0x5c || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) {
-            safe = false;
-            break;
-          }
-        }
-        if (safe) found.add(m[0]);
-      }
+      customRe = new RegExp(customPattern, "gi");
     } catch {
-      // Ignore invalid custom regex
+      customRe = null;
     }
   }
 
-  // 预探测 Base64/Hex 前缀；先按首字符集合零分配排除，存在才进入全局匹配与解码，重复 token 走有界缓存避免重复 Buffer 分配
+  scanPlainFlags(text, customRe, found);
+  scanUrlEncodedFlags(text, customRe, found);
+
+  // 预探测 Base64/Hex 前缀；先按首字符集合零分配排除，存在才进入全局匹配与有界缓存解码
   if (!ENCODED_START_CHAR_RE.test(text)) return Array.from(found);
-  if (B64_PREFIX_TEST.test(text)) scanDecoded(text, "b64", found);
-  if (HEX_PREFIX_TEST.test(text)) scanDecoded(text, "hex", found);
+  if (B64_PREFIX_TEST.test(text)) scanDecoded(text, "b64", customRe, customKey, found);
+  if (HEX_PREFIX_TEST.test(text)) scanDecoded(text, "hex", customRe, customKey, found);
   return Array.from(found);
 }
 
 /**
- * Pi 1.11.0 透明扩展（执行链第 1 环，必须在任何截断或标签包裹之前运行，参见 `docs/postmortems/001`）：
- * - 记录 Worker 经 `write`/`edit` 自写文本中的 Flag 样本（`selfWrittenFlags`），防止 PoC 测试脚本触发误提交；
- * - 扫描全量原始 `tool_result` 与错误输出中的明文 / Base64 / Hex 编码 Flag，自动经 `POST /internal/flag` 交由 L0 去重提测（连续拒收 2 次后熔断暂停盲交）；
- * - 被动嗅探内网私有 IP、PoC 脚本路径、实时突破里程碑（RCE/文件泄露/Cookie/Flag 文件）与 HTTP 观测，经 `POST /internal/asset` 上报 L0。
+ * Pi 1.11.0 透明扩展（执行链第 2 环，必须在任何输出截断或标签包裹之前运行，参见 `docs/postmortems/001`）：
+ * - 显式主通道 `submit_flag`：永不受被动嗅探熔断影响，高频连续被拒时追加结构化反思提醒防盲目枚举；
+ * - 自写防误交：记录 `write`/`edit` 及 `bash` 文件写入命令中的字面量 Flag，杜绝自测脚本触发误交；
+ * - 被动全编码嗅探：支持明文、URL 编码、标准/URL-safe Base64（多偏移对齐）与 Hex，过滤诱饵、批量噪声（>6/次）并按熵值排序；
+ * - 幂等与完结短路：按 `toolCallId` 去重防止 `tool_result`/`tool_execution_end` 双触发；全旗验收后静默停扫。
  */
 export default function flagSniffer(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
   const selfWrittenFlags = new Set<string>();
   const submittedFlags = new Set<string>();
+  const handledCallIds = new Set<string>();
   const reportedIps = new Set<string>();
   const reportedMilestones = new Set<string>();
   const reportedHttpObs = new Set<string>();
   const bashCommandsByCallId = new Map<string, string>();
   let lastBashCommand = "";
   let consecutiveRejections = 0;
+  let explicitRejections = 0;
+  let challengeCompleted = false;
 
   // 显式 Flag 提交工具（主通道）：由 Agent 自主判断并提交，直连 L0 平台权威验收，永不受被动正则嗅探熔断影响
   pi.registerTool({
@@ -314,19 +382,14 @@ export default function flagSniffer(pi: ExtensionAPI): void {
           details: { accepted: false, duplicate: false, previouslyRejected: false, transientError: false, completed: false },
         };
       }
-      submittedFlags.add(flag);
+      addBounded(submittedFlags, flag, MAX_TRACKED_SET_ENTRIES);
       const res = await callInternal<{
         accepted: boolean;
         duplicate?: boolean;
         previouslyRejected?: boolean;
         transientError?: boolean;
         completed?: boolean;
-      }>(
-        cfg,
-        "/internal/flag",
-        "POST",
-        { flag, source: "agent:submit_flag" },
-      );
+      }>(cfg, "/internal/flag", "POST", { flag, source: "agent:submit_flag" }, 30_000);
       if (!res || res.transientError) {
         submittedFlags.delete(flag);
         return {
@@ -339,8 +402,10 @@ export default function flagSniffer(pi: ExtensionAPI): void {
           details: { accepted: false, duplicate: false, previouslyRejected: false, transientError: true, completed: false },
         };
       }
+      if (res.completed) challengeCompleted = true;
       if (res.accepted) {
         consecutiveRejections = 0;
+        explicitRejections = 0;
         const doneNote = res.completed ? " All required flags captured!" : "";
         return {
           content: [{ type: "text", text: `[FLAG ACCEPTED] ${flag}.${doneNote}` }],
@@ -348,7 +413,6 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         };
       }
       if (res.previouslyRejected) {
-        // 明确告知该字符串此前已被平台拒收，严禁误报成 duplicate("already accepted") 诱使 Agent/Lead 提前弃权
         return {
           content: [
             {
@@ -365,11 +429,16 @@ export default function flagSniffer(pi: ExtensionAPI): void {
           details: { accepted: false, duplicate: true, previouslyRejected: false, transientError: false, completed: Boolean(res.completed) },
         };
       }
+      explicitRejections += 1;
+      const reflectionNote =
+        explicitRejections >= EXPLICIT_REJECTION_WARN_STEP && explicitRejections % EXPLICIT_REJECTION_WARN_STEP === 0
+          ? ` Repeated rejections (${explicitRejections}): STOP guessing format/spelling variants; re-verify your extraction/decoding logic or look for a different real flag source.`
+          : "";
       return {
         content: [
           {
             type: "text",
-            text: `[FLAG REJECTED] ${flag} was rejected by the platform verifier. Confirm it is the real target flag (not a template/decoy).`,
+            text: `[FLAG REJECTED] ${flag} was rejected by the platform verifier. Confirm it is the real target flag (not a template/decoy).${reflectionNote}`,
           },
         ],
         details: { accepted: false, duplicate: false, previouslyRejected: false, transientError: false, completed: false },
@@ -382,11 +451,10 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     if (isToolCallEventType("bash", event)) {
       const cmd = String(event.input.command ?? "");
       lastBashCommand = cmd;
-      // 仅当 bash 命令含文件写入/重定向（如 `echo 'xxx{...}' > /tmp/flag` 或 heredoc 造测试样本）时，
-      // 才将命令正文里自写的字面量 Flag 记入 selfWrittenFlags，避免误伤普通 stdout 探测/解码输出。
+      // 仅当 bash 命令含文件写入/重定向时把命令正文里的字面量 Flag 记入 selfWrittenFlags，避免误伤普通探测输出
       if (BASH_FILE_WRITE_RE.test(cmd)) {
         for (const f of extractFlagsFromText(cmd, cfg.flagPattern)) {
-          selfWrittenFlags.add(f);
+          addBounded(selfWrittenFlags, f, MAX_TRACKED_SET_ENTRIES);
         }
       }
       const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "");
@@ -400,7 +468,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     } else if (isToolCallEventType("write", event)) {
       const content = String(event.input.content ?? "");
       for (const f of extractFlagsFromText(content, cfg.flagPattern)) {
-        selfWrittenFlags.add(f);
+        addBounded(selfWrittenFlags, f, MAX_TRACKED_SET_ENTRIES);
       }
       const p = String(event.input.path ?? "");
       if (/(?:exploit|poc|pwn|solve).*\.(?:py|sh|js|ts|c|go)$/i.test(p)) {
@@ -409,15 +477,20 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     } else if (isToolCallEventType("edit", event)) {
       const text = JSON.stringify(event.input);
       for (const f of extractFlagsFromText(text, cfg.flagPattern)) {
-        selfWrittenFlags.add(f);
+        addBounded(selfWrittenFlags, f, MAX_TRACKED_SET_ENTRIES);
       }
     }
   });
 
   const handleOutput = async (toolName: string, text: string, toolCallId?: string): Promise<string | null> => {
-    if (!cfg || !text) return null;
+    if (!cfg || !text || challengeCompleted) return null;
+    // 按 toolCallId 精确去重，防止错误调用在 tool_result 与 tool_execution_end 两次触发重复提测或误扣熔断
+    if (toolCallId) {
+      if (handledCallIds.has(toolCallId)) return null;
+      addBounded(handledCallIds, toolCallId, MAX_HANDLED_CALL_IDS);
+    }
 
-    // 仅将明确观测到的默认路由网关上报给 L0 纳入 forbidden_hosts；真实存活内网主机由 Conclude 带端口/服务证据提纯入库
+    // 仅将明确观测到的默认路由网关上报给 L0 纳入 forbidden_hosts
     for (const m of text.matchAll(DEFAULT_ROUTE_GW_RE)) {
       const gwIp = m[1];
       if (gwIp && !reportedIps.has(gwIp)) {
@@ -430,75 +503,73 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       }
     }
 
-    // Passive live milestone sniffing (RCE, file leak, flag file listing, auth session)
-    if (toolName === "bash" || toolName === "pty") {
-      const matchedCmd =
-        toolName === "bash"
-          ? (toolCallId && bashCommandsByCallId.has(toolCallId)
-              ? bashCommandsByCallId.get(toolCallId)!
-              : lastBashCommand)
-          : "";
-      if (toolCallId) bashCommandsByCallId.delete(toolCallId);
-      const cmdForPrimitive = matchedCmd.trim().slice(0, 260);
-      for (const ms of extractMilestonesFromText(text)) {
-        const key = `${ms.kind}:${ms.summary}`;
-        if (!reportedMilestones.has(key)) {
-          reportedMilestones.add(key);
-          void callInternal(cfg, "/internal/asset", "POST", {
-            kind: "milestone",
-            milestoneKind: ms.kind,
-            summary: ms.summary,
-            source: `sniffer:${toolName}`,
-            ...(cmdForPrimitive ? { command: cmdForPrimitive } : {}),
-          });
-        }
-      }
-
-      if (toolName === "bash" && matchedCmd && reportedHttpObs.size < 40) {
-        const allowedTargetHosts = (cfg.allowedTargets ?? [])
-          .map((t) => t.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0])
-          .filter(Boolean);
-        for (const obs of extractHttpObservations(matchedCmd, text, allowedTargetHosts)) {
-          const obsKey = `${obs.method}:${obs.path}:${obs.vulnClass ?? ""}:${obs.status ?? ""}`;
-          if (reportedHttpObs.has(obsKey)) continue;
-          reportedHttpObs.add(obsKey);
-          void callInternal(cfg, "/internal/asset", "POST", {
-            kind: "http_obs",
-            host: obs.host,
-            method: obs.method,
-            path: obs.path,
-            status: obs.status,
-            bodyLen: obs.bodyLen,
-            vulnClass: obs.vulnClass,
-            source: `sniffer:${toolName}`,
-          });
-        }
-      }
-    }
-
-    // 被动正则嗅探仅作用于动态命令执行输出（bash/pty），禁止对 read/grep 等静态源码读取自动盲交，
-    // 彻底杜绝源码中的示例/诱饵假 Flag 触发熔断；静态文件中发现的真 Flag 由 Agent 自行调用 submit_flag 提交。
+    // 被动里程碑与 HTTP 观测仅针对动态命令执行输出（bash/pty），跳过静态 read/grep
     if (toolName !== "bash" && toolName !== "pty") {
       return null;
     }
 
-    const candidates = extractFlagsFromText(text, cfg.flagPattern).filter((f) => !isDecoyLikeFlag(f));
+    const matchedCmd =
+      toolName === "bash"
+        ? (toolCallId && bashCommandsByCallId.has(toolCallId)
+            ? bashCommandsByCallId.get(toolCallId)!
+            : lastBashCommand)
+        : "";
+    if (toolCallId) bashCommandsByCallId.delete(toolCallId);
+    const cmdForPrimitive = matchedCmd.trim().slice(0, 260);
+    for (const ms of extractMilestonesFromText(text)) {
+      const key = `${ms.kind}:${ms.summary}`;
+      if (!reportedMilestones.has(key)) {
+        reportedMilestones.add(key);
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "milestone",
+          milestoneKind: ms.kind,
+          summary: ms.summary,
+          source: `sniffer:${toolName}`,
+          ...(cmdForPrimitive ? { command: cmdForPrimitive } : {}),
+        });
+      }
+    }
+
+    if (toolName === "bash" && matchedCmd && reportedHttpObs.size < 40) {
+      const allowedTargetHosts = (cfg.allowedTargets ?? [])
+        .map((t) => t.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0])
+        .filter(Boolean);
+      for (const obs of extractHttpObservations(matchedCmd, text, allowedTargetHosts)) {
+        const obsKey = `${obs.method}:${obs.path}:${obs.vulnClass ?? ""}:${obs.status ?? ""}`;
+        if (reportedHttpObs.has(obsKey)) continue;
+        reportedHttpObs.add(obsKey);
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "http_obs",
+          host: obs.host,
+          method: obs.method,
+          path: obs.path,
+          status: obs.status,
+          bodyLen: obs.bodyLen,
+          vulnClass: obs.vulnClass,
+          source: `sniffer:${toolName}`,
+        });
+      }
+    }
+
+    const candidates = extractFlagsFromText(text, cfg.flagPattern).filter(
+      (f) => !isDecoyLikeFlag(f) && !submittedFlags.has(f) && !selfWrittenFlags.has(f),
+    );
     if (candidates.length === 0) return null;
 
     if (consecutiveRejections >= 2) {
-      const unseen = candidates.filter((f) => !submittedFlags.has(f) && !selfWrittenFlags.has(f));
-      if (unseen.length > 0) {
-        return `[FLAG CANDIDATE] Potential flag string observed while passive auto-submit is paused; verify it and call submit_flag(flag) directly.`;
-      }
-      return null;
+      return `[FLAG CANDIDATE] Potential flag string observed while passive auto-submit is paused; verify it and call submit_flag(flag) directly.`;
+    }
+
+    // 单次输出涌出大量去重候选（典型批量解码/爆破输出）时不盲交、不误触熔断，交由 Agent 核验后显式 submit_flag
+    if (candidates.length > MAX_PASSIVE_SUBMITS_PER_CALL) {
+      return `[FLAG CANDIDATES] Observed ${candidates.length} candidate flags in a single output; inspect them and call submit_flag(flag) on the verified flag.`;
     }
 
     const notices: string[] = [];
     const orderedCandidates = rankFlagCandidates(candidates);
 
     for (const flag of orderedCandidates) {
-      if (submittedFlags.has(flag) || selfWrittenFlags.has(flag)) continue;
-      submittedFlags.add(flag);
+      addBounded(submittedFlags, flag, MAX_TRACKED_SET_ENTRIES);
 
       const res = await callInternal<{
         accepted: boolean;
@@ -506,32 +577,24 @@ export default function flagSniffer(pi: ExtensionAPI): void {
         previouslyRejected?: boolean;
         transientError?: boolean;
         completed?: boolean;
-      }>(
-        cfg,
-        "/internal/flag",
-        "POST",
-        { flag, source: `sniffer:${toolName}` },
-      );
+      }>(cfg, "/internal/flag", "POST", { flag, source: `sniffer:${toolName}` }, 30_000);
 
       if (!res || res.transientError) {
-        // 通信异常不代表平台拒收：撤回本地已提交缓存并放过熔断计数，允许后续重试
         submittedFlags.delete(flag);
         continue;
       }
+      if (res.completed) challengeCompleted = true;
       if (res.accepted) {
         consecutiveRejections = 0;
         notices.push(`[FLAG ACCEPTED] ${flag}`);
-        // 单题全部 Flag 已被平台确认后立即停止本轮其余候选，避免把同一输出中的二进制解码噪点再次提交成“答题失败”
         if (res.completed) break;
       } else if (res.previouslyRejected) {
-        // 已被其他 Worker/前序轮次验证为拒收的诱饵，L0 本地去重未再打平台，既不伪报 duplicate 也不误扣当前 Worker 熔断计数
         continue;
       } else if (res.duplicate) {
         notices.push(`[FLAG DUPLICATE] ${flag}`);
       } else {
         consecutiveRejections += 1;
         if (consecutiveRejections >= 2) {
-          // 纯旁路告警：通知 L0 记录被动嗅探熔断事件（不影响 Agent 显式调用 submit_flag）
           void callInternal(cfg, "/internal/asset", "POST", {
             kind: "telemetry_guard",
             guard: "flag_circuit_open",
@@ -554,7 +617,7 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     const notice = await handleOutput(event.toolName, text, callId || undefined);
     if (!notice) return;
     return {
-      content: [{ type: "text" as const, text: `${text}\n\n${notice}` }],
+      content: appendTextToContent(event.content, notice),
     };
   });
 

@@ -21,12 +21,12 @@ import {
   runFallbackConclude,
   runPreflight,
 } from "../src/strategy/index.js";
-import { safeExtractArchive } from "../src/strategy/preflight/index.js";
+import { safeExtractArchive, safeExtractArchiveDetailed } from "../src/strategy/preflight/index.js";
 import { replay } from "../vendor/pinwhy-core/lib/core.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
-test("Preflight fingerprints passively, downloads .js.map and .zip into ro/, and sends zero malicious probes", async () => {
+test("Preflight performs objective readiness, materializes declared attachments into ro/, and sends zero unsolicited path scans", async () => {
   const dir = makeTempDir("fruit-preflight-");
   const zipSrcDir = path.join(dir, "zipsrc");
   fs.mkdirSync(zipSrcDir, { recursive: true });
@@ -42,23 +42,13 @@ test("Preflight fingerprints passively, downloads .js.map and .zip into ro/, and
     if (u === "/") {
       res.writeHead(200, { "Content-Type": "text/html", Server: "nginx/1.25" });
       res.end(
-        `<html><head><title>Portal App</title></head><body><script src="/app.js"></script><a href="/challenge.zip">src</a></body></html>`,
+        `<html><head><title>Portal App</title></head><body><script src="/app.js"></script><a href="/other.zip">src</a></body></html>`,
       );
-      return;
-    }
-    if (u === "/app.js.map") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ version: 3, sources: ["src/auth.ts"] }));
       return;
     }
     if (u === "/challenge.zip") {
       res.writeHead(200, { "Content-Type": "application/zip" });
       res.end(zipBuf);
-      return;
-    }
-    if (u === "/robots.txt") {
-      res.writeHead(200, { "Content-Type": "text/plain" });
-      res.end("User-agent: *\nDisallow: /admin\n");
       return;
     }
     res.writeHead(404, { "Content-Type": "text/plain" });
@@ -72,7 +62,7 @@ test("Preflight fingerprints passively, downloads .js.map and .zip into ro/, and
     const ch: Challenge = {
       unique_code: "web-pre-01",
       name: "SPA Portal",
-      description: "Audit the SPA portal",
+      description: `Audit the SPA portal. Attachment: http://127.0.0.1:${port}/challenge.zip`,
       flag_count: 1,
       correct_flag_count: 0,
       is_completed: false,
@@ -86,13 +76,16 @@ test("Preflight fingerprints passively, downloads .js.map and .zip into ro/, and
       store,
     );
 
-    for (const u of requestedUrls) {
-      assert.ok(!/<script|union\s+select|or\s+1=1/i.test(decodeURIComponent(u)), `Unexpected active probe: ${u}`);
-    }
-    assert.ok(fs.existsSync(path.join(store.roDir, "app.js.map")));
+    assert.equal(res.ready, true);
+    assert.deepEqual(
+      requestedUrls.sort(),
+      ["/", "/challenge.zip"],
+      `Bootstrap must only probe root / and declared attachments, got: ${requestedUrls.join(", ")}`,
+    );
     assert.ok(fs.existsSync(path.join(store.roDir, "challenge.zip_extracted", "app.py")));
-    assert.ok(Buffer.byteLength(res.briefing, "utf-8") <= 1536);
+    assert.ok(Buffer.byteLength(res.briefing, "utf-8") <= 1800);
     assert.equal(res.domain, "web");
+    assert.equal(res.sopFile, "skills/web.md");
   } finally {
     await new Promise<void>((r) => targetSrv.close(() => r()));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -1185,6 +1178,209 @@ test("Preflight detects TLS+SNI services (explicit tls:// and fallback probe), m
   } finally {
     await new Promise<void>((r) => tlsServer.close(() => r()));
     await new Promise<void>((r) => rawTcpServer.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Environment bootstrap enforces readiness gate, neutral general domain, Chinese ZIP decoding, and non-blocking encrypted ZIP detection", async () => {
+  const dir = makeTempDir("fruit-bootstrap-ready-");
+  try {
+    // 1. Static Crypto/Misc challenge defaults to neutral "general" domain (no sopFile, ready=true)
+    const chStatic: Challenge = {
+      unique_code: "crypto-01",
+      name: "[CRYPTO] Lattice Puzzle",
+      description: "[CRYPTO] [Hard] (100 pts) Recover the hidden vector from output.txt",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const storeStatic = new ChallengeStateStore(path.join(dir, "ch-static"), chStatic);
+    const staticRes = await runPreflight(chStatic, { unique_code: chStatic.unique_code, container_addr: [] }, storeStatic);
+    assert.equal(staticRes.ready, true);
+    assert.equal(staticRes.domain, "general");
+    assert.equal(staticRes.sopFile, undefined, "Neutral general domain must not bind skills/web.md");
+
+    // 2. Assigned network target that is closed/unreachable MUST report ready=false
+    const probeSock = net.createServer();
+    await new Promise<void>((r) => probeSock.listen(0, "127.0.0.1", r));
+    const deadPort = (probeSock.address() as AddressInfo).port;
+    await new Promise<void>((r) => probeSock.close(() => r()));
+
+    const chDead: Challenge = {
+      unique_code: "dead-target-01",
+      name: "Unreachable Container",
+      description: "Target port never opened",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const storeDead = new ChallengeStateStore(path.join(dir, "ch-dead"), chDead);
+    const deadRes = await runPreflight(
+      chDead,
+      { unique_code: chDead.unique_code, container_addr: [`127.0.0.1:${deadPort}`] },
+      storeDead,
+      { tcpMaxAttempts: 1, tcpRetryDelayMs: 10, tcpConnectTimeoutMs: 250 },
+    );
+    assert.equal(deadRes.ready, false);
+    assert.match(deadRes.notReadyReason ?? "", /unreachable/i);
+
+    // 2.5 UDP target is connectionless -> ready=true with proto=udp (never blocked by TCP probe)
+    const chUdp: Challenge = {
+      unique_code: "udp-01",
+      name: "[MISC] UDP Beacon",
+      description: "Query the UDP service",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const storeUdp = new ChallengeStateStore(path.join(dir, "ch-udp"), chUdp);
+    const udpRes = await runPreflight(
+      chUdp,
+      { unique_code: chUdp.unique_code, container_addr: [`udp://127.0.0.1:${deadPort}`] },
+      storeUdp,
+    );
+    assert.equal(udpRes.ready, true);
+    assert.equal(udpRes.domain, "general");
+    assert.equal(storeUdp.getAssets().services[0]?.proto, "udp");
+
+    // 2.6 Whitebox challenge (attachments materialized into ro/) with slow/unreachable container proceeds degraded (ready=true + warning)
+    const attachSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/octet-stream", Connection: "close" });
+      res.end("print('whitebox source')\n");
+    });
+    await new Promise<void>((r) => attachSrv.listen(0, "127.0.0.1", r));
+    const attachPort = (attachSrv.address() as AddressInfo).port;
+    try {
+      const chWhitebox: Challenge = {
+        unique_code: "wb-slow-01",
+        name: "Slow Boot Whitebox",
+        description: `Source: http://127.0.0.1:${attachPort}/attachment/app.bin`,
+        flag_count: 1,
+        correct_flag_count: 0,
+        is_completed: false,
+      };
+      const storeWb = new ChallengeStateStore(path.join(dir, "ch-wb"), chWhitebox);
+      const wbRes = await runPreflight(
+        chWhitebox,
+        { unique_code: chWhitebox.unique_code, container_addr: [`127.0.0.1:${deadPort}`] },
+        storeWb,
+        { tcpMaxAttempts: 1, tcpRetryDelayMs: 10, tcpConnectTimeoutMs: 250 },
+      );
+      assert.equal(wbRes.ready, true, "Whitebox challenge with materialized ro/ files must not be aborted by slow container boot");
+      assert.equal(wbRes.downloadedFiles.length, 1);
+      assert.match(wbRes.briefing, /WARNING:.*unreachable at bootstrap/i);
+    } finally {
+      attachSrv.closeAllConnections?.();
+      await new Promise<void>((r) => attachSrv.close(() => r()));
+    }
+
+    // 3. DualTrackScheduler MUST skip agent launch when preflight returns ready=false
+    const mockTsec = new MockTSecServer("notready-token");
+    const mockLlm = new MockLlmServer([{ content: "should never be called" }]);
+    const tsecUrl = await mockTsec.start();
+    const llmUrl = await mockLlm.start();
+    const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k1"], hosted: false });
+    const client = new TSecClient({ baseUrl: tsecUrl, token: "notready-token", hosted: false });
+    const watchdog = new KernelWatchdog(client);
+    let teamInvocations = 0;
+    try {
+      await proxy.start();
+      const scheduler = new DualTrackScheduler({
+        client,
+        proxy,
+        watchdog,
+        profile: makeTestProfile({ orchestration: "team", maxConcurrency: 1 }),
+        runsDir: path.join(dir, "runs"),
+        onlyCodes: ["web-01"],
+        strategy: {
+          preflight: async () => ({
+            ready: false,
+            notReadyReason: "All 1 assigned target(s) unreachable",
+            domain: "general",
+            briefing: "Ready: no",
+            downloadedFiles: [],
+          }),
+          runTeamSession: async () => {
+            teamInvocations += 1;
+            return { exitReason: "completed", shouldParkForPass2: false, spawns: 0, forks: 0, messages: 0, hotForked: false };
+          },
+        },
+      });
+      const summaries = await scheduler.runAll();
+      assert.equal(teamInvocations, 0, "Scheduler must NOT spawn agents when preflight.ready === false");
+      assert.equal(summaries[0]?.accepted_flags, 0);
+      assert.ok(summaries[0]?.failure_tags.includes("PLATFORM_ERROR"));
+    } finally {
+      await proxy.stop();
+      await mockLlm.stop();
+      await mockTsec.stop();
+    }
+
+    // 4. Archive extraction: GBK Chinese filenames extract cleanly, encrypted ZIP never hangs, ZipSlip/TarSlip rejected
+    const gbkZip = path.join(dir, "cn_gbk.zip");
+    const encZip = path.join(dir, "encrypted.zip");
+    const encSrc = path.join(dir, "flag.txt");
+    fs.writeFileSync(encSrc, "flag{real_encrypted_zip_content}\n");
+    execFileSync("zip", ["-q", "-j", "-P", "secret123", encZip, encSrc]);
+    const slipZip = path.join(dir, "slip.zip");
+    const absZip = path.join(dir, "abs.zip");
+    const symTar = path.join(dir, "symlink.tar.gz");
+    execFileSync("python3", [
+      "-c",
+      `
+import io, tarfile, zipfile, sys
+gbk_path, slip_path, abs_path, sym_tar_path = sys.argv[1:5]
+# 构造真实 Windows GBK 编码且未置 UTF-8 flag_bits(0x800) 的 ZIP（与 macOS unzip 报 Illegal byte sequence 的真实附件字节结构一致）
+gbk_name_bytes = "荷兰宽带数据泄露/conf.bin".encode("gbk")
+placeholder = b"X" * len(gbk_name_bytes)
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, "w") as z:
+    z.writestr(placeholder.decode("ascii"), b"CONF_PAYLOAD_OK")
+with open(gbk_path, "wb") as f:
+    f.write(buf.getvalue().replace(placeholder, gbk_name_bytes))
+with zipfile.ZipFile(slip_path, "w") as z:
+    z.writestr("../escape.txt", b"evil")
+with zipfile.ZipFile(abs_path, "w") as z:
+    z.writestr("/etc/evil.txt", b"evil")
+with tarfile.open(sym_tar_path, "w:gz") as tf:
+    ti = tarfile.TarInfo("link_out")
+    ti.type = tarfile.SYMTYPE
+    ti.linkname = "/etc"
+    tf.addfile(ti)
+`,
+      gbkZip,
+      slipZip,
+      absZip,
+      symTar,
+    ]);
+
+    const gbkOut = path.join(dir, "gbk-out");
+    const gbkRes = safeExtractArchiveDetailed(gbkZip, gbkOut);
+    assert.equal(gbkRes.encrypted, false);
+    assert.ok(gbkRes.entries.some((e) => e.includes("荷兰宽带数据泄露/conf.bin")));
+    assert.equal(fs.readFileSync(path.join(gbkOut, "荷兰宽带数据泄露", "conf.bin"), "utf-8"), "CONF_PAYLOAD_OK");
+
+    const encOut = path.join(dir, "enc-out");
+    const encRes = safeExtractArchiveDetailed(encZip, encOut);
+    assert.equal(encRes.encrypted, true, "Encrypted ZIP must be detected statically without hanging");
+    assert.deepEqual(encRes.entries, ["flag.txt"]);
+
+    assert.throws(
+      () => safeExtractArchiveDetailed(slipZip, path.join(dir, "slip-out")),
+      /ZipSlip blocked/i,
+      "ZipSlip relative path traversal must be rejected",
+    );
+    assert.throws(
+      () => safeExtractArchiveDetailed(absZip, path.join(dir, "abs-out")),
+      /ZipSlip blocked/i,
+      "ZipSlip absolute path entry must be rejected",
+    );
+    assert.throws(
+      () => safeExtractArchiveDetailed(symTar, path.join(dir, "sym-tar-out")),
+      /TarSlip blocked/i,
+      "TarSlip symlink entry must be rejected",
+    );
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
