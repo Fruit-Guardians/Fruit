@@ -3,6 +3,7 @@
  * 负责解析判断 Agent 下发的 `[context_mode / boundaries / focus_files]` 配方并构造 Explorer 初始 Prompt，
  * 保证 `clean` 独立视角模式物理隔离 Pinwhy 历史偏见与兄弟 workers/ 目录。
  */
+import { isCleanIsolatedPath, isHarnessInternalRef } from "./collab_mailbox.js";
 import { readSafeFocusAttachments } from "./delegation.js";
 import { judgeReadFileRef } from "./evidence_index.js";
 import { listSharedPtySessions } from "./pty_tool.js";
@@ -142,6 +143,8 @@ export function buildLiveWorkerPrompt(opts: {
   if (spec.focus_files?.length) {
     const excerpts: string[] = [];
     for (const rel of spec.focus_files.slice(0, 6)) {
+      if (isHarnessInternalRef(challengeDir, rel)) continue;
+      if (isCleanMode && isCleanIsolatedPath(challengeDir, rel)) continue;
       const content = judgeReadFileRef(challengeDir, rel, 100);
       if (!content.startsWith("Error:")) {
         excerpts.push(content);

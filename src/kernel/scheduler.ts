@@ -23,6 +23,7 @@ import {
   inferDomain,
   mergeAttemptWithPriorFailures,
   mergeFailedAttemptsSummary,
+  readAcceptedFlagsFromDisk,
 } from "./mission_accounting.js";
 import { PiRpcWorker } from "./pi_runner.js";
 import { classifyProgressAtEnd, ProgressTracker } from "./progress_snapshot.js";
@@ -164,18 +165,22 @@ export class DualTrackScheduler {
     // 跨槽共享冷却门禁：平台触发 503/过载或并发名额已满后，所有空闲槽位统一等待冷却结束再领题，避免并发雪崩烧空队列
     const waitPlatformCooldown = async (): Promise<boolean> => {
       while (this.platformRetry.hasActiveCooldown()) {
-        if (platformTaskFinished) return false;
+        if (platformTaskFinished || this.opts.watchdog.isShuttingDown()) return false;
         const remGlobalMs = (this.remainingGlobalSec() - this.opts.profile.endgameNoNewSec) * 1000;
         if (remGlobalMs <= 0) return false;
         const waitMs = Math.min(this.platformRetry.msUntilCooldownEnd(), remGlobalMs, 5_000);
         if (waitMs <= 0) break;
         await sleep(waitMs);
       }
-      return !platformTaskFinished && this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec;
+      return (
+        !platformTaskFinished &&
+        !this.opts.watchdog.isShuttingDown() &&
+        this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec
+      );
     };
 
     const nextTask = (): QueuedTask | null => {
-      if (platformTaskFinished) return null;
+      if (platformTaskFinished || this.opts.watchdog.isShuttingDown()) return null;
       if (this.remainingGlobalSec() <= this.opts.profile.endgameNoNewSec) return null;
       let picked: QueuedTask | null = null;
       if (primaryQueue.length > 0) picked = primaryQueue.shift()!;
@@ -246,7 +251,7 @@ export class DualTrackScheduler {
 
           const willPark = shouldParkForPass2 && task.pass === 1 && summary.accepted_flags < task.challenge.flag_count;
           if (willPark) {
-            delayedPass2Queue.push({ challenge: task.challenge, pass: 2 });
+            delayedPass2Queue.push({ challenge: { ...task.challenge, container_status: undefined, container_addr: [] }, pass: 2 });
             this.opts.ui?.setQueueCounts(primaryQueue.length, delayedPass2Queue.length);
           }
 
@@ -285,19 +290,21 @@ export class DualTrackScheduler {
           const releaseStatus = lastReleaseStatusByCode.get(code) ?? "not_started";
           pendingFailedSecByCode.set(code, (pendingFailedSecByCode.get(code) ?? 0) + errElapsedSec);
           pendingFailedAttemptsByCode.set(code, (pendingFailedAttemptsByCode.get(code) ?? 0) + 1);
+          const actualUsage = this.opts.proxy.getChallengeUsage(code);
+          const actualAccepted = readAcceptedFlagsFromDisk(
+            path.join(this.opts.runsDir, code),
+            summariesByCode.get(code)?.accepted_flags ?? 0,
+          );
+          const isShuttingDown = this.opts.watchdog.isShuttingDown();
 
           this.log("ERROR", `slot-${slotId}`, `${code}: ${msg}`);
           this.recordEvent("ERROR", code, msg.slice(0, 160), "attempt_end", {
-            ...identity,
-            pass: task.pass,
-            execution_state: "finished",
-            exit_reason: "error",
-            termination_reason: "error",
-            objective_result: "unknown",
-            release_status: releaseStatus,
-            elapsed_sec: errElapsedSec,
-            accepted: 0,
-            expected: task.challenge.flag_count,
+            ...identity, pass: task.pass, execution_state: "finished",
+            exit_reason: isShuttingDown ? "cancelled" : "error",
+            termination_reason: isShuttingDown ? "cancelled" : "error",
+            objective_result: resolveObjectiveResult(actualAccepted, task.challenge.flag_count, true),
+            release_status: releaseStatus, elapsed_sec: errElapsedSec,
+            accepted: actualAccepted, expected: task.challenge.flag_count,
           });
 
           // 启动错误不能证明其他活跃实例是孤儿；禁止在这里按账户批量关闭。
@@ -307,7 +314,7 @@ export class DualTrackScheduler {
             pass: task.pass,
             retries: task.retries ?? 0,
             capacityWaits: task.capacityWaits ?? 0,
-            hasGlobalBudget: this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec,
+            hasGlobalBudget: !this.opts.watchdog.isShuttingDown() && this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec,
           });
           if (retryPlan.haltsQueue) {
             platformTaskFinished = true;
@@ -336,13 +343,9 @@ export class DualTrackScheduler {
             const failureTag =
               retryPlan.isPlatformBackpressureErr || releaseStatus === "not_started" ? "PLATFORM_ERROR" : "PTY_DROP";
             const mergedFailed = mergeFailedAttemptsSummary({
-              prev: summariesByCode.get(code),
-              challenge: task.challenge,
-              failedElapsedSec: failSec,
-              failedAttempts: failAttempts,
-              firstStartMs: firstStartMsByCode.get(code) ?? attemptStartMs,
-              nowMs: Date.now(),
-              failureTag,
+              prev: summariesByCode.get(code), challenge: task.challenge, failedElapsedSec: failSec,
+              failedAttempts: failAttempts, firstStartMs: firstStartMsByCode.get(code) ?? attemptStartMs,
+              nowMs: Date.now(), failureTag, acceptedFlags: actualAccepted, usage: actualUsage,
             });
             summariesByCode.set(code, mergedFailed);
             this.opts.ui?.recordCompleted(mergedFailed);
@@ -467,8 +470,8 @@ export class DualTrackScheduler {
         lastAction: "start container",
       });
       const started = await this.opts.client.ensureStarted(ch);
-      // 任意题目容器成功启动即说明平台调度已恢复，立即清零共享背压计数与冷却窗口
-      this.platformRetry.resetBackpressure();
+      // 任意题目容器成功启动即说明平台调度已恢复；若为全新启动则同步清零容量退避阶梯
+      this.platformRetry.resetBackpressure(started.reused === false);
       if (started.reused === false) {
         acquired = true;
         this.opts.watchdog.trackContainer(ch.unique_code);
@@ -476,6 +479,9 @@ export class DualTrackScheduler {
       } else {
         this.recordEvent("INFO", ch.unique_code, "container close skipped: not owned", "guard",
           { guard: "container_not_owned", pass: task.pass });
+      }
+      if (this.opts.watchdog.isShuttingDown()) {
+        throw new Error("scheduler_shutting_down");
       }
       store.registerContainerEpoch(started.container_addr, Boolean(started.reused));
       this.opts.proxy.registerChallengeLog(ch.unique_code, store.proxyLogPath, task.pass);
@@ -682,16 +688,15 @@ export class DualTrackScheduler {
           if (/command not found|No module named/i.test(stderr)) {
             hadToolGap = true;
           }
-          if (code !== 0 && code !== null && store.acceptedFlagCount() < ch.flag_count) {
+          // 信号强杀（如 OOM SIGKILL 时 code===null, signal==="SIGKILL"）同样视为非正常崩溃；
+          // 不在 onExit 中无 await 重复触发 fallbackConclude，避免与编排器主路径 runConcludeWithFallback 并发竞态
+          if ((code !== 0 || signal !== null) && store.acceptedFlagCount() < ch.flag_count) {
             if (!isSubagent) hadWorkerCrash = true;
             void this.opts.watchdog.notifyWorkerCrash(
               ch.unique_code,
               workerId,
               `code=${code} signal=${signal}`,
             );
-            if (!isSubagent && this.opts.strategy?.fallbackConclude) {
-              void this.opts.strategy.fallbackConclude(workerId, store, `exit code=${code} signal=${signal}`);
-            }
           }
         },
       });
@@ -702,6 +707,7 @@ export class DualTrackScheduler {
             workerId, challenge: ch, store, profile: this.opts.profile, systemPrompt,
             proxyPort: this.opts.proxy.getPort(), proxyAuthToken: this.opts.proxy.getInternalLlmToken(),
             getDeadlineMs: () => budget.getDeadlineMs(),
+            isCancelled: () => this.opts.watchdog.isShuttingDown() || !worker.isRunning(),
             disableParallelFanout: this.opts.profile.orchestration === "lead",
             log: (level, scope, msg) => this.log(level, scope, msg),
             recordEvent: (level, scope, msg, kind, data) => this.recordEvent(level, scope, msg, kind, data),
@@ -936,7 +942,7 @@ export class DualTrackScheduler {
       releaseStatus = !acquired && releaseRes.status === "confirmed" ? "not_started" : releaseRes.status;
       releaseStatusSink?.set(ch.unique_code, releaseStatus);
       if (releaseRes.status === "confirmed") {
-        this.opts.watchdog.untrackLease(ch.unique_code);
+        this.opts.watchdog.untrackLease(lease);
       }
       if (releaseRes.errors.length > 0) {
         this.recordEvent("WARN", ch.unique_code, `teardown ${releaseRes.status}: ${releaseRes.errors.join("; ").slice(0, 160)}`, "guard", {

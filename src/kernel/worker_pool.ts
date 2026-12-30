@@ -17,6 +17,7 @@ import type {
   WorkerExecutionReceipt,
 } from "./types.js";
 import type { PiRpcWorker } from "./pi_runner.js";
+import { isHarnessInternalRef } from "./collab_mailbox.js";
 import {
   countSafeFileLines,
   exportLiveWorkerTailArtifact,
@@ -97,6 +98,7 @@ export class LiveWorkerPool implements LivePoolHandle {
   private readonly entries = new Map<string, ManagedWorkerEntry>();
   private readonly eventQueue: LivePoolEvent[] = [];
   private readonly waiters = new Set<() => void>();
+  private readonly inFlightSpawns = new Set<Promise<void>>();
   private eventSeq = 0;
   private readCursor = 0;
   private spawnSeq = 0;
@@ -184,14 +186,18 @@ export class LiveWorkerPool implements LivePoolHandle {
     return entry.liveTracePath;
   }
 
+  private notifyWaiters(): void {
+    for (const wake of Array.from(this.waiters)) {
+      wake();
+    }
+  }
+
   private pushEvent(ev: Omit<LivePoolEvent, "seq" | "ts">): void {
     this.eventQueue.push({ seq: ++this.eventSeq, ts: Date.now(), ...ev });
     if (this.eventQueue.length > 200) {
       this.eventQueue.splice(0, this.eventQueue.length - 200);
     }
-    for (const wake of Array.from(this.waiters)) {
-      wake();
-    }
+    this.notifyWaiters();
   }
 
   private activeEntries(): ManagedWorkerEntry[] {
@@ -396,13 +402,30 @@ export class LiveWorkerPool implements LivePoolHandle {
       this.maxConcurrentObserved = Math.max(this.maxConcurrentObserved, activeNow);
 
       try {
-        const w = await this.opts.callbacks.spawnWorker(workerId, {
+        const spawnP = this.opts.callbacks.spawnWorker(workerId, {
           role: tier === "sniper" ? "sniper" : "executor",
           laneIndex: (seq - 1) % this.maxActiveWorkers,
           isolatePeerWorkers: isCleanMode,
           maxTurns,
         });
+        const trackedSpawn = spawnP.then(() => undefined, () => undefined);
+        this.inFlightSpawns.add(trackedSpawn);
+        let w: PiRpcWorker;
+        try {
+          w = await spawnP;
+        } finally {
+          this.inFlightSpawns.delete(trackedSpawn);
+        }
         entry.worker = w;
+        // 若在 spawn 握手期间已进入 shutdownAll 或 stopWorker，立即清理新进程，绝不启动 runWorker
+        if (this.shuttingDown || entry.stopRequested) {
+          entry.status = "stopped";
+          entry.finishReason = entry.stopReason ?? "shutdown_during_spawn";
+          await this.opts.callbacks.cleanupWorker(w).catch(() => undefined);
+          this.notifyWaiters();
+          spawned.push({ ok: false, title, error: "Pool shut down while spawning worker." });
+          continue;
+        }
         this.opts.callbacks.onPoolEventLog?.("lead_spawn", {
           worker_id: workerId,
           title,
@@ -441,9 +464,19 @@ export class LiveWorkerPool implements LivePoolHandle {
             }
             const allSolved = this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
             if (!allSolved && !this.shuttingDown && (!entry.stopRequested || entry.turns >= 2)) {
-              await this.opts.callbacks
+              const concludeTask = this.opts.callbacks
                 .concludeWorker(w, workerId, entry.stopRequested ? `lead_stop:${entry.stopReason ?? "stopped"}` : "live_worker_done")
                 .catch(() => undefined);
+              if (entry.stopRequested) {
+                let ct: NodeJS.Timeout | undefined;
+                await Promise.race([
+                  concludeTask,
+                  new Promise<void>((r) => { ct = setTimeout(r, 15_000); ct.unref?.(); }),
+                ]);
+                if (ct) clearTimeout(ct);
+              } else {
+                await concludeTask;
+              }
             }
             await this.opts.callbacks.cleanupWorker(w).catch(() => undefined);
 
@@ -607,7 +640,10 @@ export class LiveWorkerPool implements LivePoolHandle {
     if (!entry) {
       return { ok: false, worker_id: opts.worker_id, status: "unknown", message: `Unknown worker_id '${opts.worker_id}'.` };
     }
-    if (entry.status !== "running" || !entry.worker?.isRunning()) {
+    const canSteer =
+      entry.status === "running" &&
+      Boolean(entry.worker && (typeof entry.worker.canAcceptCommands === "function" ? entry.worker.canAcceptCommands() : entry.worker.isRunning()));
+    if (!canSteer) {
       return {
         ok: false,
         worker_id: opts.worker_id,
@@ -622,6 +658,8 @@ export class LiveWorkerPool implements LivePoolHandle {
     ];
     let attachedCount = 0;
     for (const rel of (opts.attach_files ?? []).slice(0, 4)) {
+      // 始终封锁 Layer 1 内部凭据与遥测文件（.control/、trace.jsonl 等）；允许 Lead 显式向运行中 Worker 交接已审阅的产物切片
+      if (isHarnessInternalRef(this.opts.challengeDir, rel)) continue;
       const excerpt = judgeReadFileRef(this.opts.challengeDir, rel, 80);
       if (!excerpt.startsWith("Error:")) {
         blocks.push("", excerpt);
@@ -630,7 +668,7 @@ export class LiveWorkerPool implements LivePoolHandle {
     }
 
     try {
-      await entry.worker.steer(blocks.join("\n"));
+      await entry.worker!.steer(blocks.join("\n"));
       this.steersDelivered += 1;
       this.opts.callbacks.onPoolEventLog?.("lead_steer", {
         worker_id: opts.worker_id,
@@ -709,6 +747,7 @@ export class LiveWorkerPool implements LivePoolHandle {
       entry.status = "stopped";
       entry.finishReason = entry.stopReason;
     }
+    this.notifyWaiters();
     const receipt = entry.receipt ?? this.collectDeltaFindingsAndReceipt(entry);
     this.opts.callbacks.onPoolEventLog?.("lead_stop", {
       worker_id: opts.worker_id,
@@ -726,23 +765,31 @@ export class LiveWorkerPool implements LivePoolHandle {
     };
   }
 
-  /** 终态强制回收：中止并等待全部残留 Worker 干净退出，杜绝僵尸进程泄漏 */
+  /** 终态强制回收：先等待在途 spawn 落地，再中止并等待全部残留 Worker 干净退出，唤醒全部等待方杜绝僵尸与挂死 */
   async shutdownAll(): Promise<void> {
     this.shuttingDown = true;
     for (const entry of this.entries.values()) {
-      if (entry.status === "running") {
-        entry.stopRequested = true;
-        entry.stopReason = entry.stopReason ?? "session_end";
-        await entry.worker?.abort().catch(() => undefined);
+      entry.stopRequested = true;
+      entry.stopReason = entry.stopReason ?? "session_end";
+    }
+    if (this.inFlightSpawns.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightSpawns));
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.worker?.isRunning()) {
+        await entry.worker.abort().catch(() => undefined);
       }
     }
+    let st: NodeJS.Timeout | undefined;
     await Promise.race([
       Promise.allSettled(Array.from(this.entries.values()).map((e) => e.donePromise)),
       new Promise<void>((r) => {
-        const t = setTimeout(r, 20_000);
-        t.unref?.();
+        st = setTimeout(r, 20_000);
+        st.unref?.();
       }),
     ]);
+    if (st) clearTimeout(st);
+    this.notifyWaiters();
   }
 }
 

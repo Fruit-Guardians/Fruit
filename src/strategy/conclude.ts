@@ -169,10 +169,11 @@ export async function runWarmConclude(
   reason: string,
   timeoutMs?: number,
 ): Promise<ConcludeReport | null> {
-  if (!worker.isRunning()) return null;
+  const ready = () => (typeof worker.canAcceptCommands === "function" ? worker.canAcceptCommands() : worker.isRunning());
+  if (!ready()) return null;
   if (worker.wasAbortRequested()) {
     await worker.waitForIdleAfterAbort(2_500);
-    if (!worker.isRunning()) return null;
+    if (!ready()) return null;
   }
   const isQuickClose = reason.startsWith("lead_stop:") || reason.startsWith("team_close:");
   const effectiveTimeoutMs = timeoutMs ?? (isQuickClose ? WARM_CONCLUDE_STOP_TIMEOUT_MS : WARM_CONCLUDE_TIMEOUT_MS);

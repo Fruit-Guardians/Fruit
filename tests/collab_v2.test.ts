@@ -2616,3 +2616,133 @@ test("C2-23: Close lifecycle state machine distinguishes ok/timeout/error, retai
     clearTimeout(keepAlive);
   }
 });
+
+test("Wave 2 Collab & Lifecycle Hardening: fork strips trailing user after dangling toolCall, close_unconfirmed recheck runs cleanupWorker, broadcast skips evicted, Watchdog honors containerClosedConfirmed", async () => {
+  const chDir = makeTempDir("fruit-w2-collab-");
+  try {
+    // 1. prepareCleanForkSnapshot strips trailing user message after an unclosed assistant(toolCall)
+    const srcSess = path.join(chDir, "src.jsonl");
+    const dstSess = path.join(chDir, "dst.jsonl");
+    fs.writeFileSync(
+      srcSess,
+      [
+        JSON.stringify({ type: "session", id: "s1" }),
+        JSON.stringify({ type: "message", message: { role: "user", content: "hi" } }),
+        JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }),
+        JSON.stringify({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "tc-open", name: "bash" }] } }),
+        JSON.stringify({ type: "message", message: { role: "user", content: "late steer prompt" } }),
+      ].join("\n") + "\n",
+    );
+    const snap = prepareCleanForkSnapshot(srcSess, dstSess);
+    assert.equal(snap.ok, true);
+    if (snap.ok) {
+      assert.equal(snap.entriesKept, 3);
+      assert.equal(snap.entriesTrimmed, 2);
+    }
+
+    // 2. close_unconfirmed recheck MUST still run cleanupWorker (even if worker already exited) before entering closed,
+    //    and broadcast to='all' MUST NOT auto-resume LRU-evicted closed members
+    const ch: Challenge = { unique_code: "w2-01", name: "W2", description: "", flag_count: 1, correct_flag_count: 0, is_completed: false };
+    const store = new ChallengeStateStore(chDir, ch);
+    let w1Alive = true;
+    let w1CleanupCalls = 0;
+    let w1FailFirstCleanup = true;
+    const spawnedIds: string[] = [];
+
+    const rt = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "test", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      maxWarmWorkers: 1,
+      closeBudgetMs: 120,
+      getDeadlineMs: () => Date.now() + 60_000,
+      getWorkerContextTokens: () => 0,
+      spawnWorker: async (runtimeWorkerId) => {
+        spawnedIds.push(runtimeWorkerId);
+        const sessFile = path.join(chDir, `${runtimeWorkerId}.sess.jsonl`);
+        fs.writeFileSync(sessFile, JSON.stringify({ type: "session", id: runtimeWorkerId }) + "\n");
+        const isW1 = runtimeWorkerId.endsWith("-w1");
+        let alive = true;
+        return {
+          workerId: runtimeWorkerId,
+          isRunning: () => (isW1 ? w1Alive : alive),
+          canAcceptCommands: () => (isW1 ? w1Alive : alive),
+          getTurnCount: () => 1,
+          getSessionFile: () => sessFile,
+          getLastAssistantText: () => "done",
+          didHitMaxTurns: () => false,
+          getLastStopReason: () => "stop",
+          wasAbortRequested: () => false,
+          promptAndWait: async () => "done",
+          steer: async () => undefined,
+          abort: async () => undefined,
+          shutdown: async () => { alive = false; },
+        } as unknown as PiRpcWorker;
+      },
+      cleanupWorker: async (w) => {
+        if (w.workerId.endsWith("-w1")) {
+          w1CleanupCalls += 1;
+          if (w1FailFirstCleanup) {
+            w1FailFirstCleanup = false;
+            throw new Error("transient_cleanup_err");
+          }
+          w1Alive = false;
+        } else {
+          await w.shutdown();
+        }
+      },
+    });
+
+    await rt.spawnMembers([{ title: "W1", task: "Task 1", mode: "team" }]);
+    const firstClose = await rt.closeMember("w1", "first_try");
+    assert.equal(firstClose.status, "close_unconfirmed");
+    assert.equal(w1CleanupCalls, 1);
+
+    // Even after OS process exits, closeMember recheck MUST invoke cleanupWorker to detach Lease/Watchdog/Proxy!
+    w1Alive = false;
+    const secondClose = await rt.closeMember("w1", "recheck");
+    assert.equal(secondClose.ok, true);
+    assert.equal(secondClose.status, "closed");
+    assert.equal(w1CleanupCalls, 2, "Recheck on exited close_unconfirmed MUST still execute cleanupWorker");
+
+    // Spawn w2 (idle), then w3 evicts w2 via LRU (maxWarmWorkers=1); broadcast 'all' must NOT respawn w2
+    await rt.spawnMembers([{ title: "W2", task: "Task 2", mode: "team" }]);
+    await new Promise((r) => setTimeout(r, 30));
+    await rt.spawnMembers([{ title: "W3", task: "Task 3", mode: "team" }]);
+    await new Promise((r) => setTimeout(r, 30));
+    const spawnsBeforeBroadcast = spawnedIds.length;
+    const bcast = await rt.sendMessage("lead", { to: "all", content: "broadcast note" });
+    assert.equal(bcast.ok, true);
+    assert.equal(spawnedIds.length, spawnsBeforeBroadcast, "Broadcast 'all' MUST NOT auto-resume LRU-evicted members");
+    await rt.shutdownAll();
+
+    // 3. Watchdog must NOT skip fallback container close when a Lease never tracked the container
+    const closedContainers: string[] = [];
+    const fakeClient = {
+      closeWithRetry: async (code: string) => {
+        closedContainers.push(code);
+      },
+    } as unknown as TSecClient;
+    const wd = new KernelWatchdog(fakeClient);
+    const nonOwningLease = new AttemptLease({
+      missionCode: "ch-wd-01",
+      slotId: 1,
+      runningMissions: new Set(),
+      activeTargetIpsByMission: new Map(),
+      activeWorkersByMission: new Map(),
+      closeContainer: async () => undefined,
+      untrackContainer: () => undefined,
+    });
+    nonOwningLease.begin();
+    wd.trackLease(nonOwningLease);
+    wd.trackContainer("ch-wd-01");
+    await wd.gracefulShutdown(1_000);
+    assert.deepEqual(closedContainers, ["ch-wd-01"], "Watchdog must still close tracked container if lease did not own/close it");
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});

@@ -10,6 +10,7 @@
  *    - 幂等性保证重复调用不产生额外副作用，但绝不把远端关闭失败伪装成 `confirmed`；
  *    - 当远端容器关闭失败时，保留 Watchdog 追踪与未确认标记，供外层或孤儿回收兜底。
  */
+import { randomUUID } from "node:crypto";
 import { killSharedPtyServer } from "./pty_tool.js";
 
 export type ExecutionState = "pending" | "running" | "settling" | "finished";
@@ -32,6 +33,8 @@ export interface ReleaseResult {
   status: "confirmed" | "failed";
   errors: string[];
   unconfirmedResources: string[];
+  /** 仅当本租约确实追踪了自有容器且已确认成功关闭时为 true，供 Watchdog 决定是否跳过兜底 `/close` */
+  containerClosedConfirmed: boolean;
 }
 
 export interface AttemptOutcome {
@@ -100,6 +103,7 @@ export interface AttemptLeaseHooks {
  * 并诚实汇报释放是否全部确认（`confirmed` vs `failed` + `unconfirmedResources`）。
  */
 export class AttemptLease {
+  public readonly leaseId: string = randomUUID();
   public readonly missionCode: string;
   public readonly activeWorkers = new Set<StoppableWorker>();
   private readonly hooks: AttemptLeaseHooks;
@@ -107,6 +111,7 @@ export class AttemptLease {
   private _releaseStatus: ReleaseStatus = "not_started";
   private _unconfirmedResources: string[] = [];
   private containerTracked = false;
+  private containerStepExecuted = false;
   private releasePromise: Promise<ReleaseResult> | null = null;
 
   constructor(hooks: AttemptLeaseHooks) {
@@ -137,17 +142,45 @@ export class AttemptLease {
     this.hooks.activeWorkersByMission.set(this.hooks.missionCode, this.activeWorkers);
   }
 
-  /** 只有确认获得本次申请的资源才登记；发起请求不代表获得关闭权。 */
+  /** 只有确认获得本次申请的资源才登记；若租约已越过容器关闭阶段才迟到标记，诚实记入未确认资源以触发外层兜底 */
   markContainerTracked(): void {
     this.containerTracked = true;
+    if (this.containerStepExecuted) {
+      const key = `container:${this.hooks.missionCode}`;
+      if (!this._unconfirmedResources.includes(key)) {
+        this._unconfirmedResources.push(key);
+      }
+      if (this._releaseStatus === "confirmed") {
+        this._releaseStatus = "failed";
+      }
+    }
   }
 
   setTargetIps(ips: Set<string>): void {
+    // 租约开始释放后拒绝重新回填已清空的邻槽 IP 映射表
+    if (this._releaseStatus !== "not_started") return;
     this.hooks.activeTargetIpsByMission.set(this.hooks.missionCode, ips);
   }
 
   attachWorker(worker: StoppableWorker): void {
     this.activeWorkers.add(worker);
+    // 若在释放已启动或已完成后并发挂入新 Worker，立即主动关停避免逃逸出租约管理
+    if (this._releaseStatus !== "not_started") {
+      void (async () => {
+        try {
+          if (this.hooks.onStopSurvivingWorker) {
+            await this.hooks.onStopSurvivingWorker(worker);
+          } else {
+            await worker.shutdown();
+          }
+          if (!worker.isRunning()) {
+            this.activeWorkers.delete(worker);
+          }
+        } catch {
+          // 保留在 activeWorkers 供 Watchdog 兜底
+        }
+      })();
+    }
   }
 
   detachWorker(worker: StoppableWorker): void {
@@ -192,23 +225,30 @@ export class AttemptLease {
         }
       };
 
-      // 1. 兜底停止所有未退出的残留 Worker 子进程与代理注册；仅在确认退出后才从 activeWorkers 摘除，
-      //    未确认退出的 Worker 保留在 activeWorkers 并记入 unconfirmedResources 供 Watchdog 兜底
-      const surviving = Array.from(this.activeWorkers);
-      for (const w of surviving) {
-        const stopped = await runStep(`stop_worker(${w.workerId})`, `worker:${w.workerId}`, async () => {
-          if (this.hooks.onStopSurvivingWorker) {
-            await this.hooks.onStopSurvivingWorker(w);
-          } else {
-            await w.shutdown();
-            if (w.isRunning()) {
-              throw new Error(`Worker ${w.workerId} still running after shutdown`);
+      // 1. 并发 + 排空循环停止所有未退出的残留 Worker（防止多 Worker 串行累加 graceMs 超出 Watchdog 窗口，
+      //    同时兜底关停在释放途中并发 attach 的晚到 Worker）；仅确认退出后才摘除，未退出者诚实记入 unconfirmedResources
+      const attemptedWorkers = new Set<StoppableWorker>();
+      for (let pass = 0; pass < 3; pass++) {
+        const pending = Array.from(this.activeWorkers).filter((w) => !attemptedWorkers.has(w));
+        if (pending.length === 0) break;
+        for (const w of pending) attemptedWorkers.add(w);
+        await Promise.all(
+          pending.map(async (w) => {
+            const stopped = await runStep(`stop_worker(${w.workerId})`, `worker:${w.workerId}`, async () => {
+              if (this.hooks.onStopSurvivingWorker) {
+                await this.hooks.onStopSurvivingWorker(w);
+              } else {
+                await w.shutdown();
+                if (w.isRunning()) {
+                  throw new Error(`Worker ${w.workerId} still running after shutdown`);
+                }
+              }
+            });
+            if (stopped) {
+              this.activeWorkers.delete(w);
             }
-          }
-        });
-        if (stopped) {
-          this.activeWorkers.delete(w);
-        }
+          }),
+        );
       }
 
       // 2. 摘除内存注册与 UI 槽位（若仍存在未确认退出的 Worker，保留 activeWorkersByMission 映射以保持可观测性）
@@ -227,16 +267,17 @@ export class AttemptLease {
       });
 
       // 4. 若已登记自有容器，执行单次远端关闭；仅在关闭成功确认后才解除 Watchdog 追踪
-      let containerCloseConfirmed = true;
+      this.containerStepExecuted = true;
+      let containerCloseConfirmed = false;
       if (this.containerTracked) {
         containerCloseConfirmed = await runStep(
           "close_container",
           `container:${code}`,
           () => this.hooks.closeContainer(code),
         );
-      }
-      if (containerCloseConfirmed && this.containerTracked) {
-        await runStep("untrack_container", null, () => this.hooks.untrackContainer(code));
+        if (containerCloseConfirmed) {
+          await runStep("untrack_container", null, () => this.hooks.untrackContainer(code));
+        }
       }
 
       // 5. 释放占槽标记，并诚实记录释放是否确认完成（不将失败伪装成 confirmed）
@@ -245,7 +286,12 @@ export class AttemptLease {
       const status: "confirmed" | "failed" = errors.length === 0 ? "confirmed" : "failed";
       this._releaseStatus = status;
       this.executionState = "finished";
-      return { status, errors, unconfirmedResources: [...unconfirmed] };
+      return {
+        status,
+        errors,
+        unconfirmedResources: [...unconfirmed],
+        containerClosedConfirmed: containerCloseConfirmed,
+      };
     })();
 
     return this.releasePromise;

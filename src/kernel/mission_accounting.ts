@@ -2,8 +2,22 @@
  * Mission 级客观进度快照、跨 Attempt 累计账本合并、领域推断与失败标签归因（单职责模块，从 challenge_ipc.ts 拆出）。
  */
 import type { ChallengeStateStore } from "./state_store.js";
+import fs from "node:fs";
+import path from "node:path";
 import type { Challenge, ChallengeDomain, ChallengeRunSummary, FailureTag } from "./types.js";
 import { formatDuration, formatTokens } from "./ui.js";
+
+/** 从磁盘安全读取已落盘的 `assets.json` 验收旗帜数，供失败重试路径还原真实进度 */
+export function readAcceptedFlagsFromDisk(challengeDir: string, fallback = 0): number {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(challengeDir, "assets.json"), "utf-8")) as {
+      flags?: Array<{ status?: string }>;
+    };
+    return (raw.flags ?? []).filter((f) => f.status === "accepted").length;
+  } catch {
+    return fallback;
+  }
+}
 import { readTailText } from "./utils.js";
 
 export interface ChallengeProgressSnapshot {
@@ -73,17 +87,19 @@ export function mergeFailedAttemptsSummary(opts: {
   firstStartMs: number;
   nowMs: number;
   failureTag?: FailureTag;
+  acceptedFlags?: number;
+  usage?: { prompt: number; cached: number; completion: number };
 }): ChallengeRunSummary {
   const base: ChallengeRunSummary = opts.prev ?? {
     unique_code: opts.challenge.unique_code,
     name: opts.challenge.name,
     domain: inferDomain(opts.challenge),
     flag_count: opts.challenge.flag_count,
-    accepted_flags: 0,
+    accepted_flags: opts.acceptedFlags ?? 0,
     elapsed_sec: 0,
-    prompt_tokens: 0,
-    cached_tokens: 0,
-    completion_tokens: 0,
+    prompt_tokens: opts.usage?.prompt ?? 0,
+    cached_tokens: opts.usage?.cached ?? 0,
+    completion_tokens: opts.usage?.completion ?? 0,
     resets: 0,
     hot_forked: false,
     failure_tags: [opts.failureTag ?? "PTY_DROP"],
@@ -92,6 +108,10 @@ export function mergeFailedAttemptsSummary(opts: {
   const wallSpanSec = Math.max(totalActiveSec, Math.round(Math.max(0, opts.nowMs - opts.firstStartMs) / 1000));
   return {
     ...base,
+    accepted_flags: Math.max(base.accepted_flags, opts.acceptedFlags ?? 0),
+    prompt_tokens: Math.max(base.prompt_tokens, opts.usage?.prompt ?? 0),
+    cached_tokens: Math.max(base.cached_tokens, opts.usage?.cached ?? 0),
+    completion_tokens: Math.max(base.completion_tokens, opts.usage?.completion ?? 0),
     elapsed_sec: totalActiveSec,
     attempts: (base.attempts ?? (opts.prev ? 1 : 0)) + opts.failedAttempts,
     wall_span_sec: wallSpanSec,

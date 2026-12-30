@@ -10,6 +10,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { judgeReadFileRef } from "./evidence_index.js";
+import { scanJsonlFile } from "./jsonl_stream.js";
+import { resolveNearestRealPath } from "./scope_cross_run.js";
 
 export { SharedTaskBoard, type CollabTaskRecord, type CollabTaskStatus } from "./collab_tasks.js";
 
@@ -61,59 +63,50 @@ const MAX_CONSECUTIVE_MSG_ONLY = 3;
 const MAX_OUTBOUND_PER_MEMBER = 24;
 const MAX_MESSAGE_CHARS = 3_200;
 
-/** 将可能不存在末级文件的目标路径沿最近存在祖先做 `realpathSync` 规范化，用于防符号链接与 `..` 穿越 */
-function resolveCanonicalTargetPath(absPath: string): string {
-  const normalized = path.resolve(absPath);
-  const missingTail: string[] = [];
-  let probe = normalized;
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    missingTail.unshift(path.basename(probe));
-    probe = parent;
-  }
-  try {
-    const realBase = fs.realpathSync(probe);
-    return missingTail.length > 0 ? path.join(realBase, ...missingTail) : realBase;
-  } catch {
-    return normalized;
-  }
-}
+const CLEAN_ISOLATED_ARTIFACT_RE =
+  /^artifacts\/(?:exec_|live_|report_|msg_|delegate_|pinwhy_snapshot\.md|lead_handoff\.md)/i;
 
-const CLEAN_ISOLATED_ARTIFACT_RE = /^artifacts\/(?:exec_|live_|report_|msg_|pinwhy_snapshot\.md)/i;
-
-/**
- * 规范化洁净室路径隔离守卫（Fail-Closed）：
- * 在剥离 `:start-end` 行号切片并完成 `path.resolve` + `realpathSync` 规范化后，
- * 拦截所有落在 `challengeDir` 之外，或指向 `workers/`、`.pinwhy/`、`.control/`、`mailbox.jsonl`、
- * 运行日志（`trace.jsonl` / `llm_proxy.jsonl` / `.pi-sessions/`）及既有 Agent 叙事产物的路径引用。
- */
-export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boolean {
+/** Layer 1 内部遥测/凭据/会话路径（任何模式下均严禁经附件或聚焦文件注入 Prompt） */
+export function isHarnessInternalRef(challengeDir: string, rawRef: string): boolean {
   const trimmed = rawRef.trim();
   if (!trimmed) return true;
   const filePart = trimmed.replace(/:\d+(?:-\d+)?$/, "").trim();
   if (!filePart) return true;
-
-  const realRoot = resolveCanonicalTargetPath(challengeDir);
+  const realRoot = resolveNearestRealPath(challengeDir);
   const candidateAbs = path.isAbsolute(filePart) ? filePart : path.resolve(realRoot, filePart);
-  const canonicalTarget = resolveCanonicalTargetPath(candidateAbs);
-
+  const canonicalTarget = resolveNearestRealPath(candidateAbs);
   const rel = path.relative(realRoot, canonicalTarget);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-    return true;
-  }
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return true;
+  const posixRel = rel.split(path.sep).join("/");
+  return (
+    posixRel === ".control" ||
+    posixRel.startsWith(".control/") ||
+    posixRel === "trace.jsonl" ||
+    posixRel === "llm_proxy.jsonl" ||
+    /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
+  );
+}
+
+/**
+ * 规范化洁净室路径隔离守卫（Fail-Closed）：
+ * 在剥离 `:start-end` 行号切片并经 `resolveNearestRealPath`（含悬空软链解析）规范化后，
+ * 拦截所有落在 `challengeDir` 之外，或指向 `workers/`、`.pinwhy/`、`.control/`、`mailbox.jsonl`、
+ * 运行日志（`trace.jsonl` / `llm_proxy.jsonl` / `.pi-sessions/`）及既有 Agent 叙事产物的路径引用。
+ */
+export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boolean {
+  if (isHarnessInternalRef(challengeDir, rawRef)) return true;
+  const filePart = rawRef.trim().replace(/:\d+(?:-\d+)?$/, "").trim();
+  const realRoot = resolveNearestRealPath(challengeDir);
+  const candidateAbs = path.isAbsolute(filePart) ? filePart : path.resolve(realRoot, filePart);
+  const canonicalTarget = resolveNearestRealPath(candidateAbs);
+  const rel = path.relative(realRoot, canonicalTarget);
   const posixRel = rel.split(path.sep).join("/");
   if (
     posixRel === "workers" ||
     posixRel.startsWith("workers/") ||
     posixRel === ".pinwhy" ||
     posixRel.startsWith(".pinwhy/") ||
-    posixRel === ".control" ||
-    posixRel.startsWith(".control/") ||
     posixRel === "mailbox.jsonl" ||
-    posixRel === "trace.jsonl" ||
-    posixRel === "llm_proxy.jsonl" ||
-    /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel) ||
     CLEAN_ISOLATED_ARTIFACT_RE.test(posixRel)
   ) {
     return true;
@@ -121,31 +114,18 @@ export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boole
   return false;
 }
 
-/** 启动时读取既有 `mailbox.jsonl` 最大 seq，保证同一 Challenge 跨 Pass 续跑时消息序号全局单调不冲突（R2-1） */
+/** 启动时流式扫描既有 `mailbox.jsonl` 最大 seq，保证同一 Challenge 跨 Pass 续跑时消息序号全局单调不冲突（R2-1） */
 function readExistingMaxMailboxSeq(mailboxPath: string): number {
-  if (!fs.existsSync(mailboxPath)) return 0;
-  try {
-    const raw = fs.readFileSync(mailboxPath, "utf-8");
-    let maxSeq = 0;
-    for (const line of raw.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as { seq?: unknown; id?: unknown };
-        if (typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq > maxSeq) {
-          maxSeq = parsed.seq;
-        } else if (typeof parsed.id === "string") {
-          const m = /^msg-(\d+)$/.exec(parsed.id);
-          if (m && Number(m[1]) > maxSeq) maxSeq = Number(m[1]);
-        }
-      } catch {
-        // 忽略尾行残缺 JSON
-      }
+  let maxSeq = 0;
+  scanJsonlFile<{ seq?: unknown; id?: unknown }>(mailboxPath, (parsed) => {
+    if (typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq > maxSeq) {
+      maxSeq = parsed.seq;
+    } else if (typeof parsed.id === "string") {
+      const m = /^msg-(\d+)$/.exec(parsed.id);
+      if (m && Number(m[1]) > maxSeq) maxSeq = Number(m[1]);
     }
-    return maxSeq;
-  } catch {
-    return 0;
-  }
+  });
+  return maxSeq;
 }
 
 export function estimateMessagePayloadChars(msg: CollabMessageRecord): number {
@@ -484,6 +464,9 @@ export function formatTeamInboxBlock(
       let included = 0;
       for (const ref of m.attachments) {
         if (included >= 3) break;
+        if (isHarnessInternalRef(challengeDir, ref)) {
+          continue;
+        }
         if (opts?.blockPeerWorkers && isCleanIsolatedPath(challengeDir, ref)) {
           continue;
         }

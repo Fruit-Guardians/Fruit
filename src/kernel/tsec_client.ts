@@ -68,9 +68,11 @@ export class TSecClient {
     this.startTimeoutMs = options.startTimeoutMs ?? 120_000;
 
     if (this.hosted) {
-      const existing = process.env.NO_PROXY || "";
+      const existing = process.env.NO_PROXY || process.env.no_proxy || "";
       if (!existing.includes(".tsecbench.gw")) {
-        process.env.NO_PROXY = existing ? `${existing},.tsecbench.gw` : ".tsecbench.gw";
+        const updated = existing ? `${existing},.tsecbench.gw` : ".tsecbench.gw";
+        process.env.NO_PROXY = updated;
+        process.env.no_proxy = updated;
       }
     }
   }
@@ -89,9 +91,9 @@ export class TSecClient {
   async listChallenges(): Promise<Challenge[]> {
     const res = await this.rawFetch("/openapi/v1/challenges", { method: "GET" });
     if (!res.ok) {
-      throw new Error(`listChallenges failed: HTTP ${res.status} ${await res.text()}`);
+      throw new Error(`listChallenges failed: HTTP ${res.status} ${res.text}`);
     }
-    const data = (await res.json()) as
+    const data = JSON.parse(res.text || "[]") as
       | Array<Record<string, unknown>>
       | { challenges?: Array<Record<string, unknown>>; data?: Array<Record<string, unknown>> };
     const rawList = Array.isArray(data)
@@ -152,9 +154,9 @@ export class TSecClient {
       this.startTimeoutMs,
     );
     if (!res.ok) {
-      throw new Error(`startChallenge(${uniqueCode}) failed: HTTP ${res.status} ${await res.text()}`);
+      throw new Error(`startChallenge(${uniqueCode}) failed: HTTP ${res.status} ${res.text}`);
     }
-    const body = (await res.json()) as Record<string, unknown>;
+    const body = JSON.parse(res.text || "{}") as Record<string, unknown>;
     const addrRaw = body.container_addr ?? (body.data as Record<string, unknown> | undefined)?.container_addr ?? [];
     const container_addr = Array.isArray(addrRaw) ? addrRaw.map(String) : [String(addrRaw)].filter(Boolean);
     const data = body.data as Record<string, unknown> | undefined;
@@ -183,9 +185,9 @@ export class TSecClient {
       method: "GET",
     });
     if (!res.ok) {
-      throw new Error(`getHint(${uniqueCode}) failed: HTTP ${res.status} ${await res.text()}`);
+      throw new Error(`getHint(${uniqueCode}) failed: HTTP ${res.status} ${res.text}`);
     }
-    const body = (await res.json()) as Record<string, unknown>;
+    const body = JSON.parse(res.text || "{}") as Record<string, unknown>;
     return String(body.hint ?? body.content ?? body.message ?? JSON.stringify(body));
   }
 
@@ -196,7 +198,7 @@ export class TSecClient {
       body: JSON.stringify({ unique_code: uniqueCode, flag }),
     });
 
-    const text = await res.text();
+    const text = res.text;
     let parsed: Record<string, unknown> = {};
     try {
       parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
@@ -206,7 +208,12 @@ export class TSecClient {
 
     if (res.status === 409) {
       const msg = String(parsed.message ?? parsed.error ?? text).toLowerCase();
-      const isDuplicate = msg.includes("duplicate") || msg.includes("already");
+      // 严禁把 "container already closed/stopped" 或 "challenge already finished" 误判为 duplicate accepted flag
+      const isClosedOrStopped = /(?:closed|stopped|finished|expired|terminated|not\s+running)/i.test(msg);
+      const isDuplicate =
+        !isClosedOrStopped &&
+        (msg.includes("duplicate") ||
+          /already[\s_-]+(?:submitted|solved|captured|accepted|claimed|completed)/i.test(msg));
       return {
         unique_code: uniqueCode,
         flag,
@@ -302,14 +309,30 @@ export class TSecClient {
       ) {
         return;
       }
-      // 若上一轮 /close 已触发平台进入停机过渡态（同实例），按退避表继续轮询等待其落停，不误判为实例变更
+      // 若上一轮 /close 已触发平台进入停机过渡态（同实例，且允许平台在 stopping 期清空 container_addr），按退避表轮询等待落停
+      const liveAddrStr = JSON.stringify([...(live?.container_addr ?? [])].sort());
+      const addrMatchesOrCleared = liveAddrStr === receipt.addresses || (live?.container_addr ?? []).length === 0;
       if (
         closeDispatched &&
         matches.length === 1 &&
         this.owned.get(uniqueCode) === receipt &&
         live.container_id === receipt.id &&
-        JSON.stringify([...(live.container_addr ?? [])].sort()) === receipt.addresses &&
+        addrMatchesOrCleared &&
         (liveStatus === "stop_pending" || liveStatus === "stopping")
+      ) {
+        if (attempt < this.closeBackoffMs.length) {
+          await sleep(this.closeBackoffMs[attempt]);
+          continue;
+        }
+        throw new Error(`closeWithRetry(${uniqueCode}) failed: container remained ${liveStatus}`);
+      }
+      // 启动过渡态（start_pending/starting）且身份一致时视为可重试，不提前吊销 owned 造成孤儿容器
+      if (
+        matches.length === 1 &&
+        this.owned.get(uniqueCode) === receipt &&
+        live.container_id === receipt.id &&
+        addrMatchesOrCleared &&
+        (liveStatus === "start_pending" || liveStatus === "starting")
       ) {
         if (attempt < this.closeBackoffMs.length) {
           await sleep(this.closeBackoffMs[attempt]);
@@ -319,13 +342,13 @@ export class TSecClient {
       }
       if (matches.length !== 1 || this.owned.get(uniqueCode) !== receipt ||
           live.container_id !== receipt.id ||
-          JSON.stringify([...(live.container_addr ?? [])].sort()) !== receipt.addresses ||
+          liveAddrStr !== receipt.addresses ||
           !["running", "available"].includes(liveStatus)) {
         if (this.owned.get(uniqueCode) === receipt) this.owned.delete(uniqueCode);
         throw new Error("close skipped: instance changed or unconfirmed");
       }
 
-      let res: Response;
+      let res: { status: number; ok: boolean; text: string };
       try {
         closeDispatched = true;
         res = await this.rawFetch(`/openapi/v1/challenges/close?unique_code=${q}`, {
@@ -343,7 +366,7 @@ export class TSecClient {
       if (res.ok || res.status === 404) {
         return;
       }
-      const body = await res.text();
+      const body = res.text;
       const retryable409 =
         res.status === 409 &&
         (body.toLowerCase().includes("stop_pending") ||
@@ -370,7 +393,14 @@ export class TSecClient {
       .includes((c.container_status ?? "").toLowerCase())).map(c => c.unique_code);
   }
 
-  private async rawFetch(path: string, init: RequestInit, timeoutMs = this.requestTimeoutMs): Promise<Response> {
+  /**
+   * 覆盖「响应头 + 完整响应体读取」的单一超时窗口 fetch，避免响应头返回后响应体卡死永久挂住调度槽位。
+   */
+  private async rawFetch(
+    path: string,
+    init: RequestInit,
+    timeoutMs = this.requestTimeoutMs,
+  ): Promise<{ status: number; ok: boolean; text: string }> {
     const method = (init.method ?? "GET").toUpperCase();
     // 仅对幂等端点（GET、/submit）开启瞬态 429/5xx/断链重试；非幂等 /start 绝不盲目重试
     const retryableEndpoint =
@@ -393,11 +423,12 @@ export class TSecClient {
         const isTransientStatus =
           res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
         if (isTransientStatus && attempt < maxAttempts - 1) {
-          await res.text().catch(() => undefined);
+          await res.body?.cancel().catch(() => undefined);
           await sleep(this.transientRetryBackoffMs[attempt]);
           continue;
         }
-        return res;
+        const text = await res.text();
+        return { status: res.status, ok: res.ok, text };
       } catch (err) {
         lastErr = err;
         if (attempt < maxAttempts - 1) {

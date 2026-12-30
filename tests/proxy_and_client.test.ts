@@ -987,3 +987,79 @@ test("Wave 1 LocalLlmProxy hardening: strict /v1/chat/completions allowlist, req
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Wave 2 TSecClient hardening: 409 closed container is never treated as duplicate flag, and closeWithRetry tolerates start_pending and address-cleared stopping", async () => {
+  let listCalls = 0;
+  let closeCalls = 0;
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? "";
+    if (url.startsWith("/openapi/v1/challenges/submit")) {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { flag?: string };
+        res.writeHead(409, { "Content-Type": "application/json" });
+        if (body.flag === "flag{closed_case}") {
+          res.end(JSON.stringify({ message: "container already closed" }));
+        } else {
+          res.end(JSON.stringify({ message: "flag already submitted" }));
+        }
+      });
+      return;
+    }
+    if (url.startsWith("/openapi/v1/challenges/start")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ unique_code: "c-w2", container_id: "cid-1", container_addr: ["10.0.0.5:80"], container_status: "available" }));
+      return;
+    }
+    if (url.startsWith("/openapi/v1/challenges/close")) {
+      closeCalls += 1;
+      res.writeHead(409, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ message: "stop_pending" }));
+      return;
+    }
+    if (url === "/openapi/v1/challenges") {
+      listCalls += 1;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      // 1st list: start_pending (retryable); 2nd list: running (issues close -> 409 stop_pending);
+      // 3rd list: stopping with cleared container_addr (retryable); 4th list: stopped (confirmed!)
+      const states = [
+        { container_status: "start_pending", container_addr: ["10.0.0.5:80"] },
+        { container_status: "running", container_addr: ["10.0.0.5:80"] },
+        { container_status: "stopping", container_addr: [] },
+        { container_status: "stopped", container_addr: [] },
+      ];
+      const st = states[Math.min(listCalls - 1, states.length - 1)];
+      res.end(JSON.stringify([{ unique_code: "c-w2", name: "W2", flag_count: 1, container_id: "cid-1", ...st }]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const client = new TSecClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "tok-w2",
+      hosted: false,
+      closeBackoffMs: [10, 10, 10, 10],
+    });
+    const closedRes = await client.submitFlag("c-w2", "flag{closed_case}");
+    assert.equal(closedRes.correct, false, "409 'container already closed' MUST NOT be treated as accepted");
+    assert.equal(closedRes.duplicate, false);
+    assert.equal(closedRes.invalid_state, true);
+
+    const dupRes = await client.submitFlag("c-w2", "flag{real_dup}");
+    assert.equal(dupRes.correct, true);
+    assert.equal(dupRes.duplicate, true);
+
+    await client.startChallenge("c-w2");
+    await client.closeWithRetry("c-w2");
+    assert.equal(closeCalls, 1);
+    assert.equal(listCalls, 4);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});

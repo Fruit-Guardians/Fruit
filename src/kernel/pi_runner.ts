@@ -367,7 +367,17 @@ export class PiRpcWorker {
     return this.stderrChunks.join("");
   }
 
+  /**
+   * 真实 OS 子进程存活态（专供 Watchdog / AttemptLease / CollabRuntime 关闭确认语义使用）：
+   * 只要子进程尚未真正触发 `exit` / `error`，即使已开始 `shutdown()` 仍返回 `true`，
+   * 彻底消除「调用 shutdown 瞬间即谎称已退出」的状态机漏洞。
+   */
   isRunning(): boolean {
+    return this.child !== null && !this.exited;
+  }
+
+  /** 是否仍可安全接收新的 RPC 命令（子进程存活、未进入主动关停且 stdin 可写） */
+  canAcceptCommands(): boolean {
     const stdin = this.child?.stdin;
     return (
       this.child !== null &&
@@ -479,10 +489,16 @@ export class PiRpcWorker {
       ...extensionPaths.flatMap((p) => ["-e", p]),
     ];
 
-    // 洁净室子进程环境：物理剥离全部真实平台 Token 与 LLM 密钥，锁死 Git 目录天花板防向上修改宿主仓库，并确保 127.0.0.1 绕过外部代理
+    // 洁净室子进程环境：物理剥离全部真实平台 Token 与 LLM 密钥，锁死 Git 目录天花板防向上修改宿主仓库，并同时同步 NO_PROXY 与小写 no_proxy 绕过外部代理
     const childEnv: NodeJS.ProcessEnv = stripSensitiveEnv(process.env);
     childEnv.FRUIT_WORKER_CONFIG = this.workerConfigPath;
-    childEnv.NO_PROXY = childEnv.NO_PROXY ? `${childEnv.NO_PROXY},127.0.0.1,localhost` : "127.0.0.1,localhost";
+    const mergedNoProxy = childEnv.NO_PROXY
+      ? `${childEnv.NO_PROXY},127.0.0.1,localhost`
+      : childEnv.no_proxy
+        ? `${childEnv.no_proxy},127.0.0.1,localhost`
+        : "127.0.0.1,localhost";
+    childEnv.NO_PROXY = mergedNoProxy;
+    childEnv.no_proxy = mergedNoProxy;
     const gitCeiling = buildGitCeilingDirectories(
       this.options.challengeDir,
       this.options.workerDir,
@@ -493,10 +509,12 @@ export class PiRpcWorker {
     }
 
     const piBin = resolvePiBinary(this.options.piBinary);
+    // POSIX 下使用 detached: true 让子进程自成独立进程组，shutdown 时按 -pid 整组清理，避免 bash 孙进程（如 sleep/curl）成为孤儿残留
     this.child = spawn(piBin, args, {
       cwd: this.options.workerDir,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
 
     // 防御子进程关闭瞬间并发写入触发 EPIPE / ERR_STREAM_WRITE_AFTER_END 未捕获 error 事件导致主进程崩溃
@@ -515,8 +533,17 @@ export class PiRpcWorker {
       if (this.stderrChunks.length > 50) this.stderrChunks.shift();
     });
 
+    const releaseChildStreams = (childProc: ChildProcess | null) => {
+      this.stdoutBuf = Buffer.alloc(0);
+      if (!childProc) return;
+      try { childProc.stdin?.destroy(); } catch { /* ignore */ }
+      try { childProc.stdout?.destroy(); } catch { /* ignore */ }
+      try { childProc.stderr?.destroy(); } catch { /* ignore */ }
+    };
+
     this.child.on("error", (spawnErr) => {
       this.exited = true;
+      releaseChildStreams(this.child);
       const err = new Error(`Pi worker ${this.workerId} spawn error: ${spawnErr.message}`);
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
@@ -527,9 +554,10 @@ export class PiRpcWorker {
 
     this.child.on("exit", (code, signal) => {
       this.exited = true;
+      releaseChildStreams(this.child);
       const stderrText = this.getStderr();
       // 非预期异常退出时落盘 stderr.log，便于事后定位依赖缺失/崩溃/OOM
-      if (!this.intentionalShutdown && code !== 0 && stderrText.trim().length > 0) {
+      if (!this.intentionalShutdown && (code !== 0 || signal !== null) && stderrText.trim().length > 0) {
         try {
           fs.writeFileSync(path.join(this.options.workerDir, "stderr.log"), stderrText, "utf-8");
         } catch {
@@ -560,14 +588,32 @@ export class PiRpcWorker {
     }
   }
 
-  // 纯字节级 LF（0x0a）拆帧：兼容 \r\n，绝不被 JSON 字符串内的 U+2028/U+2029 错误切行
+  // 纯字节级 LF（0x0a）拆帧：兼容 \r\n，绝不被 JSON 字符串内的 U+2028/U+2029 错误切行；
+  // 附单行 16MB 上限与 ArrayBuffer 显式释放，杜绝异常巨帧导致 L0 内存泄漏
+  private droppingOversizedLine = false;
   private consumeStdoutChunk(chunk: Buffer): void {
-    this.stdoutBuf = Buffer.concat([this.stdoutBuf, chunk]);
+    const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
+    if (this.droppingOversizedLine) {
+      const nl = chunk.indexOf(0x0a);
+      if (nl === -1) return;
+      this.droppingOversizedLine = false;
+      chunk = chunk.subarray(nl + 1);
+      if (chunk.length === 0) return;
+    }
+    this.stdoutBuf = this.stdoutBuf.length === 0 ? chunk : Buffer.concat([this.stdoutBuf, chunk]);
     while (true) {
       const lfIdx = this.stdoutBuf.indexOf(0x0a); // Pure byte-level LF (\n) framing
-      if (lfIdx === -1) break;
+      if (lfIdx === -1) {
+        if (this.stdoutBuf.length > MAX_RPC_LINE_BYTES) {
+          this.stdoutBuf = Buffer.alloc(0);
+          this.droppingOversizedLine = true;
+        }
+        break;
+      }
       let lineBuf = this.stdoutBuf.subarray(0, lfIdx);
-      this.stdoutBuf = this.stdoutBuf.subarray(lfIdx + 1);
+      this.stdoutBuf = lfIdx === this.stdoutBuf.length - 1
+        ? Buffer.alloc(0)
+        : this.stdoutBuf.subarray(lfIdx + 1);
       if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
         lineBuf = lineBuf.subarray(0, lineBuf.length - 1);
       }
@@ -581,6 +627,14 @@ export class PiRpcWorker {
       }
       this.handleRpcRecord(record);
     }
+    // 防止 subarray 长期钉住超大底层 ArrayBuffer
+    if (
+      this.stdoutBuf.length > 0 &&
+      this.stdoutBuf.buffer.byteLength > 65_536 &&
+      this.stdoutBuf.buffer.byteLength > this.stdoutBuf.length * 4
+    ) {
+      this.stdoutBuf = Buffer.from(this.stdoutBuf);
+    }
   }
 
   private handleRpcRecord(record: Record<string, unknown>): void {
@@ -589,10 +643,14 @@ export class PiRpcWorker {
     const recType = typeof record.type === "string" ? record.type : "";
     const isVerboseDelta = recType === "message_update" || recType === "tool_execution_update";
     if (!isVerboseDelta || process.env.FRUIT_DEBUG === "1") {
-      fs.appendFileSync(
-        this.tracePath,
-        `${JSON.stringify({ ts: Date.now(), workerId: this.workerId, ...record })}\n`,
-      );
+      try {
+        fs.appendFileSync(
+          this.tracePath,
+          `${JSON.stringify({ ts: Date.now(), workerId: this.workerId, ...record })}\n`,
+        );
+      } catch {
+        // 磁盘满或目录已清理时绝不从 stdout 回调抛未捕获异常打崩 L0
+      }
     }
 
     if (record.type === "response" && typeof record.id === "string") {
@@ -653,15 +711,7 @@ export class PiRpcWorker {
 
   async sendCommand(cmd: Record<string, unknown>, timeoutMs = 30_000): Promise<Record<string, unknown>> {
     const stdin = this.child?.stdin;
-    if (
-      !this.child ||
-      this.exited ||
-      this.intentionalShutdown ||
-      !stdin ||
-      stdin.destroyed ||
-      stdin.writableEnded ||
-      !stdin.writable
-    ) {
+    if (!this.canAcceptCommands() || !stdin) {
       throw new Error(`Pi worker ${this.workerId} is not running`);
     }
     const id = `req-${++this.reqCounter}`;
@@ -672,6 +722,7 @@ export class PiRpcWorker {
         this.pending.delete(id);
         reject(new Error(`RPC command ${String(cmd.type)} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
+      timer.unref?.();
 
       const failPending = (err: Error) => {
         clearTimeout(timer);
@@ -722,6 +773,7 @@ export class PiRpcWorker {
         if (idx !== -1) this.settledWaiters.splice(idx, 1);
         reject(new Error(`Worker ${this.workerId} timed out waiting for agent_settled (${timeoutMs}ms)`));
       }, timeoutMs);
+      timer.unref?.();
 
       cleanupWaiter = () => {
         clearTimeout(timer);
@@ -751,13 +803,18 @@ export class PiRpcWorker {
   }
 
   async steer(message: string): Promise<void> {
-    if (!this.isRunning()) return;
+    // 主动关停期间并发 steer 安全静默退出（与 P1-13 关停无未捕获异常契约兼容）；
+    // 但若子进程意外死亡或 stdin 不可写，必须显式抛错，禁止把未投递的 urgent steer 谎报为成功！
+    if (this.intentionalShutdown) return;
+    if (!this.canAcceptCommands()) {
+      throw new Error(`Pi worker ${this.workerId} is not accepting commands`);
+    }
     await this.sendCommand({ type: "steer", message }, 15_000);
   }
 
   async abort(): Promise<void> {
     this.abortRequested = true;
-    if (!this.isRunning()) return;
+    if (!this.canAcceptCommands()) return;
     try {
       await this.sendCommand({ type: "abort" }, 10_000);
     } catch {
@@ -770,9 +827,9 @@ export class PiRpcWorker {
    * 避免 abort 尚未落地就发总结指令导致撞上 `stop=aborted, outTok=0` 竞态。
    */
   async waitForIdleAfterAbort(timeoutMs = 2_500): Promise<void> {
-    if (!this.isRunning()) return;
+    if (!this.canAcceptCommands()) return;
     const deadline = Date.now() + Math.max(200, timeoutMs);
-    while (this.isRunning() && Date.now() < deadline) {
+    while (this.canAcceptCommands() && Date.now() < deadline) {
       try {
         const st = await this.sendCommand({ type: "get_state" }, 2_000);
         if (st.isStreaming !== true && st.isCompacting !== true) return;
@@ -791,10 +848,26 @@ export class PiRpcWorker {
     this.intentionalShutdown = true;
     this.shutdownPromise = (async () => {
       if (!this.child || this.exited) {
+        this.stdoutBuf = Buffer.alloc(0);
         killPtyServer(this.challengeCode, this.workerId);
         return;
       }
       const child = this.child;
+      const killTree = (sig: NodeJS.Signals) => {
+        if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+          try {
+            process.kill(-child.pid, sig);
+            return;
+          } catch {
+            // Fall back to direct child signal if process group already gone
+          }
+        }
+        try {
+          child.kill(sig);
+        } catch {
+          // Ignore already dead
+        }
+      };
       const exitPromise = new Promise<void>((resolve) => {
         if (this.exited) {
           resolve();
@@ -805,20 +878,20 @@ export class PiRpcWorker {
       });
       try {
         child.stdin?.end();
-        child.kill("SIGTERM");
       } catch {
-        // Ignore already dead
+        // Ignore already ended
       }
+      killTree("SIGTERM");
       const timer = setTimeout(() => {
-        try {
-          if (!this.exited) child.kill("SIGKILL");
-        } catch {
-          // Ignore
-        }
+        if (!this.exited) killTree("SIGKILL");
       }, graceMs);
       timer.unref();
       await exitPromise;
       clearTimeout(timer);
+      this.stdoutBuf = Buffer.alloc(0);
+      try { child.stdin?.destroy(); } catch { /* ignore */ }
+      try { child.stdout?.destroy(); } catch { /* ignore */ }
+      try { child.stderr?.destroy(); } catch { /* ignore */ }
       killPtyServer(this.challengeCode, this.workerId);
     })();
     return this.shutdownPromise;

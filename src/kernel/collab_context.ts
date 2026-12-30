@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   isCleanIsolatedPath,
+  isHarnessInternalRef,
   type CollabMessageRecord,
   type CollabMode,
   type CollabTaskRecord,
@@ -179,7 +180,8 @@ export function prepareCleanForkSnapshot(
     return { ok: false, error: "Source session file missing valid session header." };
   }
 
-  // 从尾部回溯验证：若最后的 assistant 消息声明了 toolCall/tool_use，检查其全部 callId 是否都已有匹配的 toolResult
+  // 从尾部回溯验证：越过末尾 toolResult 与尾随 user（如中断/steer 残帧）定位最近一条 assistant 消息，
+  // 若其声明了 toolCall/tool_use 但存在未闭环 callId，连同其后半截记录一并裁除，杜绝 400 协议错
   let endIdx = parsed.length;
   while (endIdx > 1) {
     let lastMsgIdx = endIdx - 1;
@@ -203,6 +205,10 @@ export function prepareCleanForkSnapshot(
         scan -= 1;
         continue;
       }
+      if (msg.role === "user") {
+        scan -= 1;
+        continue;
+      }
       break;
     }
 
@@ -219,7 +225,7 @@ export function prepareCleanForkSnapshot(
     const allMatched = requiredIds.every((id) => matchedToolCallIds.has(id));
     if (allMatched) break;
 
-    // 存在未闭环的在途 toolCall：回退裁掉该条 assistant 及其后的半截记录
+    // 存在未闭环的在途 toolCall：回退裁掉该条 assistant 及其后的半截/尾随记录
     endIdx = scan;
   }
 
@@ -271,7 +277,8 @@ export function buildTeammateInitialPrompt(opts: {
   if (spec.focus_files?.length) {
     const excerpts: string[] = [];
     for (const rel of spec.focus_files.slice(0, 6)) {
-      if (isCleanIsolatedPath(challengeDir, rel) && isClean) continue;
+      if (isHarnessInternalRef(challengeDir, rel)) continue;
+      if (isClean && isCleanIsolatedPath(challengeDir, rel)) continue;
       const content = judgeReadFileRef(challengeDir, rel, 100);
       if (!content.startsWith("Error:")) excerpts.push(content);
     }
@@ -349,6 +356,10 @@ export interface ManagedTeamMember {
   lastActiveAtMs: number;
   lastActiveSeq: number;
   turns: number;
+  /** 跨 LRU 重建累计的历史轮次、槽位序号与最大轮次预算 */
+  priorTurns?: number;
+  laneIndex?: number;
+  maxTurns?: number;
   lastAction?: string;
   lastTurnOutcome?: WorkerTurnOutcome;
   lastReport?: string;
@@ -360,6 +371,8 @@ export interface ManagedTeamMember {
   closeRequested: boolean;
   closeReason?: string;
   closeError?: string;
+  /** 清理纪元号：用于取代 `!member.closing`，彻底消除微任务时序丢弃晚到退出确认的竞态 */
+  cleanupEpoch?: number;
   /** 物理关闭进行中标记：cleanupWorker 真正确认退出前仍计入物理热池上限 maxWarmWorkers（R2-5） */
   closing: boolean;
   closingPromise: Promise<void> | null;
@@ -372,13 +385,14 @@ export function toCollabMemberSnapshot(
   nowMs: number,
   contextTokens: number,
 ): CollabMemberSnapshot {
+  const liveTurns = m.worker ? (m.priorTurns ?? 0) + m.worker.getTurnCount() : m.turns;
   return {
     worker_id: m.workerId,
     title: m.title,
     mode: m.mode,
     status: m.status,
     tier: m.tier,
-    turns: m.worker ? Math.max(m.turns, m.worker.getTurnCount()) : m.turns,
+    turns: Math.max(m.turns, liveTurns),
     elapsed_sec: Math.max(0, Math.round((nowMs - m.startedAtMs) / 1000)),
     context_tokens: contextTokens,
     ...(m.parentWorkerId ? { parent_worker_id: m.parentWorkerId } : {}),

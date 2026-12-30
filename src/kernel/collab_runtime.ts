@@ -29,6 +29,7 @@ import {
   CollabEventBus,
   collectBudgetedLeadUpdates,
   confirmMemberCleanup,
+  dispatchMailboxRecipients,
   routeCollabInternalRequest,
   withBoundedTimeout,
   type CloseMemberResult,
@@ -205,20 +206,31 @@ export class CollabRuntime {
     }
   }
 
-  /** 仅在 `withCapacityLock` 内调用：优先等待正在关闭的进程物理退出，再按单调 LRU 淘汰最老 idle 成员（R2-5） */
+  /** 仅在 `withCapacityLock` 内调用：优先收敛关闭中/已退出的未确认成员，再按单调 LRU 淘汰 idle 成员（跳过单次淘汰失败继续尝试候选） */
   private async ensureWarmCapacityLocked(): Promise<void> {
+    const failedEvicts = new Set<string>();
     while (this.liveWarmMembers().length + this.reservedWarmSlots > this.maxWarmWorkers) {
       const closingMember = Array.from(this.members.values()).find((m) => m.closing && m.closingPromise);
       if (closingMember?.closingPromise) {
         await closingMember.closingPromise;
         continue;
       }
+      // 若曾有 close_unconfirmed 成员的 OS 进程此刻已退出，先重跑完整 cleanupWorker 释放热槽与 Lease/Watchdog 追踪
+      const exitedUnconfirmed = Array.from(this.members.values()).find(
+        (m) => m.status === "close_unconfirmed" && !failedEvicts.has(m.workerId) && (!m.worker || !m.worker.isRunning()),
+      );
+      if (exitedUnconfirmed) {
+        const recheck = await this.closeMember(exitedUnconfirmed.workerId, exitedUnconfirmed.closeReason ?? "recheck_exited");
+        if (recheck.status !== "closed") failedEvicts.add(exitedUnconfirmed.workerId);
+        continue;
+      }
       const oldestIdle = Array.from(this.members.values())
-        .filter((m) => m.status === "idle" && !m.closeRequested && !m.closing)
+        .filter((m) => m.status === "idle" && !m.closeRequested && !m.closing && !failedEvicts.has(m.workerId))
         .sort((a, b) => a.lastActiveSeq - b.lastActiveSeq)[0];
       if (!oldestIdle) break;
+      oldestIdle.priorTurns = Math.max(oldestIdle.priorTurns ?? 0, oldestIdle.turns);
       const evictRes = await this.closeMember(oldestIdle.workerId, "lru_warm_eviction");
-      if (evictRes.status !== "closed") break;
+      if (evictRes.status !== "closed") failedEvicts.add(oldestIdle.workerId);
     }
   }
 
@@ -271,7 +283,17 @@ export class CollabRuntime {
     const runTurn = async (): Promise<void> => {
       const w = member.worker;
       if (!w || !w.isRunning()) {
-        member.status = "closed";
+        if (!this.shuttingDown && !member.closeRequested) {
+          member.status = "error";
+          member.lastReport = "Error: worker exited before turn started";
+          const cleanupSt = await this.finalizeWorkerCleanup(member, w, this.closeBudgetMs);
+          if (cleanupSt === "closed") member.status = "error";
+          this.flushPendingWakeQueue();
+          this.events.push({ kind: "worker_error", worker_id: member.workerId, summary: `${member.workerId} exited before turn started`, artifact_path: member.artifactPath });
+        } else {
+          await this.finalizeWorkerCleanup(member, w, this.closeBudgetMs);
+          this.events.notifyAll();
+        }
         return;
       }
       let currentPrompt: string | undefined = promptMessage;
@@ -282,7 +304,7 @@ export class CollabRuntime {
           const remMs = Math.max(15_000, this.opts.getDeadlineMs() - Date.now() - 8_000);
           // 遵循真实题目剩余预算，不再施加 900s(15m) 假上限提前腰斩长程深度会话
           const reply = await w.promptAndWait(msgToSend, remMs);
-          member.turns = Math.max(member.turns, w.getTurnCount());
+          member.turns = Math.max(member.turns, (member.priorTurns ?? 0) + w.getTurnCount());
           this.touchMember(member);
           this.refreshArtifacts(member);
           const settlement = buildIdleSettlementPayload({
@@ -324,6 +346,8 @@ export class CollabRuntime {
             full_report_path: settlement.fullReportPath,
           });
           member.status = "idle";
+          // 先排空 pendingWakeQueue 再推送事件，确保 waitEvents(mode="all") 不会在队首刚要被唤醒的窗口误判 all_settled
+          this.flushPendingWakeQueue();
           this.opts.onCollabEventLog?.("worker_idle", {
             worker_id: member.workerId, turns: member.turns, turn_outcome: settlement.turnOutcome,
             stop_reason: settlement.stopReason ?? null, truncated: settlement.truncated, raw_chars: settlement.rawChars,
@@ -336,30 +360,30 @@ export class CollabRuntime {
             ...(settlement.truncated ? { truncated: true, raw_chars: settlement.rawChars, full_report_path: settlement.fullReportPath } : {}),
             message_seq: posted.ok ? posted.message.seq : undefined, task_id: member.currentTaskId, artifact_path: member.artifactPath,
           });
-          this.flushPendingWakeQueue();
           return;
         } catch (err) {
-          member.turns = Math.max(member.turns, w.getTurnCount());
+          member.turns = Math.max(member.turns, (member.priorTurns ?? 0) + w.getTurnCount());
           this.refreshArtifacts(member);
           if (!member.closeRequested && !this.shuttingDown) {
             const errMsg = err instanceof Error ? err.message : String(err);
             member.status = "error";
             member.lastReport = `Error: ${errMsg.slice(0, 400)}`;
             if (this.opts.store.acceptedFlagCount() < this.opts.challenge.flag_count) this.opts.onWorkerErrorTag?.();
+            const cleanupStatus = await this.finalizeWorkerCleanup(member, w, this.closeBudgetMs);
+            if (cleanupStatus === "closed") member.status = "error";
+            this.flushPendingWakeQueue();
             this.events.push({
               kind: "worker_error", worker_id: member.workerId,
               summary: `${member.workerId} (${member.title}) errored: ${errMsg.slice(0, 180)}`,
               artifact_path: member.artifactPath,
             });
-            const cleanupStatus = await this.finalizeWorkerCleanup(member, w, this.closeBudgetMs);
-            if (cleanupStatus === "closed") member.status = "error";
-            this.flushPendingWakeQueue();
           }
           return;
         }
       }
       if (member.closeRequested && member.status === "running" && !member.closing) {
         member.status = w.isRunning() ? "close_unconfirmed" : "closed";
+        this.events.notifyAll();
       }
     };
 
@@ -371,10 +395,15 @@ export class CollabRuntime {
   private wakeMemberWithInbox(
     member: ManagedTeamMember,
   ): "woken_from_idle" | "queued_at_capacity" | "queued_running" | "no_unread" {
-    if (member.status === "idle" && this.effectiveActiveCount() >= this.maxActiveWorkers) {
+    if (this.shuttingDown || member.closeRequested || member.closing) return "no_unread";
+    const canWakeIdle = member.status === "idle" && Boolean(member.worker?.isRunning());
+    const canQueueRunning = member.status === "running";
+    if (!canWakeIdle && !canQueueRunning) return "no_unread";
+    if (canWakeIdle && this.effectiveActiveCount() >= this.maxActiveWorkers) {
       if (!this.pendingWakeQueue.includes(member.workerId)) this.pendingWakeQueue.push(member.workerId);
       return "queued_at_capacity";
     }
+    // 先校验状态前置条件再消费信箱，防止 closing/closed 成员把未读消息凭空吞掉
     const unread = this.mailbox.drainUnread(member.workerId);
     if (unread.length === 0) return "no_unread";
     const prompt = [
@@ -382,16 +411,13 @@ export class CollabRuntime {
       "",
       "Respond to or act on the message(s) above using your warm session context. When done, provide a clear updated report.",
     ].join("\n");
-    if (member.status === "idle" && member.worker?.isRunning() && !member.closeRequested && !member.closing && !this.shuttingDown) {
+    if (canWakeIdle) {
       this.opts.onCollabEventLog?.("worker_wake", { worker_id: member.workerId, messages: unread.length });
       this.startMemberTurn(member, prompt);
       return "woken_from_idle";
     }
-    if (member.status === "running") {
-      member.pendingWakeMessages.push(prompt);
-      return "queued_running";
-    }
-    return "no_unread";
+    member.pendingWakeMessages.push(prompt);
+    return "queued_running";
   }
 
   /** 原子校验容量、预留槽位并注册新成员占位（`spawnMembers` 与 `forkMember` 统一准入点） */
@@ -459,7 +485,10 @@ export class CollabRuntime {
       } finally {
         this.reservedActiveSlots -= 1;
         this.reservedWarmSlots -= 1;
-        if (!committed) this.usedSpawnQuota = Math.max(0, this.usedSpawnQuota - 1);
+        if (!committed) {
+          this.usedSpawnQuota = Math.max(0, this.usedSpawnQuota - 1);
+          this.flushPendingWakeQueue();
+        }
       }
     });
   }
@@ -482,11 +511,14 @@ export class CollabRuntime {
           this.usedSpawnQuota = Math.max(0, this.usedSpawnQuota - 1);
           return { ok: false, error: "Runtime shut down before spawning teammate." };
         }
+        const laneIndex = (seq - 1) % this.maxActiveWorkers;
+        member.laneIndex = laneIndex;
+        member.maxTurns = maxTurns;
         let spawnedWorker: PiRpcWorker | null = null;
         try {
           spawnedWorker = await this.opts.spawnWorker(
             member.runtimeWorkerId,
-            this.buildSpawnOpts(member, (seq - 1) % this.maxActiveWorkers, maxTurns, { forkFromSessionPath }),
+            this.buildSpawnOpts(member, laneIndex, maxTurns, { forkFromSessionPath }),
           );
         } catch (err) {
           member.status = "error";
@@ -651,7 +683,7 @@ export class CollabRuntime {
         try {
           w = await this.opts.spawnWorker(
             member.runtimeWorkerId,
-            this.buildSpawnOpts(member, 0, 150, { resumeSessionPath: member.sessionFile }),
+            this.buildSpawnOpts(member, member.laneIndex ?? 0, member.maxTurns ?? 150, { resumeSessionPath: member.sessionFile }),
           );
         } catch {
           member.status = "closed";
@@ -708,7 +740,11 @@ export class CollabRuntime {
         return { ok: false, undelivered: [`${direct.workerId}:offline`], error: `Recipient '${direct.workerId}' is ${direct.closing ? "closing" : direct.status} and cannot receive messages.` };
       }
     }
-    const excludeRecipients = new Set(Array.from(this.members.values()).filter((m) => this.isMemberPermanentlyOffline(m, senderId)).map((m) => m.workerId));
+    const excludeRecipients = new Set(
+      Array.from(this.members.values())
+        .filter((m) => (targetKey === "all" && m.status === "closed") || this.isMemberPermanentlyOffline(m, senderId))
+        .map((m) => m.workerId),
+    );
     const kind: CollabMessageKind =
       input.kind === "finding" || input.kind === "question" || input.kind === "directive" ||
       input.kind === "handoff" || input.kind === "update"
@@ -727,57 +763,17 @@ export class CollabRuntime {
       ...(msg.truncated ? { truncated: true, raw_chars: msg.raw_chars, full_report_path: msg.full_report_path ?? null } : {}),
     });
 
-    const delivered: string[] = [];
-    const undelivered: string[] = [];
-    for (const rcpt of posted.recipients) {
-      if (rcpt === "lead") {
-        this.events.push({
-          kind: "worker_message", worker_id: senderId,
-          summary: `[${msg.kind}] ${senderId} -> lead: ${msg.content.slice(0, 180)}`,
-          message: msg, message_seq: msg.seq, task_id: msg.task_id,
-          ...(msg.truncated ? { truncated: true, raw_chars: msg.raw_chars, full_report_path: msg.full_report_path } : {}),
-        });
-        delivered.push("lead:notified");
-        continue;
-      }
-      const target = this.members.get(rcpt);
-      if (!target || target.status === "error" || target.status === "closing" || target.status === "close_unconfirmed" || target.closing) { undelivered.push(`${rcpt}:offline`); continue; }
-      if (target.status === "closed") {
-        if (senderId === "lead" && target.closeReason === "lru_warm_eviction" && (await this.resumeEvictedMember(target))) {
-          delivered.push(`${rcpt}:resumed_from_session`);
-        } else {
-          undelivered.push(`${rcpt}:offline`);
-        }
-        continue;
-      }
-      if (target.status === "idle" && target.worker?.isRunning()) {
-        delivered.push(`${rcpt}:${this.wakeMemberWithInbox(target)}`);
-      } else if (target.status === "running" && target.worker?.isRunning()) {
-        if (urgent) {
-          // 关键不变量（R2-3）：发起 steer RPC 前同步 claimInFlight，并发 inbox 消费绝不会重复投递同一条消息
-          if (!this.mailbox.claimInFlight(rcpt, msg.seq)) { delivered.push(`${rcpt}:already_delivered`); continue; }
-          const steerText = formatTeamInboxBlock([msg], this.opts.challengeDir, { blockPeerWorkers: target.mode === "clean" });
-          try {
-            await target.worker.steer(steerText);
-            this.mailbox.commitInFlight(rcpt, msg.seq);
-            delivered.push(`${rcpt}:steered_live`);
-          } catch {
-            this.mailbox.releaseInFlight(rcpt, msg.seq);
-            const latest = this.members.get(rcpt);
-            if (latest && latest.status === "idle" && latest.worker?.isRunning() && !latest.closeRequested && !latest.closing) {
-              this.wakeMemberWithInbox(latest);
-            }
-            delivered.push(`${rcpt}:steer_failed_queued`);
-          }
-        } else {
-          delivered.push(`${rcpt}:queued_for_next_tool_result`);
-        }
-      } else if (target.status === "running") {
-        delivered.push(`${rcpt}:queued_for_next_tool_result`);
-      } else {
-        undelivered.push(`${rcpt}:offline`);
-      }
-    }
+    const { delivered, undelivered } = await dispatchMailboxRecipients({
+      senderId,
+      msg,
+      recipients: posted.recipients,
+      challengeDir: this.opts.challengeDir,
+      mailbox: this.mailbox,
+      events: this.events,
+      members: this.members,
+      resumeEvicted: (m) => this.resumeEvictedMember(m),
+      wakeWithInbox: (m) => this.wakeMemberWithInbox(m),
+    });
     if (delivered.length === 0) {
       return { ok: false, message_id: msg.id, delivered: [], undelivered, error: "Message persisted in mailbox.jsonl but zero recipients were reachable for delivery." };
     }
@@ -805,7 +801,9 @@ export class CollabRuntime {
     const mode = opts?.mode === "all" ? "all" : "any";
     const filterIds = opts?.worker_ids?.length ? new Set(opts.worker_ids) : null;
     const isSolved = () => this.opts.store.acceptedFlagCount() >= this.opts.challenge.flag_count;
-    const hasRunningTargets = () => this.runningMembers().some((m) => !filterIds || filterIds.has(m.workerId));
+    const hasRunningTargets = () =>
+      this.runningMembers().some((m) => !filterIds || filterIds.has(m.workerId)) ||
+      this.pendingWakeQueue.some((id) => !filterIds || filterIds.has(id));
 
     const finish = (wokeBy: WaitWakeReason) => {
       for (const m of this.runningMembers()) {
@@ -859,25 +857,42 @@ export class CollabRuntime {
     return finish(wokeReason);
   }
 
-  private finalizeWorkerCleanup(
+  private async finalizeWorkerCleanup(
     member: ManagedTeamMember,
     worker: PiRpcWorker | undefined,
     timeoutMs: number,
     manageClosingFlag = true,
   ): Promise<CollabMemberStatus> {
-    return confirmMemberCleanup({
-      member, worker, timeoutMs, cleanupWorker: (w) => this.opts.cleanupWorker(w), manageClosingFlag,
-      onLateConfirmed: (m) => {
-        this.opts.onCollabEventLog?.("team_close_confirmed_late", { worker_id: m.workerId, reason: m.closeReason ?? null });
-        this.flushPendingWakeQueue();
-      },
-    });
+    // 串行化单成员的所有物理清理路径（error 回调 / closeMember / shutdownAll），严禁对同一 Worker 并发双调 cleanupWorker
+    if (manageClosingFlag && member.closingPromise) {
+      await member.closingPromise;
+      return member.status;
+    }
+    const runCleanup = () =>
+      confirmMemberCleanup({
+        member, worker, timeoutMs, cleanupWorker: (w) => this.opts.cleanupWorker(w), manageClosingFlag,
+        onLateConfirmed: (m) => {
+          this.opts.onCollabEventLog?.("team_close_confirmed_late", { worker_id: m.workerId, reason: m.closeReason ?? null });
+          this.flushPendingWakeQueue();
+          this.events.notifyAll();
+        },
+      });
+    if (!manageClosingFlag) return runCleanup();
+    let status: CollabMemberStatus = "close_unconfirmed";
+    let p!: Promise<void>;
+    p = (async () => {
+      try { status = await runCleanup(); } finally {
+        if (member.closingPromise === p) member.closingPromise = null;
+      }
+    })();
+    member.closingPromise = p;
+    await p;
+    return status;
   }
 
   /**
    * 显式关闭并归档指定成员（严格状态机：running/idle -> closing -> closed | close_unconfirmed）：
-   * - 仅当 `cleanupWorker` 确认退出（ok 且 !isRunning）才能进入 `closed` 并返回 ok=true；
-   * - 超时或抛错进入 `close_unconfirmed`，保持物理热池占槽与 Lease/Watchdog 追踪，绝不伪装已关闭。
+   * 仅当 `cleanupWorker` 确认退出（ok 且 !isRunning）才能进入 `closed`；即使 `close_unconfirmed` 进程已退出也须完整跑完 `cleanupWorker`。
    */
   async closeMember(workerId: string, reason = "lead_closed"): Promise<CloseMemberResult> {
     const member = this.members.get(workerId);
@@ -889,13 +904,6 @@ export class CollabRuntime {
     if (member.status === "closed") {
       return { ok: true, worker_id: workerId, status: "closed", artifact_path: member.artifactPath, message: `Worker '${workerId}' is already closed.` };
     }
-    if (member.status === "close_unconfirmed" && (!member.worker || !member.worker.isRunning())) {
-      member.status = "closed";
-      member.closeError = undefined;
-      this.flushPendingWakeQueue();
-      return { ok: true, worker_id: workerId, status: "closed", artifact_path: member.artifactPath, message: `Closed '${workerId}' (exit confirmed on recheck).` };
-    }
-
     const wasRunning = member.status === "running";
     member.closeRequested = true;
     member.closeReason = reason.slice(0, 120);
@@ -904,17 +912,12 @@ export class CollabRuntime {
     member.closing = true;
     const deadlineMs = Date.now() + this.closeBudgetMs;
     const remainingMs = () => Math.max(10, deadlineMs - Date.now());
-
     const doClose = async (): Promise<void> => {
       try {
         const w = member.worker;
         if (w && w.isRunning()) {
-          if (wasRunning) {
-            await withBoundedTimeout(w.abort(), Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), remainingMs()));
-          }
-          if (member.activeTurnPromise) {
-            await withBoundedTimeout(member.activeTurnPromise, Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), remainingMs()));
-          }
+          if (wasRunning) await withBoundedTimeout(w.abort(), Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), remainingMs()));
+          if (member.activeTurnPromise) await withBoundedTimeout(member.activeTurnPromise, Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), remainingMs()));
         }
         await this.finalizeWorkerCleanup(member, w, remainingMs(), false);
       } finally {
@@ -927,9 +930,9 @@ export class CollabRuntime {
           artifact_path: member.artifactPath ?? null,
         });
         this.flushPendingWakeQueue();
+        this.events.notifyAll();
       }
     };
-
     const p = doClose();
     member.closingPromise = p;
     await p;
@@ -937,57 +940,39 @@ export class CollabRuntime {
   }
 
   handleInternalRequest(senderId: string, subPath: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return routeCollabInternalRequest(
-      {
-        challengeDir: this.opts.challengeDir,
-        mailbox: this.mailbox,
-        taskBoard: this.taskBoard,
-        resolvePrincipal: (alias) => this.resolvePrincipal(alias),
-        setMemberCurrentTask: (wid, taskId) => { const m = this.members.get(wid); if (m) m.currentTaskId = taskId; },
-        pushTaskUnblocked: (depId, unlockedId, unlockedTitle) =>
-          this.events.push({ kind: "task_unblocked", task_id: unlockedId, summary: `Task [${unlockedId}] '${unlockedTitle}' is now unblocked (dependency [${depId}] completed).` }),
-        onCollabEventLog: this.opts.onCollabEventLog,
-        sendMessage: (sid, input) => this.sendMessage(sid, input),
-        spawnMembers: (specs) => this.spawnMembers(specs),
-        forkMember: (spec) => this.forkMember(spec),
-        waitEvents: (opts) => this.waitEvents(opts),
-        closeMember: (wid, reason) => this.closeMember(wid, reason),
-      },
-      senderId,
-      subPath,
-      body,
-    );
+    return routeCollabInternalRequest({
+      challengeDir: this.opts.challengeDir, mailbox: this.mailbox, taskBoard: this.taskBoard,
+      resolvePrincipal: (alias) => this.resolvePrincipal(alias),
+      setMemberCurrentTask: (wid, taskId) => { const m = this.members.get(wid); if (m) m.currentTaskId = taskId; },
+      pushTaskUnblocked: (depId, unlockedId, unlockedTitle) =>
+        this.events.push({ kind: "task_unblocked", task_id: unlockedId, summary: `Task [${unlockedId}] '${unlockedTitle}' is now unblocked (dependency [${depId}] completed).` }),
+      onCollabEventLog: this.opts.onCollabEventLog,
+      sendMessage: (sid, input) => this.sendMessage(sid, input),
+      spawnMembers: (specs) => this.spawnMembers(specs),
+      forkMember: (spec) => this.forkMember(spec),
+      waitEvents: (opts) => this.waitEvents(opts),
+      closeMember: (wid, reason) => this.closeMember(wid, reason),
+    }, senderId, subPath, body);
   }
 
   async shutdownAll(): Promise<void> {
     this.shuttingDown = true;
-    for (const m of this.members.values()) {
-      m.closeRequested = true;
-      m.closeReason = m.closeReason ?? "session_end";
-    }
-    if (this.inFlightLaunches.size > 0) {
-      await Promise.allSettled(Array.from(this.inFlightLaunches));
-    }
-    const pendingCloses = Array.from(this.members.values())
-      .map((m) => m.closingPromise)
-      .filter((p): p is Promise<void> => p !== null);
-    if (pendingCloses.length > 0) {
-      await Promise.allSettled(pendingCloses);
-    }
+    for (const m of this.members.values()) { m.closeRequested = true; m.closeReason = m.closeReason ?? "session_end"; }
+    if (this.inFlightLaunches.size > 0) await Promise.allSettled(Array.from(this.inFlightLaunches));
+    const pendingCloses = Array.from(this.members.values()).map((m) => m.closingPromise).filter((p): p is Promise<void> => p !== null);
+    if (pendingCloses.length > 0) await Promise.allSettled(pendingCloses);
     const toClose = Array.from(this.members.values()).filter(
       (m) => m.status === "running" || m.status === "idle" || m.status === "closing" || m.status === "close_unconfirmed" || Boolean(m.worker?.isRunning()),
     );
-    await Promise.all(
-      toClose.map(async (m) => {
-        const w = m.worker;
-        const deadlineMs = Date.now() + this.closeBudgetMs;
-        if (w && w.isRunning()) {
-          await withBoundedTimeout(w.abort(), Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), Math.max(10, deadlineMs - Date.now())));
-        }
-        await this.finalizeWorkerCleanup(m, w, Math.max(10, deadlineMs - Date.now()));
-        this.refreshArtifacts(m);
-      }),
-    );
+    await Promise.all(toClose.map(async (m) => {
+      const w = m.worker;
+      const deadlineMs = Date.now() + this.closeBudgetMs;
+      if (w && w.isRunning()) {
+        await withBoundedTimeout(w.abort(), Math.min(Math.max(40, Math.floor(this.closeBudgetMs * 0.35)), Math.max(10, deadlineMs - Date.now())));
+      }
+      await this.finalizeWorkerCleanup(m, w, Math.max(10, deadlineMs - Date.now()));
+      this.refreshArtifacts(m);
+    }));
     this.pendingWakeQueue.length = 0;
     this.events.clearWaiters();
   }

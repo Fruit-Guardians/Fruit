@@ -106,6 +106,8 @@ export async function confirmMemberCleanup(params: {
   manageClosingFlag?: boolean;
 }): Promise<CollabMemberStatus> {
   const { member, worker, timeoutMs, cleanupWorker, onLateConfirmed, manageClosingFlag = true } = params;
+  const epoch = (member.cleanupEpoch ?? 0) + 1;
+  member.cleanupEpoch = epoch;
   member.status = "closing";
   if (manageClosingFlag) member.closing = true;
   try {
@@ -129,9 +131,10 @@ export async function confirmMemberCleanup(params: {
           ? `cleanup_error: ${res.error instanceof Error ? res.error.message : String(res.error)}`.slice(0, 200)
           : "worker_still_running_after_cleanup";
     if (res.status === "timeout") {
+      // 以 cleanupEpoch 替代 `!member.closing`，避免 cleanupPromise 在 finally 重置 closing 前的微任务落地时误丢转正回调
       void cleanupPromise.then(
         () => {
-          if (member.status === "close_unconfirmed" && !member.closing && !worker.isRunning()) {
+          if (member.status === "close_unconfirmed" && member.cleanupEpoch === epoch && !worker.isRunning()) {
             member.status = "closed";
             member.closeError = undefined;
             onLateConfirmed?.(member);
@@ -421,4 +424,104 @@ export async function routeCollabInternalRequest(
   }
 
   return { ok: false, error: `Unknown collab endpoint '${subPath}'.` };
+}
+
+/**
+ * 将已落盘信箱消息投递至各可达接收者（R2-3 二阶段在途 urgent steer 租约）：
+ * - 发送前校验 `canAcceptCommands` + `claimInFlight`；
+ * - 发送完成后二次复核接收者实时状态：若发送途中已转为 `idle`，立即释放租约并从 `idle` 唤醒消费；若已死亡/关闭，释放租约并计入 `undelivered`。
+ */
+export async function dispatchMailboxRecipients(params: {
+  senderId: string;
+  msg: CollabMessageRecord;
+  recipients: string[];
+  challengeDir: string;
+  mailbox: CollabMailbox;
+  events: CollabEventBus;
+  members: Map<string, ManagedTeamMember>;
+  resumeEvicted: (member: ManagedTeamMember) => Promise<boolean>;
+  wakeWithInbox: (member: ManagedTeamMember) => string;
+}): Promise<{ delivered: string[]; undelivered: string[] }> {
+  const { senderId, msg, recipients, challengeDir, mailbox, events, members, resumeEvicted, wakeWithInbox } = params;
+  const urgent = Boolean(msg.urgent);
+  const delivered: string[] = [];
+  const undelivered: string[] = [];
+
+  for (const rcpt of recipients) {
+    if (rcpt === "lead") {
+      events.push({
+        kind: "worker_message",
+        worker_id: senderId,
+        summary: `[${msg.kind}] ${senderId} -> lead: ${msg.content.slice(0, 180)}`,
+        message: msg,
+        message_seq: msg.seq,
+        task_id: msg.task_id,
+        ...(msg.truncated ? { truncated: true, raw_chars: msg.raw_chars, full_report_path: msg.full_report_path } : {}),
+      });
+      delivered.push("lead:notified");
+      continue;
+    }
+    const target = members.get(rcpt);
+    if (!target || target.status === "error" || target.status === "closing" || target.status === "close_unconfirmed" || target.closing) {
+      undelivered.push(`${rcpt}:offline`);
+      continue;
+    }
+    if (target.status === "closed") {
+      if (senderId === "lead" && target.closeReason === "lru_warm_eviction" && (await resumeEvicted(target))) {
+        delivered.push(`${rcpt}:resumed_from_session`);
+      } else {
+        undelivered.push(`${rcpt}:offline`);
+      }
+      continue;
+    }
+    if (target.status === "idle" && target.worker?.isRunning()) {
+      delivered.push(`${rcpt}:${wakeWithInbox(target)}`);
+    } else if (target.status === "running" && target.worker?.isRunning()) {
+      if (urgent) {
+        if (!mailbox.claimInFlight(rcpt, msg.seq)) {
+          delivered.push(`${rcpt}:already_delivered`);
+          continue;
+        }
+        const steerText = formatTeamInboxBlock([msg], challengeDir, { blockPeerWorkers: target.mode === "clean" });
+        try {
+          if (typeof target.worker.canAcceptCommands === "function" && !target.worker.canAcceptCommands()) {
+            throw new Error("worker_not_accepting_commands");
+          }
+          await target.worker.steer(steerText);
+          const latest = members.get(rcpt);
+          if (
+            !latest ||
+            latest.status === "error" ||
+            latest.status === "closed" ||
+            latest.status === "closing" ||
+            latest.status === "close_unconfirmed" ||
+            !latest.worker?.isRunning()
+          ) {
+            mailbox.releaseInFlight(rcpt, msg.seq);
+            undelivered.push(`${rcpt}:offline`);
+          } else if (latest.status === "idle" && !latest.closeRequested && !latest.closing) {
+            mailbox.releaseInFlight(rcpt, msg.seq);
+            delivered.push(`${rcpt}:${wakeWithInbox(latest)}`);
+          } else {
+            mailbox.commitInFlight(rcpt, msg.seq);
+            delivered.push(`${rcpt}:steered_live`);
+          }
+        } catch {
+          mailbox.releaseInFlight(rcpt, msg.seq);
+          const latest = members.get(rcpt);
+          if (latest && latest.status === "idle" && latest.worker?.isRunning() && !latest.closeRequested && !latest.closing) {
+            wakeWithInbox(latest);
+          }
+          delivered.push(`${rcpt}:steer_failed_queued`);
+        }
+      } else {
+        delivered.push(`${rcpt}:queued_for_next_tool_result`);
+      }
+    } else if (target.status === "running") {
+      delivered.push(`${rcpt}:queued_for_next_tool_result`);
+    } else {
+      undelivered.push(`${rcpt}:offline`);
+    }
+  }
+  return { delivered, undelivered };
 }

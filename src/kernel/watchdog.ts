@@ -37,19 +37,34 @@ export class KernelWatchdog {
   installSignalHandlers(): void {
     if (this.signalHandlersInstalled) return;
     this.signalHandlersInstalled = true;
+    // 使用持续监听器拦截关停期间的重复 SIGTERM/SIGINT，避免二次信号直接强杀进程中断 `/close` 收尾
     const handle = () => {
+      if (this.shuttingDown) return;
       void this.gracefulShutdown(8_000).finally(() => process.exit(0));
     };
-    process.once("SIGTERM", handle);
-    process.once("SIGINT", handle);
+    process.on("SIGTERM", handle);
+    process.on("SIGINT", handle);
   }
 
+  isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  /** 按唯一 leaseId 追踪租约，避免同题 Pass 2 覆盖尚未确认释放的 Pass 1 租约 */
   trackLease(lease: AttemptLease): void {
-    this.activeLeases.set(lease.missionCode, lease);
+    this.activeLeases.set(lease.leaseId, lease);
   }
 
-  untrackLease(missionCode: string): void {
-    this.activeLeases.delete(missionCode);
+  untrackLease(leaseOrMissionCode: AttemptLease | string): void {
+    if (typeof leaseOrMissionCode !== "string") {
+      this.activeLeases.delete(leaseOrMissionCode.leaseId);
+      return;
+    }
+    for (const [id, lease] of this.activeLeases.entries()) {
+      if (lease.missionCode === leaseOrMissionCode) {
+        this.activeLeases.delete(id);
+      }
+    }
   }
 
   trackContainer(uniqueCode: string): void {
@@ -81,8 +96,25 @@ export class KernelWatchdog {
     this.callbacks.onShutdownStart?.();
 
     this.shutdownPromise = (async () => {
-      // 1. 优先复用活跃 AttemptLease 的单一幂等 release()；仅对明确确认关闭的资源免除兜底，
-      //    若 Lease 释放失败或超时导致远端容器处于 unconfirmed，仍在第 3 步执行一次兜底关闭。
+      const deadlineMs = Date.now() + Math.max(1_000, timeoutMs);
+      const raceBounded = async (work: Promise<unknown>, budgetMs: number): Promise<void> => {
+        const clamped = Math.max(50, budgetMs);
+        let t: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            work,
+            new Promise<void>((r) => {
+              t = setTimeout(r, clamped);
+              t.unref();
+            }),
+          ]);
+        } finally {
+          if (t) clearTimeout(t);
+        }
+      };
+
+      // 1. 优先复用活跃 AttemptLease 的单一幂等 release()；仅对明确确认关闭容器的租约免除第 3 步兜底，
+      //    若 Lease 未追踪容器或释放失败/超时，仍在第 3 步对 activeContainers 执行兜底关闭。
       const confirmedLeaseCodes = new Set<string>();
       const confirmedLeaseWorkers = new Set<string>();
       const leases = Array.from(this.activeLeases.values());
@@ -91,8 +123,7 @@ export class KernelWatchdog {
         const leaseReleaseTasks = leases.map(async (l) => {
           const workerIds = Array.from(l.activeWorkers).map((w) => w.workerId);
           const res = await l.release();
-          const containerUnconfirmed = res.unconfirmedResources.includes(`container:${l.missionCode}`);
-          if (!containerUnconfirmed) {
+          if (res.containerClosedConfirmed) {
             confirmedLeaseCodes.add(l.missionCode);
           }
           for (const wid of workerIds) {
@@ -101,11 +132,8 @@ export class KernelWatchdog {
             }
           }
         });
-        const leaseTimer = new Promise<void>((r) => {
-          const t = setTimeout(r, Math.max(2_000, Math.floor(timeoutMs * 0.7)));
-          t.unref();
-        });
-        await Promise.race([Promise.allSettled(leaseReleaseTasks), leaseTimer]);
+        const step1Budget = Math.min(Math.max(1_000, Math.floor(timeoutMs * 0.6)), Math.max(200, deadlineMs - Date.now()));
+        await raceBounded(Promise.allSettled(leaseReleaseTasks), step1Budget);
       }
       this.activeLeases.clear();
 
@@ -115,9 +143,10 @@ export class KernelWatchdog {
         (w) => !confirmedLeaseWorkers.has(w.workerId),
       );
       if (standaloneWorkers.length > 0) {
+        const remForWorkers = Math.max(200, Math.min(Math.floor(timeoutMs * 0.4), deadlineMs - Date.now()));
         const workerStops = standaloneWorkers.map(async (w) => {
           try {
-            await w.shutdown(Math.min(3_000, timeoutMs / 2));
+            await w.shutdown(Math.min(2_500, remForWorkers));
             if (!w.isRunning()) {
               this.activeWorkers.delete(w.workerId);
               this.unconfirmedWorkers.delete(w.workerId);
@@ -128,11 +157,7 @@ export class KernelWatchdog {
             this.unconfirmedWorkers.add(w.workerId);
           }
         });
-        const wTimer = new Promise<void>((r) => {
-          const t = setTimeout(r, Math.min(3_500, timeoutMs / 2));
-          t.unref();
-        });
-        await Promise.race([Promise.allSettled(workerStops), wTimer]);
+        await raceBounded(Promise.allSettled(workerStops), remForWorkers);
         for (const w of standaloneWorkers) {
           if (w.isRunning()) {
             this.unconfirmedWorkers.add(w.workerId);
@@ -165,11 +190,14 @@ export class KernelWatchdog {
             this.unconfirmedContainers.add(code);
           }
         });
-        const cTimer = new Promise<void>((r) => {
-          const t = setTimeout(r, Math.max(2_000, timeoutMs - 3_500));
-          t.unref();
-        });
-        await Promise.race([Promise.allSettled(closeResults), cTimer]);
+        const remForContainers = Math.max(500, deadlineMs - Date.now());
+        await raceBounded(Promise.allSettled(closeResults), remForContainers);
+        // 超时退出竞态时，仍在 activeContainers 中的容器必须显式记入 unconfirmedContainers，严禁静默丢失
+        for (const code of remainingCodes) {
+          if (this.activeContainers.has(code)) {
+            this.unconfirmedContainers.add(code);
+          }
+        }
       }
       for (const code of confirmedLeaseCodes) {
         this.activeContainers.delete(code);

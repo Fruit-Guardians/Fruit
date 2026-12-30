@@ -44,10 +44,14 @@ export class PlatformRetryController {
     this.consecutiveCapacityWaits = 0;
   }
 
-  /** 任意题目容器成功启动即说明平台调度已恢复，立即清零共享背压阶梯 */
-  resetBackpressure(): void {
+  /** 任意题目容器成功启动即说明平台调度已恢复，清零共享背压阶梯；若为全新分配容器，同步清零容量退避阶梯 */
+  resetBackpressure(isNewContainerStart = false): void {
     this.consecutiveBackpressure = 0;
     this.platformCooldownUntilMs = 0;
+    if (isNewContainerStart) {
+      this.consecutiveCapacityWaits = 0;
+      this.capacityCooldownUntilMs = 0;
+    }
   }
 
   hasActiveCooldown(nowMs = Date.now()): boolean {

@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { isCleanIsolatedPath, isHarnessInternalRef } from "./collab_mailbox.js";
+import { scanJsonlFile } from "./jsonl_stream.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type {
@@ -11,6 +13,7 @@ import type {
   ProfileConfig,
 } from "./types.js";
 import { sanitizeInlineText, type LogLevel } from "./ui.js";
+import { atomicWriteFileSync } from "./utils.js";
 import type { RunEventKind } from "./report.js";
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -65,15 +68,9 @@ export function readSafeFocusAttachments(
     }
     if (candidate !== rootResolved && !candidate.startsWith(rootResolved + path.sep)) continue;
     const relPath = path.relative(rootResolved, candidate);
-    // 始终禁止通过 focus_paths 窥探内部控制凭据目录；clean 模式下额外物理隔离兄弟 workers/ 与 .pinwhy/ 主观图谱
-    if (relPath === ".control" || relPath.startsWith(`.control${path.sep}`)) continue;
-    if (
-      opts.blockPeerWorkers &&
-      (relPath === "workers" ||
-        relPath.startsWith(`workers${path.sep}`) ||
-        relPath === ".pinwhy" ||
-        relPath.startsWith(`.pinwhy${path.sep}`))
-    ) {
+    // 始终禁止通过 focus_paths 窥探内部控制凭据与底层遥测；clean 模式下额外物理隔离兄弟 workers/、.pinwhy/、mailbox.jsonl 与同僚产物
+    if (isHarnessInternalRef(rootResolved, relPath)) continue;
+    if (opts.blockPeerWorkers && isCleanIsolatedPath(rootResolved, relPath)) {
       continue;
     }
     try {
@@ -144,45 +141,41 @@ export function writeDelegateArtifact(opts: {
     const rawObservations: string[] = [];
     let obsBytes = 0;
     const MAX_OBS_BYTES = 12_000;
-    if (fs.existsSync(opts.tracePath)) {
-      const lines = fs.readFileSync(opts.tracePath, "utf-8").split("\n");
-      for (const line of lines) {
-        if (!line.includes(opts.subId)) continue;
-        try {
-          const rec = JSON.parse(line) as Record<string, unknown>;
-          if (rec.workerId !== opts.subId) continue;
-          const t = String(rec.type ?? "");
-          if (t === "tool_execution_start") {
-            const toolName = String(rec.toolName ?? rec.name ?? "tool");
-            const argsStr = JSON.stringify(rec.args ?? {}).slice(0, 240);
-            const entry = `- [CALL ${toolName}] \`${argsStr}\``;
-            if (obsBytes + entry.length <= MAX_OBS_BYTES) {
-              rawObservations.push(entry);
-              obsBytes += entry.length;
-            }
-          } else if (t === "message_end") {
-            const msg = rec.message as Record<string, unknown> | undefined;
-            if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
-              const txt = msg.content
-                .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
-                .map((b) => b.text)
-                .join("\n")
-                .trim()
-                .slice(0, 600);
-              if (txt) {
-                const entry = `  - [RESULT ${String(msg.toolName ?? "tool")}] ${txt.replace(/\n+/g, " | ")}`;
-                if (obsBytes + entry.length <= MAX_OBS_BYTES) {
-                  rawObservations.push(entry);
-                  obsBytes += entry.length;
-                }
+    scanJsonlFile<Record<string, unknown>>(
+      opts.tracePath,
+      (rec) => {
+        if (rec.workerId !== opts.subId) return;
+        const t = String(rec.type ?? "");
+        if (t === "tool_execution_start") {
+          const toolName = String(rec.toolName ?? rec.name ?? "tool");
+          const argsStr = JSON.stringify(rec.args ?? {}).slice(0, 240);
+          const entry = `- [CALL ${toolName}] \`${argsStr}\``;
+          if (obsBytes + entry.length <= MAX_OBS_BYTES) {
+            rawObservations.push(entry);
+            obsBytes += entry.length;
+          }
+        } else if (t === "message_end") {
+          const msg = rec.message as Record<string, unknown> | undefined;
+          if (msg?.role === "toolResult" && Array.isArray(msg.content)) {
+            const txt = msg.content
+              .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+              .map((b) => b.text)
+              .join("\n")
+              .trim()
+              .slice(0, 600);
+            if (txt) {
+              const entry = `  - [RESULT ${String(msg.toolName ?? "tool")}] ${txt.replace(/\n+/g, " | ")}`;
+              if (obsBytes + entry.length <= MAX_OBS_BYTES) {
+                rawObservations.push(entry);
+                obsBytes += entry.length;
               }
             }
           }
-        } catch {
-          // Ignore malformed lines
         }
-      }
-    }
+        if (obsBytes >= MAX_OBS_BYTES) return false;
+      },
+      { preFilter: (raw) => raw.includes(opts.subId), followSymlinks: true },
+    );
 
     const doc = [
       `# Delegate Artifact: ${opts.subId}`,
@@ -199,7 +192,7 @@ export function writeDelegateArtifact(opts: {
       "",
     ].join("\n");
 
-    fs.writeFileSync(fullPath, doc, "utf-8");
+    atomicWriteFileSync(fullPath, doc);
     return path.relative(opts.challengeDir, fullPath);
   } catch {
     return undefined;
@@ -215,6 +208,8 @@ export interface DelegateHandlerContext {
   proxyPort: number;
   proxyAuthToken?: string;
   getDeadlineMs: () => number;
+  /** 可选取消探针（父 Worker 退出或 Watchdog 进入关停时为 true），阻断排队或链式续跑继续派发 */
+  isCancelled?: () => boolean;
   log: (level: LogLevel, scope: string, message: string) => void;
   recordEvent?: (level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>) => void;
   onAction: (action: string) => void;
@@ -284,8 +279,9 @@ export function createDelegateHandler(
     const advisorSystemPrompt =
       "You are an expert offensive security advisor. Diagnose why the worker is stuck and propose concrete, non-destructive minimal verification steps. Be concise.";
 
-    const sendAdvisorCall = async (userContent: unknown) =>
-      fetch(`http://127.0.0.1:${ctx.proxyPort}/v1/chat/completions`, {
+    const sendAdvisorCall = async (userContent: unknown) => {
+      const advisorTimeoutMs = Math.max(5_000, Math.min(150_000, ctx.getDeadlineMs() - Date.now()));
+      return fetch(`http://127.0.0.1:${ctx.proxyPort}/v1/chat/completions`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -302,8 +298,9 @@ export function createDelegateHandler(
             { role: "user", content: userContent },
           ],
         }),
-        signal: AbortSignal.timeout(150_000),
+        signal: AbortSignal.timeout(advisorTimeoutMs),
       });
+    };
 
     try {
       const initialUserContent =
@@ -368,11 +365,17 @@ export function createDelegateHandler(
     flags_found?: number;
     error?: string;
   }> => {
+    if (ctx.isCancelled?.()) {
+      return { role: item.role, ok: false, summary: "Cancelled: parent worker or run is shutting down.", error: "cancelled", flags_found: 0 };
+    }
     if (ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) {
       return { role: item.role, ok: true, summary: "Skipped: all required flags already captured.", flags_found: 0 };
     }
     await acquireSlot();
     try {
+      if (ctx.isCancelled?.()) {
+        return { role: item.role, ok: false, summary: "Cancelled: parent worker or run is shutting down.", error: "cancelled", flags_found: 0 };
+      }
       if (ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) {
         return { role: item.role, ok: true, summary: "Skipped: all required flags already captured.", flags_found: 0 };
       }
@@ -435,10 +438,21 @@ export function createDelegateHandler(
         ].join("\n");
 
         const subTimeoutMs = Math.min(90_000, Math.max(15_000, ctx.getDeadlineMs() - Date.now()));
-        await subWorker.promptAndWait(subPrompt, subTimeoutMs).catch(() => undefined);
-        const fullText = subWorker.getLastAssistantText() || "(subagent returned no text)";
-        const summary = fullText.slice(0, 1800);
+        let promptErr: string | undefined;
+        try {
+          await subWorker.promptAndWait(subPrompt, subTimeoutMs);
+        } catch (err) {
+          promptErr = err instanceof Error ? err.message : String(err);
+          if (subWorker.isRunning()) {
+            await subWorker.abort().catch(() => undefined);
+          }
+        }
         const flagsFound = Math.max(0, ctx.store.acceptedFlagCount() - flagsBefore);
+        const ok = !promptErr;
+        const fullText =
+          subWorker.getLastAssistantText() ||
+          (promptErr ? `(subagent failed: ${promptErr.slice(0, 300)})` : "(subagent returned no text)");
+        const summary = fullText.slice(0, 1800);
         const artifactPath = writeDelegateArtifact({
           challengeDir: ctx.store.challengeDir,
           artifactsDir: ctx.store.artifactsDir,
@@ -449,21 +463,23 @@ export function createDelegateHandler(
           task: item.task,
           boundaries: item.boundaries,
           modelSummary: fullText,
-          ok: true,
+          ok,
           flagsFound,
         });
-        ctx.recordEvent?.("INFO", ctx.challenge.unique_code, `delegate ${item.role} ok=true`, "delegate", {
+        ctx.recordEvent?.("INFO", ctx.challenge.unique_code, `delegate ${item.role} ok=${ok}`, "delegate", {
           role: item.role,
           context_mode: contextMode,
-          ok: true,
+          ok,
           duration_ms: Date.now() - t0,
           flags_found: flagsFound,
+          ...(promptErr ? { error: promptErr.slice(0, 160) } : {}),
           ...(artifactPath ? { artifact_path: artifactPath } : {}),
         });
         return {
-          ok: true,
+          ok,
           role: item.role,
           summary,
+          ...(promptErr ? { error: promptErr.slice(0, 160) } : {}),
           ...(artifactPath ? { artifact_path: artifactPath } : {}),
           flags_found: flagsFound,
         };
@@ -507,7 +523,19 @@ export function createDelegateHandler(
       }
       const items = req.tasks.slice(0, Math.min(3, remaining));
       const seqs = items.map(() => ++delegateCount);
-      const results = await Promise.all(items.map((item, idx) => runSingle(item, seqs[idx])));
+      // 使用 Promise.allSettled 确保单路子任务抛错不会丢弃兄弟任务成果
+      const settled = await Promise.allSettled(items.map((item, idx) => runSingle(item, seqs[idx])));
+      const results = settled.map((s, idx) =>
+        s.status === "fulfilled"
+          ? s.value
+          : {
+              role: items[idx].role,
+              ok: false,
+              summary: `Subagent failed: ${s.reason instanceof Error ? s.reason.message : String(s.reason)}`,
+              error: "subagent_error",
+              flags_found: 0,
+            },
+      );
       const totalFlags = results.reduce((acc, r) => acc + (r.flags_found ?? 0), 0);
       const artifacts = results.map((r) => r.artifact_path).filter((p): p is string => Boolean(p));
       const perItemCap = Math.floor(2100 / Math.max(1, results.length));
@@ -550,7 +578,7 @@ export function createDelegateHandler(
         const res = await runSingle({ ...rawItem, task: substitutedTask }, ++delegateCount);
         results.push(res);
         prevSummary = res.summary;
-        if (!res.ok || ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) break;
+        if (!res.ok || ctx.isCancelled?.() || ctx.store.acceptedFlagCount() >= ctx.challenge.flag_count) break;
       }
       const totalFlags = results.reduce((acc, r) => acc + (r.flags_found ?? 0), 0);
       const artifacts = results.map((r) => r.artifact_path).filter((p): p is string => Boolean(p));
