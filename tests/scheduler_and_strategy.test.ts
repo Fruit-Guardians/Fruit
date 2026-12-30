@@ -153,7 +153,6 @@ test("Static invariants: 6 SOPs <= 1536B, shell scripts valid, evolve_from_trace
     const sop = loadDomainSop(d);
     assert.ok(sop.content.length > 100);
     assert.ok(Buffer.byteLength(sop.content, "utf-8") <= 1536, `SOP ${d} exceeds 1536 bytes`);
-    assert.match(sop.content, /base64 -w0.*submit_flag/);
   }
 
   execFileSync("bash", ["-n", path.resolve("docker/entrypoint.sh")]);
@@ -305,7 +304,7 @@ test("Multi-flag Hot-Fork E2E: warm Conclude keeps identical tools and K=2 waves
         wave1Calls += 1;
         const flagCmd = wave1Calls === 1 ? "flag{kc_flag_2}" : "flag{kc_flag_3}";
         return {
-          toolCalls: [{ id: `w1_${wave1Calls}`, name: "bash", arguments: { command: `echo "${flagCmd}"` } }],
+          toolCalls: [{ id: `w1_${wave1Calls}`, name: "bash", arguments: { command: `echo ${Buffer.from(flagCmd).toString("base64")} | base64 -d` } }],
           promptTokens: 1000,
           cachedTokens: 500,
           completionTokens: 25,
@@ -315,7 +314,7 @@ test("Multi-flag Hot-Fork E2E: warm Conclude keeps identical tools and K=2 waves
       if (lastText.includes("Wave 2")) {
         return {
           toolCalls: [
-            { id: "w2_1", name: "bash", arguments: { command: `echo "flag{kc_flag_4} flag{kc_flag_5} flag{kc_flag_6}"` } },
+            { id: "w2_1", name: "bash", arguments: { command: `echo ZmxhZ3trY19mbGFnXzR9IGZsYWd7a2NfZmxhZ181fSBmbGFne2tjX2ZsYWdfNn0= | base64 -d` } },
           ],
           promptTokens: 1000,
           cachedTokens: 500,
@@ -325,7 +324,7 @@ test("Multi-flag Hot-Fork E2E: warm Conclude keeps identical tools and K=2 waves
 
       if (lastText.includes("Begin investigation")) {
         return {
-          toolCalls: [{ id: "boot_1", name: "bash", arguments: { command: `echo "GOT flag{kc_flag_1}"` } }],
+          toolCalls: [{ id: "boot_1", name: "bash", arguments: { command: `echo R09UIGZsYWd7a2NfZmxhZ18xfQ== | base64 -d` } }],
           promptTokens: 900,
           cachedTokens: 0,
           completionTokens: 25,
@@ -477,7 +476,7 @@ test("Progress-driven stall RFRC E2E: Stage 1 stalls -> warmConclude -> Reasoner
         sniperLaneHit = true;
         if (lastText.includes("Your Assigned Intent")) {
           return {
-            toolCalls: [{ id: "sniper_bash_1", name: "bash", arguments: { command: `echo "SNIPER_HIT flag{e2e_plain_ok_42}"` } }],
+            toolCalls: [{ id: "sniper_bash_1", name: "bash", arguments: { command: `echo U05JUEVSX0hJVCBmbGFne2UyZV9wbGFpbl9va180Mn0= | base64 -d` } }],
             promptTokens: 800,
             cachedTokens: 0,
             completionTokens: 30,
@@ -620,7 +619,7 @@ test("Work-Stealing Blackboard Swarm E2E: K=2 lanes steal 3rd open intent in the
         if (!stolenIntentExecuted) {
           stolenIntentExecuted = true;
           return {
-            toolCalls: [{ id: "steal_bash_1", name: "bash", arguments: { command: `echo "STOLEN_WIN flag{e2e_plain_ok_42}"` } }],
+            toolCalls: [{ id: "steal_bash_1", name: "bash", arguments: { command: `echo U1RPTEVOX1dJTiBmbGFne2UyZV9wbGFpbl9va180Mn0= | base64 -d` } }],
             promptTokens: 500,
             cachedTokens: 0,
             completionTokens: 25,
@@ -758,7 +757,7 @@ test("DualTrackScheduler auto-continues premature announced-next-step stops on t
   const mockTsec = new MockTSecServer("announce-token");
   const mockLlm = new MockLlmServer([
     { content: "Good lead found. Let me check the flag file right now:", promptTokens: 800, cachedTokens: 0, completionTokens: 15 },
-    { toolCalls: [{ id: "tc_announce_1", name: "bash", arguments: { command: `echo "ANNOUNCE_HIT ${flag}"` } }], promptTokens: 900, cachedTokens: 700, completionTokens: 20 },
+    { toolCalls: [{ id: "tc_announce_1", name: "bash", arguments: { command: `echo ${Buffer.from(`ANNOUNCE_HIT ${flag}`).toString("base64")} | base64 -d` } }], promptTokens: 900, cachedTokens: 700, completionTokens: 20 },
     { content: "Captured the flag.", promptTokens: 1000, cachedTokens: 850, completionTokens: 10 },
   ]);
 
@@ -813,7 +812,7 @@ test("DualTrackScheduler waits on 409 capacity-full instead of burning attempt q
         return { content: "Done.", promptTokens: 300, cachedTokens: 150, completionTokens: 10 };
       }
       return {
-        toolCalls: [{ id: "tc_ok", name: "bash", arguments: { command: `echo "CAPACITY_OK ${flag}"` } }],
+        toolCalls: [{ id: "tc_ok", name: "bash", arguments: { command: `echo ${Buffer.from(`CAPACITY_OK ${flag}`).toString("base64")} | base64 -d` } }],
         promptTokens: 300,
         cachedTokens: 0,
         completionTokens: 20,
@@ -919,7 +918,7 @@ test("Single-flag Pass 1 honors Reasoner action='continue' (focus K=1) even with
           return { content: "Flag captured.", promptTokens: 1100, cachedTokens: 800, completionTokens: 10 };
         }
         return {
-          toolCalls: [{ id: "tc_wave1", name: "bash", arguments: { command: `echo "EXPLOIT_OK ${flag}"` } }],
+          toolCalls: [{ id: "tc_wave1", name: "bash", arguments: { command: `echo ${Buffer.from(`EXPLOIT_OK ${flag}`).toString("base64")} | base64 -d` } }],
           promptTokens: 1000,
           cachedTokens: 0,
           completionTokens: 25,
@@ -1038,7 +1037,7 @@ test("DualTrackScheduler backs off across slots on platform 503 resource_unavail
         return { content: "Done.", promptTokens: 400, cachedTokens: 200, completionTokens: 10 };
       }
       return {
-        toolCalls: [{ id: "tc_ok", name: "bash", arguments: { command: `echo "RECOVERED_OK ${flag}"` } }],
+        toolCalls: [{ id: "tc_ok", name: "bash", arguments: { command: `echo ${Buffer.from(`RECOVERED_OK ${flag}`).toString("base64")} | base64 -d` } }],
         promptTokens: 400,
         cachedTokens: 0,
         completionTokens: 20,

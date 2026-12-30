@@ -26,9 +26,10 @@ export interface IntentContextSpec {
  */
 export function extractIntentContextSpec(detail?: string): IntentContextSpec {
   const raw = String(detail ?? "");
-  const modeMatch = /\[context_mode=(clean|shared_facts)\]/i.exec(raw);
+  const modeMatch = /\[context_mode=(clean|shared_facts|assets_only)\]/i.exec(raw);
+  const parsedMode = modeMatch?.[1]?.toLowerCase();
   const contextMode: DelegateContextMode =
-    modeMatch?.[1]?.toLowerCase() === "clean" ? "clean" : "shared_facts";
+    parsedMode === "clean" ? "clean" : parsedMode === "assets_only" ? "assets_only" : "shared_facts";
   const boundMatch = /\[boundaries=([^\]]+)\]/i.exec(raw);
   const filesMatch = /\[focus_files=([^\]]+)\]/i.exec(raw);
   const focusFiles = filesMatch?.[1]
@@ -85,7 +86,9 @@ export function buildWaveExplorerPrompt(opts: {
   const focusBlock = readSafeFocusAttachments(challengeDir, ctxSpec.focusFiles, {
     blockPeerWorkers: isCleanMode,
   }).textBlock;
-  const snapshot = isCleanMode ? "" : store.renderCompactSnapshot(6000, intent?.id);
+  const snapshot = isCleanMode
+    ? ""
+    : store.renderCompactSnapshot(6000, intent?.id, ctxSpec.contextMode === "assets_only" ? "assets_only" : "full");
   const prompt = [
     `Challenge: ${ch.unique_code} — ${ch.name} (Parallel Explorer ${idx + 1}/${k}, Wave ${wave}, mode=${ctxSpec.contextMode}${wantsSniper ? ", Sniper" : ""}${isWorkSteal ? ", Work-Steal" : ""})`,
     `Read-only shared files: ${store.roDir}`,
@@ -118,7 +121,8 @@ export function buildLiveWorkerPrompt(opts: {
   tier: "fast" | "sniper";
 }): { prompt: string; isCleanMode: boolean } {
   const { challenge, challengeDir, store, preflight, workerId, spec, tier } = opts;
-  const contextMode: DelegateContextMode = spec.context_mode === "shared_facts" ? "shared_facts" : "clean";
+  const contextMode: DelegateContextMode =
+    spec.context_mode === "shared_facts" || spec.context_mode === "assets_only" ? spec.context_mode : "clean";
   const isCleanMode = contextMode === "clean";
   const workerDir = store.ensureWorkerDir(workerId);
 
@@ -176,6 +180,14 @@ export function buildLiveWorkerPrompt(opts: {
       "",
       "## Independent Clean Context",
       "You are running in CLEAN context mode with peer worker directories and .pinwhy/ physically isolated. Test your assigned hypothesis from first principles and raw evidence only. Lead coordinates multi-worker parallelism—do not call parallel delegate({tasks:[...]}); reserve delegate for single advisor/reverser help when stuck. Verify any candidate flag with `submit_flag`.",
+    );
+  } else if (contextMode === "assets_only") {
+    lines.push(
+      "",
+      "## Anti-Anchor Verified Assets & Blocking Anomalies",
+      store.renderCompactSnapshot(3200, undefined, "assets_only"),
+      "",
+      "Use only hard assets, capability frontier, blocking anomalies and scoped tried methods above; do not rely on broad prior dead-end narratives. Explain blocking anomalies with minimal differential experiments before expanding fuzzing; do not call parallel delegate({tasks:[...]}) and submit any verified flag with `submit_flag`.",
     );
   } else {
     lines.push(

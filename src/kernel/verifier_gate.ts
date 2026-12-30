@@ -20,7 +20,9 @@ export {
 } from "./scope_policy.js";
 
 export {
+  hasValidEvidenceArtifact,
   isFrameworkMetaNoise,
+  normalizeFailureClass,
   sanitizeBoardWrite,
   type BoardWriteCandidate,
   type SanitizedBoardWrite,

@@ -198,6 +198,9 @@ test("P1-2: VerifierGate consistency blocks unverified Reasoner markDead while a
     const retired = store.retireHypothesis(hypId, {
       evidence_artifact: `${factRes.node.id}: confirmed HTTP 405 refutes write path`,
       reason: "superseded by confirmed method check",
+      excluded_scope: "POST /api/v1/items with any body",
+      failure_class: "input_rejected",
+      target_scope: "/api/v1/items",
       by: "reasoner",
     });
     assert.equal(retired.retired, true);
@@ -212,7 +215,7 @@ test("P1-2: VerifierGate consistency blocks unverified Reasoner markDead while a
         investment: "focus",
         consolidate: {
           markDead: [
-            { id: "hy1", evidence_artifact: "f1: refuted", reason: "dead" },
+            { id: "hy1", evidence_artifact: "f1: refuted", reason: "dead", excluded_scope: "GET /admin without auth" },
             "hy2",
           ],
         },
@@ -417,7 +420,7 @@ test("P1-6: static read never triggers passive flag auto-submit; explicit submit
       if (step === 2) {
         // Step 2: bash prints 2 bogus non-decoy flags -> trips passive sniffer circuit breaker
         return {
-          toolCalls: [{ id: "sh_1", name: "bash", arguments: { command: `echo "flag{bogus_bash_111} flag{bogus_bash_222}"` } }],
+          toolCalls: [{ id: "sh_1", name: "bash", arguments: { command: `echo ZmxhZ3tib2d1c19iYXNoXzExMX0gZmxhZ3tib2d1c19iYXNoXzIyMn0= | base64 -d` } }],
         };
       }
       if (step === 3) {

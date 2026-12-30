@@ -199,6 +199,9 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
       detail: "Returned 403 Forbidden without session",
       status: "dead",
       evidence_artifact: evFile,
+      excluded_scope: "GET /admin with anonymous cookie",
+      failure_class: "access_denied",
+      target_scope: "/admin",
     });
 
     // First credential unlock reopens the 403-blocked dead end
@@ -225,12 +228,16 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
       detail: `${String(reopened?.detail ?? "")} — verified 403 with admin cookie`,
       status: "dead",
       evidence_artifact: evFile,
+      excluded_scope: "GET /admin using admin cookie",
+      failure_class: "access_denied",
+      target_scope: "/admin",
     });
     assert.equal(
       store.upsertCredential({ kind: "token", principal: "ops", secret: "tok=2", scope: "target_0" }, "w2"),
       true,
     );
-    assert.equal(replayGraph(dir).nodes[deadAgain.node.id]?.status, "dead");
+    // Tier changed by a new credential capability -> per-prerequisite-tier revival allows one more evaluation
+    assert.equal(replayGraph(dir).nodes[deadAgain.node.id]?.status, "open");
 
     // Reusable worker files filter: keeps scripts, drops stale state files
     const wDir = store.ensureWorkerDir("s1-p1-w1");
@@ -406,6 +413,9 @@ test("Cold-Graph Hot/Cold partitioning preserves HOT intent ancestors, ignores g
         detail: `404 on /missing_${i}`,
         status: "dead",
         evidence_artifact: evFile,
+        excluded_scope: `GET /missing_${i}`,
+        failure_class: "input_rejected",
+        target_scope: `/missing_${i}`,
       });
     }
 

@@ -21,7 +21,7 @@ import flagSniffer, {
   extractFlagsFromText,
   extractHttpObservations,
   extractMilestonesFromText,
-  isDecoyLikeFlag,
+  isStructurallyValidFlag,
   rankFlagCandidates,
 } from "../src/pi-extensions/flag-sniffer.js";
 import { shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
@@ -141,7 +141,7 @@ test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detec
   const dasB64 = Buffer.from("dasctf{0123_b64_prefixed}").toString("base64");
   const dasHex = Buffer.from("dasctf{hex_prefixed_88}").toString("hex");
   const sample = [
-    "fake: flag{test} flag{placeholder}",
+    "placeholder: flag{xxxx} flag{....}",
     "real: flag{plain_1234}",
     "prefixed: cratectf{i_use_arch_btw} CTF2{5bbbd7dc-5385-46e3} bctf2026{hello_utf8_åäö}",
     `b64=${b64} hex=${hex} dasb64=${dasB64} dashex=${dasHex}`,
@@ -158,8 +158,8 @@ test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detec
   assert.equal(flags.includes("ctf{0123_b64_prefixed}"), false, "Base64 sniff MUST NOT emit truncated ctf{...}");
   assert.ok(flags.includes("dasctf{hex_prefixed_88}"), "Hex sniff must preserve full prefix without slicing mid-token");
   assert.equal(flags.includes("ctf{hex_prefixed_88}"), false, "Hex sniff MUST NOT emit truncated ctf{...}");
-  assert.equal(flags.includes("flag{test}"), false);
-  assert.equal(flags.includes("flag{placeholder}"), false);
+  assert.equal(flags.includes("flag{xxxx}"), false);
+  assert.equal(flags.includes("flag{....}"), false);
   // Python repr / JSON / shell 的各类转义噪点与非 ASCII 乱码都不得成为候选（不只过滤 \xNN）
   const noisy = [
     `PT1: b'flag{real_ok_1111}'`,
@@ -193,37 +193,23 @@ test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detec
   ]);
   assert.deepEqual(extractFlagsFromText("bctf{a1b2c3d4}", "bctf\\{[A-Za-z0-9_]+\\}"), ["bctf{a1b2c3d4}"]);
 
-  // 低熵占位符/重复字符应排在真实候选之后
+  // 高熵/Hex/UUID 候选排前，语法占位符与短英文排后；不做语义词表判定
   const ranked = rankFlagCandidates([
-    "flag{test1234fake}",
     "flag{xxxxxxxxxxxxxxxx}",
+    "flag{....}",
     "flag{8c2a5f7d3e9b1046a5d8c7f2e3b0a196}",
     "flag{real_one_ok}",
   ]);
-  assert.equal(ranked[2], "flag{test1234fake}");
-  assert.equal(ranked[3], "flag{xxxxxxxxxxxxxxxx}");
-  assert.ok(ranked.indexOf("flag{8c2a5f7d3e9b1046a5d8c7f2e3b0a196}") < 2);
-  assert.ok(ranked.indexOf("flag{real_one_ok}") < 2);
+  assert.equal(ranked[0], "flag{8c2a5f7d3e9b1046a5d8c7f2e3b0a196}");
+  assert.ok(ranked.indexOf("flag{real_one_ok}") < ranked.indexOf("flag{xxxxxxxxxxxxxxxx}"));
+  assert.ok(ranked.indexOf("flag{real_one_ok}") < ranked.indexOf("flag{....}"));
 
-  // 诱饵/占位词（含 leet 写法）仅抑制被动自动提交；真实 Flag 与普通随机值不受影响
-  for (const decoy of [
-    "flag{fake_you_got_it}",
-    "flag{flag_mount_missing}",
-    "flag{legacy_endpoint_deprecated_token}",
-    "flag{th1s_1s_a_decoy_keep_l00k1ng}",
-    "flag{disabled_account_not_here}",
-    "flag{edge_default_placeholder_reconfigure_gateway}",
-    "flag{d3c0y_in_webroot}",
-  ]) {
-    assert.equal(isDecoyLikeFlag(decoy), true, decoy);
-  }
-  for (const real of [
-    "flag{8c2a5f7d3e9b1046a5d8c7f2e3b0a196}",
-    "flag{87ecb933-5246-4061-bd6d-67eb07388805}",
-    "flag{Buzz_Bridg3_D33pL1nk_ByP4s}",
-  ]) {
-    assert.equal(isDecoyLikeFlag(real), false, real);
-  }
+  // 显式提交只做结构校验：语义上“像假 Flag”的字符串也必须放行给平台裁决
+  assert.equal(isStructurallyValidFlag("flag{not_the_real_looking_but_valid_9999}"), true);
+  assert.equal(isStructurallyValidFlag("flag{synthetic_decoy_like_1234}"), true);
+  assert.equal(isStructurallyValidFlag("flag{unclosed_format"), false);
+  assert.equal(isStructurallyValidFlag("flag{bad\\x12escape}"), false);
+  assert.equal(isStructurallyValidFlag("flag{non_ascii_\uFFFD}"), false);
 
   assert.ok(extractMilestonesFromText("uid=33(www-data) gid=33(www-data)").some((m) => m.kind === "rce_or_shell"));
   assert.ok(extractMilestonesFromText("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:").some((m) => m.kind === "file_leak"));
@@ -301,13 +287,142 @@ test("flag-sniffer stops passive submission after platform reports all flags com
       content: [
         {
           type: "text",
-          text: "flag{fake_you_got_it} flag{th1s_1s_a_decoy_keep_l00k1ng} flag{real_one_ok} flag{second_one_ok}",
+          text: "flag{xxxxxxxxxxxx} flag{real_one_ok} flag{second_one_ok}",
         },
       ],
     });
     assert.equal(requests.length, 1);
-    assert.ok(!requests.includes("flag{fake_you_got_it}"));
-    assert.ok(!requests.includes("flag{th1s_1s_a_decoy_keep_l00k1ng}"));
+    assert.ok(!requests.includes("flag{xxxxxxxxxxxx}"));
+    assert.ok(requests.includes("flag{real_one_ok}"));
+  } finally {
+    if (prevCfgEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;
+    else process.env.FRUIT_WORKER_CONFIG = prevCfgEnv;
+    const { promise: closed, resolve: onClose } = Promise.withResolvers<void>();
+    srv.close(() => onClose());
+    await closed;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("flag-sniffer provenance ignores echoed inputs, explicit submit is never decoy-blocked, and rejected passive guesses pause with candidate echo", async () => {
+  const dir = makeTempDir("fruit-sniffer-invariants-");
+  const requests: string[] = [];
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      if (req.url === "/internal/flag") {
+        const { flag } = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { flag: string };
+        requests.push(flag);
+        const accepted = !flag.startsWith("flag{passive_reject");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ accepted, duplicate: false, previouslyRejected: false }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  const { promise: listening, resolve: onListen } = Promise.withResolvers<void>();
+  srv.listen(0, "127.0.0.1", () => onListen());
+  await listening;
+  const port = (srv.address() as AddressInfo).port;
+  const cfgPath = path.join(dir, "worker.json");
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      workerId: "w1",
+      workerToken: "tok",
+      proxyPort: port,
+      challengeCode: "demo-01",
+      challengeDir: dir,
+      workerDir: dir,
+      roDir: dir,
+      artifactsDir: dir,
+      allowedTargets: [],
+      forbiddenHosts: [],
+      maxNoProgressTurns: 8,
+      isSubagent: false,
+    }),
+  );
+  const prevCfgEnv = process.env.FRUIT_WORKER_CONFIG;
+  process.env.FRUIT_WORKER_CONFIG = cfgPath;
+  try {
+    let toolCallHandler: ((event: unknown) => unknown) | undefined;
+    let toolResultHandler: ((event: unknown) => Promise<unknown>) | undefined;
+    let submitTool:
+      | { execute: (id: string, params: Record<string, unknown>) => Promise<{ details?: { accepted?: boolean } }> }
+      | undefined;
+    flagSniffer({
+      registerTool(tool: unknown) {
+        submitTool = tool as typeof submitTool;
+      },
+      on(name: string, handler: (event: unknown) => unknown) {
+        if (name === "tool_call") toolCallHandler = handler as typeof toolCallHandler;
+        if (name === "tool_result") toolResultHandler = handler as typeof toolResultHandler;
+      },
+    } as never);
+    assert.ok(toolCallHandler && toolResultHandler && submitTool);
+
+    // 1) Bash command / written script literals are self-echoes; only target stdout is auto-submitted.
+    toolCallHandler({
+      type: "tool_call",
+      toolName: "bash",
+      toolCallId: "c1",
+      input: { command: "echo flag{echoed_from_cmd_1234}" },
+    });
+    await toolResultHandler({
+      toolName: "bash",
+      toolCallId: "c1",
+      content: [{ type: "text", text: "flag{echoed_from_cmd_1234} flag{from_target_stdout_5678}" }],
+    });
+    assert.deepEqual(requests, ["flag{from_target_stdout_5678}"]);
+
+    toolCallHandler({
+      type: "tool_call",
+      toolName: "write",
+      toolCallId: "w1",
+      input: { path: "solve.py", content: 'print("flag{script_echo_5678}")' },
+    });
+    toolCallHandler({
+      type: "tool_call",
+      toolName: "bash",
+      toolCallId: "c2",
+      input: { command: "python solve.py" },
+    });
+    await toolResultHandler({
+      toolName: "bash",
+      toolCallId: "c2",
+      content: [{ type: "text", text: "flag{script_echo_5678} flag{from_target_stdout_5678}" }],
+    });
+    assert.equal(requests.includes("flag{echoed_from_cmd_1234}"), false);
+    assert.equal(requests.includes("flag{script_echo_5678}"), false);
+
+    // 2) Explicit submit must never be blocked locally by semantics that merely look decoy-ish.
+    const explicit = await submitTool.execute("sf1", { flag: "flag{not_the_real_looking_but_valid_9999}" });
+    assert.equal(explicit.details?.accepted, true);
+    assert.ok(requests.includes("flag{not_the_real_looking_but_valid_9999}"));
+
+    // 3) Two rejected passive guesses open the circuit; later candidate is echoed, never auto-submitted.
+    await toolResultHandler({
+      toolName: "bash",
+      toolCallId: "b1",
+      content: [{ type: "text", text: "flag{passive_reject_one_1234}" }],
+    });
+    await toolResultHandler({
+      toolName: "bash",
+      toolCallId: "b2",
+      content: [{ type: "text", text: "flag{passive_reject_two_5678}" }],
+    });
+    const pausedResult = (await toolResultHandler({
+      toolName: "bash",
+      toolCallId: "b3",
+      content: [{ type: "text", text: "flag{manual_check_candidate_1234}" }],
+    })) as { content?: Array<{ text?: string }> };
+    const pausedText = pausedResult.content?.[0]?.text ?? "";
+    assert.match(pausedText, /Passive auto-submit is paused/);
+    assert.match(pausedText, /flag\{manual_check_candidate_1234\}/);
+    assert.equal(requests.includes("flag{manual_check_candidate_1234}"), false);
   } finally {
     if (prevCfgEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;
     else process.env.FRUIT_WORKER_CONFIG = prevCfgEnv;
@@ -612,7 +727,7 @@ test("Real Pi 1.11.0 RPC E2E: clean-room env, ScopeGuard, FlagSniffer, pipeline 
   }
 });
 
-test("extractFlagsFromText strips leading \\n/\\r/\\t/\\xNN escapes without corrupting \\flag or \\tsec and filters self-test placeholders", () => {
+test("extractFlagsFromText strips leading \\n/\\r/\\t/\\xNN escapes without corrupting \\flag or \\tsec and filters only syntax placeholders", () => {
   // Python repr() literal escape before CTF2{...} / flag{...} must NOT produce nCTF2{...} or rflag{...}
   const pyRepr = String.raw`b'ok\nCTF2{89ea8733-0943-467d-9902-aa5aa49eaccf}\r\nflag{clean_body_42}\x00cratectf{svenska_ok}'`;
   const extracted = extractFlagsFromText(pyRepr);
@@ -627,18 +742,20 @@ test("extractFlagsFromText strips leading \\n/\\r/\\t/\\xNN escapes without corr
   const paths = String.raw`C:\tmp\flag{win_path_99} and C:\tmp\tsec{win_tsec_88}`;
   assert.deepEqual(extractFlagsFromText(paths), []);
 
-  // Local test placeholder flags must be filtered while real flags containing 'test' root survive
+  // Only syntax placeholders (xxxx/..../pure repetition) are filtered; semantic-looking strings pass through for platform verdict.
   const mixed = [
-    "cratectf{TESTFLAG_1234567890abcdef}",
-    "flag{DUMMY_FLAG_001}",
-    "flag{FAKE_SECRET_123}",
-    "flag{YOUR_FLAG_HERE}",
-    "flag{REDACTED}",
+    "flag{xxxx}",
+    "flag{..........}",
+    "flag{aaaaaaaa}",
     "flag{test_my_app_9a8b}",
+    "cratectf{TESTFLAG_1234567890abcdef}",
+    "flag{not_the_real_looking_but_valid_9999}",
     "cratectf{har_du_testat_att_kora_zig}",
   ].join(" ");
   assert.deepEqual(extractFlagsFromText(mixed).sort(), [
+    "cratectf{TESTFLAG_1234567890abcdef}",
     "cratectf{har_du_testat_att_kora_zig}",
+    "flag{not_the_real_looking_but_valid_9999}",
     "flag{test_my_app_9a8b}",
   ]);
 });

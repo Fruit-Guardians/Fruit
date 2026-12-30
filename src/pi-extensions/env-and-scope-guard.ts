@@ -7,6 +7,7 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/offline_guard.js";
+import { checkProcessKillCommand } from "../kernel/process_isolation.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
@@ -182,6 +183,21 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     const offlineAllowedHosts = (cfg.allowedTargets ?? [])
       .map((t) => extractNormalizedHost(t))
       .filter(Boolean);
+    const processKillVerdict = checkProcessKillCommand(commandToInspect, {
+      namespaceIsolated: Boolean(cfg.processNamespaceIsolated),
+      processTag: cfg.processTag,
+    });
+    if (processKillVerdict.forbidden) {
+      void callInternal(cfg, "/internal/asset", "POST", {
+        kind: "telemetry_guard",
+        guard: "process_isolation_block",
+        detail: processKillVerdict.reason?.slice(0, 80) ?? "process kill scope violation",
+      });
+      return {
+        block: true,
+        reason: `[ProcessGuard BLOCKED] ${processKillVerdict.reason}. Workers may only terminate processes they started themselves (use kill $!, kill %n, or numeric PIDs from your own process tree).`,
+      };
+    }
     const verdict = checkCommandScope(commandToInspect, {
       proxyPort: cfg.proxyPort,
       extraForbidden: cfg.forbiddenHosts,

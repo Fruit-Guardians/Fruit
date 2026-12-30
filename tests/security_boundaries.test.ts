@@ -16,6 +16,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { isFrameworkMetaNoise, sanitizeBoardWrite } from "../src/kernel/evidence_gate.js";
 import { buildWorkerCommandEnv, OfflineEgressProxy } from "../src/kernel/offline_guard.js";
+import { buildWorkerIsolationLaunch, checkProcessKillCommand } from "../src/kernel/process_isolation.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
@@ -503,4 +504,50 @@ test("Offline mode allows active challenge public target domains while blocking 
   } finally {
     await guard.stop();
   }
+});
+
+test("Process isolation: namespace launch wrapper and fallback kill guard restrict workers to own processes", () => {
+  const launch = buildWorkerIsolationLaunch("/usr/bin/node", ["-e", "1"], true);
+  assert.equal(launch.isolated, true);
+  assert.equal(launch.command, "unshare");
+  assert.ok(launch.args.includes("--pid"));
+  assert.ok(launch.args.includes("--mount-proc"));
+  assert.equal(launch.args.at(-3), "/usr/bin/node");
+
+  const fallback = buildWorkerIsolationLaunch("/usr/bin/node", ["-e", "1"], false);
+  assert.deepEqual(fallback, { command: "/usr/bin/node", args: ["-e", "1"], isolated: false });
+
+  // 降级模式：禁止宿主级 pkill/killall/xargs kill 与动态 PID kill
+  for (const cmd of [
+    "pkill -f 'rout[e]_enum'",
+    "killall python3",
+    "ps aux | grep -E 'run3|focused|rem' | xargs kill 2>/dev/null",
+    "for p in $(ps aux | grep rem | awk '{print $2}'); do kill $p; done",
+    "kill $(pgrep -f foo)",
+    "kill -9 -1",
+    "kill 0",
+    "fuser -k 3000/tcp",
+  ]) {
+    const verdict = checkProcessKillCommand(cmd, { namespaceIsolated: false, processTag: "fruit:x:y:z" });
+    assert.equal(verdict.forbidden, true, `expected blocked: ${cmd}`);
+  }
+
+  // 自己启动的 shell 作业 / $! 允许
+  for (const cmd of ["kill $!", "kill %1", "kill -TERM %+", "sleep 1 & kill $!"]) {
+    const verdict = checkProcessKillCommand(cmd, { namespaceIsolated: false, processTag: "fruit:x:y:z" });
+    assert.equal(verdict.forbidden, false, `expected allowed: ${cmd}`);
+  }
+
+  // 独立 PID namespace 内 ps/pkill/kill 只作用于自身命名空间，全部放行
+  const isolatedVerdict = checkProcessKillCommand("ps aux | grep rem | awk '{print $2}' | xargs kill", {
+    namespaceIsolated: true,
+    processTag: "fruit:x:y:z",
+  });
+  assert.equal(isolatedVerdict.forbidden, false);
+
+  const env = buildWorkerCommandEnv(
+    { ...process.env, FRUIT_PROCESS_TAG: "should-be-replaced" },
+    { allowedTargets: [], offlineProxyPort: 0, processTag: "fruit:x:y:z" },
+  );
+  assert.equal(env.FRUIT_PROCESS_TAG, "fruit:x:y:z");
 });

@@ -6,6 +6,20 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import type { FailureClass } from "./types.js";
+
+const VALID_FAILURE_CLASSES: readonly FailureClass[] = [
+  "access_denied",
+  "unmet_precondition",
+  "no_observable_effect",
+  "input_rejected",
+];
+
+export function normalizeFailureClass(value: unknown): FailureClass | undefined {
+  if (typeof value !== "string") return undefined;
+  const normalized = value.trim().toLowerCase() as FailureClass;
+  return VALID_FAILURE_CLASSES.includes(normalized) ? normalized : undefined;
+}
 
 export interface BoardWriteCandidate {
   type: string;
@@ -14,6 +28,9 @@ export interface BoardWriteCandidate {
   status?: string | null;
   confidence?: string | null;
   evidence_artifact?: string;
+  excluded_scope?: string;
+  failure_class?: FailureClass | string;
+  target_scope?: string;
 }
 
 export interface SanitizedBoardWrite {
@@ -22,6 +39,9 @@ export interface SanitizedBoardWrite {
   detail: string;
   status: string | null;
   confidence: string | null;
+  excluded_scope?: string;
+  failure_class?: FailureClass;
+  target_scope?: string;
   downgraded: boolean;
   downgradedReason?: string;
 }
@@ -64,6 +84,24 @@ function artifactExistsInChallenge(ev: string, challengeDir: string): boolean {
   return false;
 }
 
+/** 与 sanitizeBoardWrite 共用同一证据判定，供 retireHypothesis 在保持具体拒绝原因的同时复用 */
+export function hasValidEvidenceArtifact(
+  evidence: string,
+  title: string,
+  detail: string | undefined,
+  challengeDir: string,
+): boolean {
+  const ev = evidence.trim();
+  if (ev.length === 0 || isFrameworkMetaNoise(`${title} ${detail ?? ""} ${ev}`)) return false;
+  if (artifactExistsInChallenge(ev, challengeDir)) return true;
+  if (ev.startsWith("platform:")) return true;
+  return (
+    ev.length >= 16 &&
+    !/^(none|n\/a|null|unknown|todo)$/i.test(ev) &&
+    CONCRETE_EVIDENCE_MARKER_RE.test(ev)
+  );
+}
+
 /**
  * 确定性证据门禁：防止过早证伪与无依据事实污染认知图谱。
  */
@@ -76,23 +114,13 @@ export function sanitizeBoardWrite(
     op.status === "dead" ||
     op.status === "refuted" ||
     op.confidence === "reproduced";
+  const isExclusion = op.status === "dead" || op.status === "refuted";
+  const excludedScope = (op.excluded_scope ?? "").trim();
+  const failureClass = normalizeFailureClass(op.failure_class);
+  const targetScope = (op.target_scope ?? "").trim().slice(0, 160);
 
   const ev = (op.evidence_artifact ?? "").trim();
-  let hasValidEvidence = false;
-
-  if (ev.length > 0 && !isFrameworkMetaNoise(`${op.title} ${op.detail ?? ""} ${ev}`)) {
-    if (artifactExistsInChallenge(ev, challengeDir)) {
-      hasValidEvidence = true;
-    } else if (ev.startsWith("platform:")) {
-      hasValidEvidence = true;
-    } else if (
-      ev.length >= 16 &&
-      !/^(none|n\/a|null|unknown|todo)$/i.test(ev) &&
-      CONCRETE_EVIDENCE_MARKER_RE.test(ev)
-    ) {
-      hasValidEvidence = true;
-    }
-  }
+  const hasValidEvidence = hasValidEvidenceArtifact(ev, op.title, op.detail, challengeDir);
 
   if (needsEvidence && !hasValidEvidence) {
     return {
@@ -105,6 +133,39 @@ export function sanitizeBoardWrite(
       downgradedReason: "missing valid evidence_artifact",
     };
   }
+  if (isExclusion && excludedScope.length < 4) {
+    return {
+      type: "hypothesis",
+      title: op.title,
+      detail: `${op.detail ?? ""}\n[VerifierGate] Auto-downgraded from ${op.type}(status=${op.status}): missing scoped excluded_scope; only specific tried methods may be marked dead.`.trim(),
+      status: "open",
+      confidence: "suspected",
+      downgraded: true,
+      downgradedReason: "missing excluded_scope",
+    };
+  }
+  if (isExclusion && !failureClass) {
+    return {
+      type: "hypothesis",
+      title: op.title,
+      detail: `${op.detail ?? ""}\n[VerifierGate] Auto-downgraded from ${op.type}(status=${op.status}): missing structured failure_class enum.`.trim(),
+      status: "open",
+      confidence: "suspected",
+      downgraded: true,
+      downgradedReason: "missing_failure_class",
+    };
+  }
+  if (isExclusion && targetScope.length < 2) {
+    return {
+      type: "hypothesis",
+      title: op.title,
+      detail: `${op.detail ?? ""}\n[VerifierGate] Auto-downgraded from ${op.type}(status=${op.status}): missing structured target_scope entity.`.trim(),
+      status: "open",
+      confidence: "suspected",
+      downgraded: true,
+      downgradedReason: "missing_target_scope",
+    };
+  }
 
   return {
     type: op.type,
@@ -114,6 +175,7 @@ export function sanitizeBoardWrite(
       : (op.detail ?? ""),
     status: op.status ?? null,
     confidence: op.confidence ?? null,
+    ...(isExclusion ? { excluded_scope: excludedScope, failure_class: failureClass, target_scope: targetScope } : {}),
     downgraded: false,
   };
 }

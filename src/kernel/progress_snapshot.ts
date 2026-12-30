@@ -28,6 +28,8 @@ export interface ProgressVector {
   internal_hosts: number;
   milestones: number;
   primitives: number;
+  capability_level: number;
+  capability_score: number;
   goal_score: number;
   knowledge_score: number;
 }
@@ -43,9 +45,10 @@ export interface ProgressWindowDelta {
   accepted_flags: number;
   hypotheses_refuted: number;
   open_hypotheses_delta: number;
+  capability_score_delta: number;
   goal_score_delta: number;
   knowledge_score_delta: number;
-  /** 窗口内目标相关增量总数（Flag/里程碑/原语/凭据/立足点/内网主机），纯事实与端点不计入 */
+  /** 窗口内能力阶梯有效跃迁（按同层去重/边际衰减后的高价值增量），纯事实、端点与同层重复不计入 */
   high_value_increments: number;
 }
 
@@ -59,14 +62,73 @@ export interface ProgressSnapshot {
   last_progress_ts: number | null;
 }
 
+const CAPABILITY_KIND_WEIGHT: Record<string, number> = {
+  auth_session: 15,
+  file_leak: 25,
+  rce_or_shell: 40,
+  flag_file: 50,
+};
+const PIVOT_ACCESS_WEIGHT: Record<string, number> = {
+  discovered: 2,
+  unauth: 5,
+  pivot_only: 10,
+  user: 20,
+  root: 35,
+};
+const CAPABILITY_KIND_LEVEL: Record<string, number> = {
+  auth_session: 1,
+  file_leak: 2,
+  rce_or_shell: 3,
+  flag_file: 4,
+};
+
+/** 能力阶梯：同 kind/scope/子网只计一次，避免同层变体、普通账号和噪声端点刷新续期计时器 */
+function computeCapabilityProfile(assets: ReturnType<ChallengeStateStore["getAssets"]>, acceptedFlags: number): {
+  level: number;
+  score: number;
+} {
+  const epoch = assets.instance_epoch;
+  const milestoneKinds = new Set((assets.milestones ?? []).filter((m) => m.epoch === epoch).map((m) => m.kind));
+  const primitiveKinds = new Set((assets.primitives ?? []).filter((p) => p.epoch === epoch).map((p) => p.kind));
+  const kinds = new Set<string>([...milestoneKinds, ...primitiveKinds]);
+  let level = 0;
+  let score = acceptedFlags * 100;
+  for (const kind of kinds) {
+    level = Math.max(level, CAPABILITY_KIND_LEVEL[kind] ?? 0);
+    score += CAPABILITY_KIND_WEIGHT[kind] ?? 0;
+  }
+  const activePivots = (assets.pivots ?? []).filter((p) => p.epoch === epoch);
+  if (activePivots.length > 0) {
+    const bestAccess = activePivots.reduce((best, p) => Math.max(best, PIVOT_ACCESS_WEIGHT[p.access] ?? 0), 0);
+    score += bestAccess;
+    if (bestAccess >= 20) level = Math.max(level, 3);
+    else if (bestAccess >= 5) level = Math.max(level, 1);
+  }
+  const credBuckets = new Set(
+    assets.credentials
+      .filter((c) => c.epoch === epoch || c.epoch === undefined)
+      .map((c) => `${c.kind}@${c.scope.trim().toLowerCase()}`),
+  );
+  score += Math.min(4, credBuckets.size) * 6;
+  const subnets = new Set(
+    assets.internal_hosts
+      .filter((h) => h.epoch === epoch)
+      .map((h) => h.ip.split(".").slice(0, 3).join(".")),
+  );
+  score += Math.min(3, subnets.size) * 6;
+  return { level, score };
+}
+
 export function computeProgressVector(store: ChallengeStateStore): ProgressVector {
   const assets = store.getAssets();
   const epoch = assets.instance_epoch;
   const graph = replay(store.challengeDir);
   const nodes = Object.values(graph.nodes);
   const progress = computeChallengeProgress(store);
+  const accepted = store.acceptedFlagCount();
+  const capability = computeCapabilityProfile(assets, accepted);
   return {
-    accepted_flags: store.acceptedFlagCount(),
+    accepted_flags: accepted,
     confirmed_facts: nodes.filter((n) => n.type === "fact" || n.status === "confirmed").length,
     hypotheses_refuted: nodes.filter((n) => n.status === "dead" || n.status === "refuted").length,
     open_hypotheses: nodes.filter((n) => n.type === "hypothesis" && n.status === "open").length,
@@ -76,6 +138,8 @@ export function computeProgressVector(store: ChallengeStateStore): ProgressVecto
     internal_hosts: assets.internal_hosts.filter((h) => h.epoch === epoch).length,
     milestones: (assets.milestones ?? []).filter((m) => m.epoch === epoch).length,
     primitives: (assets.primitives ?? []).filter((p) => p.epoch === epoch).length,
+    capability_level: capability.level,
+    capability_score: capability.score,
     goal_score: progress.goalScore,
     knowledge_score: progress.knowledgeScore,
   };
@@ -93,17 +157,13 @@ function diffVectors(current: ProgressVector, base: ProgressVector): ProgressWin
     accepted_flags: Math.max(0, current.accepted_flags - base.accepted_flags),
     hypotheses_refuted: Math.max(0, current.hypotheses_refuted - base.hypotheses_refuted),
     open_hypotheses_delta: current.open_hypotheses - base.open_hypotheses,
+    capability_score_delta: current.capability_score - base.capability_score,
     goal_score_delta: current.goal_score - base.goal_score,
     knowledge_score_delta: current.knowledge_score - base.knowledge_score,
     high_value_increments: 0,
   };
-  delta.high_value_increments =
-    delta.accepted_flags +
-    delta.milestones +
-    delta.primitives +
-    delta.credentials +
-    delta.pivots +
-    delta.internal_hosts;
+  // 只有能力阶梯真实跃迁才计入；同层重复原语/账号/端点或纯知识增长不刷新续期
+  delta.high_value_increments = delta.capability_score_delta > 0 ? 1 : 0;
   return delta;
 }
 
@@ -119,23 +179,15 @@ function sameVector(a: ProgressVector, b: ProgressVector): boolean {
     a.internal_hosts === b.internal_hosts &&
     a.milestones === b.milestones &&
     a.primitives === b.primitives &&
+    a.capability_level === b.capability_level &&
+    a.capability_score === b.capability_score &&
     a.goal_score === b.goal_score &&
     a.knowledge_score === b.knowledge_score
   );
 }
 
 function hasProgressIncrement(prev: ProgressVector, cur: ProgressVector): boolean {
-  return (
-    cur.accepted_flags > prev.accepted_flags ||
-    cur.confirmed_facts > prev.confirmed_facts ||
-    cur.hypotheses_refuted > prev.hypotheses_refuted ||
-    cur.endpoints > prev.endpoints ||
-    cur.credentials > prev.credentials ||
-    cur.pivots > prev.pivots ||
-    cur.internal_hosts > prev.internal_hosts ||
-    cur.milestones > prev.milestones ||
-    cur.primitives > prev.primitives
-  );
+  return cur.accepted_flags > prev.accepted_flags || cur.capability_score > prev.capability_score;
 }
 
 /** 仅从带可信时间戳的内核事实源推导最近一次实质进展时间，不信任模型文本或叙述 */
@@ -148,14 +200,14 @@ function latestProgressTimestamp(store: ChallengeStateStore): number | null {
   for (const c of assets.credentials) if (c.epoch === epoch || c.epoch === undefined) candidates.push(c.ts);
   for (const p of assets.pivots ?? []) if (p.epoch === epoch) candidates.push(p.ts);
   for (const h of assets.internal_hosts) if (h.epoch === epoch) candidates.push(h.ts);
-  for (const p of assets.primitives ?? []) if (p.epoch === epoch) candidates.push(p.ts);
-  for (const ep of assets.endpoints) if (typeof ep.ts === "number") candidates.push(ep.ts);
-  const graph = replay(store.challengeDir);
-  for (const n of Object.values(graph.nodes)) {
-    if (n.type === "fact" || n.status === "confirmed" || n.status === "dead" || n.status === "refuted") {
-      if (typeof n.ts === "number") candidates.push(n.ts);
-    }
+  // 同 kind 的原语只取首次出现时间，避免同层原语变体反复刷新最近进展时间
+  const firstPrimitiveByKind = new Map<string, number>();
+  for (const p of assets.primitives ?? []) {
+    if (p.epoch !== epoch) continue;
+    const prev = firstPrimitiveByKind.get(p.kind);
+    if (prev === undefined || p.ts < prev) firstPrimitiveByKind.set(p.kind, p.ts);
   }
+  for (const ts of firstPrimitiveByKind.values()) candidates.push(ts);
   const max = candidates.length > 0 ? Math.max(...candidates) : 0;
   return max > 0 ? max : null;
 }

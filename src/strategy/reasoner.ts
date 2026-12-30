@@ -17,10 +17,11 @@ import type {
   ReasonRunMeta,
 } from "../kernel/types.js";
 import { sleep } from "../kernel/utils.js";
+import { normalizeFailureClass } from "../kernel/evidence_gate.js";
 
 const MAX_JUDGE_INSPECT_ROUNDS = 5;
 
-const JUDGE_READONLY_TOOLS = [
+export const JUDGE_READONLY_TOOLS = [
   {
     type: "function",
     function: {
@@ -77,11 +78,11 @@ Your 5 mandates:
    - "narrowing": meaningful hypothesis elimination or narrowed surface, but no decisive exploit/foothold yet.
    - "stagnant": spinning in circles, repeating errors, writing unverified scratch scripts without real impact, or trapped in a wrong framing.
 2. CONTEXT ASSEMBLY & ORCHESTRATION ("intents"): Decide how many workers to run next (1 for "focus", 2-3 orthogonal lanes for "expand") and customize each worker's context:
-   - "context_mode": "shared_facts" (inherit verified snapshot to push a clear breakthrough) OR "clean" (fresh unanchored eyes — hides prior hypotheses/dead-ends and blocks peer workers/ dirs; ideal when prior framing looks stagnant or biased!).
+   - "context_mode": "shared_facts" (inherit verified snapshot to push a clear breakthrough) OR "clean" (fresh unanchored eyes — hides prior hypotheses/dead-ends and blocks peer workers/ dirs; ideal when prior framing looks stagnant or biased!) OR "assets_only" (anti-anchor: only hard assets, highest capability, blocking anomalies and scoped tried methods — no broad dead-end narrative).
    - "boundaries": explicit scope boundaries (what NOT to touch/overlap).
    - "focus_files": exact relative paths (from ro/ or artifacts/) you inspected and want injected into that worker's initial prompt.
-3. GRAPH CONSOLIDATION: Only list an open hypothesis in "consolidate.markDead" WITH an explicit "evidence_artifact" (confirmed fact ID "f3: ..." or artifact proof). Bare IDs without evidence are rejected by VerifierGate.
-4. ANTI-PREMATURE FALSIFICATION: Reopen any dead-end prematurely closed after a single 403/500 without alternate vectors (if not already [reopened-once]).
+3. GRAPH CONSOLIDATION: Only list an open hypothesis in "consolidate.markDead" WITH an explicit "evidence_artifact" (confirmed fact ID "f3: ..." or artifact proof), "excluded_scope" describing the exact payloads/parameters/conditions tested, "failure_class" (access_denied|unmet_precondition|no_observable_effect|input_rejected), and "target_scope" (service/host/endpoint/component entity). Bare IDs, missing evidence, or missing structured scope are rejected by VerifierGate.
+4. ANTI-PREMATURE FALSIFICATION: Reopen any dead-end prematurely closed after a single 403/500/404/empty-result without alternate vectors, respecting per-prerequisite-tier revival limits.
 5. AUTHORITY & SHARED-STATE SAFETY: External platform acceptance is the ONLY completion authority — NEVER return action "done" while flags remain uncaptured (use "park" + "investment": "stop" if genuinely exhausted). NEVER propose concurrent destructive intents on a shared live container.
 
 After inspecting the files you need, output ONLY a single valid JSON object matching:
@@ -91,13 +92,13 @@ After inspecting the files you need, output ONLY a single valid JSON object matc
   "grant_time_extension": false,
   "action": "hot_fork" | "continue" | "park",
   "investment": "stop" | "focus" | "expand",
-  "consolidate": { "markDead": [{ "id": "hy1", "evidence_artifact": "f3: refuted by confirmed fact", "reason": "short reason" }], "mergeSummary": "optional 1-line synthesis" },
+  "consolidate": { "markDead": [{ "id": "hy1", "evidence_artifact": "f3: refuted by confirmed fact", "reason": "short reason", "excluded_scope": "exact payloads/params/conditions tested", "failure_class": "access_denied|unmet_precondition|no_observable_effect|input_rejected", "target_scope": "service/host/endpoint/component entity" }], "mergeSummary": "optional 1-line synthesis" },
   "intents": [{
     "title": "short intent",
     "detail": "exact non-destructive task",
     "category": "auth_logic",
     "tier": "fast" | "sniper",
-    "context_mode": "shared_facts" | "clean",
+    "context_mode": "shared_facts" | "clean" | "assets_only",
     "boundaries": "what NOT to overlap or touch",
     "focus_files": ["ro/app.py"],
     "derivedFrom": ["f1"]
@@ -146,12 +147,20 @@ export function parseReasonDecision(raw: string): ReasonDecision | null {
                     if (typeof item === "string") return item;
                     if (item && typeof item === "object" && typeof (item as Record<string, unknown>).id === "string") {
                       const rec = item as Record<string, unknown>;
+                      const failureClass = normalizeFailureClass(rec.failure_class);
                       return {
                         id: String(rec.id),
                         ...(typeof rec.evidence_artifact === "string"
                           ? { evidence_artifact: rec.evidence_artifact }
                           : {}),
                         ...(typeof rec.reason === "string" ? { reason: rec.reason } : {}),
+                        ...(typeof rec.excluded_scope === "string" && rec.excluded_scope.trim()
+                          ? { excluded_scope: rec.excluded_scope.trim() }
+                          : {}),
+                        ...(failureClass ? { failure_class: failureClass } : {}),
+                        ...(typeof rec.target_scope === "string" && rec.target_scope.trim()
+                          ? { target_scope: rec.target_scope.trim() }
+                          : {}),
                       };
                     }
                     return null;
@@ -170,7 +179,9 @@ export function parseReasonDecision(raw: string): ReasonDecision | null {
           .filter((it): it is ReasonIntentSpec => Boolean(it && typeof it === "object" && typeof it.title === "string"))
           .map((it) => {
             const cm: DelegateContextMode | undefined =
-              it.context_mode === "clean" || it.context_mode === "shared_facts" ? it.context_mode : undefined;
+              it.context_mode === "clean" || it.context_mode === "shared_facts" || it.context_mode === "assets_only"
+                ? it.context_mode
+                : undefined;
             const focusFiles = Array.isArray(it.focus_files)
               ? it.focus_files.filter((p): p is string => typeof p === "string" && p.trim().length > 0).slice(0, 6)
               : undefined;
@@ -212,12 +223,12 @@ export interface ReasonerContext {
   meta?: ReasonRunMeta;
 }
 
-interface JudgeToolCall {
+export interface JudgeToolCall {
   id: string;
   function?: { name?: string; arguments?: string };
 }
 
-function executeJudgeReadOnlyTool(
+export function executeJudgeReadOnlyTool(
   challengeDir: string,
   name: string,
   rawArgs: string,
@@ -442,25 +453,21 @@ export async function runReasoner(
     if (!item?.id) continue;
     store.retireHypothesis(
       item.id,
-      { evidence_artifact: item.evidence_artifact, reason: item.reason, by: "reasoner" },
+      {
+        evidence_artifact: item.evidence_artifact,
+        reason: item.reason,
+        excluded_scope: item.excluded_scope,
+        failure_class: item.failure_class,
+        target_scope: item.target_scope,
+        by: "reasoner",
+      },
       gBefore,
     );
   }
 
   // 落盘去相关 Critic 的死胡同复活决策（强制校验 [reopened-once] 标记，每条线索最多复活一次防无限打转）
   for (const nodeId of decision.reopenedDeadEnds ?? []) {
-    const existing = gBefore.nodes[nodeId];
-    if (existing && String(existing.detail ?? "").includes("[reopened-once]")) {
-      continue;
-    }
-    try {
-      const nextDetail = existing?.detail
-        ? `${existing.detail}\n[reopened-once]`
-        : "[reopened-once]";
-      patchNode(nodeId, { status: "open", detail: nextDetail }, store.challengeDir, { by: "reasoner" });
-    } catch {
-      // Ignore unknown node IDs
-    }
+    store.reopenDeadEndInCurrentTier(nodeId, "reasoner");
   }
 
   // 持久化原生 Pinwhy `intent` 节点，并编码判断 Agent 指定的上下文配方（context_mode / boundaries / focus_files）

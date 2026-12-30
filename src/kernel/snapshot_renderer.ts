@@ -94,6 +94,8 @@ export interface SnapshotRenderInput {
   reusableWorkerFiles: string[];
   staleToActiveIpMap: Map<string, string>;
   liveSharedPtys?: SharedPtyInfo[];
+  /** full=完整图谱快照；assets_only=去锚定中间态：只保留硬资产、最高能力、阻塞异常与有作用域已试手段 */
+  mode?: "full" | "assets_only";
 }
 
 /**
@@ -110,7 +112,9 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     reusableWorkerFiles,
     staleToActiveIpMap,
     liveSharedPtys,
+    mode = "full",
   } = input;
+  const assetsOnly = mode === "assets_only";
 
   const g = replay(challengeDir);
   const packet = buildAgentContext(g, { budgetTokens });
@@ -184,7 +188,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  if (assets.endpoints.length) {
+  if (!assetsOnly && assets.endpoints.length) {
     lines.push(`\n## Discovered Endpoints`);
     for (const ep of assets.endpoints.slice(-30)) {
       const statusStr = ep.status !== undefined ? ` (${ep.status})` : "";
@@ -267,14 +271,38 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const hc = partitionHotColdNodes(g.nodes, g.edges ?? {});
+  const blockingAnomalies = Object.values(g.nodes)
+    .filter(
+      (n) =>
+        n.status !== "dead" &&
+        n.status !== "refuted" &&
+        n.status !== "superseded" &&
+        (n.type === "finding" || String(n.title ?? "").startsWith("[BLOCKING") || (n.tags ?? []).includes("blocking_anomaly")),
+    )
+    .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+  if (blockingAnomalies.length) {
+    lines.push(`\n## Blocking Anomalies (Explain Causality First — Do Not Blindly Expand Fuzzing)`);
+    for (const n of blockingAnomalies.slice(0, assetsOnly ? 3 : 5)) {
+      lines.push(`- [${n.id}] ${n.title}${n.detail ? ` — ${String(n.detail).slice(0, 220)}` : ""}`);
+    }
+  }
 
+  const hc = partitionHotColdNodes(g.nodes, g.edges ?? {});
   const allDeadEnds = [...hc.hotDeadEnds, ...hc.coldDeadEnds];
-  if (allDeadEnds.length) {
+  if (assetsOnly) {
+    const scopedDead = allDeadEnds.filter((n) => String(n.excluded_scope ?? "").trim().length >= 4);
+    if (scopedDead.length) {
+      lines.push(`\n## Scoped Tried Methods (Do NOT Repeat These Exact Attempts)`);
+      for (const n of scopedDead.slice(0, 8)) {
+        lines.push(`- [${n.id}] [scope=${String(n.excluded_scope ?? "").slice(0, 120)}] ${n.title}`);
+      }
+    }
+  } else if (allDeadEnds.length) {
     lines.push(`\n## Dead Ends (Do NOT Repeat)`);
     const visibleDead = allDeadEnds.slice(0, 16);
     for (const n of visibleDead) {
-      lines.push(`- [${n.id}] ${n.title}${n.detail ? ` — ${String(n.detail).slice(0, 140)}` : ""}`);
+      const scope = String(n.excluded_scope ?? "").trim();
+      lines.push(`- [${n.id}] ${n.title}${scope ? ` [scope=${scope.slice(0, 120)}]` : ""}${n.detail ? ` — ${String(n.detail).slice(0, 140)}` : ""}`);
     }
     if (allDeadEnds.length > visibleDead.length) {
       const folded = allDeadEnds.slice(visibleDead.length);
@@ -284,7 +312,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   }
 
   const orderedFacts = [...hc.hotFacts, ...hc.coldFacts];
-  if (orderedFacts.length) {
+  if (!assetsOnly && orderedFacts.length) {
     lines.push(`\n## Confirmed Facts`);
     for (const n of orderedFacts.slice(0, 30)) {
       const hotTag = hc.hotIds.has(n.id) ? "[HOT] " : "";
@@ -295,7 +323,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  if (packet.findings?.length) {
+  if (!assetsOnly && packet.findings?.length) {
     lines.push(`\n## Findings & Vulns`);
     for (const n of packet.findings.slice(0, 12)) {
       lines.push(`- [${n.id}] (${n.confidence ?? "suspected"}) ${n.title}`);
@@ -303,7 +331,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   }
 
   const openThreads = (packet.openThreads ?? []).filter((n) => n.type !== "intent" && n.type !== "goal");
-  if (openThreads.length) {
+  if (!assetsOnly && openThreads.length) {
     lines.push(`\n## Open Leads & Unverified Threads`);
     for (const n of openThreads.slice(0, 15)) {
       lines.push(`- [${n.id}] ${n.title}${n.detail ? ` — ${String(n.detail).slice(0, 150)}` : ""}`);
@@ -321,7 +349,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   }
 
   const activeAttempts = (assets.attempts ?? []).filter((a) => a.epoch === assets.instance_epoch);
-  if (activeAttempts.length) {
+  if (!assetsOnly && activeAttempts.length) {
     lines.push(`\n## Attempt Ledger (epoch ${assets.instance_epoch})`);
     for (const a of activeAttempts.slice(-25)) {
       const st = a.status !== undefined ? ` (${a.status})` : "";
@@ -330,11 +358,11 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  if (assets.pocs.length) {
+  if (!assetsOnly && assets.pocs.length) {
     lines.push(`\n## PoC Artifacts\n- ${assets.pocs.slice(-8).join("\n- ")}`);
   }
 
-  if (reusableWorkerFiles.length) {
+  if (!assetsOnly && reusableWorkerFiles.length) {
     lines.push(`\n## Reusable Scripts & Files from Prior Workers\n- ${reusableWorkerFiles.join("\n- ")}`);
   }
 
