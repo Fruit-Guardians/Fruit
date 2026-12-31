@@ -16,6 +16,7 @@ import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge, ProgressEndClass } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
 import { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "../src/strategy/team.js";
+import { extractMilestonesFromText } from "../src/pi-extensions/flag-sniffer.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
@@ -406,6 +407,51 @@ test("terminal unfinished completed/timeout records lastProgressAgeSec and class
     await proxy.stop();
     await mockLlm.stop();
     await mockTsec.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("attempt budget expiry checkpoint fires before team exit window AND flag-sniffer detects JSON auth milestones", () => {
+  const dir = makeTempDir("fruit-expiry-reach-");
+  try {
+    const store = new ChallengeStateStore(dir, makeChallenge("exp-01"));
+    store.registerContainerEpoch(["127.0.0.1:18089"]);
+    const startMs = 1_000_000;
+    const tracker = new ProgressTracker({ store, startedAtMs: startMs, windowSec: 600 });
+    const profile = makeTestProfile({
+      singleFlagWebTimeoutSec: 1800,
+      singleFlagProgressBonusSec: 600,
+      totalBudgetSec: 7200,
+      endgameGraceSec: 10,
+    });
+    const budget = createAttemptBudget({
+      profile,
+      domain: "web",
+      isMultiFlag: false,
+      startMs,
+      benchmarkStartMs: startMs,
+      progressTracker: tracker,
+    });
+    const initialDeadline = budget.getDeadlineMs();
+    // 70pct and 90pct happen with no progress yet
+    assert.equal(budget.evaluateProgressRenewal("team_turn", startMs + 1265_000).granted, false);
+    assert.equal(budget.evaluateProgressRenewal("team_turn", startMs + 1625_000).granted, false);
+    // Late milestone arrives at +1700s; expiry checkpoint must fire BEFORE team's 23s exit cutoff (at deadline - 45s = +1755s)!
+    store.recordMilestone({ kind: "auth_session", summary: "Admin session claim observed", source: "sniffer" }, "w1");
+    const beforeExitCutoff = budget.evaluateProgressRenewal("team_expiry", initialDeadline - 35_000);
+    assert.equal(beforeExitCutoff.evaluated, true, "expiry checkpoint must be reachable before team exit cutoff");
+    assert.equal(beforeExitCutoff.trigger, "expiry");
+    assert.equal(beforeExitCutoff.granted, true);
+    assert.equal(budget.getDeadlineMs(), initialDeadline + 600_000);
+
+    // JSON JWT / admin session claim detection in extractMilestonesFromText
+    const jwtMilestones = extractMilestonesFromText(
+      `{"ok":true,"token":"eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjEsInJvbGUiOiJhZG1pbiJ9.sig1234567890"}`,
+    );
+    assert.ok(jwtMilestones.some((m) => m.kind === "auth_session"));
+    const adminMilestones = extractMilestonesFromText(`{"user":"alice","isAdmin":true}`);
+    assert.ok(adminMilestones.some((m) => m.kind === "auth_session"));
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -773,8 +773,23 @@ test("Hardening regression: host $HOME read/write isolation, client-IP spoof hea
       false,
       "Synthetic remote traversal string resolving to non-existent runs/tmp must not false-positive",
     );
+    assert.equal(
+      hasCrossRunIsolationViolation("python3 -c \"p='../../../../package.json'; q='../../../../app.conf'\"", chDir, wDir, runDir),
+      false,
+      "Generalized non-existent relative traversal payloads must not false-positive",
+    );
+    assert.equal(
+      hasCrossRunIsolationViolation("python3 -c \"import requests; requests.get('http://10.0.0.5/r', params={'f':'/proc/self/cmdline'})\"", chDir, wDir, runDir),
+      false,
+      "Remote HTTP probe carrying /proc/self/cmdline parameter without local file reads must not false-positive",
+    );
+    // Process isolation: shell redirections on valid kill commands must NOT be rejected as invalid targets
+    for (const okKill of ["kill $! 2>/dev/null", "kill -TERM %1 >/dev/null 2>&1", "kill -9 $! 2> /dev/null"]) {
+      assert.equal(checkProcessKillCommand(okKill, { pidNamespaceIsolated: false }).forbidden, false, `Expected allowed kill: ${okKill}`);
+    }
     // Genuine cross-run & local procfs MUST remain blocked
     assert.equal(hasCrossRunIsolationViolation("cat /proc/self/environ", chDir, wDir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation("python3 -c \"print(open('/proc/self/environ').read())\"", chDir, wDir, runDir), true);
     assert.equal(hasCrossRunIsolationViolation("ls ../../../", chDir, wDir, runDir), true);
     assert.equal(hasCrossRunIsolationViolation("cat ../../../ch-other/assets.json", chDir, wDir, runDir), true);
     assert.equal(hasCrossRunIsolationViolation("cat ../../../../etc/../run-a/ch-other/assets.json", chDir, wDir, runDir), true);

@@ -181,13 +181,23 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     const graph = replay(challengeDir);
     const nodes = Object.values(graph.nodes);
     const verifiedFacts = nodes
-      .filter((n) => (n.type === "fact" || (n.status === "confirmed" && n.type !== "hypothesis")) && n.status !== "open")
+      .filter(
+        (n) =>
+          (n.type === "fact" || (n.status === "confirmed" && n.type !== "hypothesis")) &&
+          n.status !== "open" &&
+          !/^Environment bootstrap\b/i.test(String(n.title ?? "").trim()),
+      )
       .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
       .slice(0, 12);
     if (verifiedFacts.length > 0) {
       lines.push("", "## Verified Facts Preserved from Pass 1 (Confirmed — Do Not Re-Verify)");
+      if ((store.getAssets().instance_epoch ?? 1) > 1) {
+        lines.push(
+          "- Note: Container restarted on Pass 2 (new epoch); passwords/sessions mutated during Pass 1 may require re-applying the proven exploit/auth mechanism below.",
+        );
+      }
       for (const f of verifiedFacts) {
-        lines.push(`- [${f.id}] ${String(f.title ?? "").slice(0, 140)}${f.detail ? ` — ${String(f.detail).slice(0, 200)}` : ""}`);
+        lines.push(`- [${f.id}] ${String(f.title ?? "").slice(0, 180)}${f.detail ? ` — ${String(f.detail).slice(0, 500)}` : ""}`);
       }
     }
     const deadEnds = nodes
@@ -197,13 +207,18 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     if (deadEnds.length > 0) {
       lines.push("", "## Confirmed Dead Ends (Do NOT Repeat)");
       for (const d of deadEnds) {
-        lines.push(`- [${d.id}] ${String(d.title ?? "").slice(0, 140)}${d.detail ? ` — ${String(d.detail).slice(0, 200)}` : ""}`);
+        lines.push(`- [${d.id}] ${String(d.title ?? "").slice(0, 180)}${d.detail ? ` — ${String(d.detail).slice(0, 500)}` : ""}`);
       }
     }
     try {
       const handoffPath = path.join(store.artifactsDir, "lead_handoff.md");
       if (fs.existsSync(handoffPath)) {
-        const rawHandoff = fs.readFileSync(handoffPath, "utf-8").trim().slice(0, 3600);
+        // 剥离 Pass 1 不可读文件路径指针（CleanContext 禁止读取历史 Pass 文件），保留纯文本结语防误踩隔离红线
+        const rawHandoff = fs
+          .readFileSync(handoffPath, "utf-8")
+          .replace(/\s*\(ref:[^)]*\)/gi, "")
+          .trim()
+          .slice(0, 4200);
         if (rawHandoff) {
           lines.push("", "## Prior Pass Lead Handoff (Verified Frontier — Do Not Repeat Dead Ends)", rawHandoff);
         }
@@ -222,9 +237,9 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
       ? "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `record_finding`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`)."
       : "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `submit_flag`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`).",
     "- **Work directly when a task is single-threaded and fast**: do initial recon, inspect key source files, or verify a direct lead yourself with zero telephone-game overhead.",
-    "- **Orthogonal batch fan-out (`team_spawn`)**: when facing multi-module codebases, logs, configs, or distinct attack surfaces, fan out parallel teammates in one `team_spawn` call with explicit non-overlapping `boundaries`. Prefer `mode='clean', read_only=true` for zero-side-effect codebase/config/log audits (fast, strictly `read/grep/find/ls + send_message`), `mode='clean'` for fresh-eyes independent testing, and `mode='team'` when teammates must coordinate or share `team_tasks`. Serialize destructive or state-mutating operations against a shared live target (Lead executes or assigns one owner at a time).",
-    "- **Fork yourself (`team_fork(source='self', ...)`) when branching from shared context**: after gathering substantial baseline context, fork yourself into a `team` mode teammate onto competing hypotheses so the branch inherits completed prior turns without telephone-game loss.",
-    "- **Reactive auto-wake (no polling loops)**: after spawning teammates, either work on your own orthogonal slice (unread messages arrive automatically as `<team_inbox>` on tool results) or simply finish your turn — do NOT poll `team_wait` in empty loops; the runtime automatically wakes you on the first arrival (report, message, error, or genuine stall) while healthy siblings keep running.",
+    "- **Fork warm context after baseline/breakthroughs (`team_fork(source='self', ...)`)**: once you have mapped the target or achieved a key breakthrough (auth, admin, WAF bypass, sink), prefer `team_fork` (single object or batch `branches: [...]`) to branch `'team'` teammates that inherit your completed context directly (zero cold-start re-recon, shared `team_message(to='all')` broadcasts work cleanly).",
+    "- **Orthogonal batch fan-out (`team_spawn`)**: for initial multi-module codebase/log/config audits (`mode='clean', read_only=true`, strictly `read/grep/find/ls + send_message`), or when stuck and needing a fresh-eyes challenger without prior assumptions (`mode='clean'`), fan out in one `team_spawn` call with explicit non-overlapping `boundaries`. **Shared-target discipline**: when a live target has rate limits (429) or shared mutable state (passwords/sessions), designate 1 active traffic/mutation owner at a time while peers do local analysis or read-only checks.",
+    "- **Reactive auto-wake (no polling loops)**: after spawning/forking teammates, either work on your own orthogonal slice (unread messages arrive automatically as `<team_inbox>` on tool results) or simply finish your turn — do NOT poll `team_wait` in empty loops; the runtime automatically wakes you on the first arrival (report, message, error, or genuine stall) while healthy siblings keep running.",
     "- **Incremental Verify-Before-Trust & warm reuse**: as each branch returns its 4-anchor report (`Verdict`, `Exact Anchors`, `Artifacts`, `Unresolved / Next`), spot-check cited `path:start-end` slices or commands directly with 1–2 tool calls before accepting or discarding them while remaining siblings keep running. Follow up on the SAME warm `idle` teammate via `team_message`, or retire it with `team_close`.",
     "- **Shared DAG task board (`team_tasks`)**: track multi-part work and `blocked_by` dependencies; mark independent batch tasks `claimable=true` only when teammates should self-claim the next unblocked item automatically.",
     isOpenAssessment
@@ -363,6 +378,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
 
         while (nextMessage !== null) {
           ctx.evaluateBudgetCheckpoint?.("team_turn");
+          if (ctx.getDeadlineMs() - Date.now() <= 45_000) ctx.evaluateBudgetCheckpoint?.("team_expiry");
           const remMs = Math.max(15_000, ctx.getDeadlineMs() - Date.now() - 8_000);
           if (remMs <= 15_000 || allFlagsCaptured() || ctx.externalAbortSignal?.aborted) break;
 
@@ -370,8 +386,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           nextMessage = null;
 
           try {
-            // 直接沿用题目真实剩余预算 remMs（不再用 900_000ms 15 分钟假封顶腰斩长会话）
-            await leadWorker.promptAndWait(msgToSend, remMs);
+            // 传入动态截止时间回调而非静态毫秒数：若执行途中获里程碑/进展续期加时，自动续等绝不反杀胜利局
+            await leadWorker.promptAndWait(msgToSend, () => ctx.getDeadlineMs() - 8_000);
           } catch (err) {
             const isBudgetExpiry = ctx.getDeadlineMs() - Date.now() <= 20_000;
             if (isBudgetExpiry) ctx.evaluateBudgetCheckpoint?.("team_expiry");

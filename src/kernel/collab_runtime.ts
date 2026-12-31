@@ -319,9 +319,9 @@ export class CollabRuntime {
         const msgToSend = currentPrompt;
         currentPrompt = undefined;
         try {
-          const remMs = Math.max(15_000, this.opts.getDeadlineMs() - Date.now() - 8_000);
-          // 遵循真实题目剩余预算，不再施加 900s(15m) 假上限提前腰斩长程深度会话
-          const reply = await w.promptAndWait(msgToSend, remMs);
+          // 动态绑定 getDeadlineMs 单一截止时间源：里程碑/进展续期延长截止时间时自动续等，绝不误杀
+          const minDeadline = Date.now() + 15_000;
+          const reply = await w.promptAndWait(msgToSend, () => Math.max(minDeadline, this.opts.getDeadlineMs() - 8_000));
           member.turns = Math.max(member.turns, (member.priorTurns ?? 0) + w.getTurnCount());
           this.touchMember(member);
           this.refreshArtifacts(member);
@@ -384,9 +384,13 @@ export class CollabRuntime {
           this.refreshArtifacts(member);
           if (!member.closeRequested && !this.shuttingDown && !this.opts.externalAbortSignal?.aborted) {
             const errMsg = err instanceof Error ? err.message : String(err);
+            const isBudgetExpiry = this.opts.getDeadlineMs() - Date.now() <= 20_000;
             member.status = "error";
             member.lastReport = `Error: ${errMsg.slice(0, 400)}`;
-            if (!isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count)) this.opts.onWorkerErrorTag?.();
+            // 正常预算到期绝不误标 LOOP_STUCK，仅真实运行期异常才上报错误标签
+            if (!isBudgetExpiry && !isFlagGoalComplete(this.opts.store.acceptedFlagCount(), this.opts.challenge.flag_count)) {
+              this.opts.onWorkerErrorTag?.();
+            }
             const cleanupStatus = await this.finalizeWorkerCleanup(member, w, this.closeBudgetMs);
             if (cleanupStatus === "closed") member.status = "error";
             this.flushPendingWakeQueue();
@@ -430,6 +434,8 @@ export class CollabRuntime {
       "Respond to or act on the message(s) above using your warm session context. When done, provide a clear updated report.",
     ].join("\n");
     if (canWakeIdle) {
+      // 唤醒 idle 队友时追加新一轮额度，根治前序触达 max_turns 后唤醒 1 轮秒死
+      member.worker?.extendTurnBudget?.(Math.min(60, Math.max(25, Math.round((member.maxTurns ?? 80) * 0.5))));
       this.opts.onCollabEventLog?.("worker_wake", { worker_id: member.workerId, messages: unread.length });
       this.startMemberTurn(member, prompt);
       return "woken_from_idle";

@@ -12,8 +12,8 @@
 ## 决策（Decision）
 
 1. **L0 确定性进展快照（`progress_snapshot.ts`）**：仅从 `ChallengeStateStore` / `assets.json` / Pinwhy 节点计数计算窗口增量（confirmed fact、端点、凭据、pivot、内网主机、里程碑、原语、refuted hypothesis）与 `lastProgressAgeSec`，产出原子写入的 `artifacts/progress_snapshot.json` 与 `events.jsonl` 的 `progress` 事件；不新增常驻监控 Agent 或 LLM 循环。
-2. **预算检查点续期（`createAttemptBudget`）**：单旗题在初始预算 70% / 90% / 到期点评估；门禁要求窗口内 ≥1 个目标相关高价值增量且 `goalScore` 实际增长（纯 `knowledgeScore` 增长不触发）；reasoner `stagnant` 有否决权，`breakthrough` / `grant_time_extension` 无确定性证据不得单独批准；续期受单题硬上限、全局 `totalBudgetSec` 双闸与最多 2 次约束；`team` 通过 `evaluateBudgetCheckpoint` 接入同一控制器，`waves` 继续复用旧 judge 路径并上报 verdict 供门禁使用。
-3. **Team Pass 2 有差别继承**：`team` Pass 1 未通关时确定性落盘 `lead_handoff.md`；`buildTeamLeadInitialPrompt` 的 `isCleanReset` 分支保留已验证 `fact`、有效凭据/客观基建与死胡同清单并挂载交接卡，只隔离未验证 `hypothesis` 与主观叙事。
+2. **预算检查点续期（`createAttemptBudget`）**：单旗题在初始预算 70% / 90% / 到期前窗口（`deadlineMs - min(45s, 5% × span)`，确保位于 `team` 退出窗之前可达）评估；`team` 模式将进展滑窗设为 `max(600s, 75% × initialBudget)` 并由 `flag-sniffer` 同步识别 JSON JWT / 高权限会话里程碑；门禁要求窗口内 ≥1 个目标相关高价值增量且 `goalScore` 实际增长（纯 `knowledgeScore` 增长不触发）；reasoner `stagnant` 有否决权，`breakthrough` / `grant_time_extension` 无确定性证据不得单独批准；续期受单题硬上限、全局 `totalBudgetSec` 双闸与最多 2 次约束；`team` 通过 `evaluateBudgetCheckpoint` 接入同一控制器，`waves` 继续复用旧 judge 路径并上报 verdict 供门禁使用。
+3. **Team Pass 2 有差别继承与无损交接**：`ingestConcludeReport` 严格先写本轮新资产（凭据/内网主机/立足点）再写本轮 `dead_ends`（杜绝同轮凭据瞬间自我复活同轮死胡同），且 `warmConclude` 具备确定性 JSON 引号修复 + 1 次温热重试；Pass 1 未通关时确定性落盘 `lead_handoff.md`；`buildTeamLeadInitialPrompt` 的 `isCleanReset` 分支保留已验证 `fact`（去重 bootstrap 噪声、500 字符完整保留、标注容器重启新 Epoch）、有效凭据/客观基建与死胡同清单，并剥离不可读 Pass 1 路径指针挂载交接卡，只隔离未验证 `hypothesis` 与主观叙事。
 4. **终态复盘观测**：未完成的 `completed`/`timeout` 终态在摘要与 `attempt_end` 记录 `last_progress_age_sec` 与 `progress_end_class`（`APPROACHING` <300s、`ACTIVE`、`STALLED` >900s），由 `diagnostics` 汇总；不改变 `accepted_flags` 或外部验收权威（ADR-0002）。
 
 ## 放弃的备选（Alternatives Considered）

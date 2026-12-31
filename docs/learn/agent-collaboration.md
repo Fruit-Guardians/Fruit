@@ -100,7 +100,7 @@ stateDiagram-v2
 
 Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离会话目录：
 - 常规启动：`--session-dir workers/<wid>/.pi-sessions`；启动握手 `get_state` 后由 `PiRpcWorker.getSessionFile()` 精确记录当前会话 JSONL 路径。
-- 分叉启动（`team_fork(source="self" | "<worker_id>", title, task, ...)`）：
+- 分叉启动（`team_fork(source="self" | "<worker_id>", title, task, ...)`，或批量 `team_fork(branches=[...])`）：
   1. L0 定位源进程的 `sessionFile`；
   2. **干净回合边界裁剪（`prepareCleanForkSnapshot`）**：
      - **为什么必须裁剪**：当 Lead 在自身工具调用 `team_fork(source="self")` 执行到一半时，或者分叉一个正在 `running` 中的队友时，源 `session.jsonl` 末尾必然挂着一条**尚未收到 `toolResult` 的 `assistant(toolCall)`**。如果直接原样 `--fork`，下游 OpenAI/DeepSeek API 会立刻报 `400: assistant message with tool_calls must be followed by tool messages`。

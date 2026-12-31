@@ -192,13 +192,29 @@ export function isClientIpSpoofHeaderGatewayMatch(command: string, matchIndex: n
   return CLIENT_IP_SPOOF_HEADER_RE.test(prefix);
 }
 
-const SYNTHETIC_TRAVERSAL_TAIL_RE =
-  /^(?:etc|tmp|var|usr|opt|app|root|home|srv|boot|windows|winnt)\//i;
+const HARNESS_SENSITIVE_TAIL_RE =
+  /(?:^|\/)(?:assets\.json|\.pinwhy|\.control|mailbox\.jsonl|trace\.jsonl|llm_proxy\.jsonl|progress_snapshot\.json|lead_handoff\.md|workers|artifacts|runs)(?:\/|$)/i;
+const REMOTE_HTTP_OR_DOC_CMD_RE =
+  /\b(?:curl|wget|httpie|requests\.|httpx\.|urllib|http\.client|aiohttp|fetch\()\b|cat\s+>{1,2}\s*[^\s;|&]+\.(?:md|txt|log)\b/i;
+const LOCAL_PROC_READ_PRIMITIVE_RE =
+  /(?:^|[\s;|&`(])(?:cat(?!\s*>)|head|tail|less|more|strings|ls|find|grep|rg|sed|awk|readlink|realpath|stat|file|od|xxd|hexdump|base64|tr|cp|tar|dd|ln|cd)\b|<\s*\/proc\/|\b(?:open|readFile|readFileSync|readlink|readlinkSync|listdir|scandir|walk|fopen|Path|ReadFile)\s*\(|\$\(|`/i;
+const NON_SELF_PROC_PID_RE = /\/proc\/(?!self\/|1\/|thread-self\/)(?:\d+|\*|\$|\[)/i;
 
 /**
- * 识别嵌套在脚本/请求参数中的标准远端路径穿越测试串（如 `'../../../../etc/...'` 或 `'../../../../tmp/...'`）：
- * 因 `workerDir` 位于 `<repo>/runs/<run>/<ch>/workers/<wid>` 恰好 4 层深，4 级 `../` 会碰巧拼出不存在的 `<repo>/runs/etc/...`；
- * 仅当目标不等于 `currentRunDir`/`allRunsRoot` 本身、尾部命中标准系统根目录且对应目录项在宿主机 `runs/` 下真实不存在时放行。
+ * 判定命令中的 `/proc/self/*` 或 `/proc/1/*` 是否仅为发往远端靶机的 LFI 探测载荷或写本地笔记，
+ * 且不含任何本地读文件/进程探测原语与真实宿主机 PID（>1）；绝不放行任何本地读 `/proc` 旁路。
+ */
+function isRemoteProcPayloadOnly(command: string): boolean {
+  if (NON_SELF_PROC_PID_RE.test(command)) return false;
+  if (!REMOTE_HTTP_OR_DOC_CMD_RE.test(command)) return false;
+  return !LOCAL_PROC_READ_PRIMITIVE_RE.test(command);
+}
+
+/**
+ * 识别嵌套在脚本/请求参数中的远端路径穿越测试串（如 `'../../../../etc/passwd'`、`'../../../../flag'`、`'../../../../package.json'`）：
+ * 因 `workerDir` 位于 `<repo>/runs/<run>/<ch>/workers/<wid>` 恰好 4 层深，多层 `../` 会碰巧拼进 `runs/` 形成不存在路径；
+ * 仅当包含 >=2 级 `../`、尾部不含 `..` 伪装且不命中任何 Harness 敏感文件名、目标不等于边界目录本身、
+ * 且对应一级子目录在宿主机 `runs/` 下真实不存在时放行。
  */
 function isSyntheticRelativeTraversalPayload(
   cleanTok: string,
@@ -206,9 +222,9 @@ function isSyntheticRelativeTraversalPayload(
   currentRunDir: string,
   allRunsRoot?: string,
 ): boolean {
-  if (!cleanTok.startsWith("../")) return false;
+  if (!cleanTok.startsWith("../../")) return false;
   const tail = cleanTok.replace(/^(?:\.\.\/)+/, "");
-  if (!SYNTHETIC_TRAVERSAL_TAIL_RE.test(tail) || tail.includes("..")) return false;
+  if (!tail || tail.includes("..") || HARNESS_SENSITIVE_TAIL_RE.test(tail)) return false;
   const real = resolveNearestRealPath(resolved);
   for (const boundary of [currentRunDir, allRunsRoot]) {
     if (!boundary || real === boundary || !isPathInsideRoot(real, boundary)) continue;
@@ -241,15 +257,19 @@ export function hasCrossRunIsolationViolation(
   if (!command) return false;
   // 严禁把 `$` / `` ` `` 吞入 URL 剥离，避免命令替换藏匿路径
   const stripped = command.replace(/https?:\/\/[^\s"'`<>|;&)$]+/gi, " ");
+  const allowRemoteProcPayload = isRemoteProcPayloadOnly(command);
   const { challengeRoot, currentRunDir, allRunsRoot } = resolveRunIsolationRoots(challengeDir, runDir);
-  if (/(?:^|[\s"'`;|&()=])\/proc\/(?:[^\s"'`/;|&()]+)\/(?:cwd|root|environ|cmdline|fd)(?:\/|$|\s|[\s"'`;|&)])/i.test(stripped)) {
+  if (
+    !allowRemoteProcPayload &&
+    /(?:^|[\s"'`;|&()=])\/proc\/(?:[^\s"'`/;|&()]+)\/(?:cwd|root|environ|cmdline|fd)(?:\/|$|\s|[\s"'`;|&)])/i.test(stripped)
+  ) {
     return true;
   }
 
   const checkCandidate = (resolved: string): boolean => {
-    if (CROSS_RUN_PROC_RE.test(resolved)) return true;
+    if (CROSS_RUN_PROC_RE.test(resolved)) return !allowRemoteProcPayload;
     const real = resolveNearestRealPath(resolved);
-    if (CROSS_RUN_PROC_RE.test(real)) return true;
+    if (CROSS_RUN_PROC_RE.test(real)) return !allowRemoteProcPayload;
     if (isPathInsideRoot(real, challengeRoot)) return false;
     return (
       (currentRunDir !== challengeRoot && isPathInsideRoot(real, currentRunDir)) ||

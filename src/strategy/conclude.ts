@@ -23,6 +23,68 @@ Rules:
 - Use blocking_anomalies ONLY for mechanism-level blockers that satisfy ALL three: (1) a prerequisite action or bypass is observably in effect (processed/written, boundary passed, or valid input accepted); (2) downstream did not produce the expected effect matching that prerequisite (empty result, state not applied, or still rejected by a downstream check); (3) which layer (decoding, routing, state binding, validation, or downstream service) causes the discrepancy is not yet localized. Ordinary 404/403, missing credentials, or normal dictionary misses are NOT blocking_anomalies; record them as regular dead_ends with excluded_scope.
 - Only list verified live hosts (with open ports/services or foothold) in internal_hosts/pivots; never list Docker bridge default gateways (.1 or .254), unresponsive scan IPs, or anonymous/pre-auth captcha cookies.`;
 
+/**
+ * 确定性修复 LLM 输出 JSON 字符串内的常见语法瑕疵（仅在 `JSON.parse` 失败后作为兜底调用）：
+ * 1) 去除对象/数组末尾悬空逗号；
+ * 2) 转义字符串值内未转义的控制字符（换行/回车/制表符）与裸双引号（如 HTTP 403 响应体里的 `"Invalid Type"`），
+ *    杜绝 1 个未转义引号毁掉整份 15KB 温热总结退化到 4KB 尾巴冷总结。
+ */
+function repairBrokenJsonStrings(rawJson: string): string {
+  const noTrailingCommas = rawJson.replace(/,\s*([}\]])/g, "$1");
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < noTrailingCommas.length; i++) {
+    const ch = noTrailingCommas[i];
+    if (!inString) {
+      if (ch === '"') inString = true;
+      out += ch;
+      continue;
+    }
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === "\n") { out += "\\n"; continue; }
+    if (ch === "\r") { out += "\\r"; continue; }
+    if (ch === "\t") { out += "\\t"; continue; }
+    if (ch === '"') {
+      // 向后跳过空白，仅当紧跟 JSON 结构分隔符（, : ] } 或结束）时视作字符串闭合引号，否则视为内部裸引号转义
+      let j = i + 1;
+      while (j < noTrailingCommas.length && /\s/.test(noTrailingCommas[j])) j++;
+      const next = noTrailingCommas[j];
+      if (next === undefined || next === "," || next === ":" || next === "]" || next === "}") {
+        inString = false;
+        out += '"';
+      } else {
+        out += '\\"';
+      }
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function toNormalizedConcludeReport(obj: Partial<ConcludeReport>): ConcludeReport {
+  return {
+    confirmed_facts: Array.isArray(obj.confirmed_facts) ? obj.confirmed_facts : [],
+    credentials: Array.isArray(obj.credentials) ? obj.credentials : [],
+    internal_hosts: Array.isArray(obj.internal_hosts) ? obj.internal_hosts : [],
+    pivots: Array.isArray(obj.pivots) ? obj.pivots : [],
+    dead_ends: Array.isArray(obj.dead_ends) ? obj.dead_ends : [],
+    blocking_anomalies: Array.isArray(obj.blocking_anomalies) ? obj.blocking_anomalies : [],
+    open_leads: Array.isArray(obj.open_leads) ? obj.open_leads : [],
+    artifact_refs: Array.isArray(obj.artifact_refs) ? obj.artifact_refs : [],
+  };
+}
+
 export function parseConcludeJson(raw: string): ConcludeReport | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -33,21 +95,16 @@ export function parseConcludeJson(raw: string): ConcludeReport | null {
   const start = candidate.indexOf("{");
   const end = candidate.lastIndexOf("}");
   if (start === -1 || end === -1 || end <= start) return null;
+  const slice = candidate.slice(start, end + 1);
 
   try {
-    const obj = JSON.parse(candidate.slice(start, end + 1)) as Partial<ConcludeReport>;
-    return {
-      confirmed_facts: Array.isArray(obj.confirmed_facts) ? obj.confirmed_facts : [],
-      credentials: Array.isArray(obj.credentials) ? obj.credentials : [],
-      internal_hosts: Array.isArray(obj.internal_hosts) ? obj.internal_hosts : [],
-      pivots: Array.isArray(obj.pivots) ? obj.pivots : [],
-      dead_ends: Array.isArray(obj.dead_ends) ? obj.dead_ends : [],
-      blocking_anomalies: Array.isArray(obj.blocking_anomalies) ? obj.blocking_anomalies : [],
-      open_leads: Array.isArray(obj.open_leads) ? obj.open_leads : [],
-      artifact_refs: Array.isArray(obj.artifact_refs) ? obj.artifact_refs : [],
-    };
+    return toNormalizedConcludeReport(JSON.parse(slice) as Partial<ConcludeReport>);
   } catch {
-    return null;
+    try {
+      return toNormalizedConcludeReport(JSON.parse(repairBrokenJsonStrings(slice)) as Partial<ConcludeReport>);
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -61,6 +118,57 @@ export function ingestConcludeReport(
   let factsWritten = 0;
   let downgradedCount = 0;
   let credsWritten = 0;
+
+  // 关键顺序不变量：必须先落盘本轮新发现的硬资产（credentials / internal_hosts / pivots），再写入本轮 dead_ends！
+  // 原因：upsertCredential/upsertPivot 会触发 reopenBlockedDeadEndsOnUnlock() 复活「历史轮次」在旧能力等级下的死胡同；
+  // 若先写 dead_ends 再写同轮凭据，本轮已用该凭据验证过的死胡同会在几毫秒内被自己全部复活，导致 Pass 2 丢失全部死胡同白烧重跑。
+  for (const cred of report.credentials) {
+    if (!cred?.secret) continue;
+    if (
+      store.upsertCredential(
+        {
+          kind: cred.kind || "token",
+          principal: cred.principal || "unknown",
+          secret: cred.secret,
+          scope: cred.scope || "target_0",
+          source: `conclude:${workerId}`,
+        },
+        workerId,
+      )
+    ) {
+      credsWritten += 1;
+    }
+  }
+
+  for (const host of report.internal_hosts) {
+    if (!host?.ip) continue;
+    store.upsertInternalHost(
+      {
+        ip: host.ip,
+        source: host.source || `conclude:${workerId}`,
+        ports: host.ports,
+      },
+      workerId,
+      scopeCtx,
+    );
+  }
+
+  for (const pivot of report.pivots ?? []) {
+    if (!pivot?.host) continue;
+    store.upsertPivot(
+      {
+        host: pivot.host,
+        access: pivot.access,
+        via: pivot.via,
+        pty_session: pivot.pty_session,
+        reachable_subnets: pivot.reachable_subnets,
+        flags_claimed: pivot.flags_claimed,
+        note: pivot.note,
+      },
+      workerId,
+      scopeCtx,
+    );
+  }
 
   for (const f of report.confirmed_facts) {
     if (!f?.title || isFrameworkMetaNoise(`${f.title} ${f.detail ?? ""}`)) continue;
@@ -124,54 +232,6 @@ export function ingestConcludeReport(
     });
   }
 
-  for (const cred of report.credentials) {
-    if (!cred?.secret) continue;
-    if (
-      store.upsertCredential(
-        {
-          kind: cred.kind || "token",
-          principal: cred.principal || "unknown",
-          secret: cred.secret,
-          scope: cred.scope || "target_0",
-          source: `conclude:${workerId}`,
-        },
-        workerId,
-      )
-    ) {
-      credsWritten += 1;
-    }
-  }
-
-  for (const host of report.internal_hosts) {
-    if (!host?.ip) continue;
-    store.upsertInternalHost(
-      {
-        ip: host.ip,
-        source: host.source || `conclude:${workerId}`,
-        ports: host.ports,
-      },
-      workerId,
-      scopeCtx,
-    );
-  }
-
-  for (const pivot of report.pivots ?? []) {
-    if (!pivot?.host) continue;
-    store.upsertPivot(
-      {
-        host: pivot.host,
-        access: pivot.access,
-        via: pivot.via,
-        pty_session: pivot.pty_session,
-        reachable_subnets: pivot.reachable_subnets,
-        flags_claimed: pivot.flags_claimed,
-        note: pivot.note,
-      },
-      workerId,
-      scopeCtx,
-    );
-  }
-
   store.addGlobalCheckpoint(
     `Conclude(${workerId}, reason=${reason}): ${factsWritten} facts (${downgradedCount} downgraded), ${credsWritten} new creds, ${report.open_leads.length} open leads.`,
     reason,
@@ -206,7 +266,19 @@ export async function runWarmConclude(
   const isQuickClose = reason.startsWith("lead_stop:") || reason.startsWith("team_close:");
   const effectiveTimeoutMs = timeoutMs ?? (isQuickClose ? WARM_CONCLUDE_STOP_TIMEOUT_MS : WARM_CONCLUDE_TIMEOUT_MS);
   const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, effectiveTimeoutMs);
-  const report = parseConcludeJson(reply);
+  let report = parseConcludeJson(reply);
+  // 若温热总结因偶发 JSON 语法错误解析失败，吃满原会话前缀缓存再给 1 次极短 JSON 修正机会，避免盲退 4KB 尾巴丢失全盘记忆
+  if (!report && !isQuickClose && reply.trim().length > 0 && ready()) {
+    try {
+      const retryReply = await worker.promptAndWait(
+        "Your previous JSON output had a syntax error and failed JSON.parse(). Output ONLY a single strictly valid JSON object (escape all double quotes inside string values, no markdown fences, no prose).",
+        Math.min(45_000, effectiveTimeoutMs),
+      );
+      report = parseConcludeJson(retryReply);
+    } catch {
+      // Fall through cleanly to null -> caller handles fallback
+    }
+  }
   if (!report) return null;
   ingestConcludeReport(report, store, scopeCtx, worker.workerId, reason);
   return report;

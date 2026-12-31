@@ -956,8 +956,13 @@ test("C2-9: Review P1-4 — Lead auto-wakes to consume final worker_idle report 
             getLastAssistantText: () => "Done for now.",
             getTurnCount: () => leadPrompts.length,
             getSessionFile: () => path.join(opts.sessionDir ?? chDir, "lead.jsonl"),
-            promptAndWait: async (msg: string, timeoutMs?: number) => {
-              if (observedLeadTimeoutMs === 0) observedLeadTimeoutMs = timeoutMs ?? 0;
+            promptAndWait: async (msg: string, timeoutOrGetDeadline?: number | (() => number)) => {
+              if (observedLeadTimeoutMs === 0) {
+                observedLeadTimeoutMs =
+                  typeof timeoutOrGetDeadline === "function"
+                    ? timeoutOrGetDeadline() - Date.now()
+                    : (timeoutOrGetDeadline ?? 0);
+              }
               leadPrompts.push(msg);
               if (leadPrompts.length === 1) {
                 // Lead spawns w1, and w1 finishes into idle BEFORE Lead finishes Turn 1!
@@ -3106,6 +3111,175 @@ test("Collab V2 Real-World Upgrades: read_only physical isolation, parallel spaw
     assert.doesNotMatch(relayCheck.prompt, /Live & Warm Team Roster/);
   } finally {
     clearTimeout(keepAlive);
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("C2-23: Dynamic promptAndWait deadline tracks mid-flight extensions, maxTurns softens wrap-up & extends on wake, batch team_fork works, and Pass 2 handoff preserves full facts without unreadable refs", async () => {
+  const chDir = makeTempDir("fruit-c2-23-");
+  try {
+    const ch: Challenge = {
+      unique_code: "c2-23",
+      name: "C2-23 Hardening",
+      description: "Verify dynamic deadline, soft maxTurns, batch fork, and Pass 2 handoff",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    store.registerContainerEpoch(["10.0.0.5:8080"], false);
+    store.registerContainerEpoch(["10.0.0.6:8080"], true);
+    const longDetail = "D".repeat(380);
+    store.recordValidatedNode({
+      type: "fact",
+      title: "Environment bootstrap",
+      detail: "Boilerplate startup note that should not crowd out real facts",
+      status: "confirmed",
+      evidence_artifact: "preflight.log",
+      author: "kernel",
+    });
+    store.recordValidatedNode({
+      type: "fact",
+      title: "Verified token format",
+      detail: longDetail,
+      status: "confirmed",
+      evidence_artifact: "HTTP/1.1 200 token verified",
+      author: "s1-p1-lead",
+    });
+    fs.writeFileSync(
+      path.join(store.artifactsDir, "lead_handoff.md"),
+      "- w1: confirmed surface (ref: report:artifacts/report_s1-p1-w1_1.md)\n",
+    );
+
+    const p2Prompt = buildTeamLeadInitialPrompt({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+      workerDir: path.join(chDir, "workers", "s1-p2-lead"),
+      pass: 2,
+      segment: 0,
+      maxActiveWorkers: 3,
+      maxWarmWorkers: 6,
+    });
+    assert.ok(p2Prompt.prompt.includes(longDetail), "Pass 2 preserved fact details >200 chars must not be truncated at 200");
+    assert.doesNotMatch(p2Prompt.prompt, /\[f\d+\] Environment bootstrap/, "Boilerplate Environment bootstrap must not consume Pass 2 fact slots");
+    assert.match(p2Prompt.prompt, /Container restarted on Pass 2/);
+    assert.doesNotMatch(p2Prompt.prompt, /report_s1-p1-w1_1\.md/, "Unreadable Pass 1 ref tokens must be stripped from clean Pass 2 handoff");
+
+    // 2. Dynamic deadline on PiRpcWorker.promptAndWait: mid-flight extension MUST prevent premature timeout
+    const stubPi = new PiRpcWorker({
+      workerId: "w-dyn",
+      challengeCode: "c2-23",
+      challengeDir: chDir,
+      workerDir: path.join(chDir, "workers", "w-dyn"),
+      proxyPort: 9999,
+      modelId: "m",
+      role: "executor",
+      systemPrompt: "sys",
+      maxTurns: 4,
+    });
+    const piAny = stubPi as unknown as {
+      sendCommand: (cmd: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      handleRpcRecord: (rec: Record<string, unknown>) => void;
+      steers: string[];
+      aborts: number;
+      abort: () => Promise<void>;
+      steer: (msg: string) => Promise<void>;
+    };
+    piAny.steers = [];
+    piAny.aborts = 0;
+    piAny.sendCommand = async () => ({ disposition: "accepted" });
+    piAny.steer = async (m: string) => { piAny.steers.push(m); };
+    piAny.abort = async () => { piAny.aborts += 1; };
+
+    let liveDeadline = Date.now() + 180;
+    const waitP = stubPi.promptAndWait("go", () => liveDeadline);
+    // Extend deadline BEFORE initial 180ms expires (simulating milestone +600s bonus)
+    setTimeout(() => { liveDeadline = Date.now() + 500; }, 80);
+    // Settle at 260ms (AFTER original 180ms, BEFORE extended 580ms) -> MUST succeed instead of throwing timeout!
+    setTimeout(() => {
+      piAny.handleRpcRecord({
+        type: "message_end",
+        message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "SAVED_AFTER_EXTENSION" }] },
+      });
+      piAny.handleRpcRecord({ type: "agent_settled" });
+    }, 260);
+    const out = await waitP;
+    assert.equal(out, "SAVED_AFTER_EXTENSION", "promptAndWait must follow dynamic deadline extensions instead of timing out on stale timer");
+
+    // 3. maxTurns soft wrap-up steer at N-1, clean completion at N without abort, and extendTurnBudget on warm wake
+    piAny.handleRpcRecord({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall", name: "bash" }] } });
+    piAny.handleRpcRecord({ type: "turn_end" }); // 1
+    piAny.handleRpcRecord({ type: "turn_end" }); // 2
+    piAny.handleRpcRecord({ type: "turn_end" }); // 3 === 4 - 1 -> soft wrap-up steer!
+    assert.equal(piAny.steers.length, 1);
+    assert.match(piAny.steers[0], /\[TURN BUDGET\]/);
+    assert.equal(piAny.aborts, 0);
+    // Final turn emits pure text report (no tool calls) -> must NOT hard-abort!
+    piAny.handleRpcRecord({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Complete report" }] } });
+    piAny.handleRpcRecord({ type: "turn_end" }); // 4
+    assert.equal(piAny.aborts, 0, "Clean text wrap-up on final turn must not trigger hard abort");
+    assert.equal(stubPi.didHitMaxTurns(), false);
+    // Extend turn budget (as wakeMemberWithInbox does) -> allows many more tool-calling turns without instant abort
+    stubPi.extendTurnBudget(20);
+    piAny.handleRpcRecord({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall", name: "bash" }] } });
+    piAny.handleRpcRecord({ type: "turn_end" }); // 5
+    assert.equal(piAny.aborts, 0, "Woken teammate with extended turn budget must not abort on first turn");
+
+    // 4. Batch /internal/collab/fork (`branches: [...]`) forks multiple parallel branches in one call
+    const leadSession = path.join(chDir, "lead-session.jsonl");
+    fs.writeFileSync(
+      leadSession,
+      `${JSON.stringify({ type: "session", version: 3, id: "s0", timestamp: new Date().toISOString(), cwd: chDir })}\n` +
+        `${JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: new Date().toISOString(), message: { role: "user", content: "hi" } })}\n`,
+    );
+    const forkedWorkers: string[] = [];
+    const runtime = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 3,
+      maxWarmWorkers: 6,
+      maxTotalSpawns: 6,
+      getDeadlineMs: () => Date.now() + 120_000,
+      getWorkerContextTokens: () => 0,
+      spawnWorker: async (runtimeWorkerId) => {
+        forkedWorkers.push(runtimeWorkerId);
+        return {
+          workerId: runtimeWorkerId,
+          isRunning: () => true,
+          canAcceptCommands: () => true,
+          getTurnCount: () => 1,
+          getSessionFile: () => leadSession,
+          getLastAssistantText: () => "ok",
+          getLastStopReason: () => "stop",
+          didHitMaxTurns: () => false,
+          wasAbortRequested: () => false,
+          extendTurnBudget: () => undefined,
+          promptAndWait: async () => "branch done",
+          abort: async () => undefined,
+          shutdown: async () => undefined,
+        } as unknown as PiRpcWorker;
+      },
+      cleanupWorker: async () => undefined,
+    });
+    runtime.attachLeadWorker({ getSessionFile: () => leadSession } as unknown as PiRpcWorker);
+    const batchForkRes = await runtime.handleInternalRequest("lead", "fork", {
+      branches: [
+        { source: "self", title: "Branch A", task: "Test A" },
+        { source: "self", title: "Branch B", task: "Test B" },
+      ],
+    });
+    assert.equal(batchForkRes.ok, true);
+    assert.equal(Array.isArray(batchForkRes.forked), true);
+    assert.equal((batchForkRes.forked as Array<{ ok: boolean }>).filter((x) => x.ok).length, 2);
+    assert.equal(forkedWorkers.length, 2);
+    await runtime.shutdownAll();
+  } finally {
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });

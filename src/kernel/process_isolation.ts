@@ -132,9 +132,15 @@ function verifyKillArgs(argsText: string, opts: ProcessKillOptions): ProcessKill
   const pids: number[] = [];
   let signalSeen = false;
   let optionsEnded = false;
-  for (const rawWord of words) {
-    const word = rawWord.replace(/^["']|["']$/g, "");
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i].replace(/^["']|["']$/g, "");
     if (!word) continue;
+    // 跳过标准 shell I/O 重定向（如 `2>/dev/null`、`>/dev/null`、`2>&1`、`2> /dev/null`），绝不误判为非法 kill 目标
+    if (/^(?:\d*&?>+>?|&?>|<<?)(?:&\d+|[^\s;|&`]+)$/.test(word)) continue;
+    if (/^(?:\d*>+>?|&>+>?|<)$/.test(word)) {
+      i += 1;
+      continue;
+    }
     if (word === "--") {
       optionsEnded = true;
       continue;

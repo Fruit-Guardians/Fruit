@@ -41,10 +41,10 @@ const TeamSpawnParams = Type.Object({
   }),
 });
 
-const TeamForkParams = Type.Object({
+const ForkBranchSchema = Type.Object({
   source: Type.String({
     description:
-      "Source session to fork context from: 'self' (Lead's own live session) or an existing teammate ID like 'w1'. Always runs in 'team' mode (use team_spawn(mode='clean') for isolated fresh-eyes review).",
+      "Source session to fork context from: 'self' (Lead's own live session) or an existing teammate ID like 'w1'. Always runs in 'team' mode.",
   }),
   title: Type.String({ description: "Short mission title for the forked branch." }),
   task: Type.String({ description: "Specific branch mission to explore from the inherited context." }),
@@ -52,6 +52,28 @@ const TeamForkParams = Type.Object({
   boundaries: Type.Optional(Type.String({ description: "Explicit scope boundaries to prevent overlap." })),
   task_id: Type.Optional(Type.String({ description: "Optional shared task ID." })),
   max_turns: Type.Optional(Type.Number({ description: "Turn cap (8..200, default 150)." })),
+});
+
+const TeamForkParams = Type.Object({
+  source: Type.Optional(
+    Type.String({
+      description:
+        "Single-branch mode: source session ('self' or teammate ID like 'w1'). Omit when using batch 'branches'.",
+    }),
+  ),
+  title: Type.Optional(Type.String({ description: "Single-branch mode: short mission title." })),
+  task: Type.Optional(Type.String({ description: "Single-branch mode: specific branch mission." })),
+  tier: Type.Optional(TierSchema),
+  boundaries: Type.Optional(Type.String({ description: "Single-branch mode: scope boundaries." })),
+  task_id: Type.Optional(Type.String({ description: "Single-branch mode: optional shared task ID." })),
+  max_turns: Type.Optional(Type.Number({ description: "Single-branch mode: turn cap (8..200, default 150)." })),
+  branches: Type.Optional(
+    Type.Array(ForkBranchSchema, {
+      minItems: 1,
+      maxItems: 4,
+      description: "Batch mode: fork 1..4 parallel 'team' branches concurrently in one tool call.",
+    }),
+  ),
 });
 
 const TeamMessageParams = Type.Object({
@@ -124,7 +146,7 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
     name: "team_spawn",
     label: "Spawn Team Workers",
     description:
-      "Spawn 1+ persistent background teammates concurrently in parallel. Teammates stay warm in 'idle' after completing a turn (zero cost) and deliver a structured anchor-backed report directly to you. Prefer mode='clean' (with read_only=true for codebase/log/config audits) for orthogonal parallel slices without peer-chatter bias; use mode='team' when teammates must coordinate or share team_tasks. After fanning out, work on your own orthogonal slice or simply finish your turn — the runtime auto-wakes you reactively on the first arrival (no polling needed).",
+      "Spawn 1+ persistent background teammates concurrently in parallel. Teammates stay warm in 'idle' after completing a turn (zero cost) and deliver a structured anchor-backed report directly to you. Use mode='clean' (with read_only=true for codebase/log/config audits) for initial orthogonal recon or fresh-eyes challengers when stuck; use mode='team' (or team_fork after gathering baseline context) when teammates share findings or team_tasks. After fanning out, work on your own orthogonal slice or simply finish your turn — the runtime auto-wakes you reactively (no polling needed).",
     parameters: TeamSpawnParams,
     async execute(_id, rawParams) {
       const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/spawn", "POST", rawParams, 60_000);
@@ -136,7 +158,7 @@ export default function registerTeamCollab(pi: ExtensionAPI): void {
     name: "team_fork",
     label: "Fork Warm Context",
     description:
-      "Fork a new 'team' mode teammate directly from 'self' (Lead's own live session) or an existing teammate (e.g. 'w1') using native session forking. The forked teammate inherits completed prior turns in a fresh writable workspace—ideal for branching parallel hypotheses without telephone-game loss. For cognitively isolated fresh eyes, use team_spawn(mode='clean') instead.",
+      "Fork 1+ 'team' mode teammates (single object or batch 'branches: [...]') directly from 'self' (Lead's own live session) or an existing teammate (e.g. 'w1') using native session forking. Prefer this after baseline recon or major breakthroughs so parallel branches inherit full context without cold-start overhead and support team_message(to='all'). For cognitively isolated fresh eyes, use team_spawn(mode='clean').",
     parameters: TeamForkParams,
     async execute(_id, rawParams) {
       const resp = await callInternal<Record<string, unknown>>(cfg, "/internal/collab/fork", "POST", rawParams, 60_000);

@@ -76,7 +76,11 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
   const benchmarkStartMs = opts.benchmarkStartMs ?? startMs;
   const challengeDir = opts.store?.challengeDir ?? path.join(opts.runsDir, ch.unique_code);
   const store = opts.store ?? new ChallengeStateStore(challengeDir, ch);
-  const progressTracker = new ProgressTracker({ store, startedAtMs: startMs });
+  const teamWindowSec =
+    (opts.profile.orchestration ?? "team") === "team"
+      ? Math.max(600, Math.round((opts.profile.singleFlagWebTimeoutSec || 1800) * 0.75))
+      : undefined;
+  const progressTracker = new ProgressTracker({ store, startedAtMs: startMs, windowSec: teamWindowSec });
   const isFlagMode = mode === "benchmark" && ch.flag_count > 0;
   const isMultiFlag = ch.flag_count > 1;
   const failureTags = new Set<FailureTag>();

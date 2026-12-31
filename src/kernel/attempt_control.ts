@@ -176,10 +176,12 @@ export function createAttemptBudget(opts: {
   const hardCapMs = Math.min(startMs + maxBudgetSec * 1000, globalBudgetEndMs);
   let deadlineMs = Math.min(startMs + initialBudgetSec * 1000, globalBudgetEndMs);
   const effectiveInitialSpanMs = Math.max(1, deadlineMs - startMs);
+  // 留出 5%（上限 45s）提前量触发 expiry 检查点，确保位于 team 退出窗（23s）之前且严格晚于 90pct，杜绝到期续期永远触发不到
+  const expiryLeadMs = Math.min(45_000, Math.floor(effectiveInitialSpanMs * 0.05));
   const checkpointDefs = [
     { key: "70pct", atMs: startMs + Math.floor(effectiveInitialSpanMs * 0.7) },
     { key: "90pct", atMs: startMs + Math.floor(effectiveInitialSpanMs * 0.9) },
-    { key: "expiry", atMs: deadlineMs },
+    { key: "expiry", atMs: Math.max(startMs + 1, deadlineMs - expiryLeadMs) },
   ];
   const evaluatedCheckpoints = new Set<string>();
   const maxSingleFlagBonuses = 2;

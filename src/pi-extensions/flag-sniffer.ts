@@ -64,6 +64,9 @@ const FLAG_LISTING_RE = /[drwx-]{10}\s+\d+[\s\S]{0,120}\bflag(?:\.txt)?\b/i;
 const HTTP_OK_REDIR_RE = /HTTP\/\d(?:\.\d)?\s+(?:200|302)\b/i;
 const HTTP_ANY_STATUS_RE = /HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i;
 const SET_COOKIE_RE = /^set-cookie:\s*([a-zA-Z0-9_.-]+)=[^\s;]{4,}/gim;
+// 兼容 Python requests/httpx 等客户端输出的 JSON 认证凭据/高权限响应，避免仅靠裸 curl -i 响应头漏记 auth_session 里程碑
+const JSON_AUTH_JWT_RE = /"(?:access_?token|auth_?token|id_?token|jwt|token)"\s*:\s*"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"/;
+const JSON_ADMIN_CLAIM_RE = /"(?:is_?admin|isAdmin)"\s*:\s*true\b|"(?:role|privilege)"\s*:\s*"(?:admin|superadmin|root)"/i;
 const URL_IN_CMD_RE = /https?:\/\/[^\s"'<>`\\]+/gi;
 
 export interface PassiveHttpObservation {
@@ -175,14 +178,22 @@ export function extractMilestonesFromText(
     });
   }
 
+  let authAdded = false;
   if (HTTP_OK_REDIR_RE.test(text)) {
     for (const m of text.matchAll(SET_COOKIE_RE)) {
       const cookieName = m[1];
       if (cookieName) {
         out.push({ kind: "auth_session", summary: `Set-Cookie ${cookieName}` });
+        authAdded = true;
         break;
       }
     }
+  }
+  if (!authAdded && JSON_AUTH_JWT_RE.test(text)) {
+    out.push({ kind: "auth_session", summary: "JSON JWT auth token received" });
+    authAdded = true;
+  } else if (!authAdded && JSON_ADMIN_CLAIM_RE.test(text)) {
+    out.push({ kind: "auth_session", summary: "Admin session claim observed" });
   }
 
   return out;

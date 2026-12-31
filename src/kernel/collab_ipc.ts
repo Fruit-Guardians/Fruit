@@ -482,6 +482,11 @@ export async function routeCollabInternalRequest(
     return await target.spawnMembers(workers);
   }
   if (subPath === "fork") {
+    if (Array.isArray(body.branches) && body.branches.length > 0) {
+      const specs = (body.branches as CollabForkSpec[]).slice(0, 4);
+      const forked = await Promise.all(specs.map((s) => target.forkMember(s)));
+      return { ok: forked.some((f) => f.ok), forked };
+    }
     return await target.forkMember(body as unknown as CollabForkSpec);
   }
   if (subPath === "wait") {

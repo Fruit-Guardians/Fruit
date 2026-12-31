@@ -345,10 +345,13 @@ export class PiRpcWorker {
   private shutdownPromise: Promise<void> | null = null;
   private lastHeartbeat = Date.now();
   private turnCount = 0;
+  private turnBudgetLimit?: number;
+  private wrapUpSteered = false;
   private sessionFile?: string;
 
   constructor(options: PiWorkerSpawnOptions) {
     this.options = options;
+    this.turnBudgetLimit = options.maxTurns;
     this.workerId = options.workerId;
     this.challengeCode = options.challengeCode;
     this.workerToken = crypto.randomBytes(24).toString("hex");
@@ -359,54 +362,28 @@ export class PiRpcWorker {
     this.workerConfigPath = path.join(controlDir, `${this.workerId}.json`);
   }
 
-  getLastHeartbeat(): number {
-    return this.lastHeartbeat;
+  getLastHeartbeat(): number { return this.lastHeartbeat; }
+  getLastAssistantText(): string { return this.lastAssistantText; }
+  getLastMessageText(): string { return this.lastMessageText; }
+  getLastStopReason(): string { return this.lastAssistantStopReason; }
+  getLastOutputTokens(): number { return this.lastAssistantOutputTokens; }
+  getTurnCount(): number { return this.turnCount; }
+
+  /** 热唤醒已进入 idle 的队友时追加新一轮额度，避免累计 turnCount 触发 1 轮秒死 */
+  extendTurnBudget(extraTurns: number): void {
+    if (!this.turnBudgetLimit) return;
+    const bump = Math.max(8, Math.min(120, Math.round(extraTurns)));
+    this.turnBudgetLimit = Math.max(this.turnBudgetLimit, this.turnCount + bump);
+    this.wrapUpSteered = false;
   }
 
-  getLastAssistantText(): string {
-    return this.lastAssistantText;
-  }
-
-  getLastMessageText(): string {
-    return this.lastMessageText;
-  }
-
-  getLastStopReason(): string {
-    return this.lastAssistantStopReason;
-  }
-
-  getLastOutputTokens(): number {
-    return this.lastAssistantOutputTokens;
-  }
-
-  getTurnCount(): number {
-    return this.turnCount;
-  }
-
-  getSessionFile(): string | undefined {
-    return this.sessionFile;
-  }
-
-  getWorkerDir(): string {
-    return this.options.workerDir;
-  }
-
-  didLastMessageCallTools(): boolean {
-    return this.lastAssistantHadToolCalls;
-  }
-
-  wasAbortRequested(): boolean {
-    return this.abortRequested;
-  }
-
+  getSessionFile(): string | undefined { return this.sessionFile; }
+  getWorkerDir(): string { return this.options.workerDir; }
+  didLastMessageCallTools(): boolean { return this.lastAssistantHadToolCalls; }
+  wasAbortRequested(): boolean { return this.abortRequested; }
   /** 是否因触达本进程 `maxTurns` 上限而被运行时主动 `abort()` 中断 */
-  didHitMaxTurns(): boolean {
-    return this.hitMaxTurns;
-  }
-
-  getStderr(): string {
-    return this.stderrChunks.join("");
-  }
+  didHitMaxTurns(): boolean { return this.hitMaxTurns; }
+  getStderr(): string { return this.stderrChunks.join(""); }
 
   /**
    * 真实 OS 子进程存活态（专供 Watchdog / AttemptLease / CollabRuntime 关闭确认语义使用）：
@@ -746,9 +723,20 @@ export class PiRpcWorker {
 
     if (record.type === "turn_end") {
       this.turnCount += 1;
-      if (this.options.maxTurns && this.turnCount >= this.options.maxTurns) {
-        this.hitMaxTurns = true;
-        void this.abort();
+      if (this.turnBudgetLimit) {
+        // 触达轮次上限前 1 轮注入软收尾指令，让队友产出完整 4 锚点汇报，避免硬 abort 丢成空白报告
+        if (this.turnBudgetLimit >= 3 && this.turnCount === this.turnBudgetLimit - 1 && !this.wrapUpSteered) {
+          this.wrapUpSteered = true;
+          void this.steer(
+            "[TURN BUDGET] 1 final turn remaining. Stop calling tools and output your concise final 4-anchor report (Verdict, Exact Anchors, Artifacts, Unresolved / Next) now.",
+          ).catch(() => undefined);
+        } else if (
+          this.turnCount > this.turnBudgetLimit ||
+          (this.turnCount >= this.turnBudgetLimit && this.lastAssistantHadToolCalls)
+        ) {
+          this.hitMaxTurns = true;
+          void this.abort();
+        }
       }
     }
 
@@ -802,32 +790,60 @@ export class PiRpcWorker {
     });
   }
 
-  async promptAndWait(message: string, timeoutMs = 600_000): Promise<string> {
+  /**
+   * 发送 prompt 并等待 `agent_settled`：支持传入固定超时毫秒数或动态 `() => deadlineMs` 回调；
+   * 传动态截止时间源时，若运行中途因里程碑/进展续期延长了 `deadlineMs`，定时器到期自动重算续等，绝不再用过期静态时钟反杀胜利局。
+   */
+  async promptAndWait(message: string, timeoutOrGetDeadlineMs: number | (() => number) = 600_000): Promise<string> {
     this.abortRequested = false;
     this.hitMaxTurns = false;
     this.lastAssistantStopReason = "";
     this.lastMessageText = "";
     const prevAssistantText = this.lastAssistantText;
     this.lastAssistantText = "";
+    const startedAt = Date.now();
+    const getDeadlineMs =
+      typeof timeoutOrGetDeadlineMs === "function"
+        ? timeoutOrGetDeadlineMs
+        : () => startedAt + timeoutOrGetDeadlineMs;
     let cleanupWaiter: (() => void) | undefined;
     const settledPromise = new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let done = false;
+      const clearTimer = () => {
+        if (timer) { clearTimeout(timer); timer = null; }
+      };
       const onResolve = () => {
-        clearTimeout(timer);
+        done = true;
+        clearTimer();
         resolve();
       };
       const onReject = (err: Error) => {
-        clearTimeout(timer);
+        done = true;
+        clearTimer();
         reject(err);
       };
-      const timer = setTimeout(() => {
-        const idx = this.settledWaiters.findIndex((w) => w.resolve === onResolve);
-        if (idx !== -1) this.settledWaiters.splice(idx, 1);
-        reject(new Error(`Worker ${this.workerId} timed out waiting for agent_settled (${timeoutMs}ms)`));
-      }, timeoutMs);
-      timer.unref?.();
+      const armTimer = () => {
+        if (done) return;
+        const remainingMs = getDeadlineMs() - Date.now();
+        if (remainingMs <= 50) {
+          done = true;
+          const idx = this.settledWaiters.findIndex((w) => w.resolve === onResolve);
+          if (idx !== -1) this.settledWaiters.splice(idx, 1);
+          reject(new Error(`Worker ${this.workerId} timed out waiting for agent_settled (${Math.max(0, Date.now() - startedAt)}ms)`));
+          return;
+        }
+        timer = setTimeout(() => {
+          timer = null;
+          armTimer();
+        }, Math.min(2_147_000_000, remainingMs));
+        timer.unref?.();
+      };
+      armTimer();
 
       cleanupWaiter = () => {
-        clearTimeout(timer);
+        done = true;
+        clearTimer();
         const idx = this.settledWaiters.findIndex((w) => w.resolve === onResolve);
         if (idx !== -1) this.settledWaiters.splice(idx, 1);
       };

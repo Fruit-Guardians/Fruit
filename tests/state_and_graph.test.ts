@@ -40,7 +40,8 @@ import {
   isFrameworkMetaNoise,
   sanitizeBoardWrite,
 } from "../src/kernel/verifier_gate.js";
-import { ingestConcludeReport } from "../src/strategy/conclude.js";
+import { ingestConcludeReport, parseConcludeJson, runWarmConclude } from "../src/strategy/conclude.js";
+import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import {
   formatDomainToolsForBriefing,
   probeToolCapabilities,
@@ -1208,6 +1209,97 @@ test("Wave 3 Kernel Correctness: EvidenceGate, StateStore epoch/sibling invarian
       if (prevHosted !== undefined) process.env.TSECBENCH_HOSTED = prevHosted;
       if (prevTerm !== undefined) process.env.TERM = prevTerm; else delete process.env.TERM;
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Conclude hardening: asset-before-dead_end prevents self-reopening AND JSON repair + warm retry recovers broken quotes", async () => {
+  const dir = makeTempDir("fruit-conclude-hard-");
+  try {
+    // 1. Deterministic JSON repair: unescaped inner double quotes + trailing comma must parse cleanly
+    const brokenJson = `\`\`\`json
+{
+  "confirmed_facts": [
+    { "title": "Auth rule", "detail": "Server returned "Invalid Type" error on /api", "evidence_artifact": "HTTP/1.1 403 Invalid Type", }
+  ],
+  "credentials": [],
+  "internal_hosts": [],
+  "pivots": [],
+  "dead_ends": [],
+  "open_leads": [],
+  "artifact_refs": []
+}
+\`\`\``;
+    const repaired = parseConcludeJson(brokenJson);
+    assert.ok(repaired, "Broken inner double quotes and trailing commas must be deterministically repaired");
+    assert.equal(repaired.confirmed_facts.length, 1);
+    assert.match(repaired.confirmed_facts[0].detail, /Invalid Type/);
+
+    // 2. runWarmConclude performs 1 warm JSON repair retry before returning null
+    const ch = { unique_code: "conc-01", name: "C", description: "", flag_count: 1, correct_flag_count: 0, is_completed: false };
+    const store = new ChallengeStateStore(dir, ch);
+    store.registerContainerEpoch(["10.0.0.5:8080"]);
+    // Pre-existing prior-session dead end (evaluated BEFORE credentials existed)
+    store.recordValidatedNode({
+      type: "hypothesis",
+      title: "Prior unauth admin route check",
+      detail: "Denied before login",
+      status: "dead",
+      evidence_artifact: "HTTP/1.1 403 Forbidden on /admin",
+      excluded_scope: "GET /admin unauthenticated",
+      failure_class: "access_denied",
+      target_scope: "target_0:/admin",
+      author: "w0",
+    });
+
+    const promptsSeen: string[] = [];
+    const fakeWorker = {
+      workerId: "s1-p1-lead",
+      canAcceptCommands: () => true,
+      isRunning: () => true,
+      wasAbortRequested: () => false,
+      promptAndWait: async (msg: string) => {
+        promptsSeen.push(msg);
+        if (promptsSeen.length === 1) return "NOT JSON AT ALL";
+        return JSON.stringify({
+          confirmed_facts: [
+            { title: "Admin token acquired", detail: "Logged in as admin", evidence_artifact: "HTTP/1.1 200 admin=true" },
+          ],
+          credentials: [
+            { kind: "password", principal: "admin", secret: "s3cr3t-pass", scope: "target_0" },
+          ],
+          internal_hosts: [],
+          pivots: [],
+          dead_ends: [
+            {
+              title: "Same-session tested static path",
+              detail: "Returned 404 after admin login",
+              evidence_artifact: "HTTP/1.1 404 Not Found on /static/test",
+              excluded_scope: "GET /static/test with admin cookie",
+              failure_class: "no_observable_effect",
+              target_scope: "target_0:/static",
+            },
+          ],
+          open_leads: [],
+          artifact_refs: [],
+        });
+      },
+    } as unknown as PiRpcWorker;
+
+    const warmRes = await runWarmConclude(fakeWorker, store, { proxyPort: 9999 }, "team_lead_seg1_complete");
+    assert.ok(warmRes, "Warm conclude should recover on single syntax-repair retry");
+    assert.equal(promptsSeen.length, 2, "Exactly one warm repair retry expected");
+
+    // 3. Asset-before-dead_end ordering: same-session dead end stays DEAD, while prior-session dead end legitimately reopens!
+    const g = replayGraph(dir);
+    const nodes = Object.values(g.nodes);
+    const sameSessionDead = nodes.find((n) => n.title === "Same-session tested static path");
+    const priorDead = nodes.find((n) => n.title === "Prior unauth admin route check");
+    assert.ok(sameSessionDead);
+    assert.equal(sameSessionDead.status, "dead", "Same-session dead_end must NOT be self-reopened by same-session credentials");
+    assert.ok(priorDead);
+    assert.equal(priorDead.status, "open", "Prior-session access_denied dead_end should still legitimately reopen after new credentials");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

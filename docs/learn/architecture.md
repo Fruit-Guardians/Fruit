@@ -110,7 +110,7 @@ flowchart LR
 
 ### 题内团队协作（默认 `--orchestration team` Collab V2 见 [agent-collaboration.md](agent-collaboration.md) 与 [ADR-0008](../adr/0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md)；旧版 V1 `lead` 已退役）
 
-- **Collab V2 核心流**：全能型 Pi Lead 亲手处理单链与快检；多面/多假设时经 `team_spawn`（支持 `mode="clean", read_only=true` 物理只读并行调研，两阶段 `Promise.all` 真并发启动）或 `team_fork(source="self")` 原地分叉热保活队友；队友完成后进入零成本 `idle` 态并直报 4 锚点结果，Lead 增量先验后信并通过 `team_message` 原地追问；后台长跑期间由心跳感知反应式 `AUTO-WAKE` 零 Token 静默等待。
+- **Collab V2 核心流**：全能型 Pi Lead 亲手处理单链与快检；多面/多假设时经 `team_spawn`（支持 `mode="clean", read_only=true` 物理只读并行调研，两阶段 `Promise.all` 真并发启动）或 `team_fork(source="self")`（支持单分支与 `branches: [...]` 批量并行分叉）原地分叉热保活队友；`promptAndWait` 动态追踪单一 `getDeadlineMs` 截止源且 `maxTurns` 前 1 轮软收尾、唤醒自动追加额度；队友完成后进入零成本 `idle` 态并直报 4 锚点结果，Lead 增量先验后信并通过 `team_message` 原地追问；后台长跑期间由心跳感知反应式 `AUTO-WAKE` 零 Token 静默等待。
 - **统一内核与专用形态**：
   - 单任务完整执行闭环沉淀为平台无关的 **`TaskSessionEngine`（`src/kernel/task_session.ts`）+ `ArenaAdapter`（`src/kernel/arena_adapter.ts`）**，统一托管 `team` / `deep` / `waves` 三类编排，并支持外部提前切题中止（`externalAbortSignal`）与实时指令注入（`onCollabHooksReady`）；
   - `--orchestration deep`（长程连续模式，`src/strategy/deep.ts`）：单主控 `PiRpcWorker` 直接持有完整执行工具与 650k/1M 连续上下文（启用原生 `delegate` single/parallel/chain，关闭粗粒度 `stall_reset` 强杀），触达 650k 窗口时温热交接续航，Pass 2 执行纯净无偏见视角重置；
@@ -119,7 +119,7 @@ flowchart LR
 
 ### 跨题双轨调度与幂等生命周期（`scheduler.ts` + `task_session.ts` + `lifecycle.ts`）
 - **Pass 1 / Pass 2 双轨**：最多占 `maxConcurrency` 个容器槽；单旗题遇阻且仍有未开始题目排队时 Park 让槽，**多旗题（`flag_count > 1`）绝不中途 `/close`** 并随进展动态续命；Pass 2 对未拿齐 Flag 题目复攻，配置 `FRUIT_SNIPER_MODELS` 时自动强制路由跨家族 Sniper 模型池。
-- **确定性进展快照与预算检查点续期（`progress_snapshot.ts` + `attempt_control.ts`）**：L0 仅从 `ChallengeStateStore` / `assets.json` / Pinwhy 节点计数增量生成 `progress_snapshot.json`（窗口 W 内的 confirmed fact、端点、凭据、pivot、里程碑、原语、refuted hypothesis 与 `lastProgressAgeSec`），不依赖任何常驻 LLM 监控。单旗题在初始预算 70% / 90% / 到期点评估续期：窗口内必须有 ≥1 个目标相关高价值增量且 `goalScore` 实际增长（纯 `knowledgeScore` 增长不触发）；reasoner `stagnant` 具一票否决权，`breakthrough` / `grant_time_extension` 无确定性证据不得单独批准；续期受单题硬上限、全局 `totalBudgetSec` 双闸与 2 次上限约束。`team` 模式通过 `evaluateBudgetCheckpoint` 接入同一套预算控制器（见 [ADR-0011](../adr/0011-deterministic-progress-snapshot-and-budget-renewal.md)）。
+- **确定性进展快照与预算检查点续期（`progress_snapshot.ts` + `attempt_control.ts`）**：L0 仅从 `ChallengeStateStore` / `assets.json` / Pinwhy 节点计数增量生成 `progress_snapshot.json`（窗口 W 内的 confirmed fact、端点、凭据、pivot、里程碑、原语、refuted hypothesis 与 `lastProgressAgeSec`），不依赖任何常驻 LLM 监控。单旗题在初始预算 70% / 90% / 到期前窗口（`deadlineMs - min(45s, 5% × span)`，位于 `team` 退出窗之前）评估续期；`team` 模式滑窗随初始预算扩展至 `max(600s, 75% × initialBudget)` 并同步识别 JSON 认证里程碑；门禁要求窗口内有 ≥1 个目标相关高价值增量且 `goalScore` 实际增长（纯 `knowledgeScore` 增长不触发）；reasoner `stagnant` 具一票否决权，`breakthrough` / `grant_time_extension` 无确定性证据不得单独批准；续期受单题硬上限、全局 `totalBudgetSec` 双闸与 2 次上限约束。`team` 模式通过 `evaluateBudgetCheckpoint` 接入同一套预算控制器（见 [ADR-0011](../adr/0011-deterministic-progress-snapshot-and-budget-renewal.md)）。
 - **四层生命周期与三维正交终态**：`Run → Mission/Challenge → Attempt → Worker`；每个 Attempt 独立记录 `ExecutionState × TerminationReason × ObjectiveResult`（区分策略停止 `strategy_stop` 与外部 `cancelled`）；资源由单点幂等 `AttemptLease` 统一托管，远端 `/close` 失败绝不伪装成 `confirmed`。资源归属判断与跨运行隔离见 [ADR-0009](../adr/0009-ownership-and-accounting.md)。未完成的 `completed`/`timeout` 终态仅在摘要/事件追加 `last_progress_age_sec` 与 `progress_end_class`（`APPROACHING` `<300s`、`ACTIVE`、`STALLED` `>900s`）作为复盘观测，不改变外部验收裁决（ADR-0002）。
 
 ---
