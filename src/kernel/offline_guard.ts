@@ -167,6 +167,7 @@ export function buildWorkerCommandEnv(
     const baseCheck = isForbiddenTarget(`http://${host.includes(":") ? `[${host}]` : host}:80/`, {
       proxyPort: 0,
       extraForbidden: cfg.forbiddenHosts,
+      offlineAllowedHosts: [host],
       environmentConstraints: {
         ...cfg.environmentConstraints,
         blockPublicInternet: false,

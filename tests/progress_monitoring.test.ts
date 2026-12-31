@@ -444,13 +444,13 @@ test("attempt budget expiry checkpoint fires before team exit window AND flag-sn
     assert.equal(beforeExitCutoff.granted, true);
     assert.equal(budget.getDeadlineMs(), initialDeadline + 600_000);
 
-    // JSON JWT / admin session claim detection in extractMilestonesFromText
+    // Strict 3-segment JWT token triggers auth_session, while public user JSON fields ("role":"admin" / "isAdmin":true) MUST NOT false-positive
     const jwtMilestones = extractMilestonesFromText(
       `{"ok":true,"token":"eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjEsInJvbGUiOiJhZG1pbiJ9.sig1234567890"}`,
     );
     assert.ok(jwtMilestones.some((m) => m.kind === "auth_session"));
-    const adminMilestones = extractMilestonesFromText(`{"user":"alice","isAdmin":true}`);
-    assert.ok(adminMilestones.some((m) => m.kind === "auth_session"));
+    assert.equal(extractMilestonesFromText(`{"users":[{"username":"admin","role":"admin"}]}`).length, 0);
+    assert.equal(extractMilestonesFromText(`{"user":"alice","isAdmin":true}`).length, 0);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

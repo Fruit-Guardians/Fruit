@@ -27,7 +27,16 @@ export interface ToolCapabilities {
   sensors: Record<"oob.py" | "httpdiff.py" | "browse.py", SensorCapability>;
   availableBins: string[];
   availablePyLibs: string[];
+  wordlistDirs?: string[];
 }
+
+const STANDARD_WORDLIST_DIRS = [
+  "/usr/share/wordlists",
+  "/usr/share/seclists",
+  "/opt/wordlists",
+  "/opt/homebrew/share/seclists",
+  "/usr/local/share/seclists",
+];
 
 const SPECIALIZED_CLI_BINS: Record<Exclude<ChallengeDomain, "general">, string[]> = {
   web: ["ffuf", "httpx", "sqlmap", "nuclei", "jq", "openssl"],
@@ -193,6 +202,14 @@ export function probeToolCapabilities(options: { forceRefresh?: boolean; toolsDi
   const availableBins = ALL_PROBED_BINS.filter((b) => isExecutableInPath(b));
   const availablePyLibs = hasPython3 ? probePythonLibs() : [];
 
+  const wordlistDirs = STANDARD_WORDLIST_DIRS.filter((d) => {
+    try {
+      return fs.statSync(d).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+
   const result: ToolCapabilities = {
     toolsDir,
     pythonVersion,
@@ -203,6 +220,7 @@ export function probeToolCapabilities(options: { forceRefresh?: boolean; toolsDi
     },
     availableBins,
     availablePyLibs,
+    ...(wordlistDirs.length > 0 ? { wordlistDirs } : {}),
   };
 
   if (!options.toolsDir) {
@@ -240,6 +258,10 @@ export function formatDomainToolsForBriefing(
 
   if (caps.availablePyLibs.length > 0) {
     parts.push(`py=${caps.availablePyLibs.slice(0, 16).join(",")}`);
+  }
+
+  if (caps.wordlistDirs && caps.wordlistDirs.length > 0) {
+    parts.push(`wordlists=${caps.wordlistDirs.slice(0, 3).join(",")}`);
   }
 
   return parts;

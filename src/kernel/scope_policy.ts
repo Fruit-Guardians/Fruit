@@ -587,7 +587,13 @@ export function checkEnvironmentConstraint(
     };
   }
 
-  if (blockPrivateGateways && RFC1918_GATEWAY_RE.test(host)) {
+  const explicitTargets = mergedOfflineAllowedHosts(ctx) ?? [];
+  const isExplicitAssignedTarget = explicitTargets.some(
+    (t) => stripBrackets(parseHostAndPort(t).host || t) === host,
+  );
+  // 平台在 /16 或云网段中可能直接将 .1/.254 分配给当前题真实靶机（如 10.0.167.1:3000）：
+  // 显式在 allowedHosts/offlineAllowedHosts 中的当前题靶机豁免 Layer 2 猜测性网桥拦截（Layer 1 与 Layer 3 Deny Overrides 仍无条件优先）。
+  if (blockPrivateGateways && RFC1918_GATEWAY_RE.test(host) && !isExplicitAssignedTarget) {
     return {
       forbidden: true,
       layer: "env_constraint",

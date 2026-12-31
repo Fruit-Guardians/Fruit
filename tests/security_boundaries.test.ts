@@ -787,6 +787,26 @@ test("Hardening regression: host $HOME read/write isolation, client-IP spoof hea
     for (const okKill of ["kill $! 2>/dev/null", "kill -TERM %1 >/dev/null 2>&1", "kill -9 $! 2> /dev/null"]) {
       assert.equal(checkProcessKillCommand(okKill, { pidNamespaceIsolated: false }).forbidden, false, `Expected allowed kill: ${okKill}`);
     }
+    // 4. Platform-assigned /16 target ending in .1/.254 (e.g. 10.0.167.1:3000) MUST NOT be blocked by Layer 2 gateway heuristic,
+    //    while unassigned .1 gateways and sibling extraForbidden .1 targets MUST remain strictly blocked!
+    const assignedDot1Ctx = {
+      proxyPort: 43210,
+      offlineAllowedHosts: ["10.0.167.1"],
+      extraForbidden: ["10.0.168.1"],
+      environmentConstraints: { blockPublicInternet: true, blockPrivateGateways: true },
+    };
+    assert.equal(isForbiddenTarget("http://10.0.167.1:3000/", assignedDot1Ctx).forbidden, false);
+    assert.equal(checkCommandScope("curl -s http://10.0.167.1:3000/api/posts", assignedDot1Ctx).forbidden, false);
+    assert.equal(isForbiddenTarget("http://10.0.168.1:3000/", assignedDot1Ctx).forbidden, true, "Sibling .1 in extraForbidden must stay blocked");
+    assert.equal(isForbiddenTarget("http://10.0.0.1:80/", assignedDot1Ctx).forbidden, true, "Unassigned .1 gateway must stay blocked");
+    const envWithDot1 = buildWorkerCommandEnv({}, {
+      allowedTargets: ["10.0.167.1:3000", "169.254.169.254:80"],
+      forbiddenHosts: ["10.0.168.1"],
+      offlineProxyPort: 54321,
+      environmentConstraints: { blockPrivateGateways: true, blockPublicInternet: true },
+    });
+    assert.match(envWithDot1.NO_PROXY ?? "", /10\.0\.167\.1/);
+    assert.doesNotMatch(envWithDot1.NO_PROXY ?? "", /169\.254\.169\.254/);
     // Genuine cross-run & local procfs MUST remain blocked
     assert.equal(hasCrossRunIsolationViolation("cat /proc/self/environ", chDir, wDir, runDir), true);
     assert.equal(hasCrossRunIsolationViolation("python3 -c \"print(open('/proc/self/environ').read())\"", chDir, wDir, runDir), true);
