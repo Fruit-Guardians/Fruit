@@ -30,6 +30,7 @@ import {
   isKernelWriteProtectedPath,
 } from "../src/kernel/scope_policy.js";
 import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
+import { analyzeShellSleepCommand, SleepPollingTracker } from "../src/pi-extensions/output-and-pacing.js";
 import {
   checkCommandScope as checkCommandScopeViaFacade,
   sanitizeBoardWrite as sanitizeBoardWriteViaFacade,
@@ -783,10 +784,61 @@ test("Hardening regression: host $HOME read/write isolation, client-IP spoof hea
       false,
       "Remote HTTP probe carrying /proc/self/cmdline parameter without local file reads must not false-positive",
     );
-    // Process isolation: shell redirections on valid kill commands must NOT be rejected as invalid targets
-    for (const okKill of ["kill $! 2>/dev/null", "kill -TERM %1 >/dev/null 2>&1", "kill -9 $! 2> /dev/null"]) {
+    // Process isolation: shell redirections & statically-proven `$!` PID variables must be allowed,
+    // while untrusted/reassigned/loop variables remain strictly blocked (Issue #4)
+    for (const okKill of [
+      "kill $! 2>/dev/null",
+      "kill -TERM %1 >/dev/null 2>&1",
+      "kill -9 $! 2> /dev/null",
+      "python3 -m http.server 18080 & PID=$!; sleep 1; curl -s http://127.0.0.1:18080/; kill $PID 2>/dev/null",
+      "python3 worker.py & SRV_PID=$!; curl http://127.0.0.1:18081; kill -TERM ${SRV_PID} 2>/dev/null",
+    ]) {
       assert.equal(checkProcessKillCommand(okKill, { pidNamespaceIsolated: false }).forbidden, false, `Expected allowed kill: ${okKill}`);
     }
+    for (const badKill of [
+      "kill $PID",
+      "PID=12345; kill $PID",
+      "python3 a.py & PID=$!; PID=999; kill $PID",
+      "for PID in 100 200; do kill $PID; done",
+      "python3 a.py & PID=$!; kill $OTHER",
+    ]) {
+      assert.equal(checkProcessKillCommand(badKill, { pidNamespaceIsolated: false }).forbidden, true, `Expected blocked kill: ${badKill}`);
+    }
+    // Issue #4: heredoc bodies with remote relative `../` & quoted `/..;/` or sed expressions must NOT false-positive,
+    // while absolute cross-run / host-home / procfs reads inside heredocs MUST stay strictly blocked!
+    for (const okCrossCmd of [
+      "python3 - <<'EOF'\np = '../../etc/passwd'\nurl = 'http://10.0.0.5/api/..;/admin'\nprint(p, url)\nEOF",
+      "curl -sS --path-as-is 'http://10.0.0.5/static/..;/flag'",
+      "curl -sS 'http://10.0.0.5/..%2f..%2fetc/passwd'",
+      "sed -n '1,20p' app.py | sed 's/..\\/..//g'",
+    ]) {
+      assert.equal(
+        hasCrossRunIsolationViolation(okCrossCmd, chDir, wDir, runDir),
+        false,
+        `Expected allowed command without cross-run violation: ${okCrossCmd}`,
+      );
+    }
+    assert.equal(
+      hasCrossRunIsolationViolation(
+        `python3 - <<'EOF'\nprint(open('${path.join(runsRoot, "run-a", "ch-other", "assets.json")}').read())\nEOF`,
+        chDir,
+        wDir,
+        runDir,
+      ),
+      true,
+      "Absolute cross-run path inside heredoc must stay blocked",
+    );
+    assert.equal(
+      hasCrossRunIsolationViolation(
+        "python3 - <<'EOF'\nprint(open('/proc/self/environ').read())\nEOF",
+        chDir,
+        wDir,
+        runDir,
+      ),
+      true,
+      "Local /proc read inside heredoc must stay blocked",
+    );
+
     // 4. Platform-assigned /16 target ending in .1/.254 (e.g. 10.0.167.1:3000) MUST NOT be blocked by Layer 2 gateway heuristic,
     //    while unassigned .1 gateways and sibling extraForbidden .1 targets MUST remain strictly blocked!
     const assignedDot1Ctx = {
@@ -818,4 +870,44 @@ test("Hardening regression: host $HOME read/write isolation, client-IP spoof hea
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Issue #6: two-layer deterministic shell sleep/polling guard blocks stagnant waits with zero false positives", () => {
+  // Heredoc/quotes/URLs containing sleep must NEVER be treated as top-level shell sleep
+  assert.equal(analyzeShellSleepCommand("python3 -c 'import time; time.sleep(60)'").totalSleepSec, 0);
+  assert.equal(analyzeShellSleepCommand("python3 - <<'EOF'\nimport time\ntime.sleep(120)\nEOF").totalSleepSec, 0);
+  assert.equal(analyzeShellSleepCommand("curl -s http://10.0.0.5/sleep/60 && grep \"sleep 45\" app.py").totalSleepSec, 0);
+
+  // Layer 1: single long top-level sleep (>=25s) or busy-wait loop blocked; short sleeps allowed
+  const tracker = new SleepPollingTracker();
+  assert.equal(tracker.evaluateBash("sleep 2 && curl -s http://10.0.0.5/").blocked, false);
+  assert.equal(tracker.evaluateBash("for i in $(seq 1 4); do sleep 2; curl -s http://10.0.0.5/; done").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 25 && tail -n 5 out.log").blocked, true);
+  assert.equal(tracker.evaluateBash("sleep 1m").blocked, true);
+  assert.equal(tracker.evaluateBash("while true; do sleep 5; tail -n 5 out.log; done").blocked, true);
+  assert.equal(tracker.evaluateBash("for i in $(seq 1 8); do sleep 5; ls out.log; done").blocked, true);
+
+  // Layer 2a: >=3 consecutive top-level sleeps (>=5s each, >=30s total) even when duration varies
+  tracker.reset();
+  assert.equal(tracker.evaluateBash("sleep 12 && tail -n 5 run.log").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 11 && tail -n 5 run.log").blocked, false);
+  const third = tracker.evaluateBash("sleep 10 && tail -n 5 run.log");
+  assert.equal(third.blocked, true);
+  assert.match(third.detail ?? "", /consecutive_sleep_poll/);
+
+  // Layer 2b: >=4 identical sleep-normalized skeletons totaling >=20s
+  tracker.reset();
+  assert.equal(tracker.evaluateBash("sleep 6 && cat job.log").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 5 && cat job.log").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 5 && cat job.log").blocked, false);
+  const fourth = tracker.evaluateBash("sleep 6 && cat job.log");
+  assert.equal(fourth.blocked, true);
+  assert.match(fourth.detail ?? "", /repeat_sleep_skeleton/);
+
+  // Reset on non-sleep bash or explicit productive-tool reset clears streak cleanly
+  tracker.reset();
+  assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
+  assert.equal(tracker.evaluateBash("ls -la").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
 });

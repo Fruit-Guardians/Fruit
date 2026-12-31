@@ -119,12 +119,37 @@ export function isOwnedProcessPid(pid: number, opts: Pick<ProcessKillOptions, "p
 
 const SAFE_JOB_SPEC_RE = /^(?:%[%+-]?|%[1-9]\d*|\$!|\$\$)$/;
 
-function verifyKillArgs(argsText: string, opts: ProcessKillOptions): ProcessKillVerdict {
+/**
+ * 提取同一条 bash 命令中静态可证仅绑定自 `$!`（本命令刚拉起的后台子进程）的变量名：
+ * 一旦同名变量被赋值为其他表达式或用作 `for` 循环变量，立即标记污点并剔除，杜绝变量重赋值绕过（Issue #4）。
+ */
+function extractSafeSelfPidVars(command: string): Set<string> {
+  const safe = new Set<string>();
+  const tainted = new Set<string>();
+  for (const m of command.matchAll(/(?:^|[;&|\n(\s])for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b/g)) {
+    const name = m[1];
+    if (name) { tainted.add(name); safe.delete(name); }
+  }
+  for (const m of command.matchAll(/(?:^|[;&|\n(\s])(?:local\s+|export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|)]*)/g)) {
+    const name = m[1];
+    const rhs = (m[2] ?? "").replace(/^["']|["']$/g, "");
+    if (!name) continue;
+    if (rhs === "$!" && !tainted.has(name)) {
+      safe.add(name);
+    } else {
+      tainted.add(name);
+      safe.delete(name);
+    }
+  }
+  return safe;
+}
+
+function verifyKillArgs(argsText: string, opts: ProcessKillOptions, safePidVars?: ReadonlySet<string>): ProcessKillVerdict {
   const trimmed = argsText.trim();
   if (!trimmed) return { forbidden: false };
 
-  // 禁止命令替换/反引号/管道内联构造目标 PID（无法证明目标属于自己）
-  if (/\$\(|`|\$\{[^}]*\}|[|;&]/.test(trimmed)) {
+  // 禁止命令替换/反引号/管道内联构造目标 PID（无法证明目标属于自己）；允许受控 `${SAFE_VAR}` 展开
+  if (/\$\(|`|[|;&]/.test(trimmed)) {
     return { forbidden: true, reason: "dynamic PID selection (command substitution/pipeline) is not allowed" };
   }
 
@@ -154,8 +179,13 @@ function verifyKillArgs(argsText: string, opts: ProcessKillOptions): ProcessKill
       continue; // signal/option token
     }
     if (SAFE_JOB_SPEC_RE.test(word)) continue; // kill $! / %job / $$ 属于当前 shell 自身作业
-    if (/^\$\{?\w+\}?$/.test(word)) {
+    const varMatch = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
+    if (varMatch) {
+      if (safePidVars?.has(varMatch[1])) continue;
       return { forbidden: true, reason: `variable PID (${word}) cannot be proven to belong to this worker` };
+    }
+    if (/\$\{[^}]*\}/.test(word)) {
+      return { forbidden: true, reason: "dynamic PID selection (command substitution/pipeline) is not allowed" };
     }
     if (/^-?\d+$/.test(word)) {
       const pid = Number(word);
@@ -194,10 +224,11 @@ export function checkProcessKillCommand(command: string, opts: ProcessKillOption
     return { forbidden: true, reason: "fuser -k is forbidden without PID namespace isolation" };
   }
 
+  const safePidVars = extractSafeSelfPidVars(cleaned);
   const killCmdRe = /(?:^|[;&|(){}\n]|\bdo\b|\bthen\b|\belse\b|\|\||&&)\s*(?:sudo\s+)?kill\b([^\n;&|)]*)/gi;
   let m: RegExpExecArray | null;
   while ((m = killCmdRe.exec(cleaned))) {
-    const verdict = verifyKillArgs(m[1] ?? "", opts);
+    const verdict = verifyKillArgs(m[1] ?? "", opts, safePidVars);
     if (verdict.forbidden) return verdict;
   }
   return { forbidden: false };

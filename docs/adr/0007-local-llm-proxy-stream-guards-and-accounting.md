@@ -15,7 +15,7 @@
 ## 决策（Decision）
 在 L0 内置零外部依赖的 `127.0.0.1` 本地转发代理与同源诊断管道：
 1. **首字节前无损 Failover**：`sse_bridge.ts` 延迟写出 HTTP 响应头至首个真实模型分片到达，遇 `401/402/429/5xx` 或 Header 超时自动切换双 Key 或 Fallback 上游；
-2. **四道确定性流式护栏**：Keepalive 感知静默超时（注释不重置计时器）、`ReasoningLoopGuard`、`RunawayToolInputGuard`、以及按请求 `tools` Schema 驱动的工具自愈与 DSML/Qwen 泄漏还原；
+2. **四道确定性流式护栏**：Keepalive 感知静默超时（注释不重置计时器）、`ReasoningLoopGuard`、`RunawayToolInputGuard`、以及按请求 `tools` Schema 驱动的工具自愈与 DSML/Qwen 泄漏还原；流护栏熔断产出的 `[Fruit Guard: ...]` 合成终止帧由 `isFruitGuardAbortMessage` 显式识别，上游编排层绝不将其误判为模型主动完结；
 3. **源头遥测与同源三时间记账**：代理原样落盘真实 `finish_reason`、`pass`、`cached_tokens` 与 `guards` 至 `llm_proxy.jsonl`；控制面写入结构化 `events.jsonl`；在线合并与离线 `npm run report` 同源计算 **Active / Wall / Queue** 三时间并生成 `Harness Diagnostics`。
 
 ## 放弃的备选（Alternatives Considered）

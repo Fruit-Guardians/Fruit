@@ -3283,3 +3283,159 @@ test("C2-23: Dynamic promptAndWait deadline tracks mid-flight extensions, maxTur
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });
+
+test("C2-24: Issue #2 guard_abort recovery & Issue #5 stopReason=length partial vs zero-output thinking split (Lead + Teammate)", async () => {
+  const chDir = makeTempDir("fruit-c2-24-");
+  try {
+    const ch: Challenge = {
+      unique_code: "c2-24",
+      name: "Guard & Length Recovery",
+      description: "Verify stream guard abort recovery and length split",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    store.registerContainerEpoch(["10.0.0.5:8080"]);
+
+    // 1. Lead receives [Fruit Guard: ...] (stopReason='stop', toolCalls=0) -> recovers in-place twice;
+    //    then receives partial length -> continues; then receives 2x zero-output thinking -> forces externalization on #1 and clean segment relay on #2!
+    const leadEvents: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+    const leadPromptsBySeg: string[][] = [];
+    let segIdx = -1;
+    const res = await runTeamOrchestrator({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      maxWarmWorkers: 4,
+      maxTotalSpawns: 4,
+      pass2ForceSniper: false,
+      getDeadlineMs: () => Date.now() + 900_000,
+      consumeContextResetFlag: () => false,
+      getWorkerContextTokens: () => 50_000,
+      spawnWorker: async (wid, opts) => {
+        segIdx += 1;
+        const mySeg = segIdx;
+        const prompts: string[] = [];
+        leadPromptsBySeg.push(prompts);
+        let turn = 0;
+        let lastText = "";
+        let lastStop = "stop";
+        let running = true;
+        return {
+          workerId: wid,
+          isRunning: () => running,
+          wasAbortRequested: () => false,
+          didLastMessageCallTools: () => false,
+          getLastMessageText: () => lastText,
+          getLastAssistantText: () => lastText,
+          getLastStopReason: () => lastStop,
+          getTurnCount: () => turn,
+          getSessionFile: () => path.join(opts.sessionDir ?? chDir, `${wid}.jsonl`),
+          promptAndWait: async (msg: string) => {
+            prompts.push(msg);
+            turn += 1;
+            if (mySeg === 0) {
+              if (turn === 1) {
+                lastStop = "stop";
+                lastText = "\n\n[Fruit Guard: reasoning loop detected — stopped repeating passage]";
+                return lastText;
+              }
+              if (turn === 2) {
+                lastStop = "length";
+                lastText = "def exploit():\n  # truncated mid-code";
+                return lastText;
+              }
+              if (turn === 3 || turn === 4) {
+                lastStop = "length";
+                lastText = "";
+                return "";
+              }
+            }
+            // Segment 2 finishes cleanly after clean relay
+            lastStop = "stop";
+            lastText = "Cleanly completed in segment 2.";
+            return lastText;
+          },
+          abort: async () => undefined,
+          shutdown: async () => { running = false; },
+        } as unknown as PiRpcWorker;
+      },
+      concludeWorker: async () => undefined,
+      cleanupWorker: async (w) => w.shutdown(),
+      onWorkerErrorTag: () => undefined,
+      onUiPhase: () => undefined,
+      log: () => undefined,
+      recordEvent: (_lvl, _scope, msg, _kind, data) => leadEvents.push({ msg, data }),
+    });
+
+    assert.equal(res.exitReason, "completed");
+    assert.equal(leadPromptsBySeg.length, 2, "2nd consecutive zero-output thinking must trigger clean relay into segment 2");
+    assert.equal(leadPromptsBySeg[0].length, 4, "Seg 1 must run initial + guard recovery + partial length continue + 1st zero-thinking externalization");
+    assert.match(leadPromptsBySeg[0][1], /\[GUARD RECOVERY #1\]/);
+    assert.match(leadPromptsBySeg[0][2], /hit max_tokens mid-output/);
+    assert.match(leadPromptsBySeg[0][3], /\[THINKING BUDGET EXHAUSTED\]/);
+    assert.ok(leadEvents.some((e) => e.msg === "team:guard_abort_continue"));
+    assert.ok(leadEvents.some((e) => e.msg === "team:length_continue" && e.data?.mode === "partial_text"));
+    assert.ok(leadEvents.some((e) => e.msg === "team:length_continue" && e.data?.mode === "zero_output_thinking"));
+
+    // 2. Teammate side: guard_abort gets 1 retry then settles with turn_outcome='guard_aborted';
+    //    zero-output thinking gets 1 retry then settles with turn_outcome='thinking_exhausted'
+    const workerEvents: Array<{ action: string; data: Record<string, unknown> }> = [];
+    const rt = new CollabRuntime({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      maxWarmWorkers: 4,
+      maxTotalSpawns: 4,
+      getDeadlineMs: () => Date.now() + 900_000,
+      getWorkerContextTokens: () => 0,
+      onCollabEventLog: (action, data) => workerEvents.push({ action, data }),
+      spawnWorker: async (runtimeWorkerId) => {
+        let calls = 0;
+        const isGuardWorker = runtimeWorkerId.endsWith("w1");
+        return {
+          workerId: runtimeWorkerId,
+          isRunning: () => true,
+          canAcceptCommands: () => true,
+          didLastMessageCallTools: () => false,
+          getTurnCount: () => calls,
+          getSessionFile: () => undefined,
+          getLastAssistantText: () => (isGuardWorker ? "[Fruit Guard: reasoning loop detected]" : ""),
+          getLastStopReason: () => (isGuardWorker ? "stop" : "length"),
+          didHitMaxTurns: () => false,
+          wasAbortRequested: () => false,
+          promptAndWait: async () => {
+            calls += 1;
+            return isGuardWorker ? "[Fruit Guard: reasoning loop detected]" : "";
+          },
+          abort: async () => undefined,
+          shutdown: async () => undefined,
+        } as unknown as PiRpcWorker;
+      },
+      cleanupWorker: async () => undefined,
+    });
+    await rt.spawnMembers([
+      { title: "Guard Worker", task: "Test guard", mode: "team" },
+      { title: "Think Worker", task: "Test thinking", mode: "team" },
+    ]);
+    await rt.waitEvents({ mode: "all", timeout_sec: 5 });
+    const idleGuard = workerEvents.find((e) => e.action === "worker_idle" && e.data.worker_id === "w1");
+    const idleThink = workerEvents.find((e) => e.action === "worker_idle" && e.data.worker_id === "w2");
+    assert.equal(idleGuard?.data.turn_outcome, "guard_aborted");
+    assert.equal(idleThink?.data.turn_outcome, "thinking_exhausted");
+    assert.ok(workerEvents.some((e) => e.action === "guard_abort_continue" && e.data.worker_id === "w1"));
+    assert.ok(workerEvents.some((e) => e.action === "length_continue" && e.data.worker_id === "w2" && e.data.mode === "zero_output_thinking"));
+    await rt.shutdownAll();
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});

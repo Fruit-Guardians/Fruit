@@ -17,6 +17,7 @@ import {
 import { judgeReadFileRef } from "./evidence_index.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import { listSharedPtySessions } from "./pty_tool.js";
+import { extractFruitGuardReason, isFruitGuardAbortMessage } from "./stream_guards.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { Challenge, PreflightResult } from "./types.js";
 
@@ -599,9 +600,15 @@ export function buildIdleSettlementPayload(params: {
 } {
   const trimmed = params.rawReply.trim();
   const stopReason = params.stopReason.trim();
+  const guardAborted = isFruitGuardAbortMessage(trimmed);
+  const thinkingExhausted = stopReason === "length" && !trimmed;
   let turnOutcome: WorkerTurnOutcome;
   if (params.hitMaxTurns) {
     turnOutcome = "max_turns";
+  } else if (guardAborted) {
+    turnOutcome = "guard_aborted";
+  } else if (thinkingExhausted) {
+    turnOutcome = "thinking_exhausted";
   } else if (stopReason === "aborted" || stopReason === "error" || params.abortRequested) {
     turnOutcome = "aborted";
   } else if (!trimmed) {
@@ -637,6 +644,10 @@ export function buildIdleSettlementPayload(params: {
   let summary: string;
   if (turnOutcome === "max_turns") {
     summary = `${params.workerId} (${params.title}) hit max_turns cap (${params.turns} turns, aborted mid-run — NOT completed)${truncNote}.`;
+  } else if (turnOutcome === "guard_aborted") {
+    summary = `${params.workerId} (${params.title}) stopped by L0 stream guard (${extractFruitGuardReason(trimmed)} — NOT completed)${truncNote}.`;
+  } else if (turnOutcome === "thinking_exhausted") {
+    summary = `${params.workerId} (${params.title}) exhausted max_tokens inside internal thinking with 0 visible output (NOT completed — avoid waking same stuck context without changing angle).`;
   } else if (turnOutcome === "aborted") {
     summary = `${params.workerId} (${params.title}) stopped via abort (stop_reason=${stopReason || "aborted"} — NOT completed)${truncNote}.`;
   } else if (turnOutcome === "empty") {
@@ -654,6 +665,56 @@ export function buildIdleSettlementPayload(params: {
     ...(fullReportPath ? { fullReportPath } : {}),
     summary,
   };
+}
+
+export interface TeammateRecoveryState {
+  guardRetries: number;
+  partialLengthRetries: number;
+  zeroThinkingRetries: number;
+}
+
+/**
+ * 队友侧流护栏中止（Issue #2）与 max_tokens 长度截断（Issue #5）的确定性原地纠偏决策：
+ * - `[Fruit Guard: ...]`：至多 1 次短指令原地纠偏，避免一次思考复读直接静默结束队友；
+ * - `stopReason === "length"` 有正文截断：至多 2 次续推；纯思考零输出：仅 1 次强制外化脚本纠偏，连续第 2 次立刻结算为 `thinking_exhausted` 通知 Lead。
+ */
+export function resolveTeammateTurnRecovery(params: {
+  turnOutcome: WorkerTurnOutcome;
+  stopReason?: string;
+  rawReply: string;
+  didCallTools: boolean;
+  remainingMs: number;
+  state: TeammateRecoveryState;
+}): { prompt: string; action: "guard_abort_continue" | "length_continue"; mode: string } | null {
+  if (params.remainingMs <= 45_000 || params.didCallTools) return null;
+  if (params.turnOutcome === "guard_aborted" && params.state.guardRetries < 1) {
+    params.state.guardRetries += 1;
+    const reason = extractFruitGuardReason(params.rawReply);
+    return {
+      action: "guard_abort_continue",
+      mode: reason,
+      prompt: `[GUARD RECOVERY] Your previous response was stopped by an L0 stream guard (${reason}). Stop repeating reasoning passages; immediately run 1 short concrete tool call or <=25-line script to verify your smallest hypothesis, or report what is proven and unresolved now.`,
+    };
+  }
+  if (params.stopReason === "length") {
+    if (params.rawReply.trim().length > 0 && params.state.partialLengthRetries < 2) {
+      params.state.partialLengthRetries += 1;
+      return {
+        action: "length_continue",
+        mode: "partial_text",
+        prompt: "Your previous output hit max_tokens mid-response. Continue directly without repeating prior text—write smaller steps or issue your next tool call now.",
+      };
+    }
+    if (params.rawReply.trim().length === 0 && params.state.zeroThinkingRetries < 1) {
+      params.state.zeroThinkingRetries += 1;
+      return {
+        action: "length_continue",
+        mode: "zero_output_thinking",
+        prompt: "[THINKING BUDGET EXHAUSTED] You spent the entire max_tokens output limit inside internal thinking with 0 visible text and 0 tool calls. Stop mental calculation immediately: write a <=25-line Python/bash script to test your hypothesis empirically, or finish with a concise 4-anchor report.",
+      };
+    }
+  }
+  return null;
 }
 
 /** 构造原生 `--fork` 分叉分支的首条引导指令（紧接在继承的源会话历史前缀之后） */

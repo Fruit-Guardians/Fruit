@@ -20,7 +20,11 @@ import type { CollabTaskRecord } from "../kernel/collab_tasks.js";
 import { buildChallengeFileIndex, exportWorkerTraceArtifact, writeLeadHandoffArtifact } from "../kernel/evidence_index.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
-import { isAnnouncedNextStep } from "../kernel/stream_guards.js";
+import {
+  extractFruitGuardReason,
+  isAnnouncedNextStep,
+  isFruitGuardAbortMessage,
+} from "../kernel/stream_guards.js";
 import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult } from "../kernel/types.js";
 import { isFlagGoalComplete } from "../kernel/utils.js";
 import { buildTeamLeadSystemPrompt } from "./pacing.js";
@@ -367,6 +371,11 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         let nextMessage: string | null = prompt;
         let autoWakeCount = 0;
         let announcedContinues = 0;
+        let guardAbortContinues = 0;
+        let partialLengthContinues = 0;
+        let zeroThinkingContinues = 0;
+        let forceSegmentRelay = false;
+        let relayTriggerLabel = "";
         let leadTurnError: string | undefined;
         let wrapUpWakeSent = false;
         const lastStallAlertAtByWorker = new Map<string, number>();
@@ -422,11 +431,79 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           }
           if (leadWorker.wasAbortRequested() || !leadWorker.isRunning()) break;
 
+          const lastLeadText = leadWorker.getLastMessageText();
+          const lastLeadStop = typeof leadWorker.getLastStopReason === "function" ? leadWorker.getLastStopReason() : "";
+          const didLeadCallTools = leadWorker.didLastMessageCallTools();
+          if (didLeadCallTools || (lastLeadStop !== "length" && !isFruitGuardAbortMessage(lastLeadText))) {
+            zeroThinkingContinues = 0;
+          }
+
+          // 0a. Issue #2：识别 L0 流护栏合成的 `[Fruit Guard: ...]` + stop 帧，按可恢复中断原地纠偏，严禁误判为主动交卷提前结束 Pass
+          if (!didLeadCallTools && isFruitGuardAbortMessage(lastLeadText) && ctx.getDeadlineMs() - Date.now() > 45_000) {
+            const guardReason = extractFruitGuardReason(lastLeadText);
+            if (guardAbortContinues < 2) {
+              guardAbortContinues += 1;
+              ctx.recordEvent("WARN", ch.unique_code, "team:guard_abort_continue", "team", {
+                pass,
+                action: "guard_abort_continue",
+                worker_id: leadId,
+                attempt: guardAbortContinues,
+                guard_reason: guardReason,
+              });
+              nextMessage = `[GUARD RECOVERY #${guardAbortContinues}] Your previous response was stopped by an L0 stream guard (${guardReason}) before executing a tool call. Do NOT repeat long reasoning passages. Immediately run a short concrete tool call or <=25-line script to test your smallest hypothesis, or spawn a fresh clean teammate to pivot.`;
+              continue;
+            }
+            if (seg + 1 < MAX_LEAD_SEGMENTS && ctx.getDeadlineMs() - Date.now() > MIN_REMAINING_RELAY_MS) {
+              forceSegmentRelay = true;
+              relayTriggerLabel = `guard_abort(${guardReason})`;
+              break;
+            }
+          }
+
+          // 0b. Issue #5：区分 stopReason="length" 的「有正文截断」与「纯思考零输出耗尽」：
+          // 有正文则原地续写；纯思考零输出第 1 次强制外化短脚本，连续第 2 次直接换段跳出锚定死算上下文
+          if (!didLeadCallTools && lastLeadStop === "length" && ctx.getDeadlineMs() - Date.now() > 45_000) {
+            if (lastLeadText.trim().length > 0) {
+              if (partialLengthContinues < 3) {
+                partialLengthContinues += 1;
+                ctx.recordEvent("INFO", ch.unique_code, "team:length_continue", "team", {
+                  pass,
+                  action: "length_continue",
+                  worker_id: leadId,
+                  mode: "partial_text",
+                  attempt: partialLengthContinues,
+                });
+                nextMessage =
+                  "Your previous response hit max_tokens mid-output. Continue directly without repeating prior text—write smaller file edits or issue your next tool call immediately.";
+                continue;
+              }
+            } else {
+              zeroThinkingContinues += 1;
+              ctx.recordEvent("WARN", ch.unique_code, "team:length_continue", "team", {
+                pass,
+                action: "length_continue",
+                worker_id: leadId,
+                mode: "zero_output_thinking",
+                attempt: zeroThinkingContinues,
+              });
+              if (zeroThinkingContinues === 1) {
+                nextMessage =
+                  "[THINKING BUDGET EXHAUSTED] You spent the entire max_tokens output budget inside internal thinking with 0 visible output and 0 tool calls. Stop mental calculation immediately: write a <=25-line Python/bash script to verify your current formula/hypothesis empirically, or spawn a clean teammate for a fresh angle.";
+                continue;
+              }
+              if (seg + 1 < MAX_LEAD_SEGMENTS && ctx.getDeadlineMs() - Date.now() > MIN_REMAINING_RELAY_MS) {
+                forceSegmentRelay = true;
+                relayTriggerLabel = "zero_output_thinking";
+                break;
+              }
+            }
+          }
+
           // 1. 口头预告下一步却未调工具时，在原热会话自动续推
           if (
-            !leadWorker.didLastMessageCallTools() &&
+            !didLeadCallTools &&
             announcedContinues < 3 &&
-            isAnnouncedNextStep(leadWorker.getLastMessageText()) &&
+            isAnnouncedNextStep(lastLeadText) &&
             ctx.getDeadlineMs() - Date.now() > 45_000
           ) {
             announcedContinues += 1;
@@ -564,9 +641,15 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           }) ?? lastArtifactPath;
 
         const remainingAfter = ctx.getDeadlineMs() - Date.now();
-        if (hitCtxReset && seg + 1 < MAX_LEAD_SEGMENTS && remainingAfter > MIN_REMAINING_RELAY_MS) {
+        if ((hitCtxReset || forceSegmentRelay) && seg + 1 < MAX_LEAD_SEGMENTS && remainingAfter > MIN_REMAINING_RELAY_MS) {
           lastSegmentHitCtxReset = true;
-          ctx.log("RESET", ch.unique_code, `[TEAM] Lead ${leadId} hit context ceiling -> relaying into segment ${seg + 2}`);
+          ctx.log(
+            "RESET",
+            ch.unique_code,
+            hitCtxReset
+              ? `[TEAM] Lead ${leadId} hit context ceiling -> relaying into segment ${seg + 2}`
+              : `[TEAM] Lead ${leadId} hit ${relayTriggerLabel} -> clean relay into segment ${seg + 2}`,
+          );
           continue;
         }
 

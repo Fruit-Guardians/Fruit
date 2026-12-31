@@ -883,3 +883,19 @@ export function isAnnouncedNextStep(text: string): boolean {
     .map((c) => c.replace(/^[\s*_`>#-]+/, ""))
     .some((c) => CN_ACT_RE.test(c) || EN_ACT_RE.test(c));
 }
+
+// ---------------------------------------------------------------------------
+// 5. L0 流护栏中止帧识别（Issue #2：区分护栏截断与 Agent 主动完工，防止 team.ts 提前结束 Pass）
+// ---------------------------------------------------------------------------
+
+const FRUIT_GUARD_ABORT_RE = /\[Fruit Guard:\s*([^\]]+)\]/;
+
+export function isFruitGuardAbortMessage(text: string | undefined | null): boolean {
+  return Boolean(text && FRUIT_GUARD_ABORT_RE.test(text));
+}
+
+export function extractFruitGuardReason(text: string | undefined | null): string {
+  if (!text) return "stream_guard";
+  const m = FRUIT_GUARD_ABORT_RE.exec(text);
+  return m?.[1]?.trim().slice(0, 120) || "stream_guard";
+}

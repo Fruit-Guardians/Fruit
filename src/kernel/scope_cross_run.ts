@@ -242,11 +242,28 @@ function isSyntheticRelativeTraversalPayload(
   return false;
 }
 
+/** 剥离 heredoc 正文（仅用于相对 `../` / 裸 `..` 扫描，绝对路径与 `/proc` 仍扫描完整命令防止内联脚本绕过，Issue #4） */
+function stripHeredocBodies(command: string): string {
+  const lines = command.split("\n");
+  const kept: string[] = [];
+  let closingDelim: string | null = null;
+  for (const line of lines) {
+    if (closingDelim !== null) {
+      if (line.trim() === closingDelim) closingDelim = null;
+      continue;
+    }
+    kept.push(line);
+    const m = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?=\s|$|[;&|)])/.exec(line);
+    if (m?.[2]) closingDelim = m[2];
+  }
+  return kept.join("\n");
+}
+
 /**
  * 扫描 bash/pty 命令中的跨 run 路径引用：
  * - 先剥离纯目标 URL（遇 `$` 或反引号立即截断，防止 `http://x/$(cat${IFS}/proc/1/environ)` 借 URL 剥离逃逸）；
- * - 按 shell 子句模拟 `cd`/`pushd` 目录栈（含裸 `..`），杜绝 `cd ../.. && cat ../other/assets.json` 或 `cd .. && cd .. && cd ..` 逃逸；
- * - 提取绝对路径、家目录路径与 `../` 相对路径，经 `resolveNearestRealPath` 复核 containment 与 `/proc` 旁路。
+ * - 绝对路径、家目录路径与 `/proc` 旁路在原始命令全文（含 heredoc 正文）严格零容忍校验；
+ * - 相对 `../` / 裸 `..` 与 `cd`/`pushd` 追踪仅在剥离 heredoc 正文后的真实 shell 命令上执行，杜绝写脚本与测 Web 路径穿越（如 `'/..;/flag'`、`sed`）误杀。
  */
 export function hasCrossRunIsolationViolation(
   command: string,
@@ -277,9 +294,22 @@ export function hasCrossRunIsolationViolation(
     );
   };
 
-  // 按 shell 连接符逐子句推进模拟 cwd，拦截分段 cd 跳出 challengeRoot
+  // 1. 全文（含 heredoc）绝对路径与家目录路径零容忍检查：阻断 `python3 - <<'EOF'\nopen('/app/runs/other/x')\nEOF`
+  for (const m of stripped.matchAll(/(?:^|[\s"'`=:(,])((?:~|\$HOME|\$\{HOME\})?\/[^\s"'`;|&<>(){},]*)/g)) {
+    const token = m[1];
+    if (!token) continue;
+    if (token.startsWith("~") || token.startsWith("$")) {
+      if (/\/runs(?:\/|$)/.test(token) && !token.includes(challengeRoot)) return true;
+      if (checkCandidate(path.resolve(expandHomePrefix(token)))) return true;
+      continue;
+    }
+    if (checkCandidate(path.resolve(token))) return true;
+  }
+
+  // 2. 仅在剥离 heredoc 正文后的真实 shell 子句上推进模拟 cwd 并检查相对 `../` / 裸 `..`
+  const shellOnly = stripHeredocBodies(stripped);
   let simCwd = resolveNearestRealPath(workerDir);
-  const clauses = stripped.split(/(?:&&|\|\||[;\n|])/);
+  const clauses = shellOnly.split(/(?:&&|\|\||[;\n|])/);
   for (const clause of clauses) {
     const cdMatch = /^\s*(?:cd|pushd)\s+(?:--?\s+)?['"]?([^\s'"`;&|]+)['"]?/.exec(clause);
     if (cdMatch?.[1]) {
@@ -291,20 +321,13 @@ export function hasCrossRunIsolationViolation(
       }
     }
 
-    // 仅从合法边界（行首/空白/引号/等号/冒号/括号/逗号）提取绝对路径或家目录路径，避免把 `prefix/proc/...` 等相对 URL 误切成 `/proc/...`
-    for (const m of clause.matchAll(/(?:^|[\s"'`=:(,])((?:~|\$HOME|\$\{HOME\})?\/[^\s"'`;|&<>(){},]*)/g)) {
-      const token = m[1];
-      if (!token) continue;
-      if (token.startsWith("~") || token.startsWith("$")) {
-        if (/\/runs(?:\/|$)/.test(token) && !token.includes(challengeRoot)) return true;
-        if (checkCandidate(path.resolve(expandHomePrefix(token)))) return true;
-        continue;
-      }
-      if (checkCandidate(path.resolve(token))) return true;
-    }
+    // 剥离引号内明显的 Web 路径穿越参数（如 `'/..;/flag'`、`%2e%2e`）与 `sed` 替换表达式，避免非本地文件操作字面量误杀
+    const relClause = /^\s*sed\b/i.test(clause)
+      ? clause.replace(/'[^']*'|"[^"]*"/g, " ")
+      : clause.replace(/['"][^'"]*(?:\.\.;|%2e%2e)[^'"]*['"]/gi, " ");
 
     // 涵盖 `../foo`、`../../` 以及裸 `..` 相对父目录令牌
-    for (const token of clause.match(/(?:^|[\s"'`=])((?:\.\.?\/)+[^\s"'`;|&<>(){}]*|\.\.(?=$|[\s"'`;|&<>(){}]))/g) ?? []) {
+    for (const token of relClause.match(/(?:^|[\s"'`=])((?:\.\.?\/)+[^\s"'`;|&<>(){}]*|\.\.(?=$|[\s"'`;|&<>(){}]))/g) ?? []) {
       const cleanTok = token.replace(/^[\s"'`=]+/, "");
       if (!cleanTok) continue;
       const resolved = path.resolve(simCwd, cleanTok);

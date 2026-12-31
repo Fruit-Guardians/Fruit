@@ -10,32 +10,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  buildForkBranchPrompt,
-  buildIdleSettlementPayload,
-  buildTeammateInitialPrompt,
-  collectStalledRunningMembers,
-  normalizeSpawnSpecs,
-  prepareCleanForkSnapshot,
-  toCollabMemberSnapshot,
-  type CollabForkSpec,
-  type CollabMemberSnapshot,
-  type CollabMemberStatus,
-  type CollabRuntimeOptions,
-  type CollabSpawnSpec,
-  type ManagedTeamMember,
-  type StalledMemberInfo,
+  buildForkBranchPrompt, buildIdleSettlementPayload, buildTeammateInitialPrompt,
+  collectStalledRunningMembers, normalizeSpawnSpecs, prepareCleanForkSnapshot,
+  resolveTeammateTurnRecovery, toCollabMemberSnapshot,
+  type CollabForkSpec, type CollabMemberSnapshot, type CollabMemberStatus,
+  type CollabRuntimeOptions, type CollabSpawnSpec, type ManagedTeamMember, type StalledMemberInfo,
 } from "./collab_context.js";
 import {
-  buildCloseMemberResponse,
-  buildWaitEventsResponse,
-  CollabEventBus,
-  confirmMemberCleanup,
-  dispatchMailboxRecipients,
-  routeCollabInternalRequest,
-  withBoundedTimeout,
-  type CloseMemberResult,
-  type WaitEventsResponse,
-  type WaitWakeReason,
+  buildCloseMemberResponse, buildWaitEventsResponse, CollabEventBus, confirmMemberCleanup,
+  dispatchMailboxRecipients, routeCollabInternalRequest, withBoundedTimeout,
+  type CloseMemberResult, type WaitEventsResponse, type WaitWakeReason,
 } from "./collab_ipc.js";
 import { isFlagGoalComplete } from "./utils.js";
 import {
@@ -315,6 +299,7 @@ export class CollabRuntime {
         return;
       }
       let currentPrompt: string | undefined = promptMessage;
+      const recovery = { guardRetries: 0, partialLengthRetries: 0, zeroThinkingRetries: 0 };
       while (currentPrompt !== undefined) {
         const msgToSend = currentPrompt;
         currentPrompt = undefined;
@@ -325,9 +310,10 @@ export class CollabRuntime {
           member.turns = Math.max(member.turns, (member.priorTurns ?? 0) + w.getTurnCount());
           this.touchMember(member);
           this.refreshArtifacts(member);
+          const rawReply = reply || w.getLastAssistantText() || "";
           const settlement = buildIdleSettlementPayload({
             workerId: member.workerId, runtimeWorkerId: member.runtimeWorkerId, title: member.title, turns: member.turns,
-            rawReply: reply || w.getLastAssistantText() || "",
+            rawReply,
             hitMaxTurns: typeof w.didHitMaxTurns === "function" ? w.didHitMaxTurns() : false,
             stopReason: typeof w.getLastStopReason === "function" ? w.getLastStopReason() : "",
             abortRequested: typeof w.wasAbortRequested === "function" ? w.wasAbortRequested() : false,
@@ -338,6 +324,18 @@ export class CollabRuntime {
           member.lastReportTruncated = settlement.truncated;
           member.lastReportPath = settlement.fullReportPath;
           if (this.shuttingDown || member.closeRequested || !w.isRunning()) break;
+
+          // Issue #2/#5：命中流护栏中止或 length 截断时先执行有界原地纠偏，避免静默落入假完成态
+          const rec = resolveTeammateTurnRecovery({
+            turnOutcome: settlement.turnOutcome, stopReason: settlement.stopReason, rawReply,
+            didCallTools: typeof w.didLastMessageCallTools === "function" ? w.didLastMessageCallTools() : false,
+            remainingMs: this.opts.getDeadlineMs() - Date.now(), state: recovery,
+          });
+          if (rec) {
+            this.opts.onCollabEventLog?.(rec.action, { worker_id: member.workerId, mode: rec.mode });
+            currentPrompt = rec.prompt;
+            continue;
+          }
 
           // P1-3：与 member.status = "idle" 之间零 await，原子排空尾部到达的未读消息原地续跑（触达 max_turns 时不再续跑）
           const trailingUnread = settlement.turnOutcome === "max_turns" ? [] : this.mailbox.drainUnread(member.workerId);

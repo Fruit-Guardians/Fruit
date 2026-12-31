@@ -44,7 +44,7 @@ flowchart TD
 
 ## 3. 上下文是怎么组装的（Context Assembly）
 
-在派生任何 Agent 之前，L0 先执行 ≤25s 的确定性**起始环境适配与就绪检查**（`src/strategy/preflight/`）：验证已分配网络目标的 TCP 就绪态与客观传输协议（HTTP/HTTPS 仅 1 次根路径探活、被动 TLS+SNI 握手探测、明文 TCP 与无连接 `udp://` 识别，**不做硬编码路径/SourceMap 扫描**；纯黑盒目标全部不可达时返回 `ready: false` 由调度器拦截空转，白盒已物化 `ro/` 附件时降级带告警放行以免慢启动容器误杀），下载题面声明附件并经 Python `zipfile`/`tarfile` 防穿越解包器（支持 UTF-8/GBK 中文文件名容错、加密压缩包非交互静态标注、符号链接/硬链接与累计字节炸弹拦截，覆盖 `.zip`/`.tar.gz`/`.tar.xz`/`.xz`/`.7z`/`.rar`）物化入只读目录 `ro/`；同时由 `capabilities.ts` 在进程级实测本机可用 CLI、Python 库与微传感器（`oob.py`/`httpdiff.py`/`browse.py`），复用 `inferDomain` 并在无强客观信号时保持中性默认域 `general`（绝不盲目默认 `web` 误灌 Web SOP 或隐藏其他领域工具），生成 ≤1.8KB 纯客观环境简报。
+在派生任何 Agent 之前，L0 先执行 ≤25s 的确定性**起始环境适配与就绪检查**（`src/strategy/preflight/`）：验证已分配网络目标的 TCP 就绪态与客观传输协议（HTTP/HTTPS 仅 1 次根路径探活、被动 TLS+SNI 握手探测、明文 TCP 与无连接 `udp://` 识别；基于已拉取首页 HTML 仅做**零猜测被动提取**同源 `<a href>` 附件与 `<script src>` 显式声明的 `SourceMap`/`//# sourceMappingURL=` 并物化至 `ro/`，绝不做任何字典/猜测路径扫描；纯黑盒目标全部不可达时返回 `ready: false` 由调度器拦截空转，白盒已物化 `ro/` 附件时降级带告警放行以免慢启动容器误杀），下载题面声明附件并经 Python `zipfile`/`tarfile` 防穿越解包器（支持 UTF-8/GBK 中文文件名容错、加密压缩包非交互静态标注、符号链接/硬链接与累计字节炸弹拦截，覆盖 `.zip`/`.tar.gz`/`.tar.xz`/`.xz`/`.7z`/`.rar`）物化入只读目录 `ro/`；同时由 `capabilities.ts` 在进程级实测本机可用 CLI、Python 库与微传感器（`oob.py`/`httpdiff.py`/`browse.py`），复用 `inferDomain` 并在无强客观信号时保持中性默认域 `general`（绝不盲目默认 `web` 误灌 Web SOP 或隐藏其他领域工具），生成 ≤1.8KB 纯客观环境简报。
 
 随后各角色按「**静态前缀不变（保护 Prefix Cache）+ 按需装配动态载荷**」构造上下文：
 
@@ -84,7 +84,7 @@ flowchart LR
     RAW["工具原始输出"]
     --> E1["1. pty_tool\n宽终端回显"]
     --> E2["2. flag-sniffer / finding-recorder\n最先见未截断原文\n解码提旗/里程碑 (跳过静态 read)"]
-    --> E3["3. output-and-pacing\n去 ANSI/CR -> 裁剪归档/HTML骨架\n尾部追加 [Budget] & [TEAM SYNC]"]
+    --> E3["3. output-and-pacing\n顶层长 sleep/停滞轮询守卫\n去 ANSI/CR -> 裁剪归档/HTML骨架\n尾部追加 [Budget] & [TEAM SYNC]"]
     --> E4["4. doom-loop-breaker\n纯物理逐字死循环熔断\n连续 4x 同命令+同输出才介入\n零正则/进展猜测"]
     --> E5["5. env-and-scope-guard\n执行前拦安全边界 + 进程隔离兜底 + BashSpawnHook\n接管 project_trust / 禁内置 compact\n输出最末包 <untrusted_tool_output>"]
 ```

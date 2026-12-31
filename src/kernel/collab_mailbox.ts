@@ -17,8 +17,14 @@ export { SharedTaskBoard, type CollabTaskRecord, type CollabTaskStatus } from ".
 
 export type CollabMode = "team" | "clean";
 
-/** 成员回合的确定性结算状态：严禁将达到轮次上限、异常中断或空回复伪装为正常完成 */
-export type WorkerTurnOutcome = "completed" | "max_turns" | "aborted" | "empty";
+/** 成员回合的确定性结算状态：严禁将达到轮次上限、流护栏截断、思考耗尽、异常中断或空回复伪装为正常完成 */
+export type WorkerTurnOutcome =
+  | "completed"
+  | "max_turns"
+  | "aborted"
+  | "empty"
+  | "guard_aborted"
+  | "thinking_exhausted";
 
 export type CollabMessageKind =
   | "update"

@@ -242,14 +242,199 @@ export function resolveNextArtifactStepOffset(workerArtifactsDir: string): numbe
   }
 }
 
+/**
+ * 剥离 heredoc 正文、HTTP URL 与单/双引号字符串，仅保留顶层 shell 骨架供 sleep 轮询守卫检测（Issue #6）：
+ * 严禁误伤脚本内的 `time.sleep(...)`、heredoc 写入或数据字面量。
+ */
+function stripNonTopLevelShellText(command: string): string {
+  const lines = command.split("\n");
+  const kept: string[] = [];
+  let closingDelim: string | null = null;
+  for (const line of lines) {
+    if (closingDelim !== null) {
+      if (line.trim() === closingDelim) closingDelim = null;
+      continue;
+    }
+    kept.push(line);
+    const m = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?=\s|$|[;&|)])/.exec(line);
+    if (m?.[2]) closingDelim = m[2];
+  }
+  return kept
+    .join("\n")
+    .replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ")
+    .replace(/'[^']*'|"[^"]*"/g, " ");
+}
+
+function parseSleepDurationSec(raw: string): number {
+  const m = /^(\d+(?:\.\d+)?)(s|m|h|d)?$/i.exec(raw.trim());
+  if (!m) return 0;
+  const val = Number(m[1]);
+  if (!Number.isFinite(val) || val < 0) return 0;
+  const unit = (m[2] ?? "s").toLowerCase();
+  if (unit === "m") return val * 60;
+  if (unit === "h") return val * 3600;
+  if (unit === "d") return val * 86400;
+  return val;
+}
+
+export interface SleepCommandAnalysis {
+  totalSleepSec: number;
+  busyWaitLoop: boolean;
+  skeleton: string;
+}
+
+/** 分析顶层 shell 命令的 sleep 总时长、忙等循环与去数值归一化骨架 */
+export function analyzeShellSleepCommand(command: string): SleepCommandAnalysis {
+  const top = stripNonTopLevelShellText(command);
+  let totalSleepSec = 0;
+  let maxSingleSleepSec = 0;
+  for (const m of top.matchAll(/(?:^|[;&|\n(){}\s])sleep\s+(\d+(?:\.\d+)?[smhd]?)(?=$|[\s;&|)])/gi)) {
+    const sec = parseSleepDurationSec(m[1] ?? "");
+    totalSleepSec += sec;
+    if (sec > maxSingleSleepSec) maxSingleSleepSec = sec;
+  }
+
+  let busyWaitLoop = false;
+  if (/\b(?:while|until)\b[\s\S]*\bdo\b[\s\S]*\bsleep\b/i.test(top) && maxSingleSleepSec >= 3) {
+    busyWaitLoop = true;
+  }
+  const seqFor = /\bfor\b[\s\S]{0,80}\bseq\s+(?:(\d+)\s+)?(\d+)\b[\s\S]*\bdo\b[\s\S]*\bsleep\s+(\d+(?:\.\d+)?[smhd]?)/i.exec(top);
+  if (seqFor) {
+    const start = seqFor[1] ? Number(seqFor[1]) : 1;
+    const end = Number(seqFor[2]);
+    const stepSleep = parseSleepDurationSec(seqFor[3] ?? "");
+    const iters = Math.max(0, end - start + 1);
+    if (iters * stepSleep >= 25) busyWaitLoop = true;
+  }
+
+  const skeleton = top
+    .replace(/\bsleep\s+\d+(?:\.\d+)?[smhd]?/gi, "sleep N")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+  return { totalSleepSec, busyWaitLoop, skeleton };
+}
+
+const PRODUCTIVE_RESET_TOOLS = new Set([
+  "write",
+  "edit",
+  "submit_flag",
+  "record_finding",
+  "team_spawn",
+  "team_fork",
+  "team_message",
+]);
+
+/**
+ * 极简克制的两层确定性 sleep/轮询守卫（Issue #6）：
+ * - 第一层：拦单条顶层 `sleep >= 25s` 或 `while/until/seq` 忙等循环（保留短 `sleep 1..15s` 与脚本内 `time.sleep`）；
+ * - 第二层：近 5 轮滑窗拦「连续 >=3 轮 `sleep >= 5s` 累计 `>= 30s`」或「同归一化骨架 `>= 4` 次累计 `>= 20s`」，
+ *   遇任何有效推进工具或收旗通知立刻清零，绝不误杀正常探索。
+ */
+export class SleepPollingTracker {
+  private readonly history: Array<{ sleepSec: number; skeleton: string }> = [];
+
+  reset(): void {
+    this.history.length = 0;
+  }
+
+  evaluateBash(command: string): { blocked: boolean; reason?: string; detail?: string } {
+    const info = analyzeShellSleepCommand(command);
+    if (info.busyWaitLoop) {
+      return {
+        blocked: true,
+        detail: `busy_wait_loop(sleep=${info.totalSleepSec}s)`,
+        reason:
+          "[PacingGuard BLOCKED] Long shell busy-wait loop with sleep is forbidden (wastes slot budget). Check actual process/target state once, run a bounded script, or pursue an orthogonal angle instead of looping on sleep.",
+      };
+    }
+    if (info.totalSleepSec >= 25) {
+      return {
+        blocked: true,
+        detail: `long_sleep(${info.totalSleepSec}s)`,
+        reason: `[PacingGuard BLOCKED] Single bash command sleeps for ${info.totalSleepSec}s (>=25s cap). Use short waits (<25s) or inspect logs/state actively instead of burning slot time on long sleep.`,
+      };
+    }
+
+    if (info.totalSleepSec <= 0) {
+      this.history.length = 0;
+      return { blocked: false };
+    }
+
+    this.history.push({ sleepSec: info.totalSleepSec, skeleton: info.skeleton });
+    if (this.history.length > 5) this.history.shift();
+
+    // 规则 2a：连续 >=3 轮均含顶层 sleep >= 5s 且累计 >= 30s（捕获 sleep 12 -> 11 -> 10 绕过精确哈希）
+    let consecutiveCount = 0;
+    let consecutiveSum = 0;
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      if (this.history[i].sleepSec >= 5) {
+        consecutiveCount += 1;
+        consecutiveSum += this.history[i].sleepSec;
+      } else {
+        break;
+      }
+    }
+    if (consecutiveCount >= 3 && consecutiveSum >= 30) {
+      return {
+        blocked: true,
+        detail: `consecutive_sleep_poll(${consecutiveCount}x,${consecutiveSum}s)`,
+        reason: `[PacingGuard BLOCKED] Repeated unproductive sleep polling detected (${consecutiveCount} consecutive bash sleeps totaling ${consecutiveSum}s without code/state changes). Stop waiting on the same log/process; diagnose why it has not triggered or switch approaches.`,
+      };
+    }
+
+    // 规则 2b：近 5 轮中 >=4 次共享同一去数值归一化骨架且累计 sleep >= 20s
+    let sameSkeletonCount = 0;
+    let sameSkeletonSum = 0;
+    for (const h of this.history) {
+      if (h.skeleton === info.skeleton) {
+        sameSkeletonCount += 1;
+        sameSkeletonSum += h.sleepSec;
+      }
+    }
+    if (sameSkeletonCount >= 4 && sameSkeletonSum >= 20) {
+      return {
+        blocked: true,
+        detail: `repeat_sleep_skeleton(${sameSkeletonCount}x,${sameSkeletonSum}s)`,
+        reason: `[PacingGuard BLOCKED] Repeated identical sleep-polling pattern (${sameSkeletonCount}x in last 5 turns, ${sameSkeletonSum}s total). Break the polling loop and change tactics or check root cause directly.`,
+      };
+    }
+
+    return { blocked: false };
+  }
+}
+
 export default function outputAndPacing(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
   let stepCounter = cfg ? resolveNextArtifactStepOffset(path.join(cfg.artifactsDir, cfg.workerId)) : 0;
+  const sleepTracker = new SleepPollingTracker();
+
+  pi.on("tool_call", async (event) => {
+    if (!cfg) return;
+    if (PRODUCTIVE_RESET_TOOLS.has(event.toolName)) {
+      sleepTracker.reset();
+      return;
+    }
+    if (event.toolName !== "bash") return;
+    const inp = event.input as Record<string, unknown>;
+    const command = typeof inp.command === "string" ? inp.command : "";
+    if (!command) return;
+    const check = sleepTracker.evaluateBash(command);
+    if (check.blocked) {
+      void callInternal(cfg, "/internal/asset", "POST", {
+        kind: "telemetry_guard",
+        guard: "stagnant_sleep_poll_block",
+        detail: check.detail ?? "sleep_poll",
+      });
+      return { block: true, reason: check.reason };
+    }
+  });
 
   pi.on("tool_result", async (event) => {
     if (!cfg) return;
 
     const rawText = extractTextContent(event.content);
+    if (rawText.includes("[FLAG ACCEPTED]")) sleepTracker.reset();
     // 先剥离上游可信 L0 通知（如 flag-sniffer 追加的 [FLAG ACCEPTED]），防止大 HTML 骨架化或截断把它吃掉
     const { body: rawBody, footer: upstreamFooter } = splitTrustedL0Footer(rawText);
     const isControlPlaneTool = CONTROL_PLANE_TOOLS.has(event.toolName);

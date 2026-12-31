@@ -29,10 +29,12 @@ export { safeExtractArchive, safeExtractArchiveDetailed, type ArchiveExtractResu
 
 const PREFLIGHT_TIMEOUT_MS = 25_000;
 const ROOT_HTTP_PROBE_TIMEOUT_MS = 4_000;
+const SCRIPT_MAP_PROBE_TIMEOUT_MS = 3_000;
+const MAX_SCRIPT_MAP_PROBE_BYTES = 2 * 1024 * 1024;
 const MAX_BRIEFING_BYTES = 1800;
 const MAX_BRIEFING_DESC_CHARS = 600;
 
-const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar|jar|war|elf|bin)$/i;
+const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar|jar|war|apk|ipa|wasm|elf|bin|py|pkl|js\.map)$/i;
 const ATTACHMENT_PATH_RE = /(?:\/attachment[^"'\s<>]*|\/source[^"'\s<>]*|\/app\.zip|\/chall[^"'\s<>]*)/i;
 const EXTRACTABLE_ARCHIVE_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar)$/i;
 
@@ -220,6 +222,89 @@ interface TargetProbeOutcome {
   detectedWaf: boolean;
   detectedJava: boolean;
   note: string;
+  discoveredAttachments: string[];
+  discoveredScripts: string[];
+}
+
+/**
+ * 纯被动解析单次 `GET /` 首页 HTML 中已明文给出的同源附件 `<a href>` 与脚本 `<script src>`（零路径猜测）：
+ * 仅提取同源 URL（拒绝外链、data/javascript/mailto 与锚点），解决白盒/半白盒题 `ro/` 归零及 Pass 2 隔离断层（Issue #3）。
+ */
+function extractSameOriginPageAssets(
+  baseUrl: string,
+  html: string,
+): { attachments: string[]; scripts: string[] } {
+  let baseOrigin: string;
+  try {
+    baseOrigin = new URL(baseUrl).origin;
+  } catch {
+    return { attachments: [], scripts: [] };
+  }
+  const resolveSameOrigin = (rawRef: string): string | null => {
+    const trimmed = rawRef.trim();
+    if (!trimmed || /^(?:#|mailto:|javascript:|data:)/i.test(trimmed)) return null;
+    try {
+      const u = new URL(trimmed, `${baseUrl}/`);
+      if (u.origin !== baseOrigin) return null;
+      return u.toString();
+    } catch {
+      return null;
+    }
+  };
+  const attachments = new Set<string>();
+  for (const m of html.matchAll(/<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {
+    const href = m[1] ?? m[2] ?? m[3] ?? "";
+    const resolved = resolveSameOrigin(href);
+    if (!resolved) continue;
+    const pathname = new URL(resolved).pathname;
+    if (ATTACHMENT_EXT_RE.test(pathname) || ATTACHMENT_PATH_RE.test(pathname)) {
+      attachments.add(resolved);
+      if (attachments.size >= 4) break;
+    }
+  }
+  const scripts = new Set<string>();
+  for (const m of html.matchAll(/<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) {
+    const src = m[1] ?? m[2] ?? m[3] ?? "";
+    const resolved = resolveSameOrigin(src);
+    if (!resolved) continue;
+    scripts.add(resolved);
+    if (scripts.size >= 4) break;
+  }
+  return { attachments: Array.from(attachments), scripts: Array.from(scripts) };
+}
+
+/** 仅检查首页 `<script src>` 明文引用脚本的显式 `SourceMap`/`X-SourceMap` 头或 `//# sourceMappingURL=` 注释（零盲猜） */
+async function discoverExplicitSourceMapUrl(scriptUrl: string, parentSignal: AbortSignal): Promise<string | null> {
+  const localTimeout = createUnrefTimeout(SCRIPT_MAP_PROBE_TIMEOUT_MS);
+  const onParentAbort = () => localTimeout.dispose();
+  parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  try {
+    const baseOrigin = new URL(scriptUrl).origin;
+    const res = await fetch(scriptUrl, { signal: AbortSignal.any([parentSignal, localTimeout.signal]) });
+    if (!res.ok) return null;
+    const len = Number(res.headers.get("content-length") ?? "0");
+    if (Number.isFinite(len) && len > MAX_SCRIPT_MAP_PROBE_BYTES) return null;
+
+    let rawRef = (res.headers.get("sourcemap") ?? res.headers.get("x-sourcemap") ?? "").trim();
+    if (!rawRef) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength <= MAX_SCRIPT_MAP_PROBE_BYTES) {
+        // 仅检查尾部与头部以兼容标准 sourceMappingURL 位置，避免全量正则扫描超大 bundle
+        const tail = buf.subarray(Math.max(0, buf.byteLength - 4096)).toString("utf-8");
+        const m = /\/\/[#@]\s*sourceMappingURL\s*=\s*([^\s'"]+)/i.exec(tail);
+        if (m?.[1]) rawRef = m[1].trim();
+      }
+    }
+    if (!rawRef || /^data:/i.test(rawRef)) return null;
+    const resolved = new URL(rawRef, scriptUrl);
+    if (resolved.origin !== baseOrigin) return null;
+    return resolved.toString();
+  } catch {
+    return null;
+  } finally {
+    parentSignal.removeEventListener("abort", onParentAbort);
+    localTimeout.dispose();
+  }
 }
 
 /** 单个网络目标的客观就绪与传输协议探测（零硬编码路径扫描、零恶意载荷） */
@@ -229,9 +314,10 @@ async function probeTargetEndpoint(
   store: ChallengeStateStore,
   probeOpts?: PreflightProbeOptions,
 ): Promise<TargetProbeOutcome> {
+  const emptyAssets = { discoveredAttachments: [] as string[], discoveredScripts: [] as string[] };
   const hp = parseHostPort(addr);
   if (!hp) {
-    return { reachable: false, isHttp: false, detectedWaf: false, detectedJava: false, note: `${alias} (${addr}): invalid target address` };
+    return { reachable: false, isHttp: false, detectedWaf: false, detectedJava: false, note: `${alias} (${addr}): invalid target address`, ...emptyAssets };
   }
 
   // UDP 为无连接协议，不做 TCP 建连探活以免误判不可达
@@ -243,6 +329,7 @@ async function probeTargetEndpoint(
       detectedWaf: false,
       detectedJava: false,
       note: `${alias} (${addr}): udp (connectionless, skipped TCP probe)`,
+      ...emptyAssets,
     };
   }
 
@@ -254,7 +341,7 @@ async function probeTargetEndpoint(
     probeOpts?.tcpConnectTimeoutMs ?? 1500,
   );
   if (!tcp.open) {
-    return { reachable: false, isHttp: false, detectedWaf: false, detectedJava: false, note: `${alias} (${addr}): TCP closed/timeout` };
+    return { reachable: false, isHttp: false, detectedWaf: false, detectedJava: false, note: `${alias} (${addr}): TCP closed/timeout`, ...emptyAssets };
   }
 
   const formatTlsNote = (tlsRes: { banner: string }): string =>
@@ -277,6 +364,7 @@ async function probeTargetEndpoint(
       note: tlsRes.ok
         ? formatTlsNote(tlsRes)
         : `${alias} (${addr}): TCP open (TLS handshake failed${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
+      ...emptyAssets,
     };
   }
 
@@ -288,6 +376,7 @@ async function probeTargetEndpoint(
       detectedWaf: false,
       detectedJava: false,
       note: `${alias} (${addr}): tcp${tcp.banner ? ` banner="${tcp.banner}"` : ""}`,
+      ...emptyAssets,
     };
   }
 
@@ -304,10 +393,11 @@ async function probeTargetEndpoint(
       detectedWaf: false,
       detectedJava: false,
       note: `${alias} (${addr}): ${proto}${tcp.banner ? ` banner="${tcp.banner}"` : ""}`,
+      ...emptyAssets,
     };
   }
 
-  // 仅执行 1 次根路径无害 GET 确认 HTTP 服务可达性与基础响应头，不做任何硬编码静态路径/SourceMap 扫描
+  // 仅执行 1 次根路径无害 GET 确认 HTTP 服务可达性与基础响应头，并纯被动提取首页明文附件/脚本链接（零猜路径扫描）
   const base = `${proto}://${hp.host}:${hp.port}`;
   const httpTimeout = createUnrefTimeout(ROOT_HTTP_PROBE_TIMEOUT_MS);
   try {
@@ -319,6 +409,7 @@ async function probeTargetEndpoint(
     const headerAndBody = `${serverHdr} ${poweredBy} ${html.slice(0, 1024)}`;
     const detectedWaf = /mod_?security|coraza|naxsi|cloudflare/i.test(headerAndBody);
     const detectedJava = /whitelabel error page|apache-coyote|tomcat|spring/i.test(headerAndBody);
+    const pageAssets = extractSameOriginPageAssets(base, html);
 
     store.upsertService({
       target_alias: alias,
@@ -336,6 +427,8 @@ async function probeTargetEndpoint(
       detectedWaf,
       detectedJava,
       note: `${alias} (${base}): HTTP ${rootRes.status}${serverHdr ? ` Server=${serverHdr}` : ""}${title ? ` Title="${title}"` : ""}${detectedWaf ? " WAF_DETECTED" : ""}`,
+      discoveredAttachments: pageAssets.attachments,
+      discoveredScripts: pageAssets.scripts,
     };
   } catch {
     // 根路径 HTTP 探活失败后补做被动 TLS+SNI 握手探测，精准区分 TLS 交互服务与纯明文 TCP
@@ -348,7 +441,7 @@ async function probeTargetEndpoint(
         proto: proto === "https" ? "https" : "tls",
         banner: tlsRes.banner || undefined,
       });
-      return { reachable: true, isHttp: false, detectedWaf: false, detectedJava: false, note: formatTlsNote(tlsRes) };
+      return { reachable: true, isHttp: false, detectedWaf: false, detectedJava: false, note: formatTlsNote(tlsRes), ...emptyAssets };
     }
     store.upsertService({ target_alias: alias, host: hp.host, port: hp.port, proto: "tcp", banner: tcp.banner || undefined });
     return {
@@ -357,6 +450,7 @@ async function probeTargetEndpoint(
       detectedWaf: false,
       detectedJava: false,
       note: `${alias} (${addr}): TCP open (non-HTTP, non-TLS${tcp.banner ? `, banner="${tcp.banner}"` : ""})`,
+      ...emptyAssets,
     };
   } finally {
     httpTimeout.dispose();
@@ -419,7 +513,8 @@ export async function runPreflight(
       }
     }
 
-    // 2. 并行探测所有已分配网络目标的就绪性与客观传输协议
+    // 2. 并行探测所有已分配网络目标的就绪性与客观传输协议（并收集首页明文同源附件与脚本链接）
+    const candidateScripts = new Set<string>();
     const targetOutcomes = await Promise.all(
       started.container_addr.map((addr, idx) => probeTargetEndpoint(addr, `target_${idx}`, store, probeOpts)),
     );
@@ -429,10 +524,24 @@ export async function runPreflight(
       if (out.isHttp) hasHttpService = true;
       if (out.detectedWaf) detectedWaf = true;
       if (out.detectedJava) detectedJava = true;
+      for (const attUrl of out.discoveredAttachments) candidateDownloadUrls.add(attUrl);
+      for (const scriptUrl of out.discoveredScripts) candidateScripts.add(scriptUrl);
     }
 
-    // 3. 物化题面声明的附件至只读目录 ro/，执行防穿越、编码容错与非交互安全展开
-    for (const url of Array.from(candidateDownloadUrls).slice(0, 4)) {
+    // 2b. 纯被动检查首页明文 <script src> 的显式 SourceMap 头或 sourceMappingURL 注释（零盲猜路径）
+    if (candidateScripts.size > 0 && !signal.aborted) {
+      const mapUrls = await Promise.all(
+        Array.from(candidateScripts)
+          .slice(0, 4)
+          .map((scriptUrl) => discoverExplicitSourceMapUrl(scriptUrl, signal)),
+      );
+      for (const mapUrl of mapUrls) {
+        if (mapUrl) candidateDownloadUrls.add(mapUrl);
+      }
+    }
+
+    // 3. 物化题面与首页明文声明的客观制品至只读目录 ro/，执行防穿越、编码容错与非交互安全展开
+    for (const url of Array.from(candidateDownloadUrls).slice(0, 6)) {
       const saved = await safeDownload(url, store.roDir, signal);
       if (!saved) continue;
       downloadedFiles.push(saved);

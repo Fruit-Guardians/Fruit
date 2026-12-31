@@ -26,7 +26,7 @@ import { replay } from "../vendor/pinwhy-core/lib/core.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
-test("Preflight performs objective readiness, materializes declared attachments into ro/, and sends zero unsolicited path scans", async () => {
+test("Preflight performs objective readiness, passively materializes declared & homepage-linked attachments/SourceMaps into ro/, and sends zero guessed path scans", async () => {
   const dir = makeTempDir("fruit-preflight-");
   const zipSrcDir = path.join(dir, "zipsrc");
   fs.mkdirSync(zipSrcDir, { recursive: true });
@@ -42,13 +42,33 @@ test("Preflight performs objective readiness, materializes declared attachments 
     if (u === "/") {
       res.writeHead(200, { "Content-Type": "text/html", Server: "nginx/1.25" });
       res.end(
-        `<html><head><title>Portal App</title></head><body><script src="/app.js"></script><a href="/other.zip">src</a></body></html>`,
+        `<html><head><title>Portal App</title></head><body><script src="/app.js"></script><script src="/plain.js"></script><a href="/other.zip">src</a><a href="/client.apk">apk</a><a href="https://evil.example.com/leak.zip">ext</a></body></html>`,
       );
       return;
     }
-    if (u === "/challenge.zip") {
+    if (u === "/challenge.zip" || u === "/other.zip") {
       res.writeHead(200, { "Content-Type": "application/zip" });
       res.end(zipBuf);
+      return;
+    }
+    if (u === "/client.apk") {
+      res.writeHead(200, { "Content-Type": "application/vnd.android.package-archive" });
+      res.end(Buffer.from("PK\x03\x04dummy-apk-bytes"));
+      return;
+    }
+    if (u === "/app.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("console.log('hi');\n//# sourceMappingURL=app.js.map\n");
+      return;
+    }
+    if (u === "/app.js.map") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ version: 3, sources: ["src/main.ts"], sourcesContent: ["export const ok = true;"] }));
+      return;
+    }
+    if (u === "/plain.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end("console.log('no map here');\n");
       return;
     }
     res.writeHead(404, { "Content-Type": "text/plain" });
@@ -77,12 +97,17 @@ test("Preflight performs objective readiness, materializes declared attachments 
     );
 
     assert.equal(res.ready, true);
+    // Must ONLY request root /, declared /challenge.zip, explicit same-origin homepage links (/other.zip, /client.apk),
+    // referenced scripts (/app.js, /plain.js), and explicit sourceMappingURL (/app.js.map) — NEVER guessed paths or /plain.js.map!
     assert.deepEqual(
       requestedUrls.sort(),
-      ["/", "/challenge.zip"],
-      `Bootstrap must only probe root / and declared attachments, got: ${requestedUrls.join(", ")}`,
+      ["/", "/app.js", "/app.js.map", "/challenge.zip", "/client.apk", "/other.zip", "/plain.js"],
+      `Bootstrap must only fetch root /, declared attachments, and explicit homepage links/SourceMaps, got: ${requestedUrls.join(", ")}`,
     );
     assert.ok(fs.existsSync(path.join(store.roDir, "challenge.zip_extracted", "app.py")));
+    assert.ok(fs.existsSync(path.join(store.roDir, "other.zip_extracted", "app.py")));
+    assert.ok(fs.existsSync(path.join(store.roDir, "client.apk")));
+    assert.ok(fs.existsSync(path.join(store.roDir, "app.js.map")));
     assert.ok(Buffer.byteLength(res.briefing, "utf-8") <= 1800);
     assert.equal(res.domain, "web");
     assert.equal(res.sopFile, "skills/web.md");
