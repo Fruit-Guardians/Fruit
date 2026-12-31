@@ -294,6 +294,12 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
         onSingleFlagBonus: (reason, bonusSec, used) => {
           emitLog("INFO", ch.unique_code, `bonus (${reason}) -> +${bonusSec}s safety cap bonus (${used}/2)`);
         },
+        onHostSuspendCompensated: (shiftSec) => {
+          emitLog("WARN", ch.unique_code, `[BUDGET] Host suspend detected -> shifted attempt deadline +${shiftSec}s`, {
+            kind: "guard",
+            data: { ...(opts.attemptIdentity ?? {}), guard: "host_suspend_compensated", shift_sec: shiftSec, pass },
+          });
+        },
         onProgressSnapshot: (res) => {
           const d = res.snapshot.window_delta;
           emitRecordEvent(
@@ -592,7 +598,11 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                 void worker.abort();
               }
             : undefined,
-          getTeamSync: () => store.drainTeamSync(workerId),
+          getTeamSync: () => {
+            const base = store.drainTeamSync(workerId);
+            const extra = workerOpts?.getExtraTeamSync?.() ?? [];
+            return extra.length > 0 ? [...base, ...extra] : base;
+          },
           getFlagStatus: () => ({
             collected: store.acceptedFlagCount(),
             total: isFlagMode ? ch.flag_count : 1,
@@ -723,6 +733,11 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           onUiPhase,
           log: logFn,
           recordEvent: recFn,
+          ...(opts.strategy?.runSparseCritic
+            ? {
+                runSparseCritic: (input) => opts.strategy!.runSparseCritic!(ch, store, preflight, input),
+              }
+            : {}),
           bindRuntimeHooks: (hooks) => {
             activeCollabHooks = hooks;
             opts.onCollabHooksReady?.(hooks);

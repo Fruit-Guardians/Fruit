@@ -69,7 +69,8 @@ flowchart TB
 | `src/kernel/llm_proxy.ts` | Kernel | 在 `/internal/collab/*` 暴露经 `x-fruit-worker-token` 鉴权的协作路由，将请求转发给注册在 Worker 上下文上的 `onCollab` 处理器 |
 | `src/pi-extensions/team-collab.ts` | Extension | 仅挂载于 Team Lead 进程：注册 6 个团队编排工具，并在 Lead 自身任意 `tool_result` 尾部被动投递未读 `<team_inbox>` |
 | `src/pi-extensions/team-member.ts` | Extension | 仅挂载于 Teammate 进程：注册 `send_message`（与 `mode="team"` 专属 `team_tasks`），并在 `tool_result` 尾部被动投递未读 `<team_inbox>` |
-| `src/strategy/team.ts` | Strategy | `runTeamOrchestrator`：构造全能型 Pi Lead 的初始任务上下文、Pass 2 纯净重置交接、650k 窗口续航，以及「Lead 停下但后台队友仍在跑」时的自动事件唤醒循环 |
+| `src/strategy/team.ts` | Strategy | `runTeamOrchestrator`：构造全能型 Pi Lead 的初始任务上下文、Pass 2 纯净重置交接（含跨 Epoch 主机规范化）、650k 窗口续航、停滞反锚定软提示、稀疏 Critic 触发编排，以及「Lead 停下但后台队友仍在跑」时的自动事件唤醒循环 |
+| `src/strategy/critic.ts` | Strategy | `runSparseCritic`：稀疏反锚定独立评审器（仅软引导、Fail-Open、45s 硬超时、最多 3 轮只读查阅），在 Pass 1→2 切入（Trigger A）与单 Pass 长时间停滞（Trigger B，每 Pass 至多 1 次、经 Lead 专属 `[TEAM SYNC]` 零缓存破坏送达）提供 `<= 1200` 字符的非强制第二视角建议卡 |
 
 > **关键约束**：`src/pi-extensions/team-collab.ts` 仅挂载在 Lead（使用专属静态 `TEAM_LEAD_SYSTEM_PROMPT`，不重复加载旧 `delegate` 避免工具面冲突，并在 `[Budget]` 尾部附带纯客观 `Team: X active, Y idle` 保持团队池可见）；`team-member.ts` 仅挂载在 Teammate，且 Teammate 绝不加载 `team_spawn` / `team_fork` / `subagent-delegate`，物理保证**层级深度锁死为 Depth=1**。Lead 与 Teammate 回合超时直接绑定真实剩余题目预算，不施加固定 15 分钟单回合截断。
 
@@ -195,7 +196,8 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
    - **异构 Lead 模型分层（`FRUIT_TEAM_LEAD_TIER`）**：支持显式配置 `FRUIT_TEAM_LEAD_TIER=sniper` 让 Pass 1 / Mission 的 Team Lead 使用强模型（`sniper` 路由）编排与核验，同时队友默认走高性价比主模型（`executor`），按需通过 `tier="sniper"` 单路升级。
 3. **外部验收唯一权威与 Pass 2 有差别继承**：
    - 与全系统一致，无论 Lead 或 Teammate 在文本中如何声明完成，唯有平台外部验收 `accepted_flags >= flag_count` 才是终态权威；Pass 1 未拿齐全部 Flag 时统一泊入 Pass 2（Pass 2 执行纯净视角重置，不灌入 Pass 1 未验证 `hypothesis` 与主观叙事）。
-   - `team` 模式 Pass 1 未通关时同样确定性落盘 `artifacts/lead_handoff.md`；Pass 2 首轮保留已验证 `fact`、有效凭据/客观基建与死胡同清单并挂载交接卡，只隔离未验证假设与叙事。
+   - `team` 模式 Pass 1 未通关时同样确定性落盘 `artifacts/lead_handoff.md`；Pass 2 首轮保留已验证 `fact`、有效凭据/客观基建与死胡同清单并挂载交接卡，只隔离未验证假设与叙事，并通过 `canonicalizePriorEpochText` 将旧 Epoch 临时容器 IP 统一改写为当前 Epoch 目标（已消失别名标记 `[EXPIRED_PRIOR_EPOCH_HOST]`），防止跨轮次 IP 污染。
+   - **稀疏反锚定软引导（Sparse Critic + Idle Clean Hint）**：Pass 1→2 交接前（Trigger A）与单 Pass 内连续停滞达保守阈值时（Trigger B：无进展 `>= 28` 轮、已耗时 `>= 8m`、剩余 `> 5m`、每 Pass 至多 1 次）可按需调用独立只读 Critic 产出 `<= 1200` 字符的非强制建议卡（Trigger B 经 Lead 专属 `[TEAM SYNC]` 动态尾部投递，不污染 `clean` 队友且零 Prefix Cache 破坏）；Lead 无活跃队友停滞时同步在 `[Budget:]` 尾部给出 `team_spawn(mode='clean')` 软提醒。
    - `team` 的预算检查点（`evaluateBudgetCheckpoint`）接入 `createAttemptBudget` 的确定性进展快照续期；外部 `stagnant` 裁决只作否决权，模型声明不能单独续期。
 4. **不可信数据安全边界**：
    - 经 `attachments` 或 `<team_inbox>` 跨 Agent 传递的消息统一标记发送者来源；外部环境返回仍由 `env-and-scope-guard.ts` 包裹 `<untrusted_tool_output>`；`clean` 模式路径与信箱双重物理隔离。

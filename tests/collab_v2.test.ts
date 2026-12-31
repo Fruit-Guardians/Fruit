@@ -38,12 +38,20 @@ import {
   isPeerIsolatedFilePath,
 } from "../src/kernel/scope_policy.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
+import { canonicalizePriorEpochText } from "../src/kernel/snapshot_renderer.js";
 import { TSecClient } from "../src/kernel/tsec_client.js";
 import type { Challenge } from "../src/kernel/types.js";
 import { KernelWatchdog } from "../src/kernel/watchdog.js";
 import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import outputAndPacing, { resolveNextArtifactStepOffset } from "../src/pi-extensions/output-and-pacing.js";
-import { createDefaultStrategyHooks, runTeamOrchestrator } from "../src/strategy/index.js";
+import {
+  createDefaultStrategyHooks,
+  formatCriticBriefMarkdown,
+  formatCriticTeamSyncNotice,
+  parseCriticReport,
+  runSparseCritic,
+  runTeamOrchestrator,
+} from "../src/strategy/index.js";
 import { buildTeamLeadInitialPrompt } from "../src/strategy/team.js";
 import { buildMissionTeamLeadSystemPrompt } from "../src/strategy/mission_prompt.js";
 import { buildTeamLeadSystemPrompt } from "../src/strategy/pacing.js";
@@ -3436,6 +3444,330 @@ test("C2-24: Issue #2 guard_abort recovery & Issue #5 stopReason=length partial 
     assert.ok(workerEvents.some((e) => e.action === "length_continue" && e.data.worker_id === "w2" && e.data.mode === "zero_output_thinking"));
     await rt.shutdownAll();
   } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("v7 Epoch IP Canonicalizer rewrites stale Pass 1 IPs across Pass 2 facts, dead-ends, handoff, and preserves active/loopback hosts", () => {
+  const chDir = makeTempDir("fruit-v7-epoch-canon-");
+  try {
+    const ch: Challenge = {
+      unique_code: "c2-v7-epoch",
+      name: "Epoch Canonicalization Test",
+      description: "Verify Pass 2 eliminates stale Pass 1 container IPs",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    // Epoch 1 had target_0=10.0.182.98:8080 and target_1=10.0.182.99:9000
+    store.registerContainerEpoch(["10.0.182.98:8080", "10.0.182.99:9000"], false);
+    store.upsertService({ target_alias: "target_0", host: "10.0.182.98", port: 8080, proto: "http" });
+    store.recordValidatedNode({
+      type: "fact",
+      title: "Admin panel at http://10.0.182.98:8080/admin",
+      detail: "Observed 200 OK on 10.0.182.98 and helper service 10.0.182.99:9000; local tunnel 127.0.0.1:4444",
+      status: "confirmed",
+      evidence_artifact: "HTTP/1.1 200 OK on /admin",
+      author: "s1-p1-lead",
+    });
+    store.recordValidatedNode({
+      type: "hypothesis",
+      title: "Default cred login on 10.0.182.98:8080/login",
+      detail: "Tested admin/admin on 10.0.182.98:8080",
+      status: "dead",
+      evidence_artifact: "HTTP/1.1 401 Unauthorized",
+      excluded_scope: "POST /login admin/admin",
+      failure_class: "access_denied",
+      target_scope: "target_0:/login",
+      author: "s1-p1-lead",
+    });
+    fs.writeFileSync(
+      path.join(store.artifactsDir, "lead_handoff.md"),
+      "- w1: probed http://10.0.182.98:8080/api and 10.0.182.99:9000 (ref: report:artifacts/r1.md)\n",
+    );
+
+    // Epoch 2 restarts with NEW target_0 IP and only 1 target (target_1 vanished)
+    store.registerContainerEpoch(["10.0.182.123:8080"], false);
+    const direct = canonicalizePriorEpochText(
+      "hit 10.0.182.98:8080 and 10.0.182.98 and 10.0.182.99:9000 and 127.0.0.1:8080",
+      store.getAssets(),
+    );
+    assert.equal(
+      direct,
+      "hit 10.0.182.123:8080 and 10.0.182.123 and [EXPIRED_PRIOR_EPOCH_HOST] and 127.0.0.1:8080",
+    );
+
+    const p2 = buildTeamLeadInitialPrompt({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "Active: http://10.0.182.123:8080", downloadedFiles: [] },
+      workerDir: store.ensureWorkerDir("s1-p2-lead"),
+      pass: 2,
+      segment: 0,
+      maxActiveWorkers: 3,
+      maxWarmWorkers: 6,
+      isContextResetRelay: false,
+      criticBrief: "Check http://10.0.182.98:8080/debug on current target",
+    });
+
+    assert.ok(!p2.prompt.includes("10.0.182.98"), "Stale Pass 1 IP 10.0.182.98 must be completely eliminated from Pass 2 prompt");
+    assert.ok(!p2.prompt.includes("10.0.182.99"), "Vanished Pass 1 IP 10.0.182.99 must be replaced with EXPIRED marker");
+    assert.ok(p2.prompt.includes("10.0.182.123:8080/admin"), "Fact URL must be canonicalized to Epoch 2 IP");
+    assert.ok(p2.prompt.includes("10.0.182.123:8080/debug"), "Critic brief URL must be canonicalized to Epoch 2 IP");
+    assert.ok(p2.prompt.includes("[EXPIRED_PRIOR_EPOCH_HOST]"));
+    assert.ok(p2.prompt.includes("127.0.0.1:4444"), "Loopback addresses must remain intact");
+    assert.match(p2.prompt, /EXHAUSTED IN PASS 1 — Reference Only, Do NOT Clone as Primary Plan/);
+    assert.match(p2.prompt, /Optional Independent Critic Brief \(Advisory — Lead Retains Full Autonomy\)/);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("v7 Sparse Critic: parsing, <=1200 char soft card, read-only tool loop, Fail-Open, Trigger A (Pass 2) & Trigger B (async stagnation)", async () => {
+  // 1. Pure parser & formatter checks
+  assert.equal(parseCriticReport("not json at all"), null);
+  const parsed = parseCriticReport(
+    '```json\n{"hidden_assumptions":["Assumed auth cookie is only entry"],"exhausted_paths":["POST /login brute"],"orthogonal_hypotheses":[{"hypothesis":"Check backup config in ro/","first_check":"grep -rn SECRET ro/"},{"hypothesis":"Inspect GraphQL introspection","first_check":"curl -s /graphql"}],"dispatch_hint":"Consider team_spawn(mode=\'clean\') for fresh eyes"}\n```',
+  );
+  assert.ok(parsed);
+  const card = formatCriticBriefMarkdown(parsed!);
+  assert.ok(card.length <= 1200);
+  assert.match(card, /soft guidance — Lead retains full autonomy/i);
+  assert.match(card, /Hidden assumptions to question/);
+  assert.match(card, /Orthogonal untested angles/);
+  const syncLine = formatCriticTeamSyncNotice(card, "artifacts/critic_brief_p1_stagnation.md");
+  assert.ok(syncLine.length <= 1200);
+  assert.ok(syncLine.startsWith("[TEAM SYNC] [CRITIC ADVISORY"));
+
+  // 2. Live HTTP test of runSparseCritic (with 1 read_file tool round + JSON synthesis + Fail-Open on 500)
+  const chDir = makeTempDir("fruit-v7-critic-");
+  let llmCallCount = 0;
+  let forceServerFail = false;
+  const fakeLlm = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      llmCallCount += 1;
+      if (forceServerFail) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "upstream_down" }));
+        return;
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as {
+        messages: Array<{ role: string; content?: string }>;
+      };
+      const hasToolResp = body.messages.some((m) => m.role === "tool");
+      res.writeHead(200, { "content-type": "application/json" });
+      if (!hasToolResp) {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: "tc_1",
+                      type: "function",
+                      function: { name: "read_file", arguments: JSON.stringify({ path: "ro/app.py" }) },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  role: "assistant",
+                  content: JSON.stringify({
+                    hidden_assumptions: ["Focused only on /login while ro/app.py exposes /internal_export"],
+                    exhausted_paths: ["Standard login form SQLi"],
+                    orthogonal_hypotheses: [
+                      { hypothesis: "Inspect /internal_export handler", first_check: "curl -i http://10.0.182.98:8080/internal_export" },
+                    ],
+                    dispatch_hint: "Spawn a clean teammate to audit /internal_export without prior framing.",
+                  }),
+                },
+              },
+            ],
+          }),
+        );
+      }
+    });
+  });
+  await new Promise<void>((r) => fakeLlm.listen(0, "127.0.0.1", () => r()));
+  const llmPort = (fakeLlm.address() as AddressInfo).port;
+
+  try {
+    const ch: Challenge = {
+      unique_code: "c2-v7-critic",
+      name: "Sparse Critic Test",
+      description: "Verify Trigger A & B",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    store.registerContainerEpoch(["10.0.182.98:8080"], false);
+    store.registerContainerEpoch(["10.0.182.200:8080"], false);
+    fs.writeFileSync(path.join(store.roDir, "app.py"), "def internal_export():\n    return 'ok'\n");
+
+    const criticRes = await runSparseCritic(
+      ch,
+      store,
+      { ready: true, domain: "web", briefing: "Target http://10.0.182.200:8080", downloadedFiles: [] },
+      { trigger: "pass2_handoff", pass: 2 },
+      { proxyPort: llmPort, modelId: "test-model", timeoutMs: 10_000 },
+    );
+    assert.equal(criticRes.ok, true);
+    assert.ok(criticRes.filesInspected.includes("ro/app.py"), "Critic must execute read-only tool calls");
+    assert.ok(criticRes.briefMarkdown?.includes("10.0.182.200:8080/internal_export"), "Critic brief must canonicalize stale IP");
+    assert.ok(!criticRes.briefMarkdown?.includes("10.0.182.98"));
+    assert.equal(llmCallCount, 2);
+
+    // Fail-Open check on HTTP 500
+    forceServerFail = true;
+    const failedRes = await runSparseCritic(
+      ch,
+      store,
+      { ready: true, domain: "web", briefing: "Target", downloadedFiles: [] },
+      { trigger: "stagnation", pass: 1 },
+      { proxyPort: llmPort, modelId: "test-model", timeoutMs: 5_000 },
+    );
+    assert.equal(failedRes.ok, false);
+    assert.equal(failedRes.reason, "HTTP 500");
+
+    // 3. Trigger A (Pass 2) + Trigger B (async stagnation, max 1x per pass) inside runTeamOrchestrator
+    let triggerACalls = 0;
+    let p2InitialPrompt = "";
+    const p2Events: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+    const p2Res = await runTeamOrchestrator({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+      slotId: 1,
+      pass: 2,
+      maxActiveWorkers: 2,
+      maxWarmWorkers: 4,
+      pass2ForceSniper: false,
+      getDeadlineMs: () => Date.now() + 600_000,
+      consumeContextResetFlag: () => false,
+      getWorkerContextTokens: () => 0,
+      runSparseCritic: async (inp) => {
+        triggerACalls += 1;
+        assert.equal(inp.trigger, "pass2_handoff");
+        return { ok: true, briefMarkdown: "_Advisory_ Try /internal_export", durationMs: 42, filesInspected: ["ro/app.py"] };
+      },
+      spawnWorker: async (wid) =>
+        ({
+          workerId: wid,
+          isRunning: () => true,
+          canAcceptCommands: () => true,
+          didLastMessageCallTools: () => false,
+          getTurnCount: () => 1,
+          getSessionFile: () => undefined,
+          getLastAssistantText: () => "Done",
+          getLastMessageText: () => "Done",
+          getLastStopReason: () => "stop",
+          wasAbortRequested: () => false,
+          promptAndWait: async (msg: string) => {
+            p2InitialPrompt = msg;
+            return "Done";
+          },
+          abort: async () => undefined,
+          shutdown: async () => undefined,
+        }) as unknown as PiRpcWorker,
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+      onWorkerErrorTag: () => undefined,
+      onUiPhase: () => undefined,
+      log: () => undefined,
+      recordEvent: (_l, _s, msg, _k, data) => p2Events.push({ msg, data }),
+    });
+    assert.equal(p2Res.exitReason, "completed");
+    assert.equal(triggerACalls, 1);
+    assert.ok(p2InitialPrompt.includes("Optional Independent Critic Brief (Advisory — Lead Retains Full Autonomy)"));
+    assert.ok(p2InitialPrompt.includes("Try /internal_export"));
+    assert.equal(fs.existsSync(path.join(store.artifactsDir, "critic_brief_p2.md")), true);
+    assert.ok(p2Events.some((e) => e.msg === "team:critic_brief" && e.data?.trigger === "pass2_handoff" && e.data?.ok === true));
+
+    // Trigger B: fires asynchronously at most 1x per pass and drains via Lead's getExtraTeamSync
+    let triggerBCalls = 0;
+    let drainedNotices: string[] = [];
+    let secondDrain: string[] = [];
+    const p1Events: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+    await runTeamOrchestrator({
+      challenge: ch,
+      challengeDir: chDir,
+      store,
+      preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+      slotId: 1,
+      pass: 1,
+      maxActiveWorkers: 2,
+      maxWarmWorkers: 4,
+      pass2ForceSniper: false,
+      criticStagnationTurns: 2,
+      criticStagnationMinElapsedMs: 0,
+      criticStagnationMinRemainingMs: 1_000,
+      getDeadlineMs: () => Date.now() + 600_000,
+      consumeContextResetFlag: () => false,
+      getWorkerContextTokens: () => 0,
+      runSparseCritic: async (inp) => {
+        triggerBCalls += 1;
+        assert.equal(inp.trigger, "stagnation");
+        return { ok: true, briefMarkdown: "_Advisory_ Pivot to clean teammate", durationMs: 15, filesInspected: [] };
+      },
+      spawnWorker: async (wid, wOpts) =>
+        ({
+          workerId: wid,
+          isRunning: () => true,
+          canAcceptCommands: () => true,
+          didLastMessageCallTools: () => false,
+          getTurnCount: () => 3,
+          getSessionFile: () => undefined,
+          getLastAssistantText: () => "Done",
+          getLastMessageText: () => "Done",
+          getLastStopReason: () => "stop",
+          wasAbortRequested: () => false,
+          promptAndWait: async () => {
+            // Tick 1 (below 2), Tick 2 (triggers async Critic once), Tick 3 (must NOT trigger a 2nd time)
+            wOpts?.getBudgetSuffix?.();
+            wOpts?.getBudgetSuffix?.();
+            wOpts?.getBudgetSuffix?.();
+            // Let async promise settle
+            await new Promise((r) => setTimeout(r, 30));
+            drainedNotices = wOpts?.getExtraTeamSync?.() ?? [];
+            secondDrain = wOpts?.getExtraTeamSync?.() ?? [];
+            return "Done";
+          },
+          abort: async () => undefined,
+          shutdown: async () => undefined,
+        }) as unknown as PiRpcWorker,
+      concludeWorker: async () => undefined,
+      cleanupWorker: async () => undefined,
+      onWorkerErrorTag: () => undefined,
+      onUiPhase: () => undefined,
+      log: () => undefined,
+      recordEvent: (_l, _s, msg, _k, data) => p1Events.push({ msg, data }),
+    });
+    assert.equal(triggerBCalls, 1, "Trigger B must fire at most once per Pass");
+    assert.equal(drainedNotices.length, 1);
+    assert.match(drainedNotices[0], /^\[TEAM SYNC\] \[CRITIC ADVISORY/);
+    assert.match(drainedNotices[0], /Pivot to clean teammate/);
+    assert.equal(secondDrain.length, 0, "Drained Critic notice must not repeat on subsequent tool calls");
+    assert.equal(fs.existsSync(path.join(store.artifactsDir, "critic_brief_p1_stagnation.md")), true);
+    assert.ok(p1Events.some((e) => e.msg === "team:critic_brief" && e.data?.trigger === "stagnation" && e.data?.ok === true));
+  } finally {
+    await new Promise<void>((r) => fakeLlm.close(() => r()));
     fs.rmSync(chDir, { recursive: true, force: true });
   }
 });

@@ -60,6 +60,14 @@ RUN mkdir -p /opt/tools /opt/rizin \
     && for b in /opt/rizin/bin/rz-*; do ln -sf "$b" "/usr/local/bin/$(basename "$b")"; done \
     && rm -rf /tmp/*
 
+# 3b. 补充高频通用基础工具与科学计算/链上交互库（独立分层复用上层缓存）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    procps zip xxd bc \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --no-cache-dir --break-system-packages --retries 5 --timeout 60 \
+    numpy scipy web3 \
+    && rm -rf /root/.cache
+
 # 4. Non-root user for Hosted sandbox compliance
 RUN useradd -m -u 10001 -s /bin/bash fruit \
     && mkdir -p /app /app/runs \

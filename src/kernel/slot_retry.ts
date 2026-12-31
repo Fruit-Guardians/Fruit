@@ -21,6 +21,8 @@ export interface SlotRetryPlan {
   haltsQueue: boolean;
   /** 是否属于平台级背压/不可用（用于终态失败归因 PLATFORM_ERROR） */
   isPlatformBackpressureErr: boolean;
+  /** 是否属于平台并发容量已满（409 max active，用于触发归属内未确认容器自愈对账） */
+  isPlatformCapacityErr: boolean;
   requeue?: {
     patch: { retries?: number; capacityWaits?: number };
     position: "tail" | "front";
@@ -73,14 +75,18 @@ export class PlatformRetryController {
   }): SlotRetryPlan {
     const { isTaskFinishedErr, isRetryableSlotErr, isPlatformBackpressureErr, isPlatformCapacityErr } =
       classifySlotError(opts.msg);
-    if (isTaskFinishedErr) return { haltsQueue: true, isPlatformBackpressureErr };
-    if (!isRetryableSlotErr || !opts.hasGlobalBudget) return { haltsQueue: false, isPlatformBackpressureErr };
+    if (isTaskFinishedErr) return { haltsQueue: true, isPlatformBackpressureErr, isPlatformCapacityErr };
+    if (!isRetryableSlotErr || !opts.hasGlobalBudget) {
+      return { haltsQueue: false, isPlatformBackpressureErr, isPlatformCapacityErr };
+    }
     const nowMs = opts.nowMs ?? Date.now();
 
     if (isPlatformCapacityErr) {
       // 容量已满 = 题目根本没启动（0 秒 0 token），不消耗单题重试配额；
       // 用独立长退避等平台名额释放，超过上限仍诚实落回 PLATFORM_ERROR。
-      if (opts.capacityWaits >= this.cfg.maxCapacityWaits) return { haltsQueue: false, isPlatformBackpressureErr };
+      if (opts.capacityWaits >= this.cfg.maxCapacityWaits) {
+        return { haltsQueue: false, isPlatformBackpressureErr, isPlatformCapacityErr };
+      }
       let delayMs = Math.max(0, this.capacityCooldownUntilMs - nowMs);
       if (nowMs >= this.capacityCooldownUntilMs) {
         this.consecutiveCapacityWaits += 1;
@@ -91,6 +97,7 @@ export class PlatformRetryController {
       return {
         haltsQueue: false,
         isPlatformBackpressureErr,
+        isPlatformCapacityErr,
         requeue: {
           patch: { capacityWaits: opts.capacityWaits + 1 },
           position: "tail",
@@ -100,7 +107,7 @@ export class PlatformRetryController {
     }
 
     const retryLimit = isPlatformBackpressureErr ? this.cfg.maxPlatformRetries : 2;
-    if (opts.retries + 1 > retryLimit) return { haltsQueue: false, isPlatformBackpressureErr };
+    if (opts.retries + 1 > retryLimit) return { haltsQueue: false, isPlatformBackpressureErr, isPlatformCapacityErr };
     const retries = opts.retries + 1;
     if (isPlatformBackpressureErr) {
       // 仅当尚未处于有效冷却窗口时推进退避阶梯，防止多槽并发同波 503 重复跳级
@@ -114,6 +121,7 @@ export class PlatformRetryController {
       return {
         haltsQueue: false,
         isPlatformBackpressureErr,
+        isPlatformCapacityErr,
         requeue: {
           patch: { retries },
           position: "tail",
@@ -124,6 +132,7 @@ export class PlatformRetryController {
     return {
       haltsQueue: false,
       isPlatformBackpressureErr,
+      isPlatformCapacityErr,
       requeue: {
         patch: { retries },
         position: "front",

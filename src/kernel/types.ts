@@ -482,6 +482,10 @@ export interface DeepSessionContext {
   autoWakeStallThresholdMs?: number;
   /** 反应式自动唤醒内部事件等待切片（秒，默认 60s；成员活跃时切片超时静默续等，不烧 Lead 回合） */
   autoWakePollSliceSec?: number;
+  /** 可选：Trigger B 异步停滞 Critic 触发阈值覆盖（默认 28 轮 / 8 分钟 / 剩余 > 5 分钟） */
+  criticStagnationTurns?: number;
+  criticStagnationMinElapsedMs?: number;
+  criticStagnationMinRemainingMs?: number;
   /** 是否开启离线评测模式（同步注入静态 System Prompt 离线约束） */
   offline?: boolean;
   externalAbortSignal?: AbortSignal;
@@ -519,6 +523,25 @@ export interface DeepSessionResult {
   hotForked: boolean;
 }
 
+export type CriticTrigger = "pass2_handoff" | "stagnation";
+
+export interface CriticRunInput {
+  trigger: CriticTrigger;
+  pass: 1 | 2;
+  /** 可选：当前卡滞上下文摘要（用于 Trigger B 异步停滞分析） */
+  recentSummary?: string;
+  /** 可选：外层取消信号，Pass 结束或主动中止时立即中断在途请求 */
+  signal?: AbortSignal;
+}
+
+export interface CriticRunResult {
+  ok: boolean;
+  briefMarkdown?: string;
+  reason?: string;
+  durationMs: number;
+  filesInspected: string[];
+}
+
 export interface TeamSessionContext {
   challenge: Challenge;
   challengeDir: string;
@@ -535,6 +558,10 @@ export interface TeamSessionContext {
   autoWakeStallThresholdMs?: number;
   /** 反应式自动唤醒内部事件等待切片（秒，默认 60s；成员活跃时切片超时静默续等，不烧 Lead 回合） */
   autoWakePollSliceSec?: number;
+  /** 可选：Trigger B 异步停滞 Critic 触发阈值覆盖（默认 28 轮 / 8 分钟 / 剩余 > 5 分钟） */
+  criticStagnationTurns?: number;
+  criticStagnationMinElapsedMs?: number;
+  criticStagnationMinRemainingMs?: number;
   /** 是否开启离线评测模式（同步注入静态 System Prompt 离线约束） */
   offline?: boolean;
   externalAbortSignal?: AbortSignal;
@@ -561,6 +588,7 @@ export interface TeamSessionContext {
       readOnly?: boolean;
       systemPromptOverride?: string;
       getBudgetSuffix?: () => string;
+      getExtraTeamSync?: () => string[];
       onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity?: (toolName: string, action: string) => void;
     },
@@ -579,6 +607,8 @@ export interface TeamSessionContext {
     kind: "team" | "guard" | "conclude",
     data?: Record<string, unknown>,
   ) => void;
+  /** 可选稀疏反锚定 Critic 回调（Fail-Open 软引导；用于 Pass 2 交接与单 Pass 停滞异步提醒） */
+  runSparseCritic?: (input: CriticRunInput) => Promise<CriticRunResult>;
   /** 将 CollabRuntime 绑定给当前挑战的外部验收/循环告警/指令回调，使外部事件能即时唤醒 team_wait */
   bindRuntimeHooks?: (hooks: {
     onExternalEvent: (
@@ -626,6 +656,13 @@ export interface StrategyHooks {
   runDeepSession?: (ctx: DeepSessionContext) => Promise<DeepSessionResult>;
   /** Collab V2 团队协作入口（全能型 Pi Lead + 三态热保活池 + 原生 --fork + 策略分层双向信箱 + 共享 DAG 任务板） */
   runTeamSession?: (ctx: TeamSessionContext) => Promise<TeamSessionResult>;
+  /** 稀疏反锚定 Critic（软引导第二视角，Fail-Open，仅在 Pass 2 切入或长时间停滞时按需触发） */
+  runSparseCritic?: (
+    ch: Challenge,
+    store: ChallengeStateStore,
+    preflight: PreflightResult,
+    input: CriticRunInput,
+  ) => Promise<CriticRunResult>;
 }
 
 export type FailureTag =

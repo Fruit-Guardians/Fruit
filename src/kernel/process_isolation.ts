@@ -83,6 +83,51 @@ function readProcEnv(pid: number): string | null {
   }
 }
 
+/**
+ * 按 `FRUIT_PROCESS_TAG` 扫描 Linux `/proc/<pid>/environ` 精准回收衍生孤儿后台进程：
+ * 当容器不支持 user+PID namespace 时，Pi 内置 `bash` 工具仍会以 `detached: true` 启动命令并解除跟踪，
+ * 导致后台子进程落入独立进程组逃逸 `-child.pid` 清理；复用 `FRUIT_PROCESS_TAG` 可确定性扫除残留进程
+ * （`pty` `scope="shared"` 显式剥离该变量以保活）。
+ */
+export function reapTaggedDescendantProcesses(processTag: string, signal: NodeJS.Signals = "SIGKILL"): number {
+  if (process.platform !== "linux" || !processTag) return 0;
+  const needle = Buffer.from(`FRUIT_PROCESS_TAG=${processTag}`);
+  let reaped = 0;
+  let entries: string[];
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isFinite(pid) || pid <= 1 || pid === process.pid) continue;
+    try {
+      const envBuf = fs.readFileSync(`/proc/${pid}/environ`);
+      let idx = envBuf.indexOf(needle);
+      while (idx !== -1) {
+        const prevOk = idx === 0 || envBuf[idx - 1] === 0;
+        const end = idx + needle.length;
+        const nextOk = end === envBuf.length || envBuf[end] === 0;
+        if (prevOk && nextOk) {
+          try {
+            process.kill(pid, signal);
+            reaped += 1;
+          } catch {
+            // 进程已退出
+          }
+          break;
+        }
+        idx = envBuf.indexOf(needle, idx + 1);
+      }
+    } catch {
+      // 忽略瞬间退出或无权限读取的进程
+    }
+  }
+  return reaped;
+}
+
 function readProcPpid(pid: number): number | null {
   try {
     const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
@@ -225,9 +270,13 @@ export function checkProcessKillCommand(command: string, opts: ProcessKillOption
   }
 
   const safePidVars = extractSafeSelfPidVars(cleaned);
+  // 先剥离含 `&` 的标准 FD 重定向（如 `2>&1`、`&>/dev/null`），防止 `[^\n;&|)]*` 在 `&` 处把 `2>&1` 截断成孤立的 `2>`
+  const cleanedForKillScan = cleaned
+    .replace(/(?:^|\s)(?:\d+)?>&\d+(?=\s|$|[;&|)])/g, " ")
+    .replace(/(?:^|\s)&>>?\s*[^\s;&|`$()]+/g, " ");
   const killCmdRe = /(?:^|[;&|(){}\n]|\bdo\b|\bthen\b|\belse\b|\|\||&&)\s*(?:sudo\s+)?kill\b([^\n;&|)]*)/gi;
   let m: RegExpExecArray | null;
-  while ((m = killCmdRe.exec(cleaned))) {
+  while ((m = killCmdRe.exec(cleanedForKillScan))) {
     const verdict = verifyKillArgs(m[1] ?? "", opts, safePidVars);
     if (verdict.forbidden) return verdict;
   }

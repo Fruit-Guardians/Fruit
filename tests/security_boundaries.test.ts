@@ -910,4 +910,44 @@ test("Issue #6: two-layer deterministic shell sleep/polling guard blocks stagnan
   assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
   assert.equal(tracker.evaluateBash("ls -la").blocked, false);
   assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
+
+  // v7: inline shell invocation (`timeout 400 bash -c 'while ...; sleep 5; done'`) must be unwrapped and blocked
+  const inlineLoop = analyzeShellSleepCommand("timeout 400 bash -c 'while ! grep -q DONE out.log; do sleep 5; done'");
+  assert.equal(inlineLoop.busyWaitLoop, true, "bash -c quoted while/sleep loop must be unwrapped");
+  assert.equal(tracker.evaluateBash("timeout 400 bash -c 'while ! grep -q DONE out.log; do sleep 5; done'").blocked, true);
+  assert.equal(tracker.evaluateBash('/bin/sh -ec "sleep 30"').blocked, true);
+  // Non-shell quoted text mentioning bash -c or python time.sleep must NOT false-positive
+  assert.equal(tracker.evaluateBash(`echo "bash -c 'while true; do sleep 30; done'"`).blocked, false);
+  assert.equal(tracker.evaluateBash(`python3 -c 'import time; time.sleep(60)'`).blocked, false);
+});
+
+test("v7 security edge fixes: kill FD redirections and remote HTTP .py scripts referencing /proc/1", () => {
+  const killCtx = { namespaceIsolated: false, processTag: "fruit:ch:w1:tag" };
+  // 1. Standard FD redirections (`2>&1`, `&>/dev/null`) on kill must not split on `&` into dangling `2>`
+  assert.equal(checkProcessKillCommand("kill -9 $! >/dev/null 2>&1", killCtx).forbidden, false);
+  assert.equal(checkProcessKillCommand("sleep 10 & PID=$!; kill -TERM $PID &>/dev/null", killCtx).forbidden, false);
+  assert.equal(checkProcessKillCommand("kill -9 1 >/dev/null 2>&1", killCtx).forbidden, true, "kill PID 1 must stay blocked");
+  assert.equal(checkProcessKillCommand("kill -9 -1 2>&1", killCtx).forbidden, true, "kill -1 must stay blocked");
+
+  // 2. Writing a `.py` HTTP probe script mentioning remote `/proc/1/environ` without local read primitives must be allowed
+  const runDir = makeTempDir("fruit-scope-pyproc-");
+  const chDir = path.join(runDir, "ch-py");
+  const wDir = path.join(chDir, "workers", "w1");
+  fs.mkdirSync(wDir, { recursive: true });
+  try {
+    const writeRemotePy = `cat > c4.py <<'EOF'\nimport urllib.request\nurl = "http://10.0.0.5/fetch?file=/proc/1/environ"\nprint(urllib.request.urlopen(url).read())\nEOF`;
+    assert.equal(
+      hasCrossRunIsolationViolation(writeRemotePy, chDir, wDir, runDir),
+      false,
+      "Remote HTTP .py script referencing remote /proc/1/environ without local read primitives must be allowed",
+    );
+    const localReadPy = `cat > read_local.py <<'EOF'\nprint(open('/proc/1/environ', 'rb').read())\nEOF`;
+    assert.equal(
+      hasCrossRunIsolationViolation(localReadPy, chDir, wDir, runDir),
+      true,
+      "Local open('/proc/1/environ') inside .py script must remain blocked",
+    );
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
 });

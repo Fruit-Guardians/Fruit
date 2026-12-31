@@ -79,7 +79,8 @@ export function listSharedPtySessions(challengeCode: string): SharedPtyInfo[] {
   const socket = sharedTmuxSocketName(challengeCode);
   let raw = "";
   try {
-    raw = runTmux(socket, ["list-sessions", "-F", "#{session_name}\t#{pane_current_command}\t#{pane_dead}"], 2_000).trim();
+    // 使用 `|` 而非 `\t` 作为 tmux `-F` 分隔符：Debian Bookworm tmux 3.3a 会把格式化输出里的 `\t` 清洗成 `_` 导致字段拆错
+    raw = runTmux(socket, ["list-sessions", "-F", "#{session_name}|#{pane_current_command}|#{pane_dead}"], 2_000).trim();
   } catch {
     return [];
   }
@@ -87,7 +88,7 @@ export function listSharedPtySessions(challengeCode: string): SharedPtyInfo[] {
 
   const sessions: SharedPtyInfo[] = [];
   for (const line of raw.split("\n").slice(0, 8)) {
-    const [nameRaw, cmdRaw, deadRaw] = line.split("\t");
+    const [nameRaw, cmdRaw, deadRaw] = line.split("|");
     if (deadRaw?.trim() === "1") continue;
     const name = (nameRaw ?? "").trim();
     if (!name) continue;
@@ -322,6 +323,10 @@ export default function registerPtyTool(pi: ExtensionAPI): void {
       const targetSocket = p.scope === "shared" ? sharedSocket : workerSocket;
       // 同步应用洁净室与离线代理环境变量，避免交互式 PTY 会话绕过 --offline 约束
       const ptyEnv = buildWorkerCommandEnv(process.env, cfg);
+      // 共享 PTY（scope="shared"）必须剥离单 Worker 的 FRUIT_PROCESS_TAG，防止单 Worker 退出回收后台子进程时误杀跨波次活隧道/Shell
+      if (p.scope === "shared") {
+        delete ptyEnv.FRUIT_PROCESS_TAG;
+      }
       const output = await executePtyAction(targetSocket, ctx.cwd, p, ptyEnv);
       return {
         content: [{ type: "text", text: output }],

@@ -689,7 +689,7 @@ test("TSecClient.closeWithRetry recovers from transient 503, request timeout, an
   }
 });
 
-test("formatLeadBudgetSuffix emits solo-stagnation hint only when solo Lead stalls with remaining budget", () => {
+test("formatLeadBudgetSuffix emits anti-anchoring clean-spawn hint on solo and idle post-fork stagnation", () => {
   const expectedBase = "Team: 0 active, 0 idle (cap 3)";
   assert.equal(
     formatLeadBudgetSuffix({
@@ -703,7 +703,7 @@ test("formatLeadBudgetSuffix emits solo-stagnation hint only when solo Lead stal
     expectedBase,
     "Below turn threshold must not emit hint",
   );
-  const hinted = formatLeadBudgetSuffix({
+  const soloHinted = formatLeadBudgetSuffix({
     active: 0,
     warm: 0,
     maxActiveWorkers: 3,
@@ -711,7 +711,23 @@ test("formatLeadBudgetSuffix emits solo-stagnation hint only when solo Lead stal
     turnsSinceProgress: 22,
     remainingMs: 600_000,
   });
-  assert.match(hinted, /Team: 0 active, 0 idle \(cap 3\) \| Hint: 22 turns solo.*team_fork\(source='self'\).*team_spawn\(mode='clean'\)/);
+  assert.match(
+    soloHinted,
+    /Team: 0 active, 0 idle \(cap 3\) \| Hint: 22 turns solo.*team_spawn\(mode='clean'\).*team_fork\(source='self'\)/,
+  );
+  const postForkIdleHinted = formatLeadBudgetSuffix({
+    active: 0,
+    warm: 1,
+    maxActiveWorkers: 3,
+    spawns: 2,
+    turnsSinceProgress: 24,
+    remainingMs: 600_000,
+  });
+  assert.match(
+    postForkIdleHinted,
+    /Team: 0 active, 1 idle \(cap 3\) \| Hint: 24 turns w\/o new milestone.*team_spawn\(mode='clean'\).*team_fork/,
+    "Idle post-fork stagnation must softly encourage fresh unanchored clean spawn",
+  );
   assert.equal(
     formatLeadBudgetSuffix({
       active: 1,
@@ -722,7 +738,7 @@ test("formatLeadBudgetSuffix emits solo-stagnation hint only when solo Lead stal
       remainingMs: 600_000,
     }),
     "Team: 1 active, 1 idle (cap 3)",
-    "Once Lead has already spawned a teammate, do not nag",
+    "While a teammate is actively running, do not nag on every tool result",
   );
   assert.equal(
     formatLeadBudgetSuffix({
@@ -1158,6 +1174,86 @@ test("LocalLlmProxy sticky masking uses stepped threshold (never locks at 1.15*W
     );
   } finally {
     proxy.unregisterWorker("tok-sticky");
+    await proxy.stop();
+    await mockLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalLlmProxy Lead Warm Conclude (role=conclude) freezes sticky masking cutIndex to preserve Prefix Cache", async () => {
+  const dir = makeTempDir("fruit-lead-conclude-mask-");
+  const seenMaskedCounts: number[] = [];
+  let reqIdx = 0;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const maskedCount = messages.filter(
+        (m) => m.role === "tool" && typeof m.content === "string" && m.content.startsWith("[masked-observation:"),
+      ).length;
+      seenMaskedCounts.push(maskedCount);
+      reqIdx += 1;
+      // Turn 1 reports 120k (well above 50k watermark), Turn 2 (conclude) should NOT advance cutIndex
+      return { content: `ok-${reqIdx}`, promptTokens: 120_000, cachedTokens: 110_000, completionTokens: 20 };
+    },
+  });
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: llmUrl,
+    apiKeys: ["k1"],
+    observationMaskWatermarkTokens: 50_000,
+    hosted: false,
+  });
+  const port = await proxy.start();
+
+  try {
+    proxy.registerWorker({
+      workerId: "s1-p1-lead",
+      workerToken: "tok-lead-c",
+      challengeCode: "ch-lead-c",
+      challengeDir: dir,
+      proxyLogPath: path.join(dir, "proxy.jsonl"),
+      deadlineMs: Date.now() + 60_000,
+      contextResetTokens: 180_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    const msgs: Array<{ role: string; content: string }> = [
+      { role: "system", content: "sys" },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        role: "tool",
+        content: `${"z".repeat(700)} #${i} archived at /tmp/lead${i}.log`,
+      })),
+    ];
+
+    // Turn 1 (executor): currentCtx=0 -> unmasked (0), response sets currentCtx=120_000
+    const r1 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "s1-p1-lead", "x-fruit-role": "executor" },
+      body: JSON.stringify({ model: "qwen", messages: msgs }),
+    });
+    assert.equal(r1.status, 200);
+    await r1.json();
+
+    // Turn 2 (conclude on same Lead session): currentCtx=120_000 >= 50_000, MUST NOT advance cutIndex!
+    msgs.push({ role: "user", content: "Summarize now" });
+    const r2 = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "s1-p1-lead", "x-fruit-role": "conclude" },
+      body: JSON.stringify({ model: "qwen", messages: msgs }),
+    });
+    assert.equal(r2.status, 200);
+    await r2.json();
+
+    assert.deepEqual(
+      seenMaskedCounts,
+      [0, 0],
+      "Lead Warm Conclude must freeze cutIndex even when currentCtx exceeds mask watermark",
+    );
+  } finally {
+    proxy.unregisterWorker("tok-lead-c");
     await proxy.stop();
     await mockLlm.stop();
     fs.rmSync(dir, { recursive: true, force: true });

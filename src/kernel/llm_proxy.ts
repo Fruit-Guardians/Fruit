@@ -554,10 +554,12 @@ export class LocalLlmProxy {
             regWorker?.contextResetTokens,
             modelName,
           );
-          // 严格台阶递增：在真实掩码基准 lastWatermark 上至少再净增一个大台阶（40k..120k）才推进切点，期间冻结前缀保 KV-Cache
+          // 严格台阶递增：在真实掩码基准 lastWatermark 上至少再净增一个大台阶（40k..120k）才推进切点，
+          // 且 Warm Conclude 绝不推进切点，期间冻结前缀保 KV-Cache
           const nextThreshold = computeNextMaskThreshold(lastWatermark, effectiveWatermark);
 
           if (
+            role !== "conclude" &&
             (role === "executor" || role === "sniper" || isLeadSession) &&
             effectiveWatermark > 0 &&
             currentCtx >= nextThreshold

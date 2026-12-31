@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildGitCeilingDirectories } from "./offline_guard.js";
-import { buildWorkerIsolationLaunch, supportsPidNamespace } from "./process_isolation.js";
+import { buildWorkerIsolationLaunch, reapTaggedDescendantProcesses, supportsPidNamespace } from "./process_isolation.js";
 import { killPtyServer } from "./pty_tool.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
@@ -348,6 +348,8 @@ export class PiRpcWorker {
   private turnBudgetLimit?: number;
   private wrapUpSteered = false;
   private sessionFile?: string;
+  private pidIsolated = false;
+  private processTag = "";
 
   constructor(options: PiWorkerSpawnOptions) {
     this.options = options;
@@ -416,6 +418,8 @@ export class PiRpcWorker {
 
     const pidIsolated = supportsPidNamespace();
     const processTag = `fruit:${this.challengeCode}:${this.workerId}:${crypto.randomUUID().slice(0, 8)}`;
+    this.pidIsolated = pidIsolated;
+    this.processTag = processTag;
 
     writeIsolatedModelsJson(
       this.agentDir,
@@ -916,6 +920,10 @@ export class PiRpcWorker {
     this.shutdownPromise = (async () => {
       if (!this.child || this.exited) {
         this.stdoutBuf = Buffer.alloc(0);
+        // 非 PID namespace 宿主机/受限容器下，即使主进程已先退出，也按 FRUIT_PROCESS_TAG 兜底清剿残留 setsid/nohup 孤儿进程
+        if (!this.pidIsolated && this.processTag) {
+          reapTaggedDescendantProcesses(this.processTag, "SIGKILL");
+        }
         killPtyServer(this.challengeCode, this.workerId);
         return;
       }
@@ -949,12 +957,21 @@ export class PiRpcWorker {
         // Ignore already ended
       }
       killTree("SIGTERM");
+      if (!this.pidIsolated && this.processTag) {
+        reapTaggedDescendantProcesses(this.processTag, "SIGTERM");
+      }
       const timer = setTimeout(() => {
         if (!this.exited) killTree("SIGKILL");
+        if (!this.pidIsolated && this.processTag) {
+          reapTaggedDescendantProcesses(this.processTag, "SIGKILL");
+        }
       }, graceMs);
       timer.unref();
       await exitPromise;
       clearTimeout(timer);
+      if (!this.pidIsolated && this.processTag) {
+        reapTaggedDescendantProcesses(this.processTag, "SIGKILL");
+      }
       this.stdoutBuf = Buffer.alloc(0);
       try { child.stdin?.destroy(); } catch { /* ignore */ }
       try { child.stdout?.destroy(); } catch { /* ignore */ }

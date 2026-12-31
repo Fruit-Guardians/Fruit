@@ -100,6 +100,21 @@ export interface SnapshotRenderInput {
   mode?: "full" | "assets_only";
 }
 
+function splitAuthorityHostPort(raw: string): { hostPort: string; host: string } {
+  const authority = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0].trim();
+  if (!authority) return { hostPort: "", host: "" };
+  const v6 = /^(\[[0-9a-f:.]+\])(?::(\d+))?$/i.exec(authority);
+  if (v6) return { hostPort: v6[2] ? `${v6[1]}:${v6[2]}` : v6[1], host: v6[1] };
+  const colonIdx = authority.lastIndexOf(":");
+  const hasPort = colonIdx > 0 && /^\d+$/.test(authority.slice(colonIdx + 1));
+  return { hostPort: authority, host: hasPort ? authority.slice(0, colonIdx) : authority };
+}
+
+function isLoopbackHostToken(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h.startsWith("127.");
+}
+
 /**
  * 构建「旧 Epoch 逻辑靶机 (host:port / host) -> 当前活跃 Epoch 同别名靶机」映射表（支持 `[ipv6]:port` 与 `host:port`）：
  * 若旧地址恰好仍属于当前活跃集合，跳过改写防止跨 Epoch 复用/互换误伤。
@@ -108,20 +123,11 @@ export function buildStaleToActiveIpMap(
   targets: AssetRegistry["targets"],
   currentEpoch: number,
 ): Map<string, string> {
-  const splitAuthority = (raw: string): { hostPort: string; host: string } => {
-    const authority = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/)[0].trim();
-    if (!authority) return { hostPort: "", host: "" };
-    const v6 = /^(\[[0-9a-f:.]+\])(?::(\d+))?$/i.exec(authority);
-    if (v6) return { hostPort: v6[2] ? `${v6[1]}:${v6[2]}` : v6[1], host: v6[1] };
-    const colonIdx = authority.lastIndexOf(":");
-    const hasPort = colonIdx > 0 && /^\d+$/.test(authority.slice(colonIdx + 1));
-    return { hostPort: authority, host: hasPort ? authority.slice(0, colonIdx) : authority };
-  };
   const activeByAlias = new Map<string, { hostPort: string; host: string }>();
   const activeTokens = new Set<string>();
   for (const t of targets) {
     if (t.active && t.epoch === currentEpoch) {
-      const parsed = splitAuthority(t.addr);
+      const parsed = splitAuthorityHostPort(t.addr);
       if (parsed.host) {
         activeByAlias.set(t.alias, parsed);
         activeTokens.add(parsed.host);
@@ -132,13 +138,94 @@ export function buildStaleToActiveIpMap(
   const remap = new Map<string, string>();
   for (const t of targets) {
     if (t.active && t.epoch === currentEpoch) continue;
-    const oldA = splitAuthority(t.addr);
+    const oldA = splitAuthorityHostPort(t.addr);
     const newA = activeByAlias.get(t.alias);
     if (!oldA.host || !newA) continue;
     if (oldA.hostPort !== newA.hostPort && !activeTokens.has(oldA.hostPort)) remap.set(oldA.hostPort, newA.hostPort);
     if (oldA.host !== newA.host && !activeTokens.has(oldA.host)) remap.set(oldA.host, newA.host);
   }
   return remap;
+}
+
+/**
+ * 单次词边界主机/IP 改写原语（完整转义正则元字符并兼容 `[ipv6]` 与 `host:port`，防前缀部分匹配误伤）。
+ */
+export function applyHostRewriteMap(text: string, rewriteMap: Map<string, string>): string {
+  if (!text || rewriteMap.size === 0) return text;
+  const pattern = Array.from(rewriteMap.keys())
+    .sort((a, b) => b.length - a.length)
+    .map((ip) => ip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  return text.replace(
+    new RegExp(`(?<![a-zA-Z0-9._:-])(?:${pattern})(?![a-zA-Z0-9._-])`, "g"),
+    (m) => rewriteMap.get(m) ?? m,
+  );
+}
+
+/**
+ * 跨 Epoch 历史文本主机规范化（单一事实源，供快照渲染、Pass 2 交接与 Critic 简报共用）：
+ * - 将旧 Epoch 靶机（`targets` / `services`）的临时容器 IP/端口确定性改写为当前 Epoch 同别名的新地址；
+ * - 若旧别名在当前 Epoch 已不存在且非回环/非活跃主机，替换为 `[EXPIRED_PRIOR_EPOCH_HOST]`，彻底消除旧容器 IP 污染导致越界/误判。
+ */
+export function canonicalizePriorEpochText(
+  text: string,
+  assets: Pick<AssetRegistry, "targets" | "services" | "instance_epoch">,
+): string {
+  if (!text || (assets.instance_epoch ?? 0) <= 1) return text;
+  const currentEpoch = assets.instance_epoch;
+  const remap = buildStaleToActiveIpMap(assets.targets ?? [], currentEpoch);
+
+  const activeByAlias = new Map<string, { hostPort: string; host: string }>();
+  const activeTokens = new Set<string>();
+  for (const t of assets.targets ?? []) {
+    if (t.active && t.epoch === currentEpoch) {
+      const parsed = splitAuthorityHostPort(t.addr);
+      if (parsed.host) {
+        activeByAlias.set(t.alias, parsed);
+        activeTokens.add(parsed.host);
+        activeTokens.add(parsed.hostPort);
+      }
+    }
+  }
+
+  for (const t of assets.targets ?? []) {
+    if (t.active && t.epoch === currentEpoch) continue;
+    const oldA = splitAuthorityHostPort(t.addr);
+    if (!oldA.host || isLoopbackHostToken(oldA.host)) continue;
+    if (!activeByAlias.has(t.alias)) {
+      if (!activeTokens.has(oldA.hostPort) && !remap.has(oldA.hostPort)) {
+        remap.set(oldA.hostPort, "[EXPIRED_PRIOR_EPOCH_HOST]");
+      }
+      if (!activeTokens.has(oldA.host) && !remap.has(oldA.host)) {
+        remap.set(oldA.host, "[EXPIRED_PRIOR_EPOCH_HOST]");
+      }
+    }
+  }
+
+  for (const svc of assets.services ?? []) {
+    if (svc.epoch >= currentEpoch) continue;
+    const oldHost = (svc.host ?? "").trim();
+    if (!oldHost || isLoopbackHostToken(oldHost) || activeTokens.has(oldHost)) continue;
+    const newA = activeByAlias.get(svc.target_alias);
+    const oldHostPort = svc.port ? `${oldHost}:${svc.port}` : "";
+    if (newA) {
+      if (oldHostPort && !activeTokens.has(oldHostPort) && !remap.has(oldHostPort)) {
+        remap.set(oldHostPort, `${newA.host}:${svc.port}`);
+      }
+      if (!remap.has(oldHost)) {
+        remap.set(oldHost, newA.host);
+      }
+    } else {
+      if (oldHostPort && !activeTokens.has(oldHostPort) && !remap.has(oldHostPort)) {
+        remap.set(oldHostPort, "[EXPIRED_PRIOR_EPOCH_HOST]");
+      }
+      if (!remap.has(oldHost)) {
+        remap.set(oldHost, "[EXPIRED_PRIOR_EPOCH_HOST]");
+      }
+    }
+  }
+
+  return applyHostRewriteMap(text, remap);
 }
 
 /**
@@ -452,17 +539,5 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     lines.push(`\n## Reusable Scripts & Files from Prior Workers\n- ${reusableWorkerFiles.join("\n- ")}`);
   }
 
-  let rendered = lines.join("\n");
-  if (staleToActiveIpMap.size > 0) {
-    // 完整转义正则元字符（支持 host:port 与 [ipv6]），并用边界断言替代 `\b` 防止前导 `[` 失效或部分前缀误伤
-    const pattern = Array.from(staleToActiveIpMap.keys())
-      .sort((a, b) => b.length - a.length)
-      .map((ip) => ip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-      .join("|");
-    rendered = rendered.replace(
-      new RegExp(`(?<![a-zA-Z0-9._:-])(?:${pattern})(?![a-zA-Z0-9._-])`, "g"),
-      (m) => staleToActiveIpMap.get(m) ?? m,
-    );
-  }
-  return rendered;
+  return applyHostRewriteMap(lines.join("\n"), staleToActiveIpMap);
 }
