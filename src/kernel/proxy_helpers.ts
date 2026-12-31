@@ -169,6 +169,23 @@ export function resolveObservationMaskWatermark(
   return modelName?.toLowerCase().includes("deepseek") ? 450_000 : 200_000;
 }
 
+/**
+ * 计算粘性观测掩码的下一次切点推进阈值（严格保护 Prefix KV-Cache）：
+ * - 首次掩码在 `effectiveWatermark` 触发；
+ * - 后续推进绝不锁死在 `1.15 * effectiveWatermark` 常数（否则一旦掩码后上下文仍降不到该常数以下，
+ *   每一轮都会推进 `cutIndex` 改写历史前缀，导致 KV-Cache 从 99% 暴跌至 0~5% 并持续丢失近期工具观测）；
+ * - 必须在真实基准 `lastWatermark` 上至少再净增一个固定大台阶 `step`（40k..120k；极小测试水位按 W 封顶），
+ *   同时不低于 `effectiveWatermark`，使两次掩码之间几十轮前缀绝对冻结。
+ */
+export function computeNextMaskThreshold(lastWatermark: number, effectiveWatermark: number): number {
+  if (effectiveWatermark <= 0) return Number.POSITIVE_INFINITY;
+  if (lastWatermark <= 0) return effectiveWatermark;
+  const rawStep = Math.round(effectiveWatermark * 0.5);
+  const minStep = Math.min(effectiveWatermark, 40_000);
+  const step = Math.min(120_000, Math.max(minStep, rawStep));
+  return Math.max(effectiveWatermark, lastWatermark + step);
+}
+
 function buildMaskedPlaceholder(content: string): string {
   const archiveMatch = ARCHIVED_PATH_RE.exec(content);
   const refMatch = SLICE_REF_RE.exec(content);

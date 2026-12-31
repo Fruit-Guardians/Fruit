@@ -8,8 +8,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const MAX_SYMLINK_HOPS = 40;
+const FRUIT_TOOLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../tools");
 
 /**
  * 将目标路径沿最近存在祖先（含悬空软链！）做真实路径规范化：
@@ -132,6 +134,99 @@ function expandHomePrefix(token: string): string {
 }
 
 /**
+ * 判定文件工具访问路径是否越界逃逸至宿主机用户目录（`$HOME`）内且不在当前挑战目录内：
+ * - 允许访问当前 `challengeDir` 内的全部合法路径（仍由 `.control/`、`clean` 与 `cross_run` 守卫把关）；
+ * - 仅在只读文件工具（`allowToolsDir: true`）下放行 Fruit 自带只读微传感器目录 `tools/`；
+ * - 放行 `$HOME` 之外的常规系统/临时路径（如 `/tmp`、`/usr/share`、`/opt`）；
+ * - 严防 Worker 通过 `read`/`grep`/`find`/`ls`/`write`/`edit` 翻读或篡改宿主机个人配置、模板库或源码（如 `~/.ssh`、`~/.claude`、`~/Desktop`、`~/nuclei-templates`）。
+ */
+export function isHostHomeEscapedPath(
+  rawTarget: string,
+  challengeDir: string,
+  baseDir: string,
+  opts?: { allowToolsDir?: boolean },
+): boolean {
+  if (!rawTarget) return false;
+  const home = os.homedir();
+  if (!home) return false;
+  const realHome = resolveNearestRealPath(home);
+  if (!realHome || realHome === path.parse(realHome).root) return false;
+
+  const expanded = expandHomePrefix(rawTarget.trim());
+  const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(baseDir, expanded);
+  const real = resolveNearestRealPath(resolved);
+  const challengeRoot = resolveNearestRealPath(challengeDir);
+  if (isPathInsideRoot(real, challengeRoot)) return false;
+  if (opts?.allowToolsDir && isPathInsideRoot(real, resolveNearestRealPath(FRUIT_TOOLS_DIR))) {
+    return false;
+  }
+  return isPathInsideRoot(real, realHome);
+}
+
+const SPOOF_HEADER_NAMES =
+  "(?:x-forwarded-for|x-real-ip|x-client-ip|x-originating-ip|true-client-ip|cf-connecting-ip|client-ip)";
+const CLIENT_IP_SPOOF_HEADER_RE = new RegExp(
+  `(?:` +
+    `(?:^|["']|\\\\[rn])\\s*${SPOOF_HEADER_NAMES}["']?\\s*[:=]\\s*["']?\\s*(?:[0-9a-fA-F.:_-]+\\s*,\\s*)*` +
+    `|` +
+    `(?:^|[\\s=])${SPOOF_HEADER_NAMES}:(?:[0-9a-fA-F.:_-]+,)*` +
+    `|` +
+    `(?:^|["']|\\\\[rn])\\s*forwarded["']?\\s*[:=]\\s*["']?[^"'\`\\n|&$<>{}()]*\\bfor=["']?` +
+    `|` +
+    `(?:^|[\\s=])forwarded:[^\\s"'\`\\n|&;$<>{}()]*\\bfor=` +
+  `)$`,
+  "i",
+);
+const PRIVATE_GW_IPV4_RE =
+  /^(?:10\.\d{1,3}\.\d{1,3}\.(?:1|254)|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.(?:1|254)|192\.168\.\d{1,3}\.(?:1|254))$/;
+
+/**
+ * 判定命令中裸 IPv4 匹配是否明确位于客户端 IP 伪造请求头（`X-Forwarded-For` / `X-Real-IP` / `Forwarded: for=`）的值内：
+ * 仅用于豁免 Layer 2 私网默认网关（`.1`/`.254`）误拦，绝不豁免 Layer 1 元数据/代理端口与 Layer 3 禁止名单。
+ */
+export function isClientIpSpoofHeaderGatewayMatch(command: string, matchIndex: number, token: string): boolean {
+  if (!token || token.includes(":") || !PRIVATE_GW_IPV4_RE.test(token)) return false;
+  const lineStart = command.lastIndexOf("\n", Math.max(0, matchIndex - 1)) + 1;
+  const prefixStart = Math.max(lineStart, matchIndex - 120);
+  const prefix = command.slice(prefixStart, matchIndex);
+  return CLIENT_IP_SPOOF_HEADER_RE.test(prefix);
+}
+
+const SYNTHETIC_TRAVERSAL_TAIL_RE =
+  /^(?:etc|tmp|var|usr|opt|app|root|home|srv|boot|windows|winnt)\//i;
+
+/**
+ * 识别嵌套在脚本/请求参数中的标准远端路径穿越测试串（如 `'../../../../etc/...'` 或 `'../../../../tmp/...'`）：
+ * 因 `workerDir` 位于 `<repo>/runs/<run>/<ch>/workers/<wid>` 恰好 4 层深，4 级 `../` 会碰巧拼出不存在的 `<repo>/runs/etc/...`；
+ * 仅当目标不等于 `currentRunDir`/`allRunsRoot` 本身、尾部命中标准系统根目录且对应目录项在宿主机 `runs/` 下真实不存在时放行。
+ */
+function isSyntheticRelativeTraversalPayload(
+  cleanTok: string,
+  resolved: string,
+  currentRunDir: string,
+  allRunsRoot?: string,
+): boolean {
+  if (!cleanTok.startsWith("../")) return false;
+  const tail = cleanTok.replace(/^(?:\.\.\/)+/, "");
+  if (!SYNTHETIC_TRAVERSAL_TAIL_RE.test(tail) || tail.includes("..")) return false;
+  const real = resolveNearestRealPath(resolved);
+  for (const boundary of [currentRunDir, allRunsRoot]) {
+    if (!boundary || real === boundary || !isPathInsideRoot(real, boundary)) continue;
+    const rel = path.relative(boundary, real);
+    const firstSeg = rel.split(path.sep)[0];
+    if (!firstSeg || firstSeg === "..") return false;
+    const probe = path.join(boundary, firstSeg);
+    try {
+      if (fs.lstatSync(probe, { throwIfNoEntry: false })) return false;
+    } catch {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * 扫描 bash/pty 命令中的跨 run 路径引用：
  * - 先剥离纯目标 URL（遇 `$` 或反引号立即截断，防止 `http://x/$(cat${IFS}/proc/1/environ)` 借 URL 剥离逃逸）；
  * - 按 shell 子句模拟 `cd`/`pushd` 目录栈（含裸 `..`），杜绝 `cd ../.. && cat ../other/assets.json` 或 `cd .. && cd .. && cd ..` 逃逸；
@@ -176,7 +271,10 @@ export function hasCrossRunIsolationViolation(
       }
     }
 
-    for (const token of clause.match(/(?:~|\$HOME|\$\{HOME\})?\/[^\s"'`;|&<>(){}]*/g) ?? []) {
+    // 仅从合法边界（行首/空白/引号/等号/冒号/括号/逗号）提取绝对路径或家目录路径，避免把 `prefix/proc/...` 等相对 URL 误切成 `/proc/...`
+    for (const m of clause.matchAll(/(?:^|[\s"'`=:(,])((?:~|\$HOME|\$\{HOME\})?\/[^\s"'`;|&<>(){},]*)/g)) {
+      const token = m[1];
+      if (!token) continue;
       if (token.startsWith("~") || token.startsWith("$")) {
         if (/\/runs(?:\/|$)/.test(token) && !token.includes(challengeRoot)) return true;
         if (checkCandidate(path.resolve(expandHomePrefix(token)))) return true;
@@ -189,7 +287,10 @@ export function hasCrossRunIsolationViolation(
     for (const token of clause.match(/(?:^|[\s"'`=])((?:\.\.?\/)+[^\s"'`;|&<>(){}]*|\.\.(?=$|[\s"'`;|&<>(){}]))/g) ?? []) {
       const cleanTok = token.replace(/^[\s"'`=]+/, "");
       if (!cleanTok) continue;
-      if (checkCandidate(path.resolve(simCwd, cleanTok))) return true;
+      const resolved = path.resolve(simCwd, cleanTok);
+      if (checkCandidate(resolved) && !isSyntheticRelativeTraversalPayload(cleanTok, resolved, currentRunDir, allRunsRoot)) {
+        return true;
+      }
     }
   }
 

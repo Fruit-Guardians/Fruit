@@ -4,6 +4,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   applyObservationMasking,
+  computeNextMaskThreshold,
   extractBearerToken,
   extractUsageFromJson,
   isLeadWorkerId,
@@ -34,7 +35,7 @@ import type {
   PacingAndSyncResponse,
 } from "./types.js";
 
-export { applyObservationMasking, resolveObservationMaskWatermark };
+export { applyObservationMasking, computeNextMaskThreshold, resolveObservationMaskWatermark };
 
 export interface RegisteredWorkerContext {
   workerId: string;
@@ -553,10 +554,8 @@ export class LocalLlmProxy {
             regWorker?.contextResetTokens,
             modelName,
           );
-          // 首次触达 effectiveWatermark 时触发掩码；之后若掩码后实时上下文再次回升至 effectiveWatermark 且新增足够未掩码工具消息，允许安全推进二次切点
-          const nextThreshold = lastWatermark === 0
-            ? effectiveWatermark
-            : Math.min(lastWatermark + effectiveWatermark, Math.max(effectiveWatermark, Math.round(effectiveWatermark * 1.15)));
+          // 严格台阶递增：在真实掩码基准 lastWatermark 上至少再净增一个大台阶（40k..120k）才推进切点，期间冻结前缀保 KV-Cache
+          const nextThreshold = computeNextMaskThreshold(lastWatermark, effectiveWatermark);
 
           if (
             (role === "executor" || role === "sniper" || isLeadSession) &&

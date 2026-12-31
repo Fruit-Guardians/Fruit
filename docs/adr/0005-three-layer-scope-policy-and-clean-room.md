@@ -14,8 +14,8 @@
 ## 决策（Decision）
 1. **双重物理密钥洁净室**：真实密钥仅留 L0 内存；Worker 进程经 `stripSensitiveEnv` + `BashSpawnHook` 双重剥离；模型请求全走 `127.0.0.1` 本地代理；Worker 凭据外置在 `challengeDir/.control/<wid>.json`（`0700`），所有 `/internal/*` IPC 强验随机 `x-fruit-worker-token`。
 2. **三层 Fail-Closed 安全边界（`scope_policy.ts`）**：
-   - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、敏感密钥变量名、`.control/`（含 symlink 穿越）、内部遥测与会话文件（`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/`、`.pi-agent/`）、云元数据、本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；`runDir` 为边界的跨 run/跨挑战路径（含 realpath symlink 与 `/proc/<pid>/(cwd|root|environ|cmdline|fd)` 旁路）在文件工具与命令入口统一拒绝，防止历史 run 的 `assets.json`/旧 Flag 泄漏污染当前评测；
-   - **Layer 2 `env_constraint`（默认全开）**：平台 API（`/api/v1/ranges`、`.tsecbench.gw`）、宿主机端口（`2375`/`2376`/`6443`/`10250`）、私网默认网桥网关（`.1`/`.254`）；
+   - **Layer 1 `runtime_baseline`（永不可关）**：L0 代理端口、敏感密钥变量名、`.control/`（含 symlink 穿越）、内部遥测与会话文件（`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/`、`.pi-agent/`）、云元数据、本机代理 Fake-IP（`198.18.0.0/15`）；放行非代理高位回环端口供隧道/OOB 使用；`runDir` 为边界的跨 run/跨挑战路径（含 realpath symlink 与 `/proc/<pid>/(cwd|root|environ|cmdline|fd)` 旁路）在文件工具与命令入口统一拒绝，防止历史 run 的 `assets.json`/旧 Flag 泄漏污染当前评测；文件工具（`read`/`grep`/`find`/`ls`/`write`/`edit`）同时经 `isHostHomeEscapedPath` 阻断 `challengeDir` 外的宿主机 `$HOME` 越界访问（含 `~`/`$HOME` 与软链穿越，只读工具仅额外放行 Fruit 自带 `tools/`）；
+   - **Layer 2 `env_constraint`（默认全开）**：平台 API（`/api/v1/ranges`、`.tsecbench.gw`）、宿主机端口（`2375`/`2376`/`6443`/`10250`）、私网默认网桥网关（`.1`/`.254`；仅在显式客户端 IP 伪造 HTTP 头如 `X-Forwarded-For` / `X-Real-IP` / `Forwarded: for=` 中的无端口私网 IP 上豁免 Layer 2 网关误杀，不豁免 Layer 1 与 Layer 3）；
    - **Layer 3 `authorization_policy`（Deny Overrides）**：`extraForbidden`（含邻槽 IP）永远优先于 `allowedHosts`；`clean` 模式额外物理封锁兄弟 `workers/<other>`、`.pinwhy/`、`mailbox.jsonl` 与既往叙事产物（Pass 2 洁净重置 Lead 仅隔离历史 Pass 目录与产物、放行本 Pass 下属，且不误拦相对 Web 路由 `"/v1/workers"`）。
 3. **锁死 5 环扩展顺序（`pi_runner.ts`）**：`pty_tool` → `flag-sniffer`/`finding-recorder`（最先见未截断原文且跳过静态 `read`）→ `output-and-pacing` → `doom-loop-breaker` → `env-and-scope-guard`（最末包 `<untrusted_tool_output>`）。
 

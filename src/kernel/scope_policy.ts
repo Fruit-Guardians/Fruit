@@ -13,19 +13,9 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import {
-  canonicalizeHost,
-  extractAltTargetTokensFromCommand,
-  isCanonicalLoopbackHost,
-  isCloudMetadataHost,
-} from "./host_canonical.js";
-import {
-  hasCrossRunIsolationViolation,
-  isCrossRunIsolatedPath,
-  resolveNearestRealPath,
-} from "./scope_cross_run.js";
-
-export { hasCrossRunIsolationViolation, isCrossRunIsolatedPath };
+import { canonicalizeHost, extractAltTargetTokensFromCommand, isCanonicalLoopbackHost, isCloudMetadataHost } from "./host_canonical.js";
+import { hasCrossRunIsolationViolation, isClientIpSpoofHeaderGatewayMatch, isCrossRunIsolatedPath, isHostHomeEscapedPath, resolveNearestRealPath } from "./scope_cross_run.js";
+export { hasCrossRunIsolationViolation, isCrossRunIsolatedPath, isHostHomeEscapedPath };
 
 export type SecurityLayer = "runtime_baseline" | "env_constraint" | "authorization_policy";
 
@@ -105,6 +95,7 @@ const ONLINE_PKG_INSTALL_RE =
 const XML_SCHEMA_NAMESPACE_HOSTS = new Set([
   "www.w3.org",
   "schemas.xmlsoap.org",
+  "schemas.microsoft.com",
   "schemas.openxmlformats.org",
   "xmlns.jcp.org",
   "java.sun.com",
@@ -946,10 +937,14 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
     if (v.forbidden) return v;
   }
 
-  const hostPortMatches =
-    command.match(/\b(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\b/gi) ?? [];
-  for (const token of hostPortMatches) {
-    const v = isForbiddenTarget(token, baseCheckCtx);
+  const hostPortRe =
+    /\b(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\b/gi;
+  for (const m of command.matchAll(hostPortRe)) {
+    const token = m[0];
+    const tokenCtx = isClientIpSpoofHeaderGatewayMatch(command, m.index ?? 0, token)
+      ? { ...baseCheckCtx, environmentConstraints: { ...baseCheckCtx.environmentConstraints, blockPrivateGateways: false } }
+      : baseCheckCtx;
+    const v = isForbiddenTarget(token, tokenCtx);
     if (v.forbidden) return v;
   }
 

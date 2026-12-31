@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { applyObservationMasking, computeNextMaskThreshold, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { loadProfile } from "../src/runners/cli.js";
 import { rewriteHostedUrl, TSecClient } from "../src/kernel/tsec_client.js";
 import { formatLeadBudgetSuffix } from "../src/strategy/team.js";
@@ -1061,5 +1061,105 @@ test("Wave 2 TSecClient hardening: 409 closed container is never treated as dupl
   } finally {
     server.closeAllConnections?.();
     await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test("LocalLlmProxy sticky masking uses stepped threshold (never locks at 1.15*W rolling every turn)", async () => {
+  // 1. Unit checks across watermark scales
+  assert.equal(computeNextMaskThreshold(0, 50_000), 50_000);
+  assert.equal(computeNextMaskThreshold(60_179, 50_000), 100_179, "Uncompressed 60k at 50k watermark must freeze prefix for +40k");
+  assert.equal(computeNextMaskThreshold(30_000, 50_000), 70_000, "Compressed 30k at 50k watermark must still freeze for +40k");
+  assert.equal(computeNextMaskThreshold(126_000, 126_000), 189_000);
+  assert.equal(computeNextMaskThreshold(460_000, 455_000), 580_000, "650k DeepSeek watermark caps step at 120k so 2nd mask happens before 650k reset");
+  assert.equal(computeNextMaskThreshold(280_000, 455_000), 455_000, "Below effectiveWatermark waits until back at effectiveWatermark");
+  assert.equal(computeNextMaskThreshold(1_200, 1_000), 2_200);
+  assert.equal(computeNextMaskThreshold(0, 0), Number.POSITIVE_INFINITY);
+
+  // 2. End-to-end proxy test reproducing the exact rolling-miss failure (prompt stays ~60k after 1st mask at W=50k)
+  const dir = makeTempDir("fruit-sticky-step-");
+  const seenMaskedCounts: number[] = [];
+  const reportedPrompts = [60_850, 60_179, 60_171, 75_000, 99_500, 100_500, 82_000];
+  let reqIdx = 0;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const maskedCount = messages.filter(
+        (m) => m.role === "tool" && typeof m.content === "string" && m.content.startsWith("[masked-observation:"),
+      ).length;
+      seenMaskedCounts.push(maskedCount);
+      const pTok = reportedPrompts[Math.min(reqIdx, reportedPrompts.length - 1)];
+      reqIdx += 1;
+      return { content: `ok-${reqIdx}`, promptTokens: pTok, cachedTokens: Math.round(pTok * 0.9), completionTokens: 20 };
+    },
+  });
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: llmUrl,
+    apiKeys: ["k1"],
+    observationMaskWatermarkTokens: 50_000,
+    hosted: false,
+  });
+  const port = await proxy.start();
+
+  try {
+    proxy.registerWorker({
+      workerId: "w-sticky",
+      workerToken: "tok-sticky",
+      challengeCode: "ch-sticky",
+      challengeDir: dir,
+      proxyLogPath: path.join(dir, "proxy.jsonl"),
+      deadlineMs: Date.now() + 60_000,
+      contextResetTokens: 180_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    const msgs: Array<{ role: string; content: string }> = [
+      { role: "system", content: "sys" },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        role: "tool",
+        content: `${"x".repeat(700)} #${i} archived at /tmp/step${i}.log`,
+      })),
+    ];
+
+    const sendTurn = async (extraTools = 0) => {
+      for (let k = 0; k < extraTools; k++) {
+        msgs.push({ role: "tool", content: `${"y".repeat(700)} #extra${msgs.length} archived at /tmp/e${msgs.length}.log` });
+      }
+      const r = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fruit-worker-id": "w-sticky", "x-fruit-role": "executor" },
+        body: JSON.stringify({ model: "qwen", messages: msgs }),
+      });
+      assert.equal(r.status, 200);
+      await r.json();
+    };
+
+    // Turn 1: currentCtx=0 -> unmasked (0); response reports 60,850
+    await sendTurn(0);
+    // Turn 2: currentCtx=60,850 >= 50,000 -> 1st mask fires (masks 2 of 10 tools); response reports 60,179 (lowers baseline to 60,179 -> next threshold 100,179)
+    await sendTurn(0);
+    // Turn 3..5: add new tool outputs each turn while prompt stays 60,171 -> 75,000 -> 99,500 (< 100,179):
+    // cutIndex MUST stay strictly frozen at 2 masked tools (ZERO rolling cache bust!)
+    await sendTurn(1);
+    await sendTurn(1);
+    await sendTurn(1);
+    // Turn 6: response from Turn 5 reported 99,500 -> still < 100,179 -> still frozen at 2; response reports 100,500
+    await sendTurn(1);
+    // Turn 7: currentCtx=100,500 >= 100,179 -> 2nd stepped mask fires ONCE! (masks 6 of 14 tools)
+    await sendTurn(0);
+
+    assert.deepEqual(
+      seenMaskedCounts,
+      [0, 2, 2, 2, 2, 2, 6],
+      "cutIndex must freeze completely between stepped watermarks instead of rolling every turn",
+    );
+  } finally {
+    proxy.unregisterWorker("tok-sticky");
+    await proxy.stop();
+    await mockLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

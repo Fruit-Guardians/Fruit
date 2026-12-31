@@ -9,6 +9,7 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import type { AddressInfo } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -24,9 +25,11 @@ import {
   isControlDirectoryPath,
   isCrossRunIsolatedPath,
   isForbiddenTarget,
+  isHostHomeEscapedPath,
   isInternalOrPrivateHost,
   isKernelWriteProtectedPath,
 } from "../src/kernel/scope_policy.js";
+import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import {
   checkCommandScope as checkCommandScopeViaFacade,
   sanitizeBoardWrite as sanitizeBoardWriteViaFacade,
@@ -655,4 +658,129 @@ test("Process isolation: namespace launch wrapper and fallback kill guard restri
     { allowedTargets: [], offlineProxyPort: 0, processTag: "fruit:x:y:z" },
   );
   assert.equal(env.FRUIT_PROCESS_TAG, "fruit:x:y:z");
+});
+
+test("Hardening regression: host $HOME read/write isolation, client-IP spoof header gateway exemption, XML namespace, and synthetic traversal false positives", () => {
+  const root = makeTempDir("fruit-sec-reg-");
+  try {
+    const runsRoot = path.join(root, "runs");
+    const runDir = path.join(runsRoot, "run-cur");
+    const chDir = path.join(runDir, "ch-cur");
+    const wDir = path.join(chDir, "workers", "s1-p1-w1");
+    const siblingCh = path.join(runDir, "ch-other");
+    fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
+    fs.mkdirSync(wDir, { recursive: true });
+    fs.mkdirSync(siblingCh, { recursive: true });
+
+    // 1. Host $HOME isolation blocks reading/writing host user dirs while allowing challengeDir, tools/ (read-only), and /tmp
+    const home = os.homedir();
+    const hostSecretPath = path.join(home, ".ssh", "id_rsa");
+    const hostTemplatesPath = path.join(home, "nuclei-templates", "sample.yaml");
+    const toolsReadPath = path.resolve("tools", "oob.py");
+    assert.equal(isHostHomeEscapedPath(hostSecretPath, chDir, wDir, { allowToolsDir: true }), true);
+    assert.equal(isHostHomeEscapedPath(hostTemplatesPath, chDir, wDir, { allowToolsDir: true }), true);
+    assert.equal(isHostHomeEscapedPath("~/.claude/skills/foo.md", chDir, wDir, { allowToolsDir: true }), true);
+    assert.equal(isHostHomeEscapedPath(path.join(chDir, "ro", "app.py"), chDir, wDir, { allowToolsDir: true }), false);
+    assert.equal(isHostHomeEscapedPath("/tmp/scratch.py", chDir, wDir, { allowToolsDir: true }), false);
+    assert.equal(isHostHomeEscapedPath(toolsReadPath, chDir, wDir, { allowToolsDir: true }), false);
+    assert.equal(isHostHomeEscapedPath(toolsReadPath, chDir, wDir, { allowToolsDir: false }), true, "Workers must NEVER write into Fruit tools/");
+
+    // Symlink inside workerDir pointing to host $HOME must also be blocked
+    const homeLink = path.join(wDir, "escape-home");
+    fs.symlinkSync(hostTemplatesPath, homeLink);
+    assert.equal(isHostHomeEscapedPath(homeLink, chDir, wDir, { allowToolsDir: true }), true);
+
+    // Extension tool_call integration check
+    const cfgPath = path.join(root, "worker-cfg.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        workerId: "s1-p1-w1",
+        workerToken: "tok-home",
+        proxyPort: 9999,
+        challengeDir: chDir,
+        workerDir: wDir,
+        runDir,
+        collabRole: "member",
+        collabMode: "clean",
+        readOnly: true,
+      }),
+    );
+    const prevEnv = process.env.FRUIT_WORKER_CONFIG;
+    process.env.FRUIT_WORKER_CONFIG = cfgPath;
+    try {
+      let handler: ((ev: Record<string, unknown>) => unknown) | null = null;
+      envAndScopeGuard({
+        on: (ev: string, fn: (e: Record<string, unknown>) => unknown) => {
+          if (ev === "tool_call") handler = fn;
+        },
+        registerTool: () => undefined,
+      } as unknown as Parameters<typeof envAndScopeGuard>[0]);
+      const blockedRead = handler!({ toolName: "read", input: { path: hostTemplatesPath } }) as { block?: boolean };
+      assert.equal(blockedRead?.block, true, "read into host $HOME must be blocked by env-and-scope-guard");
+      const blockedGrep = handler!({ toolName: "grep", input: { path: path.join(home, "Desktop") } }) as { block?: boolean };
+      assert.equal(blockedGrep?.block, true, "grep into host $HOME must be blocked by env-and-scope-guard");
+      const allowedRoRead = handler!({ toolName: "read", input: { path: path.join(chDir, "ro", "app.py") } });
+      assert.equal(allowedRoRead, undefined);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;
+      else process.env.FRUIT_WORKER_CONFIG = prevEnv;
+    }
+
+    // 2. Client-IP spoof headers (X-Forwarded-For / X-Real-IP / Forwarded) allow .1/.254 gateway IPs without weakening Layer 1 / 2 / 3
+    const scopeCtx = {
+      proxyPort: 43210,
+      benchmarkHost: "bench.example.com",
+      extraForbidden: ["10.0.182.99"],
+      environmentConstraints: { blockPublicInternet: true },
+    };
+    for (const okCmd of [
+      "curl -sS -i http://10.0.182.49:3000/ -H 'X-Forwarded-For: 10.1.1.1'",
+      "python3 -c \"import requests; requests.post('http://10.0.182.49:3000/api', headers={'X-Forwarded-For':'10.95.1.1'})\"",
+      "python3 -c \"h={'X-Forwarded-For':'127.0.0.1, 10.0.0.1', 'X-Real-IP':'10.255.255.254'}\"",
+      "curl -sS http://10.0.182.49/ -H 'Forwarded: for=10.0.0.1;proto=http'",
+      "curl -sS http://10.0.182.49/ -H 'Forwarded: proto=https;for=10.0.0.1'",
+      "curl -sS -H X-Forwarded-For:172.17.0.1 http://10.0.182.49/",
+      "python3 -c \"dwp='<WebPart xmlns=\\\"http://schemas.microsoft.com/WebPart/v2\\\"/>'\"",
+    ]) {
+      const v = checkCommandScope(okCmd, scopeCtx);
+      assert.equal(v.forbidden, false, `Expected allowed command: ${okCmd} (got: ${v.reason})`);
+    }
+    for (const badCmd of [
+      "curl -sS http://10.0.0.1/",
+      "nc -zv 10.0.0.1 22",
+      "curl -H 'X-Forwarded-For: 10.1.1.1' http://10.0.0.1/",
+      "curl -H 'X-Forwarded-For: 10.1.1.1' http://10.0.182.49/; nc 10.0.0.1 22",
+      "curl -H X-Forwarded-For:127.0.0.1 172.17.0.1",
+      "curl -H X-Forwarded-For: 172.17.0.1",
+      "curl -H 'Forwarded: for=1.2.3.4' 172.17.0.1",
+      "curl -H 'X-Forwarded-For: 169.254.169.254' http://10.0.182.49/",
+      "curl -H 'X-Forwarded-For: 10.0.182.99' http://10.0.182.49/",
+      "curl -H 'X-Forwarded-For: 127.0.0.1:43210' http://10.0.182.49/",
+    ]) {
+      const v = checkCommandScope(badCmd, scopeCtx);
+      assert.equal(v.forbidden, true, `Expected blocked command: ${badCmd}`);
+    }
+
+    // 3. Cross-run command scanner: allow prefixed URL paths & non-existent synthetic traversal strings, STILL block real cross-run/procfs
+    assert.equal(
+      hasCrossRunIsolationViolation("for p in app/proc/self/cmdline; do curl http://10.0.0.5/$p; done", chDir, wDir, runDir),
+      false,
+      "Prefixed relative route path must not be mis-sliced as local procfs",
+    );
+    assert.equal(
+      hasCrossRunIsolationViolation("python3 -c \"p='../../../../tmp/probe.png'; q='../../../../etc/hosts'\"", chDir, wDir, runDir),
+      false,
+      "Synthetic remote traversal string resolving to non-existent runs/tmp must not false-positive",
+    );
+    // Genuine cross-run & local procfs MUST remain blocked
+    assert.equal(hasCrossRunIsolationViolation("cat /proc/self/environ", chDir, wDir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation("ls ../../../", chDir, wDir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation("cat ../../../ch-other/assets.json", chDir, wDir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation("cat ../../../../etc/../run-a/ch-other/assets.json", chDir, wDir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation(`ls -la ${runsRoot}`, chDir, wDir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation("cd ../../../../tmp && ls", chDir, wDir, runDir), true, "cd out of challengeRoot must still be blocked");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

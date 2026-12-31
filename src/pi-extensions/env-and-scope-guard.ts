@@ -12,6 +12,7 @@ import {
   hasPeerIsolatedCommandReference,
   isCrossRunIsolatedPath,
   isHarnessInternalPath,
+  isHostHomeEscapedPath,
   isKernelWriteProtectedPath,
   isPeerIsolatedFilePath,
 } from "../kernel/scope_policy.js";
@@ -99,6 +100,17 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
           reason: `[CrossRun BLOCKED] Writing files outside the current challenge workspace is strictly forbidden (Layer 1 runtime baseline).`,
         };
       }
+      if (targetPath && isHostHomeEscapedPath(targetPath, cfg.challengeDir, cfg.workerDir, { allowToolsDir: false })) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "host_home_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[ScopeGuard BLOCKED] Writing into host user home directories outside the current challenge workspace is strictly forbidden (Layer 1 runtime baseline).`,
+        };
+      }
       if (targetPath && isKernelWriteProtectedPath(targetPath, cfg.challengeDir, cfg.workerDir)) {
         void callInternal(cfg, "/internal/asset", "POST", {
           kind: "telemetry_guard",
@@ -143,6 +155,17 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         return {
           block: true,
           reason: `[CrossRun BLOCKED] Accessing other run/challenge directories or process cwd paths is strictly forbidden (Layer 1 runtime baseline); only the current challenge workspace is in scope.`,
+        };
+      }
+      if (targetPath && isHostHomeEscapedPath(targetPath, cfg.challengeDir, cfg.workerDir, { allowToolsDir: true })) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "telemetry_guard",
+          guard: "host_home_block",
+          detail: targetPath.slice(0, 80),
+        });
+        return {
+          block: true,
+          reason: `[ScopeGuard BLOCKED] Accessing host user home directories outside the current challenge workspace is strictly forbidden (Layer 1 runtime baseline); inspect only ro/ and your workspace.`,
         };
       }
       if (targetPath && isHarnessInternalPath(targetPath, cfg.challengeDir, cfg.workerDir)) {
