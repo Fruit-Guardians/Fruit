@@ -459,7 +459,7 @@ test("Single-flag Pass 1 parks cleanly when unstarted challenges remain and inte
   }
 });
 
-test("Progress-driven stall RFRC E2E: Stage 1 stalls -> warmConclude -> Reasoner hot_fork -> Sniper lane captures flag", async () => {
+test("Waves RFRC E2E: Stage 1 completes -> warmConclude -> Reasoner hot_fork -> Sniper lane captures flag", async () => {
   const dir = makeTempDir("fruit-rfrc-");
   const mockTsec = new MockTSecServer("rfrc-token");
   const tsecUrl = await mockTsec.start();
@@ -567,8 +567,6 @@ test("Progress-driven stall RFRC E2E: Stage 1 stalls -> warmConclude -> Reasoner
       singleFlagWebTimeoutSec: 120,
       hotForkWorkers: 2,
       pass2Workers: 2,
-      stage1StallTurns: 2,
-      waveStallTurns: 4,
       maxTurnsWeb: 20,
     });
     const scheduler = new DualTrackScheduler({
@@ -582,7 +580,7 @@ test("Progress-driven stall RFRC E2E: Stage 1 stalls -> warmConclude -> Reasoner
     });
 
     const summaries = await scheduler.runAll();
-    assert.ok(stage1Turns >= 2 && stage1Turns <= 3);
+    assert.equal(stage1Turns, 5);
     assert.equal(warmConcludeCalled, true);
     assert.equal(reasonerCalled, true);
     assert.equal(sniperLaneHit, true);

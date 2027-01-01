@@ -23,7 +23,7 @@ import {
 } from "./scheduler_support.js";
 import { PlatformRetryController } from "./slot_retry.js";
 import { runTaskSession } from "./task_session.js";
-import type { ChallengeRunSummary, ProgressEndClass } from "./types.js";
+import type { ChallengeRunSummary } from "./types.js";
 import type { LogLevel } from "./ui.js";
 import { isFlagGoalComplete, sleep } from "./utils.js";
 
@@ -203,15 +203,12 @@ export class DualTrackScheduler {
           const {
             summary,
             shouldParkForPass2,
-            topMilestone,
             exitReason,
             terminationReason,
             objectiveResult,
             releaseStatus,
             peakCtxTokens,
             turns,
-            lastProgressAgeSec,
-            progressEndClass,
           } = await this.runChallenge(task, slotId, hasUnstarted, lastReleaseStatusByCode, identity);
           const attemptElapsedSec = summary.elapsed_sec;
           const priorFailedSec = pendingFailedSecByCode.get(task.challenge.unique_code) ?? 0;
@@ -245,7 +242,7 @@ export class DualTrackScheduler {
           this.log(
             isFlagGoalComplete(summary.accepted_flags, summary.flag_count) ? "DONE" : "WARN",
             task.challenge.unique_code,
-            formatAttemptCompletionLine({ summary, attemptElapsedSec, topMilestone, willPark }),
+            formatAttemptCompletionLine({ summary, attemptElapsedSec, willPark }),
             {
               kind: "attempt_end",
               data: {
@@ -263,9 +260,6 @@ export class DualTrackScheduler {
                 accepted: summary.accepted_flags,
                 expected: task.challenge.flag_count,
                 parked: willPark,
-                ...(lastProgressAgeSec !== undefined
-                  ? { last_progress_age_sec: lastProgressAgeSec, progress_end_class: progressEndClass }
-                  : {}),
               },
             },
           );
@@ -374,15 +368,12 @@ export class DualTrackScheduler {
   ): Promise<{
     summary: ChallengeRunSummary;
     shouldParkForPass2: boolean;
-    topMilestone?: string;
     exitReason: string;
     terminationReason: TerminationReason;
     objectiveResult: ObjectiveResult;
     releaseStatus: ReleaseStatus;
     peakCtxTokens: number;
     turns: number;
-    lastProgressAgeSec?: number;
-    progressEndClass?: ProgressEndClass;
   }> {
     const res = await runTaskSession({
       challenge: task.challenge,
@@ -428,16 +419,12 @@ export class DualTrackScheduler {
     return {
       summary: res.summary,
       shouldParkForPass2: res.shouldParkForPass2,
-      topMilestone: res.topMilestone,
       exitReason: res.exitReason,
       terminationReason: res.terminationReason,
       objectiveResult: res.objectiveResult,
       releaseStatus: res.releaseStatus,
       peakCtxTokens: res.peakCtxTokens,
       turns: res.turns,
-      ...(res.lastProgressAgeSec !== undefined
-        ? { lastProgressAgeSec: res.lastProgressAgeSec, progressEndClass: res.progressEndClass }
-        : {}),
     };
   }
 }

@@ -12,11 +12,6 @@ import {
   isAnnouncedNextStep,
   MAX_ANNOUNCED_CONTINUES,
 } from "./stream_guards.js";
-import {
-  evaluateProgressRenewalGate,
-  type ProgressSnapshot,
-  type ProgressTracker,
-} from "./progress_snapshot.js";
 import type { Challenge, ChallengeDomain, ProfileConfig, ProgressVerdict, ReasonDecision, StrategyHooks } from "./types.js";
 import type { LogLevel } from "./ui.js";
 
@@ -136,18 +131,10 @@ export async function runConcludeWithFallback(opts: {
   }
 }
 
-export interface ProgressRenewalResult {
-  evaluated: boolean;
-  trigger?: string;
-  granted: boolean;
-  reason: string;
-  snapshot?: ProgressSnapshot;
-}
-
 /**
- * 单次 Attempt 时间预算与动态续期控制器（纯确定性计算）：
- * 统一计算初始截止时刻、硬上限、多旗进展续期、单旗高信号里程碑安全续期（上限 2 次）与单轮提示预算；
- * 同时提供基于确定性进展快照的预算检查点续期（70% / 90% / 初始到期点），受单题硬上限与全局总预算双闸约束。
+ * 单次 Attempt 时间预算控制器（诚实单一预算窗口，纯确定性计算）：
+ * - 不再基于正则里程碑或内部打分表发放隐式 `+600s` 单旗续命，避免本地容器/日志假阳性拖垮算力；
+ * - 仅保留两项客观物理调整：宿主机休眠挂起时钟跳变补偿（`compensateWallClockJump`）与多旗题外部验收新 Flag 后的剩余目标顺延（`extendMultiFlagDeadline`）。
  */
 export function createAttemptBudget(opts: {
   profile: ProfileConfig;
@@ -155,16 +142,7 @@ export function createAttemptBudget(opts: {
   isMultiFlag: boolean;
   startMs: number;
   benchmarkStartMs: number;
-  onSingleFlagBonus?: (reason: string, bonusSec: number, used: number) => void;
   onHostSuspendCompensated?: (shiftSec: number) => void;
-  progressTracker?: ProgressTracker;
-  getReasonerVerdict?: () => ProgressVerdict | undefined;
-  onProgressSnapshot?: (result: {
-    trigger: string;
-    snapshot: ProgressSnapshot;
-    granted: boolean;
-    reason: string;
-  }) => void;
 }) {
   const { profile, domain, isMultiFlag, startMs, benchmarkStartMs } = opts;
   const initialBudgetSec = isMultiFlag
@@ -172,28 +150,17 @@ export function createAttemptBudget(opts: {
     : domain === "binary_pwn" || domain === "reverse" || domain === "java_audit"
       ? profile.singleFlagBinaryTimeoutSec
       : profile.singleFlagWebTimeoutSec;
-  const maxBudgetSec = isMultiFlag ? profile.multiFlagMaxTimeoutSec : initialBudgetSec * 2;
+  const maxBudgetSec = isMultiFlag ? profile.multiFlagMaxTimeoutSec : initialBudgetSec;
   let globalBudgetEndMs = benchmarkStartMs + Math.max(0, profile.totalBudgetSec - profile.endgameGraceSec) * 1000;
   let hardCapMs = Math.min(startMs + maxBudgetSec * 1000, globalBudgetEndMs);
   let deadlineMs = Math.min(startMs + initialBudgetSec * 1000, globalBudgetEndMs);
   // 以真实挂钟构造时刻作为基线，避免测试传入历史 startMs 时被误判为宿主机休眠跳变
   let lastWallNow = Date.now();
-  const effectiveInitialSpanMs = Math.max(1, deadlineMs - startMs);
-  // 留出 5%（上限 45s）提前量触发 expiry 检查点，确保位于 team 退出窗（23s）之前且严格晚于 90pct，杜绝到期续期永远触发不到
-  const expiryLeadMs = Math.min(45_000, Math.floor(effectiveInitialSpanMs * 0.05));
-  const checkpointDefs = [
-    { key: "70pct", atMs: startMs + Math.floor(effectiveInitialSpanMs * 0.7) },
-    { key: "90pct", atMs: startMs + Math.floor(effectiveInitialSpanMs * 0.9) },
-    { key: "expiry", atMs: Math.max(startMs + 1, deadlineMs - expiryLeadMs) },
-  ];
-  const evaluatedCheckpoints = new Set<string>();
-  const maxSingleFlagBonuses = 2;
-  let singleFlagBonusesUsed = 0;
 
   /**
    * 宿主机休眠/挂起时钟跳变补偿：
    * 正常 5s 定时器周期下 `nowMs - lastWallNow` 仅数秒；若瞬间跳变 >30s（如笔记本合盖/Docker VM 挂起），
-   * 将截止时刻、硬上限与未触发检查点顺延 `(delta - 5s)`，避免唤醒瞬间把活槽位误判超时秒杀。
+   * 将截止时刻与硬上限顺延 `(delta - 5s)`，避免唤醒瞬间把活槽位误判超时秒杀。
    */
   const compensateWallClockJump = (nowMs = Date.now()): number => {
     const deltaMs = nowMs - lastWallNow;
@@ -203,58 +170,9 @@ export function createAttemptBudget(opts: {
     deadlineMs += shiftMs;
     hardCapMs += shiftMs;
     globalBudgetEndMs += shiftMs;
-    for (const c of checkpointDefs) {
-      if (!evaluatedCheckpoints.has(c.key)) c.atMs += shiftMs;
-    }
     opts.onHostSuspendCompensated?.(Math.round(shiftMs / 1000));
     return shiftMs;
   };
-
-  const grantSingleFlagBonus = (reason: string, fromMs = deadlineMs): boolean => {
-    if (isMultiFlag || singleFlagBonusesUsed >= maxSingleFlagBonuses) return false;
-    const bonusSec = profile.singleFlagProgressBonusSec ?? 600;
-    const nextDeadlineMs = Math.min(hardCapMs, Math.max(deadlineMs, fromMs) + bonusSec * 1000);
-    if (nextDeadlineMs <= deadlineMs) return false;
-    singleFlagBonusesUsed += 1;
-    deadlineMs = nextDeadlineMs;
-    opts.onSingleFlagBonus?.(reason, bonusSec, singleFlagBonusesUsed);
-    return true;
-  };
-
-  const evaluateAt = (trigger: string, nowMs: number): ProgressRenewalResult => {
-    if (!opts.progressTracker) return { evaluated: false, granted: false, reason: "no_progress_tracker" };
-    const snapshot = opts.progressTracker.record(nowMs);
-    const headroomBaseMs = Math.max(deadlineMs, nowMs);
-    const gate = evaluateProgressRenewalGate({
-      snapshot,
-      reasonerVerdict: opts.getReasonerVerdict?.(),
-      isMultiFlag,
-      bonusesUsed: singleFlagBonusesUsed,
-      maxBonuses: maxSingleFlagBonuses,
-      remainingHardCapMs: hardCapMs - headroomBaseMs,
-      remainingGlobalMs: globalBudgetEndMs - headroomBaseMs,
-    });
-    const granted = gate.granted ? grantSingleFlagBonus(`progress:${trigger}`, nowMs) : false;
-    const reason = gate.granted && !granted ? "bonus_cap_reached" : gate.reason;
-    const result: ProgressRenewalResult = { evaluated: true, trigger, granted, reason, snapshot };
-    opts.onProgressSnapshot?.({ trigger, snapshot, granted, reason });
-    return result;
-  };
-
-  const evaluateProgressRenewal = (trigger: string, nowMs?: number): ProgressRenewalResult => {
-    const effectiveNow = nowMs ?? Date.now();
-    // 仅真实挂钟轮询触发休眠跳变补偿；调用方显式传入模拟时间点（nowMs）时保持确定性检查点语义
-    if (nowMs === undefined) compensateWallClockJump(effectiveNow);
-    if (!opts.progressTracker) return { evaluated: false, granted: false, reason: "no_progress_tracker" };
-    const due = checkpointDefs.filter((c) => effectiveNow >= c.atMs && !evaluatedCheckpoints.has(c.key));
-    if (due.length === 0) return { evaluated: false, granted: false, reason: "checkpoint_not_due" };
-    for (const c of due) evaluatedCheckpoints.add(c.key);
-    return evaluateAt(due[due.length - 1].key, effectiveNow);
-  };
-
-  /** 立即按同一确定性门禁评估（用于 judge breakthrough 续期请求：模型声明不构成证据） */
-  const evaluateProgressRenewalNow = (trigger: string, nowMs = Date.now()): ProgressRenewalResult =>
-    evaluateAt(trigger, nowMs);
 
   return {
     getDeadlineMs: () => {
@@ -268,13 +186,8 @@ export function createAttemptBudget(opts: {
       if (!isMultiFlag) return;
       deadlineMs = Math.min(hardCapMs, deadlineMs + profile.multiFlagProgressBonusSec * 1000);
     },
-    grantSingleFlagMilestoneBonus: (reason: string): boolean => grantSingleFlagBonus(reason),
-    evaluateProgressRenewal,
-    evaluateProgressRenewalNow,
     computePromptBudgetMs: (): number => {
-      // 在每次取预算前顺带检查时钟跳变与预算检查点：到期前若窗口内有确定性进展则自动续期
       compensateWallClockJump();
-      evaluateProgressRenewal("prompt");
       const rem = deadlineMs - Date.now();
       return rem > 60_000 ? Math.max(15_000, rem - 45_000) : Math.max(15_000, rem);
     },

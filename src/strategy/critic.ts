@@ -13,7 +13,7 @@ import { replay } from "../../vendor/pinwhy-core/lib/core.js";
 import { buildChallengeFileIndex } from "../kernel/evidence_index.js";
 import { canonicalizePriorEpochText } from "../kernel/snapshot_renderer.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
-import type { Challenge, CriticRunInput, CriticRunResult, PreflightResult } from "../kernel/types.js";
+import type { Challenge, CriticRunInput, CriticRunResult, CriticVerdict, PreflightResult } from "../kernel/types.js";
 import { executeJudgeReadOnlyTool, JUDGE_READONLY_TOOLS, type JudgeToolCall } from "./reasoner.js";
 
 const MAX_CRITIC_TOOL_ROUNDS = 3;
@@ -27,6 +27,8 @@ export interface CriticHypothesis {
 }
 
 export interface CriticReport {
+  /** 语义体检结论：Trigger B 判定 `on_track` 时静默放行，不向正在稳步推进的 Lead 注入冗余提示 */
+  verdict: CriticVerdict;
   hidden_assumptions: string[];
   exhausted_paths: string[];
   orthogonal_hypotheses: CriticHypothesis[];
@@ -42,11 +44,13 @@ export interface SparseCriticContext {
 }
 
 const CRITIC_SYSTEM_PROMPT = `You are an independent, unanchored second-opinion technical reviewer (Sparse Critic).
-You are invoked ONLY when a primary Lead agent is starting a fresh second pass or has made no verified progress for an extended stretch.
+You are invoked ONLY when a primary Lead agent is starting a fresh second pass or reaches a periodic workload cadence check-in.
 Your role is strictly ADVISORY (soft guidance): you do NOT command or restrict the Lead; you help surface blind spots and orthogonal ideas while the Lead retains full autonomy.
 
 You have read-only tools (list_dir, read_file, grep_files) to inspect challenge files, ro/ sources, assets.json, or execution logs (up to 3 inspection rounds).
-Focus on:
+First judge semantically from concrete workspace evidence:
+- On a cadence check-in (trigger=stagnation): if the Lead is demonstrably making steady, verified progress toward the goal without tunnel vision, set "verdict": "on_track" and leave arrays empty so you stay completely silent and do not distract the Lead.
+- If the Lead is repeating unproductive steps, anchored on an unverified assumption, missing an obvious orthogonal angle, OR on trigger=pass2_handoff (where Pass 1 already failed to finish), set "verdict": "needs_second_opinion" and focus on:
 1. hidden_assumptions (1-2 concise items): unverified premises prior attempts silently treated as true.
 2. exhausted_paths (1-3 concise items): concrete attempts already proven unproductive so they are not repeated.
 3. orthogonal_hypotheses (exactly 1-2 items): genuinely distinct, untested technical angles with a concrete, fast first_check (command/file/endpoint).
@@ -57,6 +61,7 @@ Rules:
 - Keep every item ultra-dense and concrete (no filler prose).
 - Output ONLY a single valid JSON object matching:
 {
+  "verdict": "on_track | needs_second_opinion",
   "hidden_assumptions": ["short assumption 1"],
   "exhausted_paths": ["short exhausted path 1"],
   "orthogonal_hypotheses": [
@@ -85,6 +90,9 @@ export function parseCriticReport(raw: string): CriticReport | null {
     const obj = JSON.parse(candidate.slice(start, end + 1)) as Record<string, unknown>;
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
 
+    const rawVerdict = typeof obj.verdict === "string" ? obj.verdict.trim().toLowerCase() : "";
+    const verdict: CriticVerdict = rawVerdict === "on_track" ? "on_track" : "needs_second_opinion";
+
     const hidden_assumptions = Array.isArray(obj.hidden_assumptions)
       ? obj.hidden_assumptions.map((x) => clampStr(x, 280)).filter(Boolean).slice(0, 2)
       : [];
@@ -110,6 +118,16 @@ export function parseCriticReport(raw: string): CriticReport | null {
       : [];
     const dispatch_hint = clampStr(obj.dispatch_hint, 240);
 
+    if (verdict === "on_track") {
+      return {
+        verdict: "on_track",
+        hidden_assumptions: [],
+        exhausted_paths: [],
+        orthogonal_hypotheses: [],
+        dispatch_hint: "",
+      };
+    }
+
     if (
       hidden_assumptions.length === 0 &&
       exhausted_paths.length === 0 &&
@@ -118,7 +136,7 @@ export function parseCriticReport(raw: string): CriticReport | null {
     ) {
       return null;
     }
-    return { hidden_assumptions, exhausted_paths, orthogonal_hypotheses, dispatch_hint };
+    return { verdict, hidden_assumptions, exhausted_paths, orthogonal_hypotheses, dispatch_hint };
   } catch {
     return null;
   }
@@ -436,6 +454,16 @@ export async function runSparseCritic(
       };
     }
 
+    // Trigger B 节律体检若语义判定 Lead 正在稳步推进（on_track），直接静默放行、绝不向 Lead 注入冗余建议卡
+    if (input.trigger === "stagnation" && report.verdict === "on_track") {
+      return {
+        ok: true,
+        verdict: "on_track",
+        durationMs: Date.now() - startedAt,
+        filesInspected: Array.from(inspectedPaths),
+      };
+    }
+
     // 二次防线：对 Critic 产出的建议文本再过一次当前 Epoch 主机规范化，杜绝旧容器 IP 残留
     const briefMarkdown = canonicalizePriorEpochText(
       formatCriticBriefMarkdown(report, MAX_CRITIC_BRIEF_CHARS),
@@ -444,6 +472,7 @@ export async function runSparseCritic(
 
     return {
       ok: true,
+      verdict: "needs_second_opinion",
       briefMarkdown,
       durationMs: Date.now() - startedAt,
       filesInspected: Array.from(inspectedPaths),

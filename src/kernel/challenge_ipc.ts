@@ -1,6 +1,6 @@
 /**
  * L0 ↔ Worker 运行时 IPC 回调构造器（单职责模块）：
- * 仅负责 `/internal/flag` 与 `/internal/asset` 的请求处理、并发去重、里程碑/原语落盘与护栏遥测上报；
+ * 仅负责 `/internal/flag` 与 `/internal/asset` 的请求处理、并发去重、HTTP/资产落盘与护栏遥测上报；
  * 执行控制、波次上下文拼装与任务账本已拆出至 `attempt_control.ts`、`wave_context.ts` 与 `mission_accounting.ts`。
  */
 import type { PiRpcWorker } from "./pi_runner.js";
@@ -45,16 +45,14 @@ export interface WorkerIpcContext {
   recordEvent?: (level: LogLevel, scope: string, message: string, kind: RunEventKind, data?: Record<string, unknown>) => void;
   onFlagsUpdated: (collected: number) => void;
   onGraphChanged?: () => void;
-  onMilestoneResetStall: (milestoneKind?: string) => void;
   extendMultiFlagDeadline: () => void;
-  grantSingleFlagMilestoneBonus: (reason: string) => void;
   abortAllChallengeWorkers: () => void;
 }
 
 /**
  * 构造单个 Worker 的 `/internal/flag` 与 `/internal/asset` IPC 回调：
  * - `onFlag` 带进程内并发去重集合（submittingFlags），避免同一 Flag 被并发重复提交；
- * - `onAsset` 处理死循环中断、高信号里程碑、HTTP 观测、内网主机（含单旗被动嗅探过滤）及 PoC 归档。
+ * - `onAsset` 处理死循环中断、HTTP 观测、内网主机（含单旗被动嗅探过滤）及 PoC 归档。
  */
 export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
   onFlag: (
@@ -159,7 +157,6 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       worker: workerId,
     });
     if (status === "accepted") {
-      ctx.onMilestoneResetStall();
       if (ctx.isMultiFlag) {
         ctx.log("FLAG", ch.unique_code, `flag ${store.acceptedFlagCount()}/${ch.flag_count} captured (${shortWorkerLabel(workerId)})`);
       }
@@ -203,31 +200,6 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       });
       void worker.abort();
       return { accepted: true };
-    }
-    if (payload.kind === "milestone" && typeof payload.milestoneKind === "string") {
-      const mKind = payload.milestoneKind as "rce_or_shell" | "file_leak" | "auth_session" | "flag_file";
-      const summaryText = String(payload.summary ?? "").slice(0, 120);
-      const added = store.recordMilestone(
-        { kind: mKind, summary: summaryText, source: String(payload.source ?? "sniffer") },
-        workerId,
-      );
-      if (typeof payload.command === "string" && payload.command.trim()) {
-        store.recordPrimitive({
-          kind: mKind,
-          command: payload.command.trim(),
-          summary: summaryText,
-          workerId,
-        });
-      }
-      if (added) {
-        ctx.onMilestoneResetStall(mKind);
-        ctx.onGraphChanged?.();
-        ctx.extendMultiFlagDeadline();
-        if (mKind === "rce_or_shell" || mKind === "file_leak" || mKind === "flag_file") {
-          ctx.grantSingleFlagMilestoneBonus(mKind);
-        }
-      }
-      return { accepted: added };
     }
     if (payload.kind === "http_obs" && typeof payload.path === "string") {
       // 过滤非目标公网 FQDN 与越界 IPv4（如外部文档/搜索引擎 URL 或 999.999.1.1 畸形地址），防噪声挤占 Discovered Endpoints
@@ -288,10 +260,8 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
         },
       );
       if (res.accepted && res.added !== false) {
-        ctx.onMilestoneResetStall();
         ctx.onGraphChanged?.();
         ctx.extendMultiFlagDeadline();
-        ctx.grantSingleFlagMilestoneBonus("internal_host");
       }
       return res;
     }

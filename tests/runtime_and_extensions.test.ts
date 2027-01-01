@@ -21,7 +21,6 @@ import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import flagSniffer, {
   extractFlagsFromText,
   extractHttpObservations,
-  extractMilestonesFromText,
   isStructurallyValidFlag,
   rankFlagCandidates,
 } from "../src/pi-extensions/flag-sniffer.js";
@@ -240,15 +239,6 @@ test("flag-sniffer extracts plaintext/B64/Hex flags, rejects placeholders, detec
   assert.equal(isStructurallyValidFlag("flag{unclosed_format"), false);
   assert.equal(isStructurallyValidFlag("flag{bad\\x12escape}"), false);
   assert.equal(isStructurallyValidFlag("flag{non_ascii_\uFFFD}"), false);
-
-  assert.ok(extractMilestonesFromText("uid=33(www-data) gid=33(www-data)").some((m) => m.kind === "rce_or_shell"));
-  assert.ok(extractMilestonesFromText("root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:").some((m) => m.kind === "file_leak"));
-  assert.ok(extractMilestonesFromText("-rw-r--r-- 1 root root 42 Dec 24 /FLAG.txt").some((m) => m.kind === "flag_file"));
-  assert.ok(
-    extractMilestonesFromText("HTTP/1.1 302 Found\r\nSet-Cookie: session=abc123; HttpOnly\r\nLocation: /dashboard").some(
-      (m) => m.kind === "auth_session",
-    ),
-  );
 
   const obs = extractHttpObservations(
     `curl -s -i -X POST http://10.0.0.5:8080/api/login?next=/admin -d "u=admin'--"`,

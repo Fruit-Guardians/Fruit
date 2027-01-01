@@ -35,11 +35,9 @@ import type {
   FailureClass,
   FlagAsset,
   InternalHostAsset,
-  MilestoneAsset,
   PinwhyFrontierMetrics,
   PivotAccessLevel,
   PivotAsset,
-  PrimitiveAsset,
   ServiceAsset,
 } from "./types.js";
 import { atomicWriteFileSync } from "./utils.js";
@@ -136,9 +134,7 @@ export class ChallengeStateStore {
       pivots: [],
       forbidden_hosts: [],
       flags: [],
-      milestones: [],
       attempts: [],
-      primitives: [],
       pocs: [],
       sync_log: [],
     });
@@ -156,9 +152,7 @@ export class ChallengeStateStore {
         this.assets.pivots ??= [];
         this.assets.forbidden_hosts ??= [];
         this.assets.flags ??= [];
-        this.assets.milestones ??= [];
         this.assets.attempts ??= [];
-        this.assets.primitives ??= [];
         this.assets.pocs ??= [];
         this.assets.sync_log ??= [];
       } catch {
@@ -279,38 +273,6 @@ export class ChallengeStateStore {
     return true;
   }
 
-  recordMilestone(
-    milestone: Omit<MilestoneAsset, "epoch" | "ts">,
-    workerId: string,
-  ): boolean {
-    const epoch = this.assets.instance_epoch;
-    this.assets.milestones ??= [];
-    const extractFlagNames = (s: string): string =>
-      Array.from(new Set((s.toLowerCase().match(/flag\d*(?:\.[a-z0-9]+)?/g) ?? []).sort())).join(",");
-    const incomingFlagKey = milestone.kind === "flag_file" ? extractFlagNames(milestone.summary) : "";
-    const exists = this.assets.milestones.some(
-      (m) =>
-        m.epoch === epoch &&
-        m.kind === milestone.kind &&
-        (m.summary === milestone.summary ||
-          (incomingFlagKey !== "" && extractFlagNames(m.summary) === incomingFlagKey)),
-    );
-    if (exists) return false;
-    this.assets.milestones.push({ ...milestone, epoch, ts: Date.now() });
-    this.pushTeamSync(workerId, `Milestone (${milestone.kind}): ${milestone.summary}`);
-    if (milestone.kind === "rce_or_shell" || milestone.kind === "auth_session") {
-      this.reopenBlockedDeadEndsOnUnlock(workerId, `milestone:${milestone.kind}`, {
-        tokens: [milestone.summary],
-        failureClasses:
-          milestone.kind === "rce_or_shell"
-            ? ["access_denied", "unmet_precondition", "no_observable_effect"]
-            : ["access_denied"],
-      });
-    }
-    this.saveAssets();
-    return true;
-  }
-
   recordAttempt(attempt: Omit<AttemptAsset, "epoch" | "ts">): boolean {
     const epoch = this.assets.instance_epoch;
     this.assets.attempts ??= [];
@@ -327,24 +289,6 @@ export class ChallengeStateStore {
     if (this.assets.attempts.length > 80) {
       this.assets.attempts = this.assets.attempts.slice(-80);
     }
-    this.saveAssets();
-    return true;
-  }
-
-  recordPrimitive(prim: Omit<PrimitiveAsset, "epoch" | "ts">): boolean {
-    const epoch = this.assets.instance_epoch;
-    this.assets.primitives ??= [];
-    const cmd = prim.command.trim().slice(0, 260);
-    if (!cmd) return false;
-    const exists = this.assets.primitives.some(
-      (p) => p.epoch === epoch && p.kind === prim.kind && p.command === cmd,
-    );
-    if (exists) return false;
-    this.assets.primitives.push({ ...prim, command: cmd, epoch, ts: Date.now() });
-    if (this.assets.primitives.length > 20) {
-      this.assets.primitives = this.assets.primitives.slice(-20);
-    }
-    this.pushTeamSync(prim.workerId, `Verified primitive (${prim.kind}): ${prim.summary}`);
     this.saveAssets();
     return true;
   }
@@ -374,11 +318,6 @@ export class ChallengeStateStore {
       this.pushTeamSync(workerId, `Reopened ${reopened} structured lead(s) at tier ${tier} after ${reason}`);
     }
     return reopened;
-  }
-
-  currentEpochMilestoneCount(): number {
-    const epoch = this.assets.instance_epoch;
-    return (this.assets.milestones ?? []).filter((m) => m.epoch === epoch).length;
   }
 
   upsertInternalHost(
@@ -868,42 +807,20 @@ export class ChallengeStateStore {
       }
     }
 
-    // 2. Promote current-epoch high-signal milestones not yet captured as Pinwhy facts
+    // 2. Re-replay consolidated graph and compute objective frontier metrics
+    // 不再基于终端正则将“里程碑”强行晋升为 Pinwhy fact，知识图谱事实全部经 Evidence Gate 或 Agent 显式验证写入
     const epoch = this.assets.instance_epoch;
-    const existingFactText = nodes
-      .filter((n) => n.type === "fact" || n.status === "confirmed")
-      .map((n) => `${n.title ?? ""} ${n.detail ?? ""}`.toLowerCase())
-      .join("\n");
-
-    const liveMilestones = (this.assets.milestones ?? []).filter((m) => m.epoch === epoch);
-    for (const m of liveMilestones) {
-      if (m.kind !== "rce_or_shell" && m.kind !== "file_leak" && m.kind !== "flag_file") continue;
-      if (existingFactText.includes(m.summary.toLowerCase())) continue;
-      this.recordValidatedNode({
-        type: "fact",
-        title: `Live milestone (${m.kind}): ${m.summary}`,
-        detail: `Observed in epoch ${epoch} via ${m.source}`,
-        status: "confirmed",
-        evidence_artifact: `platform:milestone:${m.kind}`,
-        author: "consolidator",
-      });
-    }
-
-    // 3. Re-replay consolidated graph and compute objective frontier metrics
     g = replay(this.challengeDir);
     const updatedNodes = Object.values(g.nodes);
     const confirmedFacts = updatedNodes.filter((n) => n.type === "fact" || n.status === "confirmed").length;
     const deadEnds = updatedNodes.filter((n) => n.status === "dead" || n.status === "refuted").length;
     const openHypotheses = updatedNodes.filter((n) => n.type === "hypothesis" && n.status === "open").length;
     const openIntents = this.openIntentCount();
-    const verifiedPrimitives = (this.assets.primitives ?? []).filter((p) => p.epoch === epoch).length;
     const discoveredEndpoints = this.assets.endpoints.length;
     const uniqueAttempts = (this.assets.attempts ?? []).filter((a) => a.epoch === epoch).length;
 
     const sigRaw = [
       confirmedFacts,
-      liveMilestones.length,
-      verifiedPrimitives,
       this.assets.credentials.filter((c) => c.epoch === epoch).length,
       this.assets.internal_hosts.filter((h) => h.epoch === epoch).length,
       (this.assets.pivots ?? []).filter((p) => p.epoch === epoch).length,
@@ -914,7 +831,7 @@ export class ChallengeStateStore {
     const frontierSignature = crypto.createHash("sha256").update(sigRaw).digest("hex").slice(0, 12);
 
     this.addGlobalCheckpoint(
-      `Consolidate(${reason}): facts=${confirmedFacts}, dead=${deadEnds}, openHyp=${openHypotheses}, openIntent=${openIntents}, ms=${liveMilestones.length}, prim=${verifiedPrimitives}, dedup=${supersededDuplicates}`,
+      `Consolidate(${reason}): facts=${confirmedFacts}, dead=${deadEnds}, openHyp=${openHypotheses}, openIntent=${openIntents}, dedup=${supersededDuplicates}`,
       `consolidate:${reason}`,
     );
 
@@ -923,8 +840,6 @@ export class ChallengeStateStore {
       deadEnds,
       openHypotheses,
       openIntents,
-      liveMilestones: liveMilestones.length,
-      verifiedPrimitives,
       discoveredEndpoints,
       uniqueAttempts,
       supersededDuplicates,

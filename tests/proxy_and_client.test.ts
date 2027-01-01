@@ -689,68 +689,18 @@ test("TSecClient.closeWithRetry recovers from transient 503, request timeout, an
   }
 });
 
-test("formatLeadBudgetSuffix emits anti-anchoring clean-spawn hint on solo and idle post-fork stagnation", () => {
-  const expectedBase = "Team: 0 active, 0 idle (cap 3)";
+test("formatLeadBudgetSuffix emits purely factual team telemetry without nagging spawn hints", () => {
   assert.equal(
-    formatLeadBudgetSuffix({
-      active: 0,
-      warm: 0,
-      maxActiveWorkers: 3,
-      spawns: 0,
-      turnsSinceProgress: 21,
-      remainingMs: 600_000,
-    }),
-    expectedBase,
-    "Below turn threshold must not emit hint",
-  );
-  const soloHinted = formatLeadBudgetSuffix({
-    active: 0,
-    warm: 0,
-    maxActiveWorkers: 3,
-    spawns: 0,
-    turnsSinceProgress: 22,
-    remainingMs: 600_000,
-  });
-  assert.match(
-    soloHinted,
-    /Team: 0 active, 0 idle \(cap 3\) \| Hint: 22 turns solo.*team_spawn\(mode='clean'\).*team_fork\(source='self'\)/,
-  );
-  const postForkIdleHinted = formatLeadBudgetSuffix({
-    active: 0,
-    warm: 1,
-    maxActiveWorkers: 3,
-    spawns: 2,
-    turnsSinceProgress: 24,
-    remainingMs: 600_000,
-  });
-  assert.match(
-    postForkIdleHinted,
-    /Team: 0 active, 1 idle \(cap 3\) \| Hint: 24 turns w\/o new milestone.*team_spawn\(mode='clean'\).*team_fork/,
-    "Idle post-fork stagnation must softly encourage fresh unanchored clean spawn",
+    formatLeadBudgetSuffix({ active: 0, warm: 0, maxActiveWorkers: 3 }),
+    "Team: 0 active, 0 idle (cap 3)",
   );
   assert.equal(
-    formatLeadBudgetSuffix({
-      active: 1,
-      warm: 2,
-      maxActiveWorkers: 3,
-      spawns: 1,
-      turnsSinceProgress: 40,
-      remainingMs: 600_000,
-    }),
-    "Team: 1 active, 1 idle (cap 3)",
-    "While a teammate is actively running, do not nag on every tool result",
+    formatLeadBudgetSuffix({ active: 0, warm: 1, maxActiveWorkers: 3 }),
+    "Team: 0 active, 1 idle (cap 3)",
   );
   assert.equal(
-    formatLeadBudgetSuffix({
-      active: 0,
-      warm: 0,
-      maxActiveWorkers: 3,
-      spawns: 0,
-      turnsSinceProgress: 40,
-      remainingMs: 120_000,
-    }),
-    expectedBase,
-    "Near deadline (<= 3m) must not encourage spawning new teammates",
+    formatLeadBudgetSuffix({ active: 1, warm: 3, maxActiveWorkers: 3 }),
+    "Team: 1 active, 2 idle (cap 3)",
   );
 });
 

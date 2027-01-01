@@ -672,20 +672,12 @@ export function formatChallengeInspectReport(
     `Finish    ${finishSummary}`,
     `Guards    ${guardSummary}`,
     `Workers   ${workerNames.length} (${workerNames.join(", ") || "none"})`,
-    `Assets    targets=${assets.targets.filter((t) => t.active).length} · endpoints=${assets.endpoints.length} · creds=${assets.credentials.length} · hosts=${assets.internal_hosts.length} · milestones=${(assets.milestones ?? []).length} · primitives=${(assets.primitives ?? []).length} · pocs=${assets.pocs.length}`,
+    `Assets    targets=${assets.targets.filter((t) => t.active).length} · endpoints=${assets.endpoints.length} · creds=${assets.credentials.length} · hosts=${assets.internal_hosts.length} · pivots=${(assets.pivots ?? []).length} · pocs=${assets.pocs.length}`,
     `Pinwhy    facts=${facts.length} · openHyp=${openHyps} · deadEnds=${deadEnds} · intents=${intents.length}${mailboxCount > 0 ? ` · mailbox=${mailboxCount} msgs` : ""}`,
   ];
 
   if (stderrWarnings.length > 0) {
     out.push("", "## Worker Crash Stderr", ...stderrWarnings.map((w) => `  ! ${w}`));
-  }
-
-  if ((assets.milestones ?? []).length > 0) {
-    out.push(
-      "",
-      "## Milestones",
-      ...(assets.milestones ?? []).slice(-8).map((m) => `  ◆ [${m.kind}] ${sanitizeInlineText(m.summary, 84)}`),
-    );
   }
 
   if (intents.length > 0) {

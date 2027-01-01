@@ -16,7 +16,6 @@ import type {
   ChallengeRunSummary,
   PreflightResult,
   ProfileConfig,
-  ProgressEndClass,
   StartResult,
   StrategyHooks,
 } from "./types.js";
@@ -98,7 +97,6 @@ export interface SpawnWorkerOpts {
   onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onToolActivity?: (toolName: string, action: string) => void;
   maxTurns?: number;
-  stallTurnLimit?: number;
   role?: "executor" | "subagent" | "sniper";
   laneIndex?: number;
   systemPromptOverride?: string;
@@ -117,7 +115,7 @@ export interface CustomAssetInterceptResult {
   handled: boolean;
   result?: { accepted: boolean; reason?: string; [k: string]: unknown };
   poolEvent?: {
-    kind: "finding_recorded" | "external_directive" | "milestone" | "credential" | "pivot";
+    kind: "finding_recorded" | "external_directive" | "credential" | "pivot";
     summary: string;
   };
 }
@@ -129,7 +127,6 @@ export interface CollabExternalHooks {
       | "all_flags_captured"
       | "finding_recorded"
       | "external_directive"
-      | "milestone"
       | "credential"
       | "pivot"
       | "worker_loop_alert",
@@ -206,7 +203,6 @@ export interface TaskSessionOptions {
 export interface TaskSessionResult {
   summary: ChallengeRunSummary;
   shouldParkForPass2: boolean;
-  topMilestone?: string;
   exitReason: string;
   terminationReason: TerminationReason;
   objectiveResult: ObjectiveResult;
@@ -216,8 +212,6 @@ export interface TaskSessionResult {
   wavesExecuted: number;
   workerErrors: string[];
   store: ChallengeStateStore;
-  lastProgressAgeSec?: number;
-  progressEndClass?: ProgressEndClass;
 }
 
 export function extractHostname(baseUrl: string): string | undefined {

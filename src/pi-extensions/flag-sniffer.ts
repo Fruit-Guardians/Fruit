@@ -1,6 +1,5 @@
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { MilestoneAsset } from "../kernel/types.js";
 import { appendTextToContent, callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
 
 // 统一 Flag 前缀文法（单一事实源，供明文扫描与前置转义清理共享）：
@@ -53,19 +52,11 @@ const EXPLICIT_REJECTION_WARN_STEP = 5;
 const MAX_TRACKED_SET_ENTRIES = 512;
 const MAX_HANDLED_CALL_IDS = 128;
 
-// 仅被动嗅探默认路由网关以自动加入反作弊禁区；不再对终端输出做无差别私网 IP 正则抓取
+// 仅被动嗅探默认路由网关以自动加入反作弊禁区；不再对终端输出做无差别私网 IP 或脆弱正则里程碑抓取
 const DEFAULT_ROUTE_GW_RE =
   /\bdefault\s+via\s+((?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}))\b/g;
 
-const RCE_UID_RE = /\buid=\d+\([^)\s]+\)\s+gid=\d+\([^)\s]+\)/;
-const PASSWD_LEAK_RE = /\broot:[^:\n]*:0:0:/;
-const PRIVKEY_LEAK_RE = /-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/;
-const FLAG_LISTING_RE = /[drwx-]{10}\s+\d+[\s\S]{0,120}\bflag(?:\.txt)?\b/i;
-const HTTP_OK_REDIR_RE = /HTTP\/\d(?:\.\d)?\s+(?:200|302)\b/i;
 const HTTP_ANY_STATUS_RE = /HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i;
-const SET_COOKIE_RE = /^set-cookie:\s*([a-zA-Z0-9_.-]+)=[^\s;]{4,}/gim;
-// 兼容 Python requests/httpx 等客户端输出的严格 3 段 JWT 认证令牌；严禁匹配公开用户列表中的 `"role":"admin"` 避免误报 auth_session
-const JSON_AUTH_JWT_RE = /"(?:access_?token|auth_?token|id_?token|jwt|token)"\s*:\s*"(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"/;
 const URL_IN_CMD_RE = /https?:\/\/[^\s"'<>`\\]+/gi;
 
 export interface PassiveHttpObservation {
@@ -149,49 +140,6 @@ export function extractHttpObservations(
       // Ignore malformed URLs
     }
   }
-  return out;
-}
-
-export function extractMilestonesFromText(
-  text: string,
-): Array<{ kind: MilestoneAsset["kind"]; summary: string }> {
-  if (!text) return [];
-  const out: Array<{ kind: MilestoneAsset["kind"]; summary: string }> = [];
-
-  const uidMatch = RCE_UID_RE.exec(text);
-  if (uidMatch) {
-    out.push({ kind: "rce_or_shell", summary: uidMatch[0].slice(0, 80) });
-  }
-
-  if (PASSWD_LEAK_RE.test(text)) {
-    out.push({ kind: "file_leak", summary: "/etc/passwd read confirmed" });
-  } else if (PRIVKEY_LEAK_RE.test(text)) {
-    out.push({ kind: "file_leak", summary: "private key material read" });
-  }
-
-  const flagFileMatch = FLAG_LISTING_RE.exec(text);
-  if (flagFileMatch) {
-    out.push({
-      kind: "flag_file",
-      summary: flagFileMatch[0].replace(/\s+/g, " ").trim().slice(0, 90),
-    });
-  }
-
-  let authAdded = false;
-  if (HTTP_OK_REDIR_RE.test(text)) {
-    for (const m of text.matchAll(SET_COOKIE_RE)) {
-      const cookieName = m[1];
-      if (cookieName) {
-        out.push({ kind: "auth_session", summary: `Set-Cookie ${cookieName}` });
-        authAdded = true;
-        break;
-      }
-    }
-  }
-  if (!authAdded && JSON_AUTH_JWT_RE.test(text)) {
-    out.push({ kind: "auth_session", summary: "JSON JWT auth token received" });
-  }
-
   return out;
 }
 
@@ -371,7 +319,6 @@ export default function flagSniffer(pi: ExtensionAPI): void {
   const submittedFlags = new Set<string>();
   const handledCallIds = new Set<string>();
   const reportedIps = new Set<string>();
-  const reportedMilestones = new Set<string>();
   const reportedHttpObs = new Set<string>();
   const bashCommandsByCallId = new Map<string, string>();
   const inputFlagsByCallId = new Map<string, Set<string>>();
@@ -554,7 +501,8 @@ export default function flagSniffer(pi: ExtensionAPI): void {
       }
     }
 
-    // 被动里程碑与 HTTP 观测仅针对动态命令执行输出（bash/pty），跳过静态 read/grep
+    // 被动 HTTP 观测仅针对动态命令执行输出（bash/pty），跳过静态 read/grep；
+    // 不再基于裸输出正则推断“里程碑”，进展评估完全交由 Agent 自主判断与稀疏 Critic 语义核验。
     if (toolName !== "bash" && toolName !== "pty") {
       return null;
     }
@@ -566,20 +514,6 @@ export default function flagSniffer(pi: ExtensionAPI): void {
             : lastBashCommand)
         : "";
     if (toolCallId) bashCommandsByCallId.delete(toolCallId);
-    const cmdForPrimitive = matchedCmd.trim().slice(0, 260);
-    for (const ms of extractMilestonesFromText(text)) {
-      const key = `${ms.kind}:${ms.summary}`;
-      if (!reportedMilestones.has(key)) {
-        reportedMilestones.add(key);
-        void callInternal(cfg, "/internal/asset", "POST", {
-          kind: "milestone",
-          milestoneKind: ms.kind,
-          summary: ms.summary,
-          source: `sniffer:${toolName}`,
-          ...(cmdForPrimitive ? { command: cmdForPrimitive } : {}),
-        });
-      }
-    }
 
     if (toolName === "bash" && matchedCmd && reportedHttpObs.size < 40) {
       const allowedTargetHosts = (cfg.allowedTargets ?? [])

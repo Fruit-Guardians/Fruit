@@ -1,21 +1,14 @@
 /**
- * 能力阶梯与结构化死胡同复活（单一事实源，供 `progress_snapshot.ts` 与 `state_store.ts` 共享）：
- * - `computeCapabilityProfile`：按当前 Epoch 最高能力原语/里程碑、立足点等级、凭据桶与内网子网去重计分，
- *   避免同层重复变体反复刷新续期计时器或误判能力跃迁；
- * - `computeReopenTier` / `reopenDeadEndByTier` / `reopenBlockedDeadEnds`：仅在能力阶梯真实高于
- *   死胡同评估时刻且结构化 `failure_class` / `target_scope` 相关时按层级有界复活（每层最多 3 条）。
+ * 客观前置状态阶梯与结构化死胡同复活（单一事实源，供 `state_store.ts` 调用）：
+ * - `computeCapabilityProfile`：仅基于当前 Epoch 真实客观硬资产（已验收 Flag、已确认立足点 Pivot、有效凭据桶与内网子网）
+ *   计算状态层级，彻底不依赖脆弱的终端正则里程碑打分；
+ * - `computeReopenTier` / `reopenDeadEndByTier` / `reopenBlockedDeadEnds`：仅在客观前置状态真实跃迁且结构化
+ *   `failure_class` / `target_scope` 相关时按层级有界复活（每层最多 3 条）。
  */
 import crypto from "node:crypto";
 import { patchNode, replay } from "../../vendor/pinwhy-core/lib/core.js";
 import { hasValidEvidenceArtifact, normalizeFailureClass } from "./evidence_gate.js";
 import type { AssetRegistry, FailureClass } from "./types.js";
-
-const CAPABILITY_KIND_WEIGHT: Record<string, number> = {
-  auth_session: 15,
-  file_leak: 25,
-  rce_or_shell: 40,
-  flag_file: 50,
-};
 
 const PIVOT_ACCESS_WEIGHT: Record<string, number> = {
   discovered: 2,
@@ -25,28 +18,14 @@ const PIVOT_ACCESS_WEIGHT: Record<string, number> = {
   root: 35,
 };
 
-const CAPABILITY_KIND_LEVEL: Record<string, number> = {
-  auth_session: 1,
-  file_leak: 2,
-  rce_or_shell: 3,
-  flag_file: 4,
-};
-
-/** 能力阶梯：同 kind / scope / 子网只计一次，避免同层变体、普通账号和噪声端点刷新续期或触发无效复活 */
+/** 客观状态阶梯：仅按已验收 Flag、立足点权限、去重凭据桶与内网子网计分，不受脆弱正则输出噪声干扰 */
 export function computeCapabilityProfile(
   assets: AssetRegistry,
   acceptedFlags: number,
 ): { level: number; score: number } {
   const epoch = assets.instance_epoch;
-  const milestoneKinds = new Set((assets.milestones ?? []).filter((m) => m.epoch === epoch).map((m) => m.kind));
-  const primitiveKinds = new Set((assets.primitives ?? []).filter((p) => p.epoch === epoch).map((p) => p.kind));
-  const kinds = new Set<string>([...milestoneKinds, ...primitiveKinds]);
-  let level = 0;
+  let level = acceptedFlags > 0 ? 4 : 0;
   let score = acceptedFlags * 100;
-  for (const kind of kinds) {
-    level = Math.max(level, CAPABILITY_KIND_LEVEL[kind] ?? 0);
-    score += CAPABILITY_KIND_WEIGHT[kind] ?? 0;
-  }
   const activePivots = (assets.pivots ?? []).filter((p) => p.epoch === epoch);
   if (activePivots.length > 0) {
     const bestAccess = activePivots.reduce((best, p) => Math.max(best, PIVOT_ACCESS_WEIGHT[p.access] ?? 0), 0);
@@ -59,21 +38,21 @@ export function computeCapabilityProfile(
       .filter((c) => c.epoch === epoch || c.epoch === undefined)
       .map((c) => `${c.kind}@${c.scope.trim().toLowerCase()}`),
   );
+  if (credBuckets.size > 0) level = Math.max(level, 1);
   score += Math.min(4, credBuckets.size) * 6;
   const subnets = new Set(
     assets.internal_hosts
       .filter((h) => h.epoch === epoch)
       .map((h) => h.ip.split(".").slice(0, 3).join(".")),
   );
+  if (subnets.size > 0) level = Math.max(level, 2);
   score += Math.min(3, subnets.size) * 6;
   return { level, score };
 }
 
-/** 由当前客观硬资产派生「前置状态层级指纹」，权限/能力每跃迁一层允许再评估一次相关死胡同 */
+/** 由当前客观硬资产派生「前置状态层级指纹」，权限/资产每跃迁一层允许再评估一次相关死胡同 */
 export function computeReopenTier(assets: AssetRegistry, acceptedFlags: number): string {
   const epoch = assets.instance_epoch;
-  const milestones = Array.from(new Set((assets.milestones ?? []).filter((m) => m.epoch === epoch).map((m) => m.kind))).sort();
-  const primitives = Array.from(new Set((assets.primitives ?? []).filter((p) => p.epoch === epoch).map((p) => p.kind))).sort();
   const pivots = Array.from(new Set((assets.pivots ?? []).filter((p) => p.epoch === epoch).map((p) => p.access))).sort();
   const creds = Array.from(
     new Set(assets.credentials.filter((c) => c.epoch === epoch || c.epoch === undefined).map((c) => `${c.kind}@${c.scope}`)),
@@ -85,7 +64,7 @@ export function computeReopenTier(assets: AssetRegistry, acceptedFlags: number):
         .map((h) => h.ip.split(".").slice(0, 3).join(".")),
     ),
   ).sort();
-  const raw = `f${acceptedFlags}|m:${milestones.join(",")}|p:${primitives.join(",")}|pv:${pivots.join(",")}|c:${creds.length}|h:${subnets.length}`;
+  const raw = `f${acceptedFlags}|pv:${pivots.join(",")}|c:${creds.length}|h:${subnets.length}`;
   return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 10);
 }
 

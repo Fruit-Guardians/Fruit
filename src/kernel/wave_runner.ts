@@ -8,7 +8,7 @@ import { computeChallengeProgress } from "./mission_accounting.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import type { RunEventKind } from "./report.js";
 import type { ChallengeStateStore } from "./state_store.js";
-import type { Challenge, PreflightResult, ProfileConfig, ProgressVerdict, StrategyHooks } from "./types.js";
+import type { Challenge, PreflightResult, ProfileConfig, StrategyHooks } from "./types.js";
 import type { LogLevel } from "./ui.js";
 import { isFlagGoalComplete } from "./utils.js";
 import { buildStage1InitialPrompt, buildWaveExplorerPrompt } from "./wave_context.js";
@@ -28,11 +28,6 @@ export interface LegacyWavesRunnerOptions {
   sniperModelCount: number;
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
-  grantSingleFlagMilestoneBonus: (reason: string) => void;
-  /** 将判断 Agent 的进展裁决上报给预算控制器（只作否决权，不单独批准续期） */
-  reportProgressVerdict?: (verdict: ProgressVerdict | undefined) => void;
-  /** 立即按确定性增量证据评估 judge breakthrough 续期（无确定性证据则拒绝） */
-  evaluateProgressRenewalNow?: (trigger: string) => void;
   externalAbortSignal?: AbortSignal;
   intentionalAbortWorkers?: Set<string>;
   workerErrors?: string[];
@@ -45,7 +40,6 @@ export interface LegacyWavesRunnerOptions {
       role?: "executor" | "sniper";
       laneIndex?: number;
       isolatePeerWorkers?: boolean;
-      stallTurnLimit?: number;
       maxTurns?: number;
     },
   ) => Promise<PiRpcWorker>;
@@ -83,7 +77,6 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
 
   if (pass === 1) {
     const w1 = await opts.spawnWorker(`s${slotId}-p1-w1`, {
-      stallTurnLimit: isFlagMode ? (profile.stage1StallTurns ?? 60) : undefined,
       maxTurns: 45,
     });
     try {
@@ -160,7 +153,6 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
       remainingMs: opts.getDeadlineMs() - Date.now(),
     });
     const effectiveVerdict = gate.effectiveVerdict;
-    opts.reportProgressVerdict?.(effectiveVerdict);
     opts.recordEvent("INFO", ch.unique_code, `reasoner wave=${wave + 1} action=${decision.action} verdict=${effectiveVerdict ?? "legacy"}`, "reasoner", {
       pass,
       wave: wave + 1,
@@ -177,10 +169,6 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
     staleWaves = gate.nextStaleWaves;
     maxWaves = gate.nextMaxWaves;
     extraWavesGranted = gate.nextExtraWavesGranted;
-    if (gate.grantBreakthroughBonus) {
-      if (opts.evaluateProgressRenewalNow) opts.evaluateProgressRenewalNow("judge_breakthrough");
-      else opts.grantSingleFlagMilestoneBonus("judge_breakthrough");
-    }
     if (gate.logMessage) opts.log(gate.logLevel ?? "INFO", ch.unique_code, gate.logMessage);
     if (gate.shouldParkForPass2 && isFlagMode) shouldParkForPass2 = true;
     if (gate.shouldBreak) {
@@ -234,7 +222,6 @@ export async function runLegacyWavesLoop(opts: LegacyWavesRunnerOptions): Promis
           role: wantsSniper ? "sniper" : "executor",
           laneIndex: idx,
           isolatePeerWorkers: isCleanMode,
-          stallTurnLimit: isFlagMode ? (profile.waveStallTurns ?? 80) : undefined,
           maxTurns: 36,
         });
         try {

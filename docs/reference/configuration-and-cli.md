@@ -29,10 +29,8 @@
 | `maxConcurrency` | `3` | `3` | `3` | `2` |
 | `hotForkWorkers` / `pass2Workers`（Waves） | `1` / `1` | `2` / `3` | `3` / `4` | `2` / `3` |
 | `singleFlagWebTimeoutSec` / `Binary` | `1200` / `1800` | `1800` / `2400` | `1800` / `2400` | `180` / `240` |
-| `singleFlagProgressBonusSec` | `300` | `600` | `600` | `180` |
 | `multiFlagInitial` / `Bonus` / `MaxTimeoutSec` | `1800` / `600` / `3600` | `2400` / `720` / `4200` | `2400` / `720` / `4200` | `300` / `120` / `600` |
 | `maxTurnsWeb` / `maxTurnsBinary` | `12` / `18` | `14` / `20` | `16` / `24` | `10` / `14` |
-| `stage1StallTurns` / `waveStallTurns` | `45` / `60` | `60` / `80` | `80` / `100` | `24` / `28` |
 | `contextResetTokens` / `enableCodemode` | `650000` / `true` | `650000` / `true` | `650000` / `true` | `650000` / `true` |
 | `totalBudgetSec` / `endgameNoNewSec` / `endgameGraceSec` | `28200` / `600` / `300` | `28200` / `600` / `300` | `28200` / `600` / `300` | `3600` / `120` / `60` |
 | `allowHint` | `"false"` | `"false"` | `"false"` | `"false"` |
@@ -87,19 +85,19 @@ runs/<run-id>/
 ├── live_status.json           # 原子写入：实时槽位快照 + effective_profile + diagnostics + 累计指标
 ├── events.jsonl               # 全批次结构化事件流
 └── <challenge-code>/
-    ├── assets.json            # 硬资产单一事实源（targets/epoch, services, endpoints, creds, pivots, milestones, flags）
+    ├── assets.json            # 硬资产单一事实源（targets/epoch, services, endpoints, creds, pivots, flags）
     ├── mailbox.jsonl          # Collab V2 持久化跨 Agent 双向信箱审计流
     ├── .pinwhy/events.jsonl   # Pinwhy 事件溯源图谱与共享 DAG 任务板（intent 节点）
     ├── .control/<wid>.json    # 0700 隔离凭据（Layer 1 全面封锁）
     ├── ro/                    # 只读附件（Preflight 下载或 mission --repo 拷贝）
     ├── workers/<wid>/         # Worker 独占可写目录（含隔离 .pi-agent/models.json）
-    ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · lead_handoff.md · progress_snapshot.json · pinwhy_snapshot.md · <wid>/step_*.log
+    ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · lead_handoff.md · pinwhy_snapshot.md · <wid>/step_*.log
     ├── trace.jsonl            # 全量 Pi RPC 事件流
     └── llm_proxy.jsonl        # 全量 L0 LLM 遥测（role, pass, model, prompt/cached/comp tokens, finish_reason, guards）
 ```
 
-- **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`；未完成的 `completed`/`timeout` 附带复盘观测 `last_progress_age_sec` 与 `progress_end_class`：`APPROACHING`/`ACTIVE`/`STALLED`，不参与验收）、`progress`（预算检查点进展快照与续期结果，`granted`/`reason`/窗口增量）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`team`、`deep`、`flag`、`guard`、`delegate`。
-- **进展快照与续期契约**：`artifacts/progress_snapshot.json` 由 `ProgressTracker` 原子写入（`ts`、`window_sec`、`vector`、`window_delta`、`high_value_increments`、`last_progress_age_sec`）；单旗题初始预算 70%/90%/到期点触发续期门禁，必须同时有窗口内高价值增量与 `goalScore` 增长，受单题硬上限（`singleFlag*TimeoutSec × 2`）、全局 `totalBudgetSec` 与最多 2 次续期约束；`singleFlagProgressBonusSec` 即单次续期秒数。
+- **结构化 `events.jsonl` 事件类型（`RunEventKind`）**：`attempt_start`、`attempt_end`（含 `termination_reason` / `objective_result` / `release_status`）、`conclude`（含 `outcome`: `ok|timeout|truncated|tool_drift|worker_exited|empty|parse_error`）、`reasoner`、`lead`、`team`、`deep`、`flag`、`guard`、`delegate`（离线诊断对历史目录中的旧 `progress` 事件保持只读兼容）。
+- **诚实单窗预算契约（[ADR-0013](../adr/0013-honest-budget-window-and-semantic-critic-gate.md)）**：单旗/常规任务严格按配置的单次窗口运行，不再有隐式里程碑续期；仅保留宿主机休眠时钟补偿与多旗任务外部平台真实 Flag 验收后的顺延（受 `multiFlagMaxTimeoutSec` 与全局 `totalBudgetSec` 约束）。
 - **三时间记账口径**：`elapsed_sec`（Active 跨 Pass 累计占槽）、`wall_span_sec`（首尾自然跨度）、`queue_sec`（`max(0, wall_span_sec - elapsed_sec)` 轮间排队）。
 - **Mission 模式附加产物**：`mission_report.md`、`mission_result.json`。
 

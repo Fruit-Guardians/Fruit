@@ -149,7 +149,6 @@ export class CollabRuntime {
       | "all_flags_captured"
       | "finding_recorded"
       | "external_directive"
-      | "milestone"
       | "credential"
       | "pivot"
       | "worker_loop_alert",

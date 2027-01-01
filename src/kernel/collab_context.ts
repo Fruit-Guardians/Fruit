@@ -58,7 +58,6 @@ export type CollabEventKind =
   | "flag_accepted"
   | "finding_recorded"
   | "external_directive"
-  | "milestone"
   | "credential"
   | "pivot"
   | "all_flags_captured";

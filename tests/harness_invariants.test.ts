@@ -265,8 +265,8 @@ test("P1-3: computeChallengeProgress strictly decouples knowledgeScore (facts/en
     assert.equal(p1.goalScore, 0);
     assert.ok(p1.knowledgeScore > p0.knowledgeScore);
 
-    // Objective goal/foothold progress increases goalScore
-    store.recordMilestone({ kind: "auth_session", summary: "Obtained admin session", source: "w1" }, "w1");
+    // Objective verified credential increases goalScore
+    store.upsertCredential({ kind: "cookie", principal: "admin", secret: "sess_verified_123", scope: "target_0" }, "w1");
     const p2 = computeChallengeProgress(store);
     assert.ok(p2.goalScore > p1.goalScore);
   } finally {
@@ -760,8 +760,6 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
     is_completed: false,
   };
   const store = new ChallengeStateStore(dir, ch);
-  let stallResets = 0;
-  let bonuses = 0;
   const { onAsset } = createWorkerIpcCallbacks({
     worker: { abort: async () => undefined } as never,
     workerId: "w1",
@@ -776,9 +774,7 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
     doomReasons: new Set(),
     log: () => undefined,
     onFlagsUpdated: () => undefined,
-    onMilestoneResetStall: () => { stallResets += 1; },
     extendMultiFlagDeadline: () => undefined,
-    grantSingleFlagMilestoneBonus: () => { bonuses += 1; },
     abortAllChallengeWorkers: () => undefined,
   });
 
@@ -786,8 +782,10 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
   await onAsset({ kind: "poc", path: "poc_attempt_2.py" });
   assert.equal(store.getAssets().pocs.length, 2);
   assert.equal(computeChallengeProgress(store).goalScore, 0, "scratch poc filenames must NOT inflate goalScore");
-  assert.equal(stallResets, 0, "scratch poc filenames must NOT reset stall");
-  assert.equal(bonuses, 0, "scratch poc filenames must NOT grant +600s bonus");
+  // Deprecated regex milestone IPC must be cleanly rejected
+  const msRes = await onAsset({ kind: "milestone", milestoneKind: "rce_or_shell", summary: "uid=0(root)" });
+  assert.equal(msRes.accepted, false);
+  assert.equal(msRes.reason, "unsupported_asset_kind");
 
   // E2E check: clean Explorer physically blocks bash access to ../s1-p1-w1 and Judge stagnant converges after 2 waves
   const e2eDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-clean-iso-"));
@@ -1296,8 +1294,6 @@ test("P1-25: Lead observation masking folds historical uid/root slices with [Ref
   try {
     assert.equal(loadProfile("balanced").contextResetTokens, 650_000);
     assert.equal(loadProfile("eco").contextResetTokens, 650_000);
-    assert.equal(loadProfile("balanced").waveStallTurns, 80);
-    assert.equal(loadProfile("balanced").stage1StallTurns, 60);
     assert.equal(loadProfile("balanced").maxTurnsWeb, 14);
 
     writeIsolatedModelsJson(tmpAgentDir, 9999, "opencode/deepseek-v4.1-flash", "w1", "executor");
@@ -1322,22 +1318,17 @@ test("P1-25: Lead observation masking folds historical uid/root slices with [Ref
   }
 });
 
-test("P1-26: StateStore deduplicates repeated flag_file listings and CollabRuntime never passes mechanical stallTurnLimit", async () => {
+test("P1-26: CollabRuntime never passes mechanical stallTurnLimit", async () => {
   const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-26-"));
   const ch: Challenge = {
     unique_code: "multi-26",
-    name: "Milestone Dedup & Zero Mechanical Stall",
-    description: "Verify milestone dedup and absence of mechanical stall/wall-idle alerts",
+    name: "Zero Mechanical Stall",
+    description: "Verify absence of mechanical stall/wall-idle alerts",
     flag_count: 4,
     target_info: { target_0: "127.0.0.1:8080" },
   };
   const store = new ChallengeStateStore(chDir, ch);
   store.recordFlag("flag{aaaa1111-2222-3333-4444-555566667777}", "accepted", "sniffer:bash");
-
-  // 1. StateStore deduplicates repeated flag_file listings for the same flag filename in the same epoch
-  assert.equal(store.recordMilestone({ kind: "flag_file", summary: "-rw-r--r-- 1 root root 42 flag1.txt", source: "w1" }, "w1"), true);
-  assert.equal(store.recordMilestone({ kind: "flag_file", summary: "ls output changed size 42 flag1.txt", source: "w2" }, "w2"), false);
-  assert.equal(store.recordMilestone({ kind: "flag_file", summary: "-rw-r--r-- 1 root root 42 flag2.txt", source: "w2" }, "w2"), true);
 
   let receivedSpawnOpts: Record<string, unknown> | undefined;
   let releaseWorker: (() => void) | null = null;
@@ -1474,9 +1465,7 @@ test("P1-28: previously rejected decoy flag NEVER returns duplicate=true (sequen
       doomReasons: new Set(),
       log: () => undefined,
       onFlagsUpdated: () => undefined,
-      onMilestoneResetStall: () => undefined,
       extendMultiFlagDeadline: () => undefined,
-      grantSingleFlagMilestoneBonus: () => undefined,
       abortAllChallengeWorkers: () => undefined,
     });
 

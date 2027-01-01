@@ -8,7 +8,7 @@
  * 统一托管的不变量：
  * 1. 单点幂等 `AttemptLease` 资源所有权、确认关闭状态机（先确认 `!isRunning()` 再摘除追踪）与三维正交终态；
  * 2. 原生支持全部四种编排引擎：`team`（Collab V2）、`lead`（活协作池）、`deep`（650k 单主控）与 `waves`；
- * 3. 原生支持 `mode="benchmark"`（`submit_flag` + `ProgressTracker` 能力阶梯续期 + `preflight.ready` 就绪门禁）
+ * 3. 原生支持 `mode="benchmark"`（`submit_flag` + 诚实单一预算窗口 + `preflight.ready` 就绪门禁）
  *    与 `mode="mission"`（`record_finding` + `flag_count=0`，绝不短路）；
  * 4. 完整透传离线出网隔离（`offlineProxyPort` / `offlineTargetRegistry`）、L0 内部鉴权（`proxyAuthToken`）
  *    与外部控制面钩子（`externalAbortSignal` / `onCollabHooksReady`）。
@@ -30,7 +30,6 @@ import {
 } from "./lifecycle.js";
 import { computeFailureTags, inferDomain } from "./mission_accounting.js";
 import { PiRpcWorker } from "./pi_runner.js";
-import { classifyProgressAtEnd, ProgressTracker } from "./progress_snapshot.js";
 import { appendRunEvent, type RunEventKind } from "./report.js";
 import {
   DEFAULT_SYSTEM_PROMPT,
@@ -47,8 +46,6 @@ import type {
   ChallengeDomain,
   FailureTag,
   PreflightResult,
-  ProgressEndClass,
-  ProgressVerdict,
 } from "./types.js";
 import { formatToolAction, shortWorkerLabel, type LogLevel } from "./ui.js";
 import { isFlagGoalComplete } from "./utils.js";
@@ -76,11 +73,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
   const benchmarkStartMs = opts.benchmarkStartMs ?? startMs;
   const challengeDir = opts.store?.challengeDir ?? path.join(opts.runsDir, ch.unique_code);
   const store = opts.store ?? new ChallengeStateStore(challengeDir, ch);
-  const teamWindowSec =
-    (opts.profile.orchestration ?? "team") === "team"
-      ? Math.max(600, Math.round((opts.profile.singleFlagWebTimeoutSec || 1800) * 0.75))
-      : undefined;
-  const progressTracker = new ProgressTracker({ store, startedAtMs: startMs, windowSec: teamWindowSec });
   const isFlagMode = mode === "benchmark" && ch.flag_count > 0;
   const isMultiFlag = ch.flag_count > 1;
   const failureTags = new Set<FailureTag>();
@@ -259,11 +251,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
       const syncSlotGraphStats = () => {
         const assets = store.getAssets();
         const epoch = assets.instance_epoch;
-        // 每次图谱/回合变化都留一份内存进展采样，保证预算检查点的窗口增量准确
-        const progressVector = progressTracker.record(Date.now(), { persist: false }).vector;
         opts.ui?.updateSlotGraphStats(slotId, {
-          facts: progressVector.confirmed_facts,
-          milestones: store.currentEpochMilestoneCount(),
+          facts: store.confirmedFactCount(),
           credentials: assets.credentials.filter((c) => c.epoch === epoch).length,
           internalHosts: assets.internal_hosts.filter((h) => h.epoch === epoch).length,
         });
@@ -282,54 +271,25 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
         opts.strategy?.buildSystemPrompt?.(effectiveDomain) ??
         DEFAULT_SYSTEM_PROMPT;
 
-      let lastReasonerVerdict: ProgressVerdict | undefined;
       const budget = createAttemptBudget({
         profile: opts.profile,
         domain: effectiveDomain,
         isMultiFlag,
         startMs,
         benchmarkStartMs,
-        progressTracker,
-        getReasonerVerdict: () => lastReasonerVerdict,
-        onSingleFlagBonus: (reason, bonusSec, used) => {
-          emitLog("INFO", ch.unique_code, `bonus (${reason}) -> +${bonusSec}s safety cap bonus (${used}/2)`);
-        },
         onHostSuspendCompensated: (shiftSec) => {
           emitLog("WARN", ch.unique_code, `[BUDGET] Host suspend detected -> shifted attempt deadline +${shiftSec}s`, {
             kind: "guard",
             data: { ...(opts.attemptIdentity ?? {}), guard: "host_suspend_compensated", shift_sec: shiftSec, pass },
           });
         },
-        onProgressSnapshot: (res) => {
-          const d = res.snapshot.window_delta;
-          emitRecordEvent(
-            "INFO",
-            ch.unique_code,
-            `progress(${res.trigger}) highValue=${d.high_value_increments} goalΔ=${d.goal_score_delta} -> ${res.granted ? "renew" : res.reason}`,
-            "progress",
-            {
-              ...(opts.attemptIdentity ?? {}),
-              pass,
-              trigger: res.trigger,
-              granted: res.granted,
-              reason: res.reason,
-              window_sec: res.snapshot.window_sec,
-              high_value_increments: d.high_value_increments,
-              goal_score_delta: d.goal_score_delta,
-              knowledge_score_delta: d.knowledge_score_delta,
-              open_hypotheses_delta: d.open_hypotheses_delta,
-              last_progress_age_sec: res.snapshot.last_progress_age_sec,
-              window: d,
-            },
-          );
-        },
       });
-      const { extendMultiFlagDeadline, grantSingleFlagMilestoneBonus, computePromptBudgetMs } = budget;
+      const { extendMultiFlagDeadline, computePromptBudgetMs } = budget;
       budgetTimer = setInterval(() => {
         try {
-          budget.evaluateProgressRenewal("timer");
+          budget.compensateWallClockJump();
         } catch {
-          // 预算检查点观测失败绝不能打断调度
+          // 休眠补偿轮询失败绝不能打断调度
         }
       }, 5_000);
       budgetTimer.unref?.();
@@ -356,8 +316,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
         const laneTier: "fast" | "sniper" | undefined =
           workerOpts?.role === "sniper" ? "sniper" : workerOpts?.laneIndex !== undefined ? "fast" : undefined;
         const workerDir = workerOpts?.workerDir ?? store.ensureWorkerDir(workerId);
-        let turnsSinceMilestone = 0;
-        let stallAbortFired = false;
         const siblingIps = opts.getSiblingTargetIps?.(ch.unique_code) ?? [];
         const forbiddenHosts = Array.from(
           new Set([...store.getAssets().forbidden_hosts, ...(opts.extraForbiddenHosts ?? []), ...siblingIps]),
@@ -417,36 +375,10 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                   workerOpts?.onToolActivity?.(toolName, action);
                 } else if (rec.type === "turn_end") {
                   slotTurnCount += 1;
-                  turnsSinceMilestone += 1;
                   const ctxTok = opts.proxy.getWorkerContextTokens(workerId);
                   peakCtxTokens = Math.max(peakCtxTokens, ctxTok);
                   opts.ui?.updateSlot(slotId, { turnCount: slotTurnCount, contextTokens: ctxTok });
                   syncSlotGraphStats();
-                  if (
-                    workerOpts?.stallTurnLimit &&
-                    !stallAbortFired &&
-                    turnsSinceMilestone >= workerOpts.stallTurnLimit &&
-                    !allFlagsCaptured()
-                  ) {
-                    stallAbortFired = true;
-                    intentionalAbortWorkers.add(workerId);
-                    emitLog(
-                      "RESET",
-                      ch.unique_code,
-                      `${workerId} progress stall (${turnsSinceMilestone} turns w/o milestone) -> warm conclude`,
-                      {
-                        kind: "guard",
-                        data: {
-                          guard: "stall_reset",
-                          worker: workerId,
-                          turns: turnsSinceMilestone,
-                          limit: workerOpts.stallTurnLimit,
-                          pass,
-                        },
-                      },
-                    );
-                    void worker.abort();
-                  }
                 }
               }
             : undefined,
@@ -532,13 +464,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             activeCollabHooks?.onExternalEvent(evKind, evSummary, workerId);
           },
           onGraphChanged: syncSlotGraphStats,
-          onMilestoneResetStall: (mKind) => {
-            turnsSinceMilestone = 0;
-            const mSum = `Milestone (${mKind ?? "generic"}) observed on ${workerId}`;
-            activeCollabHooks?.onExternalEvent("milestone", mSum, workerId);
-          },
           extendMultiFlagDeadline,
-          grantSingleFlagMilestoneBonus,
           abortAllChallengeWorkers,
         });
 
@@ -558,7 +484,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
               const custom = await opts.onCustomAsset(payload, workerId, store);
               if (custom.handled) {
                 if (custom.poolEvent) {
-                  turnsSinceMilestone = 0;
                   activeCollabHooks?.onExternalEvent(custom.poolEvent.kind, custom.poolEvent.summary, workerId);
                 }
                 syncSlotGraphStats();
@@ -721,11 +646,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           leadSystemPromptOverride: opts.leadSystemPromptOverride,
           getDeadlineMs: () => budget.getDeadlineMs(),
           consumeContextResetFlag,
-          evaluateBudgetCheckpoint: (trigger) => {
-            budget.evaluateProgressRenewal(trigger);
-          },
           getWorkerContextTokens: (wid) => opts.proxy.getWorkerContextTokens(wid),
-          spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, { ...wOpts, stallTurnLimit: undefined }),
+          spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, wOpts),
           concludeWorker: concludeWithFallback,
           cleanupWorker,
           onWorkerErrorTag: workerCallbacks.onWorkerErrorTag,
@@ -760,7 +682,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           consumeContextResetFlag,
           ...workerCallbacks,
           onWorkerError: (msg) => workerErrors.push(msg),
-          spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, { ...wOpts, stallTurnLimit: undefined }),
+          spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, wOpts),
           onUiPhase,
           log: logFn,
           recordEvent: recFn,
@@ -784,13 +706,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           sniperModelCount: opts.proxy.getSniperModelCount(),
           getDeadlineMs: () => budget.getDeadlineMs(),
           consumeContextResetFlag,
-          grantSingleFlagMilestoneBonus,
-          reportProgressVerdict: (verdict) => {
-            lastReasonerVerdict = verdict;
-          },
-          evaluateProgressRenewalNow: (trigger) => {
-            budget.evaluateProgressRenewalNow(trigger);
-          },
           externalAbortSignal: opts.externalAbortSignal,
           intentionalAbortWorkers,
           workerErrors,
@@ -836,15 +751,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
     }
   }
 
-  // 终态复盘观测：仅对未完成的 completed/timeout 记录距最近一次实质进展的时间与分类，
-  // 仅写入摘要与事件供诊断，不改变 accepted_flags 或外部验收裁决（ADR-0002）。
-  let lastProgressAgeSec: number | undefined;
-  let progressEndClass: ProgressEndClass | undefined;
-  if (isFlagMode && !allFlagsCaptured() && (exitReason === "completed" || exitReason === "timeout")) {
-    const endSnapshot = progressTracker.record(Date.now());
-    lastProgressAgeSec = endSnapshot.last_progress_age_sec;
-    progressEndClass = classifyProgressAtEnd(lastProgressAgeSec);
-  }
   const finalFailureTags = isFlagMode
     ? computeFailureTags(
         failureTags,
@@ -857,9 +763,6 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
       )
     : [];
   const usage = opts.proxy.getChallengeUsage(ch.unique_code);
-  const topMilestone = (store.getAssets().milestones ?? [])
-    .filter((m) => m.epoch === store.getAssets().instance_epoch)
-    .at(-1)?.kind;
   const terminationReason = mapExitReasonToTerminationReason(exitReason);
   const objectiveResult = resolveObjectiveResult(store.acceptedFlagCount(), ch.flag_count, exitReason === "error");
 
@@ -877,12 +780,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
       resets,
       hot_forked: hotForked,
       failure_tags: finalFailureTags,
-      ...(lastProgressAgeSec !== undefined
-        ? { last_progress_age_sec: lastProgressAgeSec, progress_end_class: progressEndClass }
-        : {}),
     },
     shouldParkForPass2,
-    topMilestone,
     exitReason,
     terminationReason,
     objectiveResult,
@@ -892,6 +791,5 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
     wavesExecuted,
     workerErrors,
     store,
-    ...(lastProgressAgeSec !== undefined ? { lastProgressAgeSec, progressEndClass } : {}),
   };
 }

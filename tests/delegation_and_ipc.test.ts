@@ -92,9 +92,7 @@ test("createWorkerIpcCallbacks deduplicates concurrent in-flight flag submission
       doomReasons: new Set(),
       log: () => undefined,
       onFlagsUpdated: () => undefined,
-      onMilestoneResetStall: () => undefined,
       extendMultiFlagDeadline: () => undefined,
-      grantSingleFlagMilestoneBonus: () => undefined,
       abortAllChallengeWorkers: () => {
         abortAllCalled++;
       },
@@ -501,9 +499,7 @@ test("IPC internal_host callback rejects unverified passive sniffer IPs while bl
       doomReasons: new Set<string>(),
       log: () => undefined,
       onFlagsUpdated: () => undefined,
-      onMilestoneResetStall: () => undefined,
       extendMultiFlagDeadline: () => undefined,
-      grantSingleFlagMilestoneBonus: () => undefined,
       abortAllChallengeWorkers: () => undefined,
     });
 

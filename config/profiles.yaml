@@ -15,9 +15,6 @@ profiles:
     contextResetTokens: 650000
     maxTurnsWeb: 12
     maxTurnsBinary: 18
-    stage1StallTurns: 45
-    waveStallTurns: 60
-    singleFlagProgressBonusSec: 300
     enableCodemode: true
     totalBudgetSec: 28200
     endgameNoNewSec: 600
@@ -40,9 +37,6 @@ profiles:
     contextResetTokens: 650000
     maxTurnsWeb: 14
     maxTurnsBinary: 20
-    stage1StallTurns: 60
-    waveStallTurns: 80
-    singleFlagProgressBonusSec: 600
     enableCodemode: true
     totalBudgetSec: 28200
     endgameNoNewSec: 600
@@ -65,9 +59,6 @@ profiles:
     contextResetTokens: 650000
     maxTurnsWeb: 16
     maxTurnsBinary: 24
-    stage1StallTurns: 80
-    waveStallTurns: 100
-    singleFlagProgressBonusSec: 600
     enableCodemode: true
     totalBudgetSec: 28200
     endgameNoNewSec: 600
@@ -90,9 +81,6 @@ profiles:
     contextResetTokens: 650000
     maxTurnsWeb: 10
     maxTurnsBinary: 14
-    stage1StallTurns: 24
-    waveStallTurns: 28
-    singleFlagProgressBonusSec: 180
     enableCodemode: true
     totalBudgetSec: 3600
     endgameNoNewSec: 120

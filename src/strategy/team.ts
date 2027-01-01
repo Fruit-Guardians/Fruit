@@ -40,38 +40,22 @@ const DEFAULT_AUTO_WAKE_STALL_THRESHOLD_MS = 300_000;
 const BUDGET_WRAP_UP_WINDOW_MS = 90_000;
 const MIN_REMAINING_START_MS = 30_000;
 const MIN_REMAINING_RELAY_MS = 60_000;
-/** Lead 连续推进超过该轮数且无新里程碑/旗帜、且当前无运行中队友时，在 tool_result 尾部追加零缓存破坏的反锚定提醒 */
-const SOLO_STAGNATION_HINT_TURNS = 22;
-/** Trigger B 异步停滞 Critic 的 4 项保守守卫默认值（每 Pass 最多 1 次） */
+/** Trigger B 异步语义体检 Critic 的纯物理节律默认值（每 Pass 最多 1 次；是否真正打扰 Lead 由 Critic 语义 verdict 决定） */
 const DEFAULT_CRITIC_STAGNATION_TURNS = 28;
 const DEFAULT_CRITIC_MIN_ELAPSED_MS = 8 * 60_000;
 const DEFAULT_CRITIC_MIN_REMAINING_MS = 5 * 60_000;
 
 /**
- * 拼装 Lead 尾部 `[Budget: ...]` 团队状态与反锚定停滞提醒（不触碰静态 System Prompt，零 Prefix Cache 破坏）：
- * - 当当前无运行中队友（`active === 0`）且连续停滞达到阈值时，无论此前是否已 fork/spawn 过，
- *   均优先软建议用 `team_spawn(mode='clean')` 引入无锚定新鲜视角，避免陷入同源 fork 群体思维；
- * - 若已有队友正在运行（`active > 0`），不每轮刷屏催促（长停滞交由后台异步 Trigger B Critic 处理）。
+ * 拼装 Lead 尾部 `[Budget: ...]` 团队状态（纯客观遥测，零 Prefix Cache 破坏）：
+ * 不再基于固定轮数或正则里程碑每轮刷屏催促分兵；何时分兵由 Lead 自主决定，盲区体检由稀疏 Critic 语义静默门控。
  */
 export function formatLeadBudgetSuffix(opts: {
   active: number;
   warm: number;
   maxActiveWorkers: number;
-  spawns: number;
-  turnsSinceProgress: number;
-  remainingMs: number;
 }): string {
   const idle = Math.max(0, opts.warm - opts.active);
-  const base = `Team: ${opts.active} active, ${idle} idle (cap ${opts.maxActiveWorkers})`;
-  if (opts.turnsSinceProgress >= SOLO_STAGNATION_HINT_TURNS && opts.remainingMs > 180_000) {
-    if (opts.spawns === 0) {
-      return `${base} | Hint: ${opts.turnsSinceProgress} turns solo w/o new milestone — branch via team_spawn(mode='clean') for a fresh unanchored angle or team_fork(source='self')`;
-    }
-    if (opts.active === 0) {
-      return `${base} | Hint: ${opts.turnsSinceProgress} turns w/o new milestone — consider a fresh unanchored perspective via team_spawn(mode='clean') instead of cloning current context via team_fork`;
-    }
-  }
-  return base;
+  return `Team: ${opts.active} active, ${idle} idle (cap ${opts.maxActiveWorkers})`;
 }
 
 export interface TeamLeadPromptOptions {
@@ -319,8 +303,12 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
     },
   });
 
+  let recordedFindingsCount = 0;
   ctx.bindRuntimeHooks?.({
-    onExternalEvent: (kind, summary, workerId) => runtime.notifyExternalEvent(kind, summary, workerId),
+    onExternalEvent: (kind, summary, workerId) => {
+      if (kind === "finding_recorded") recordedFindingsCount += 1;
+      runtime.notifyExternalEvent(kind, summary, workerId);
+    },
   });
 
   let exitReason = "completed";
@@ -446,8 +434,9 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
       const leadRole: "executor" | "sniper" =
         ctx.teamLeadTier === "sniper" || (pass === 2 && ctx.pass2ForceSniper) ? "sniper" : "executor";
       let leadToolTicks = 0;
-      let lastProgressTick = 0;
-      let lastProgressMark = store.currentEpochMilestoneCount() + store.acceptedFlagCount();
+      let lastOutcomeTick = 0;
+      // 纯客观成果节律基线：仅响应外部验收 Flag 或 Agent 显式登记的 verified finding，不再依赖脆弱的正则里程碑
+      let lastOutcomeMark = store.acceptedFlagCount() + recordedFindingsCount;
       const leadWorker = await ctx.spawnWorker(leadId, {
         role: leadRole,
         maxTurns: LEAD_MAX_TURNS,
@@ -460,22 +449,23 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         getExtraTeamSync: () => pendingLeadTeamSyncNotices.splice(0),
         getBudgetSuffix: () => {
           leadToolTicks += 1;
-          const progressMark = store.currentEpochMilestoneCount() + store.acceptedFlagCount();
-          if (progressMark > lastProgressMark) {
-            lastProgressMark = progressMark;
-            lastProgressTick = leadToolTicks;
+          const outcomeMark = store.acceptedFlagCount() + recordedFindingsCount;
+          if (outcomeMark > lastOutcomeMark) {
+            lastOutcomeMark = outcomeMark;
+            lastOutcomeTick = leadToolTicks;
           }
-          const turnsSinceProgress = leadToolTicks - lastProgressTick;
+          const turnsSinceOutcome = leadToolTicks - lastOutcomeTick;
           const nowMs = Date.now();
           const elapsedMs = nowMs - passStartMs;
           const remainingMs = Math.max(0, ctx.getDeadlineMs() - nowMs);
           const s = runtime.getStats();
 
-          // Trigger B：单 Pass 内满足 4 项保守停滞条件时后台异步触发 Critic（每 Pass 最多 1 次，经 Lead 专属 [TEAM SYNC] 零缓存破坏送达）
+          // Trigger B：单 Pass 内达到物理工作量节律（轮次 + 耗时 + 剩余时间）时后台异步派发一次只读 Critic 做语义体检；
+          // 若 Critic 语义判定 on_track 则完全静默不打扰 Lead，仅 needs_second_opinion 时送达软建议卡。
           if (
             !stagnationCriticTriggered &&
             ctx.runSparseCritic &&
-            turnsSinceProgress >= criticMinTurns &&
+            turnsSinceOutcome >= criticMinTurns &&
             elapsedMs >= criticMinElapsedMs &&
             remainingMs > criticMinRemainingMs &&
             !allFlagsCaptured() &&
@@ -488,7 +478,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
               .map((m) => `- ${m.worker_id} [${m.status}, ${m.turns}t] ${m.title}${m.last_report_preview ? `: ${m.last_report_preview.slice(0, 120)}` : ""}`)
               .join("\n");
             const recentSummary = [
-              `Lead ${leadId}: ${turnsSinceProgress} tool turns without new milestone/flag (${Math.round(elapsedMs / 1000)}s elapsed, ${Math.round(remainingMs / 1000)}s remaining).`,
+              `Lead ${leadId}: ${turnsSinceOutcome} tool turns elapsed since last accepted output (${Math.round(elapsedMs / 1000)}s elapsed, ${Math.round(remainingMs / 1000)}s remaining).`,
               `Team stats: spawns=${s.spawns}, forks=${s.forks}, active=${s.active}, warm=${s.warm}.`,
               ...(memberBrief ? ["Recent teammates:", memberBrief] : []),
             ].join("\n");
@@ -502,7 +492,19 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
               })
               .then((cRes) => {
                 if (passAbortController.signal.aborted || allFlagsCaptured()) return;
-                if (cRes.ok && cRes.briefMarkdown) {
+                if (cRes.ok && cRes.verdict === "on_track" && !cRes.briefMarkdown) {
+                  // 语义判定 Lead 正在稳步推进：静默放行，不写建议卡、不打扰 Lead
+                  ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
+                    pass,
+                    action: "critic_brief",
+                    trigger: "stagnation",
+                    ok: true,
+                    verdict: "on_track",
+                    injected: false,
+                    duration_ms: cRes.durationMs,
+                    files_inspected: cRes.filesInspected.length,
+                  });
+                } else if (cRes.ok && cRes.briefMarkdown) {
                   let relArtifact: string | undefined;
                   try {
                     fs.mkdirSync(store.artifactsDir, { recursive: true });
@@ -518,6 +520,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
                     action: "critic_brief",
                     trigger: "stagnation",
                     ok: true,
+                    verdict: cRes.verdict ?? "needs_second_opinion",
+                    injected: true,
                     chars: cRes.briefMarkdown.length,
                     duration_ms: cRes.durationMs,
                     files_inspected: cRes.filesInspected.length,
@@ -525,7 +529,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
                   ctx.log(
                     "INFO",
                     ch.unique_code,
-                    `[TEAM][CRITIC] Async stagnation advisory queued for Lead (${cRes.briefMarkdown.length} chars)`,
+                    `[TEAM][CRITIC] Async advisory queued for Lead (${cRes.briefMarkdown.length} chars)`,
                   );
                 } else {
                   ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
@@ -545,9 +549,6 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             active: s.active,
             warm: s.warm,
             maxActiveWorkers: runtime.maxActiveWorkers,
-            spawns: s.spawns,
-            turnsSinceProgress,
-            remainingMs,
           });
         },
         onCollab: (subPath, body) => runtime.handleInternalRequest("lead", subPath, body),
@@ -573,8 +574,6 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         const stallThresholdMs = Math.max(50, ctx.autoWakeStallThresholdMs ?? DEFAULT_AUTO_WAKE_STALL_THRESHOLD_MS);
 
         while (nextMessage !== null) {
-          ctx.evaluateBudgetCheckpoint?.("team_turn");
-          if (ctx.getDeadlineMs() - Date.now() <= 45_000) ctx.evaluateBudgetCheckpoint?.("team_expiry");
           const remMs = Math.max(15_000, ctx.getDeadlineMs() - Date.now() - 8_000);
           if (remMs <= 15_000 || allFlagsCaptured() || ctx.externalAbortSignal?.aborted) break;
 
@@ -582,11 +581,10 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           nextMessage = null;
 
           try {
-            // 传入动态截止时间回调而非静态毫秒数：若执行途中获里程碑/进展续期加时，自动续等绝不反杀胜利局
+            // 传入动态截止时间回调而非静态毫秒数：兼容宿主机休眠时钟补偿与多旗外部验收顺延
             await leadWorker.promptAndWait(msgToSend, () => ctx.getDeadlineMs() - 8_000);
           } catch (err) {
             const isBudgetExpiry = ctx.getDeadlineMs() - Date.now() <= 20_000;
-            if (isBudgetExpiry) ctx.evaluateBudgetCheckpoint?.("team_expiry");
             const errText = err instanceof Error ? err.message : String(err);
             if (!isBudgetExpiry && !allFlagsCaptured() && !ctx.externalAbortSignal?.aborted) {
               ctx.onWorkerErrorTag();
@@ -756,8 +754,6 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
                 wakeReason = "budget_wrap_up";
                 break;
               }
-
-              ctx.evaluateBudgetCheckpoint?.("team_wait_heartbeat");
             }
 
             if (ctx.externalAbortSignal?.aborted) {

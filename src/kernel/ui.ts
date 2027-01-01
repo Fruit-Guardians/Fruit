@@ -30,7 +30,6 @@ export interface LaneDisplayState {
 
 export interface GraphMiniStats {
   facts: number;
-  milestones: number;
   credentials: number;
   internalHosts?: number;
 }
@@ -374,7 +373,7 @@ function extractHost(urlStr: string): string {
 
 function formatGraphMini(stats?: GraphMiniStats): string {
   if (!stats) return "";
-  const parts = [`F:${stats.facts}`, `M:${stats.milestones}`];
+  const parts = [`F:${stats.facts}`];
   if (stats.credentials > 0) parts.push(`C:${stats.credentials}`);
   if ((stats.internalHosts ?? 0) > 0) parts.push(`H:${stats.internalHosts}`);
   return `graph ${parts.join(" ")}`;

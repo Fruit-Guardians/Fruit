@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { replay } from "../vendor/pinwhy-core/lib/core.js";
 import { sanitizeBoardWrite } from "../src/kernel/evidence_gate.js";
-import { evaluateProgressRenewalGate, ProgressTracker } from "../src/kernel/progress_snapshot.js";
+import { computeCapabilityProfile, computeReopenTier } from "../src/kernel/dead_end_revival.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { extractIntentContextSpec } from "../src/kernel/wave_context.js";
 import { ingestConcludeReport } from "../src/strategy/conclude.js";
@@ -152,48 +152,27 @@ test("KG-2: dead-end revival uses structured failure_class/target_scope and capa
   }
 });
 
-test("KG-3: capability ladder ignores same-tier duplicate milestones while still granting real upgrades", () => {
+test("KG-3: objective state ladder ignores duplicate same-scope credentials while still tracking real foothold/subnet upgrades", () => {
   const dir = makeTempDir("fruit-kg-ladder-");
   try {
     const store = storeFor(dir, "kg-ladder-01");
-    store.recordMilestone({ kind: "auth_session", summary: "member session A", source: "w1" }, "w1");
-    const oldStart = Date.now() - 15_000;
-    const tracker = new ProgressTracker({ store, startedAtMs: oldStart, windowSec: 600 });
+    store.upsertCredential({ kind: "cookie", principal: "userA", secret: "sess-a", scope: "target_0" }, "w1");
+    const cap1 = computeCapabilityProfile(store.getAssets(), store.acceptedFlagCount());
+    const tier1 = computeReopenTier(store.getAssets(), store.acceptedFlagCount());
+    assert.equal(cap1.level, 1);
 
-    // Same kind, different summary: raw milestone/goal counters rise, capability score does not.
-    store.recordMilestone({ kind: "auth_session", summary: "member session B", source: "w2" }, "w2");
-    const dupSnap = tracker.record(Date.now(), { persist: false });
-    assert.equal(dupSnap.window_delta.milestones, 1);
-    assert.ok(dupSnap.window_delta.goal_score_delta > 0);
-    assert.equal(dupSnap.window_delta.capability_score_delta, 0);
-    assert.equal(dupSnap.window_delta.high_value_increments, 0);
-    const denied = evaluateProgressRenewalGate({
-      snapshot: dupSnap,
-      reasonerVerdict: "narrowing",
-      isMultiFlag: false,
-      bonusesUsed: 0,
-      maxBonuses: 2,
-      remainingHardCapMs: 600_000,
-      remainingGlobalMs: 600_000,
-    });
-    assert.equal(denied.granted, false);
-    assert.equal(denied.reason, "no_high_value_increment");
+    // Same bucket (cookie@target_0), different user: capability score does not inflate
+    store.upsertCredential({ kind: "cookie", principal: "userB", secret: "sess-b", scope: "target_0" }, "w2");
+    const capDup = computeCapabilityProfile(store.getAssets(), store.acceptedFlagCount());
+    assert.equal(capDup.score, cap1.score);
+    assert.equal(computeReopenTier(store.getAssets(), store.acceptedFlagCount()), tier1);
 
-    // A real capability escalation (RCE milestone kind) refreshes the ladder and can renew.
-    store.recordMilestone({ kind: "rce_or_shell", summary: "uid=0 shell", source: "w2" }, "w2");
-    const upgradeSnap = tracker.record(Date.now(), { persist: false });
-    assert.ok(upgradeSnap.window_delta.capability_score_delta > 0);
-    assert.ok(upgradeSnap.window_delta.high_value_increments >= 1);
-    const granted = evaluateProgressRenewalGate({
-      snapshot: upgradeSnap,
-      reasonerVerdict: "breakthrough",
-      isMultiFlag: false,
-      bonusesUsed: 0,
-      maxBonuses: 2,
-      remainingHardCapMs: 600_000,
-      remainingGlobalMs: 600_000,
-    });
-    assert.equal(granted.granted, true);
+    // Real verified foothold pivot (root) escalates both capability level/score and reopen tier
+    store.upsertPivot({ host: "10.0.1.5", access: "root", via: "ssh" }, "w2", { proxyPort: 9999 });
+    const capRoot = computeCapabilityProfile(store.getAssets(), store.acceptedFlagCount());
+    assert.ok(capRoot.score > cap1.score);
+    assert.equal(capRoot.level, 3);
+    assert.notEqual(computeReopenTier(store.getAssets(), store.acceptedFlagCount()), tier1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

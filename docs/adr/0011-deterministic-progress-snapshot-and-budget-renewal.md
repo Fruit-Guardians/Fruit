@@ -1,6 +1,6 @@
 # ADR-0011：确定性进展快照、预算检查点续期与 Team Pass 2 有差别继承
 
-- **状态**：Accepted
+- **状态**：Partially Superseded by [ADR-0013](0013-honest-budget-window-and-semantic-critic-gate.md)（第 3 节 Team Pass 2 有差别继承保留生效；第 1、2、4 节确定性进展快照、单旗隐式续期与正则里程碑已由 ADR-0013 移除）
 - **日期**：2026-12-29
 - **代码锚点**：`src/kernel/progress_snapshot.ts`、`src/kernel/attempt_control.ts`、`src/kernel/scheduler.ts`、`src/strategy/team.ts`、`src/kernel/diagnostics.ts`
 - **验证测试**：`tests/progress_monitoring.test.ts`

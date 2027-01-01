@@ -21,15 +21,15 @@ export function readAcceptedFlagsFromDisk(challengeDir: string, fallback = 0): n
 import { readTailText } from "./utils.js";
 
 export interface ChallengeProgressSnapshot {
-  /** 客观实测目标进展（仅含经外部验证的旗帜、里程碑、立足点、凭据与已验证内网主机；不含未验证的草稿脚本 pocs） */
+  /** 客观实测目标进展（仅含经外部验证的旗帜、立足点、凭据与已验证内网主机；不含正则里程碑与草稿脚本） */
   goalScore: number;
   /** 知识前沿增长：已确认事实与发现端点（独立观测，不自动等价于目标推进） */
   knowledgeScore: number;
 }
 
 /**
- * 客观硬资产快照（仅保留作历史/无判断 Agent 时的保守兜底；主进展裁决已交由自主查阅文件的判断 Agent）：
- * 明确排除未验证的本地脚本文件名 `a.pocs`，杜绝写草稿脚本刷假进展。
+ * 客观硬资产快照（仅保留作传统 Waves 模式无判断 Agent 时的保守兜底）：
+ * 明确排除未验证的本地脚本文件名 `a.pocs` 与正则里程碑，杜绝假进展信号。
  */
 export function computeChallengeProgress(
   store: ChallengeStateStore,
@@ -42,7 +42,6 @@ export function computeChallengeProgress(
     (sum, p) => sum + (p.access === "root" ? 20 : p.access === "user" ? 15 : 8),
     0,
   );
-  const activePrimitives = (a.primitives ?? []).filter((p) => p.epoch === curEpoch).length;
   // 按当前 Epoch 过滤凭据与内网主机，防止跨 Pass 容器重建后旧 Epoch 资产虚假抬高本轮 goalScore
   const activeCredentials = a.credentials.filter((c) => c.epoch === curEpoch || c.epoch === undefined).length;
   const activeInternalHosts = a.internal_hosts.filter((h) => h.epoch === curEpoch).length;
@@ -50,9 +49,7 @@ export function computeChallengeProgress(
   return {
     goalScore:
       store.acceptedFlagCount() * 100 +
-      store.currentEpochMilestoneCount() * 20 +
       pivotAccessWeight +
-      activePrimitives * 10 +
       activeCredentials * 12 +
       activeInternalHosts * 12,
     knowledgeScore: confirmedFacts * 4 + a.endpoints.length * 2,
@@ -151,10 +148,9 @@ export function mergeAttemptWithPriorFailures(opts: {
 export function formatAttemptCompletionLine(opts: {
   summary: ChallengeRunSummary;
   attemptElapsedSec: number;
-  topMilestone?: string;
   willPark: boolean;
 }): string {
-  const { summary, attemptElapsedSec, topMilestone, willPark } = opts;
+  const { summary, attemptElapsedSec, willPark } = opts;
   const cachePct =
     summary.prompt_tokens > 0 ? Math.round((summary.cached_tokens / summary.prompt_tokens) * 100) : 0;
   const extras: string[] = [
@@ -163,7 +159,6 @@ export function formatAttemptCompletionLine(opts: {
     `${formatTokens(summary.prompt_tokens)}${cachePct > 0 ? ` (${cachePct}% cache)` : ""}`,
   ];
   if (summary.resets > 0) extras.push(`${summary.resets} ${summary.resets > 1 ? "waves" : "wave"}`);
-  if (topMilestone && summary.accepted_flags >= summary.flag_count) extras.push(`milestone: ${topMilestone}`);
   if (willPark) extras.push("parked → pass 2");
   const tagSuffix = summary.failure_tags.length > 0 ? `  [${summary.failure_tags.join(",")}]` : "";
   return `${extras.join("  ·  ")}${tagSuffix}`;

@@ -91,14 +91,6 @@ export interface CredentialAsset {
   ts: number;
 }
 
-export interface MilestoneAsset {
-  kind: "rce_or_shell" | "file_leak" | "auth_session" | "flag_file";
-  summary: string;
-  source: string;
-  epoch: number;
-  ts: number;
-}
-
 export interface AttemptAsset {
   endpoint: string;
   method?: string;
@@ -107,15 +99,6 @@ export interface AttemptAsset {
   status?: number;
   body_len?: number;
   source: string;
-  epoch: number;
-  ts: number;
-}
-
-export interface PrimitiveAsset {
-  kind: MilestoneAsset["kind"];
-  command: string;
-  summary: string;
-  workerId: string;
   epoch: number;
   ts: number;
 }
@@ -168,9 +151,7 @@ export interface AssetRegistry {
   pivots?: PivotAsset[];
   forbidden_hosts: string[];
   flags: FlagAsset[];
-  milestones?: MilestoneAsset[];
   attempts?: AttemptAsset[];
-  primitives?: PrimitiveAsset[];
   pocs: string[];
   sync_log: TeamSyncEvent[];
 }
@@ -195,9 +176,6 @@ export interface ProfileConfig {
   contextResetTokens: number;
   maxTurnsWeb: number;
   maxTurnsBinary: number;
-  stage1StallTurns?: number;
-  waveStallTurns?: number;
-  singleFlagProgressBonusSec?: number;
   enableCodemode?: boolean;
   /** 离线评测模式：禁止 Worker 访问公网，仅允许私网靶机与回环 */
   offline?: boolean;
@@ -378,8 +356,6 @@ export interface PinwhyFrontierMetrics {
   deadEnds: number;
   openHypotheses: number;
   openIntents: number;
-  liveMilestones: number;
-  verifiedPrimitives: number;
   discoveredEndpoints: number;
   uniqueAttempts: number;
   supersededDuplicates: number;
@@ -401,6 +377,7 @@ export interface ReasonMarkDeadItem {
 export type ProgressVerdict = "breakthrough" | "narrowing" | "stagnant";
 
 /** 终态复盘观测分类（仅用于诊断，不参与外部验收） */
+/** 历史 run 离线报告兼容类型（新运行不再输出机械进展分类） */
 export type ProgressEndClass = "APPROACHING" | "ACTIVE" | "STALLED";
 
 export interface ReasonIntentSpec {
@@ -525,11 +502,12 @@ export interface DeepSessionResult {
 }
 
 export type CriticTrigger = "pass2_handoff" | "stagnation";
+export type CriticVerdict = "on_track" | "needs_second_opinion";
 
 export interface CriticRunInput {
   trigger: CriticTrigger;
   pass: 1 | 2;
-  /** 可选：当前卡滞上下文摘要（用于 Trigger B 异步停滞分析） */
+  /** 可选：当前工作量节律上下文摘要（用于 Trigger B 异步语义体检） */
   recentSummary?: string;
   /** 可选：外层取消信号，Pass 结束或主动中止时立即中断在途请求 */
   signal?: AbortSignal;
@@ -537,6 +515,8 @@ export interface CriticRunInput {
 
 export interface CriticRunResult {
   ok: boolean;
+  /** 语义体检裁决：Trigger B 判定 `on_track` 时静默放行，绝不打断正在稳步推进的 Lead */
+  verdict?: CriticVerdict;
   briefMarkdown?: string;
   reason?: string;
   durationMs: number;
@@ -570,8 +550,6 @@ export interface TeamSessionContext {
   leadSystemPromptOverride?: string;
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
-  /** 预算检查点回调：由调度器注入基于确定性进展快照的续期评估（team 模式接入统一预算机制） */
-  evaluateBudgetCheckpoint?: (trigger: string) => void;
   getWorkerContextTokens: (workerId: string) => number;
   spawnWorker: (
     workerId: string,
@@ -618,7 +596,6 @@ export interface TeamSessionContext {
         | "all_flags_captured"
         | "finding_recorded"
         | "external_directive"
-        | "milestone"
         | "credential"
         | "pivot"
         | "worker_loop_alert",

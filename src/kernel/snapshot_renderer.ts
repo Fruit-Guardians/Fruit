@@ -321,14 +321,6 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     });
   }
 
-  const activePrimitives = (assets.primitives ?? []).filter((p) => p.epoch === assets.instance_epoch);
-  if (activePrimitives.length) {
-    lines.push(`\n## Verified Primitives (epoch ${assets.instance_epoch} — Reuse Immediately)`);
-    for (const p of activePrimitives.slice(-6)) {
-      lines.push(`- [${p.kind}] ${p.summary}\n  cmd: \`${p.command}\``);
-    }
-  }
-
   if (focusIntentId && g.nodes[focusIntentId]) {
     const adj = new Map<string, Array<{ id: string; rel: string }>>();
     for (const edge of Object.values(g.edges ?? {})) {
@@ -386,14 +378,6 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
       const staleTag =
         c.epoch !== undefined && c.epoch !== assets.instance_epoch ? " (prev-epoch, re-obtain)" : "";
       lines.push(`- [${c.kind}] ${c.principal} / ${c.secret} @ ${c.scope}${staleTag}`);
-    }
-  }
-
-  const activeMilestones = (assets.milestones ?? []).filter((m) => m.epoch === assets.instance_epoch);
-  if (activeMilestones.length) {
-    lines.push(`\n## Live Milestones (epoch ${assets.instance_epoch})`);
-    for (const m of activeMilestones.slice(-10)) {
-      lines.push(`- [${m.kind}] ${m.summary} (${m.source})`);
     }
   }
 

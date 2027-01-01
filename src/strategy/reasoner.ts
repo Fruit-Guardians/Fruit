@@ -320,7 +320,7 @@ export async function runReasoner(
           ...(ctx.meta.previousPlanSummary ? [`Previous Plan: ${ctx.meta.previousPlanSummary}`] : []),
         ]
       : []),
-    `Consolidated Pinwhy Metrics: facts=${metrics.confirmedFacts} | deadEnds=${metrics.deadEnds} | openHypotheses=${metrics.openHypotheses} | openIntents=${metrics.openIntents} | milestones=${metrics.liveMilestones} | primitives=${metrics.verifiedPrimitives} | endpoints=${metrics.discoveredEndpoints}`,
+    `Consolidated Pinwhy Metrics: facts=${metrics.confirmedFacts} | deadEnds=${metrics.deadEnds} | openHypotheses=${metrics.openHypotheses} | openIntents=${metrics.openIntents} | endpoints=${metrics.discoveredEndpoints}`,
     "",
     fileIndex,
     "",

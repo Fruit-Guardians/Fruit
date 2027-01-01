@@ -6,7 +6,6 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { evaluateWaveDecision } from "../src/kernel/attempt_control.js";
 import { computeChallengeProgress, inferDomain } from "../src/kernel/mission_accounting.js";
-import { ProgressTracker } from "../src/kernel/progress_snapshot.js";
 import { detectImageMimeType } from "../src/kernel/vision.js";
 import { parseCliArgs } from "../src/runners/cli.js";
 import {
@@ -255,7 +254,7 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
     assert.ok(files.some((f) => f.endsWith("jwt_exploit.py")));
     assert.equal(files.some((f) => f.endsWith("cookies.txt") || f.endsWith("csrf.json")), false);
 
-    // Verified primitive + attempt ledger + focus subgraph
+    // Attempt ledger + focus subgraph
     store.recordAttempt({
       endpoint: "/api/login",
       method: "POST",
@@ -265,16 +264,9 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
       outcome: "HTTP 403 (42B)",
       source: "sniffer:bash",
     });
-    store.recordPrimitive({
-      kind: "rce_or_shell",
-      command: "curl -s 'http://10.0.0.5:8080/cmd?c=id'",
-      summary: "uid=33(www-data)",
-      workerId: "w1",
-    });
     const intent = store.createIntent("Exploit /admin with cookie", "Use admin session", [factRes.node.id]);
     const snap = store.renderCompactSnapshot(2500, intent.id);
     assert.match(snap, /\[POST\] \/api\/admin\/login \(403\) — WAF blocked/);
-    assert.match(snap, /## Verified Primitives \(epoch 1/);
     assert.match(snap, /## Attempt Ledger \(epoch 1\)/);
     assert.match(snap, new RegExp(`## Focus Subgraph for Intent \\[${intent.id}\\]`));
     assert.match(snap, /\.\.\/s1-p1-w1\/jwt_exploit\.py/);
@@ -331,7 +323,7 @@ test("Cross-epoch IP remapping rewrites stale target IPs cleanly without corrupt
   }
 });
 
-test("Pinwhy consolidateGraph deduplicates hypotheses and promotes live milestones idempotently", () => {
+test("Pinwhy consolidateGraph deduplicates hypotheses idempotently", () => {
   const dir = makeTempDir("fruit-consolidate-");
   try {
     const store = new ChallengeStateStore(dir, {
@@ -346,12 +338,10 @@ test("Pinwhy consolidateGraph deduplicates hypotheses and promotes live mileston
 
     store.recordValidatedNode({ type: "hypothesis", title: "Check /admin JWT bypass", status: "open" });
     store.recordValidatedNode({ type: "hypothesis", title: "  check   /admin jwt bypass ", status: "open" });
-    store.recordMilestone({ kind: "rce_or_shell", summary: "uid=0(root) gid=0(root)", source: "sniffer:bash" }, "w1");
 
     const m1 = store.consolidateGraph("cp1");
     assert.equal(m1.supersededDuplicates, 1);
     assert.equal(m1.openHypotheses, 1);
-    assert.ok(m1.confirmedFacts >= 1);
     assert.equal(m1.frontierSignature.length, 12);
 
     const m2 = store.consolidateGraph("cp2");
@@ -626,7 +616,7 @@ test("Inline live dashboard renders multi-lane trees, clamps width strictly with
         flagCount: 1,
         flagsCollected: 0,
         startedAtMs: nowMs - 130_000,
-        graphStats: { facts: 3, milestones: 0, credentials: 0 },
+        graphStats: { facts: 3, credentials: 0 },
         lanes: {
           "s1-p1-w1": {
             workerId: "s1-p1-w1",
@@ -648,7 +638,7 @@ test("Inline live dashboard renders multi-lane trees, clamps width strictly with
         flagCount: 2,
         flagsCollected: 1,
         startedAtMs: nowMs - 852_000,
-        graphStats: { facts: 8, milestones: 2, credentials: 1 },
+        graphStats: { facts: 8, credentials: 1 },
         lanes: {
           "s2-p1-w2-ex1": {
             workerId: "s2-p1-w2-ex1",
@@ -679,7 +669,7 @@ test("Inline live dashboard renders multi-lane trees, clamps width strictly with
   assert.match(plainJoined, /72\.0% solved/);
   assert.match(plainJoined, /Q: 10 p1 \/ 14 p2/);
   assert.match(plainJoined, /llm ok/);
-  assert.match(plainJoined, /graph F:8 M:2 C:1/);
+  assert.match(plainJoined, /graph F:8 C:1/);
   assert.match(plainJoined, /├─ ex1 \[fast\]/);
   assert.match(plainJoined, /└─ ex2 \[sniper\]/);
   assert.match(plainJoined, /↳ advisor:/);
@@ -759,7 +749,6 @@ test("appendRunEvent and formatChallengeInspectReport aggregate LLM errors, guar
       is_completed: false,
     });
     store.registerContainerEpoch(["10.0.0.9:8080"]);
-    store.recordMilestone({ kind: "file_leak", summary: "/etc/passwd read", source: "sniffer:bash" }, "s1-p1-w1");
     store.createIntent("Test deserialization gadget", "Probe /api/import");
 
     const wDir = store.ensureWorkerDir("s1-p1-w1");
@@ -1197,7 +1186,7 @@ test("Asset denoising filters anonymous/stale cookies and malformed IPs while tr
   }
 });
 
-test("Wave 3 Kernel Correctness: EvidenceGate, StateStore epoch/sibling invariants, Vision magic bytes, Wave narrowing reset, ProgressTracker epoch reanchor, and TerminalUI height/EPIPE safety", () => {
+test("Wave 3 Kernel Correctness: EvidenceGate, StateStore epoch/sibling invariants, Vision magic bytes, Wave narrowing reset, and TerminalUI height/EPIPE safety", () => {
   const dir = makeTempDir("fruit-w3-kernel-");
   try {
     const ctrlDir = path.join(dir, ".control");
@@ -1218,10 +1207,9 @@ test("Wave 3 Kernel Correctness: EvidenceGate, StateStore epoch/sibling invarian
     );
 
     // 2. StateStore: siblingTargetIps enforced without persisting to permanent forbidden_hosts; reused=true bumps epoch on addr change;
-    //    duplicate internal_host returns added:false; ProgressTracker re-anchors on epoch bump
+    //    duplicate internal_host returns added:false
     const ch = { unique_code: "w3-01", name: "W3", description: "", flag_count: 1, correct_flag_count: 0, is_completed: false };
     const store = new ChallengeStateStore(dir, ch);
-    const tracker = new ProgressTracker({ store, startedAtMs: Date.now() - 1000, windowSec: 600 });
 
     const ep1 = store.registerContainerEpoch(["[fd00::10]:8080"], false);
     assert.equal(ep1, 1);
@@ -1244,8 +1232,6 @@ test("Wave 3 Kernel Correctness: EvidenceGate, StateStore epoch/sibling invarian
     const ep2 = store.registerContainerEpoch(["[fd00::20]:9090"], true);
     assert.equal(ep2, 2);
     assert.equal(computeChallengeProgress(store).goalScore, 0);
-    const snapAfterEpoch = tracker.record(Date.now());
-    assert.equal(snapAfterEpoch.vector.goal_score, 0);
 
     const rendered = store.renderCompactSnapshot(2000);
     assert.match(rendered, /\[fd00::20\]:9090/);

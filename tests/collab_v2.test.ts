@@ -1297,9 +1297,7 @@ test("C2-12: Review P2-10, P2-11 & P2-12 — Monotonic step artifacts across LRU
       doomReasons: new Set(),
       log: () => undefined,
       onFlagsUpdated: () => undefined,
-      onMilestoneResetStall: () => undefined,
       extendMultiFlagDeadline: () => undefined,
-      grantSingleFlagMilestoneBonus: () => undefined,
       abortAllChallengeWorkers: () => undefined,
     });
 
@@ -1957,9 +1955,7 @@ test("C2-18: Review R2-7 — HTTP 503 platform response is treated as transientE
       doomReasons: new Set(),
       log: () => undefined,
       onFlagsUpdated: () => undefined,
-      onMilestoneResetStall: () => undefined,
       extendMultiFlagDeadline: () => undefined,
-      grantSingleFlagMilestoneBonus: () => undefined,
       abortAllChallengeWorkers: () => undefined,
     });
 
@@ -3783,7 +3779,78 @@ test("v7 Sparse Critic: parsing, <=2400 char soft card, line-boundary truncation
     assert.match(drainedNotices[0], /Pivot to clean teammate/);
     assert.equal(secondDrain.length, 0, "Drained Critic notice must not repeat on subsequent tool calls");
     assert.equal(fs.existsSync(path.join(store.artifactsDir, "critic_brief_p1_stagnation.md")), true);
-    assert.ok(p1Events.some((e) => e.msg === "team:critic_brief" && e.data?.trigger === "stagnation" && e.data?.ok === true));
+    assert.ok(p1Events.some((e) => e.msg === "team:critic_brief" && e.data?.trigger === "stagnation" && e.data?.ok === true && e.data?.injected === true));
+
+    // 5. Semantic gate: when Critic returns verdict="on_track" on Trigger B, Team stays 100% silent (no [TEAM SYNC], no brief artifact)
+    const onTrackParsed = parseCriticReport(
+      '{"verdict":"on_track","hidden_assumptions":[],"exhausted_paths":[],"orthogonal_hypotheses":[],"dispatch_hint":""}',
+    );
+    assert.ok(onTrackParsed);
+    assert.equal(onTrackParsed!.verdict, "on_track");
+
+    const silentChDir = makeTempDir("fruit-v7-critic-silent-");
+    try {
+      const silentStore = new ChallengeStateStore(silentChDir, ch);
+      const silentEvents: Array<{ msg: string; data?: Record<string, unknown> }> = [];
+      let silentNotices: string[] = [];
+      await runTeamOrchestrator({
+        challenge: ch,
+        challengeDir: silentChDir,
+        store: silentStore,
+        preflight: { ready: true, domain: "web", briefing: "b", downloadedFiles: [] },
+        slotId: 1,
+        pass: 1,
+        maxActiveWorkers: 2,
+        maxWarmWorkers: 4,
+        pass2ForceSniper: false,
+        criticStagnationTurns: 2,
+        criticStagnationMinElapsedMs: 0,
+        criticStagnationMinRemainingMs: 1_000,
+        getDeadlineMs: () => Date.now() + 600_000,
+        consumeContextResetFlag: () => false,
+        getWorkerContextTokens: () => 0,
+        runSparseCritic: async () => ({ ok: true, verdict: "on_track", durationMs: 12, filesInspected: [] }),
+        spawnWorker: async (wid, wOpts) =>
+          ({
+            workerId: wid,
+            isRunning: () => true,
+            canAcceptCommands: () => true,
+            didLastMessageCallTools: () => false,
+            getTurnCount: () => 2,
+            getSessionFile: () => undefined,
+            getLastAssistantText: () => "Done",
+            getLastMessageText: () => "Done",
+            getLastStopReason: () => "stop",
+            wasAbortRequested: () => false,
+            promptAndWait: async () => {
+              wOpts?.getBudgetSuffix?.();
+              wOpts?.getBudgetSuffix?.();
+              await new Promise((r) => setTimeout(r, 30));
+              silentNotices = wOpts?.getExtraTeamSync?.() ?? [];
+              return "Done";
+            },
+            abort: async () => undefined,
+            shutdown: async () => undefined,
+          }) as unknown as PiRpcWorker,
+        concludeWorker: async () => undefined,
+        cleanupWorker: async () => undefined,
+        onWorkerErrorTag: () => undefined,
+        onUiPhase: () => undefined,
+        log: () => undefined,
+        recordEvent: (_l, _s, msg, _k, data) => silentEvents.push({ msg, data }),
+      });
+      assert.equal(silentNotices.length, 0, "on_track Critic verdict MUST NOT inject [TEAM SYNC] notice into Lead");
+      assert.equal(
+        fs.existsSync(path.join(silentStore.artifactsDir, "critic_brief_p1_stagnation.md")),
+        false,
+        "on_track Critic verdict MUST NOT write stagnation brief artifact",
+      );
+      assert.ok(
+        silentEvents.some((e) => e.msg === "team:critic_brief" && e.data?.verdict === "on_track" && e.data?.injected === false),
+      );
+    } finally {
+      fs.rmSync(silentChDir, { recursive: true, force: true });
+    }
   } finally {
     await new Promise<void>((r) => fakeLlm.close(() => r()));
     fs.rmSync(chDir, { recursive: true, force: true });
