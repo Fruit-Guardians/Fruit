@@ -57,7 +57,7 @@ flowchart TD
 - **初始 User 消息按协作模式区分**：
   - **`clean`（独立探索 / 零偏见审计）**：注入目标头、`roDir`、独占 `workerDir`（只读成员标注只读范围）、Preflight 简报、任务目标、`boundaries` 与最多 6 份 `focus_files` 切片；通过**空白上下文 + 单线向 Lead 汇报 + 不主动灌入 `.pinwhy/` 假说**实现认知去锚定，同时依赖统一的 Layer 1 内部文件边界（封锁 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/`）与 Layer 2 并发写隔离（仅可写自身 `workerDir`），**放开对工作区内非内部客观文件（如 Lead 反编译产物 `workers/<lead>/main.asm`）的只读访问**（见 [ADR-0016](../adr/0016-orthogonal-isolation-without-clean-read-jail.md)）。
   - **`team`（协作联调 / `team_fork` 分叉）**：在共享只读 `ro/` 与客观基础设施基础上挂载可见团队花名册与共享 DAG 任务板；通过 `team_fork` 拉起的分支直接经 Pi 原生 `--fork` 继承已闭环历史会话。
-- **Pass 间交接卡（`artifacts/lead_handoff.md`）**：Pass 1 结束未通关时，L0 确定性落盘已派队友结项报告预览/路径指针、轨迹指针与 Lead 结语；Pass 2 首轮自动挂载该交接卡，并执行“有差别继承”——保留已验证 `fact`、有效凭据/客观基建与死胡同清单，只隔离未验证 `hypothesis` 与主观叙事。
+- **Pass 间交接卡与反锚定指针（`artifacts/lead_handoff.md`，见 [ADR-0018](../adr/0018-objective-pass2-artifact-handoff.md)）**：Pass 1 结束未通关时，L0 消费 `warmConclude` 产出的 `artifact_refs`（经安全校验入账 `assets.json`）并确定性落盘 `artifacts/lead_handoff.md`（保留完整文件 `ref:` 指针与可复用产物清单）；Pass 2 首轮执行「有差别继承 + 反锚定去内联」——仅默认内联已验证 `fact`、有效凭据/客观基建、确认死胡同与 ≤10 条客观可复用产物相对路径（不内联 Pass 1 失败长叙事），并将 `lead_handoff.md`（新 Epoch 自动规范化旧容器 IP）作为 1 行按需只读指针挂载。
 - **无损切片指针（`src/kernel/evidence_index.ts`）**：`focus_files` 与信箱 `attachments` 统一经 `judgeReadFileRef()` 解析精确行切片，未标行号的 `exec_*.md` / `live_*.md` / `*.log` / `*.jsonl` 默认挂载**尾部 100 行**（避免头部截断丢掉关键结论）。
 
 ### Depth=1 Subagent 的上下文（`src/kernel/delegation.ts`）

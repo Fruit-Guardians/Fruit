@@ -23,6 +23,7 @@
 | [0015](0015-domain-neutral-prompt-and-progressive-playbooks.md) | 去静态领域猜桶强灌，改为中性底座、按需参考卡片与物理客观工具表 | Accepted | `src/kernel/mission_accounting.ts`, `src/kernel/scope_cross_run.ts`, `src/strategy/pacing.ts`, `src/strategy/preflight/capabilities.ts` |
 | [0016](0016-orthogonal-isolation-without-clean-read-jail.md) | 废除 `clean` 文件系统读监狱，拆分为三层正交隔离边界 | Accepted | `src/kernel/scope_policy.ts`, `src/kernel/collab_mailbox.ts`, `src/pi-extensions/env-and-scope-guard.ts` |
 | [0017](0017-non-destructive-bash-backgrounding.md) | 非破坏性前台转后台 `bash` 执行原语与零轮询结果送达 | Accepted | `src/kernel/bg_jobs.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/pi-extensions/common.ts` |
+| [0018](0018-objective-pass2-artifact-handoff.md) | Pass 2 客观可复用产物指针与交接卡反锚定去内联 | Accepted | `src/kernel/state_store.ts`, `src/kernel/evidence_index.ts`, `src/strategy/conclude.ts`, `src/strategy/team.ts`, `src/strategy/deep.ts` |
 
 ---
 

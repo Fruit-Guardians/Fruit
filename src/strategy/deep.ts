@@ -6,7 +6,8 @@
  * - 禁用粗粒度正则 `stall_reset` 强杀，让 `contextResetTokens`（650k）与真实时间预算成为生命周期边界；
  * - Pass 2 执行「纯净视角重置」：绝不灌入 Pass 1 失败叙事与未验证假设，仅挂载当前 Epoch 客观环境、已验基建与已收 Flag 账本，打破确认偏误。
  */
-import { exportWorkerTraceArtifact } from "../kernel/evidence_index.js";
+import path from "node:path";
+import { collectObjectivePassArtifacts, exportWorkerTraceArtifact } from "../kernel/evidence_index.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { Challenge, DeepSessionContext, DeepSessionResult, PreflightResult } from "../kernel/types.js";
@@ -104,15 +105,29 @@ export function buildDeepInitialPrompt(opts: DeepPromptOptions): {
       "Continue directly from verified facts and artifacts above without re-running already completed baseline steps.",
     );
   } else if (isCleanReset) {
+    const reusable = collectObjectivePassArtifacts({
+      challengeDir: store.challengeDir,
+      workersDir: store.workersDir,
+      artifactRefs: store.getArtifactRefs(),
+      excludeWorkerDir: workerDir,
+      limit: 8,
+    });
     lines.push(
       "",
       "## Clean Fresh-Perspective Reset",
-      "A previous attempt did not collect all required flags. Prior hypotheses and conclusions have been intentionally omitted so you are not anchored to a dead end.",
-      "Peer worker private directories and .pinwhy/ are isolated. Analyze the target and ro/ inputs independently from first principles.",
+      "A previous attempt did not collect all required flags. Prior hypotheses and subjective narratives have been intentionally omitted so you are not anchored to a dead end.",
+      ".pinwhy/ and internal harness files remain isolated; prior attempt scripts/artifacts remain readable on disk ONLY if you choose to inspect and verify them (write only in your own workspace).",
       ...(previousArtifactPath
         ? [`Optional pointer: raw logs from earlier attempts exist under ${store.artifactsDir} (latest: ${previousArtifactPath}) ONLY if you choose to inspect them.`]
         : [`Optional pointer: raw logs from earlier attempts exist under ${store.artifactsDir} ONLY if you choose to inspect them.`]),
     );
+    if (reusable.length > 0) {
+      lines.push("", "## Reusable Prior Artifacts & Scripts (Optional Read-Only — Verify Before Trusting)");
+      for (const item of reusable) {
+        const rel = path.relative(workerDir, path.join(store.challengeDir, item.relPath)).split(path.sep).join("/");
+        lines.push(`- \`${rel}\` (${item.meta})${item.note ? ` — ${item.note}` : ""}`);
+      }
+    }
   }
 
   lines.push(

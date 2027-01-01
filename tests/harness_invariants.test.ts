@@ -1155,6 +1155,10 @@ test("P1-21: clean teammate mounts verified objective credentials without Pinwhy
     assert.match(cleanPrompt, /AlicePass123!/);
     assert.doesNotMatch(cleanPrompt, /SUBJECTIVE_BIAS_HYPOTHESIS_ONLY_SQLI/);
 
+    const p1LeadDir = store.ensureWorkerDir("s1-p1-lead");
+    fs.writeFileSync(path.join(p1LeadDir, "proto_client.py"), "print('client')\n", "utf-8");
+    store.recordArtifactRef("proto_client.py", "s1-p1-lead", "binary RPC framing client");
+
     const handoffRel = writeLeadHandoffArtifact({
       challengeDir: chDir,
       artifactsDir: store.artifactsDir,
@@ -1190,9 +1194,15 @@ test("P1-21: clean teammate mounts verified objective credentials without Pinwhy
       maxWarmWorkers: 8,
       isContextResetRelay: false,
     });
-    assert.match(pass2Prompt, /Prior Pass Lead Handoff/);
-    assert.match(pass2Prompt, /\/api\/export returned 500/);
-    assert.match(pass2Prompt, /\{\{7\*7\}\}/);
+    assert.match(pass2Prompt, /Prior Pass Lead Handoff \(Optional On-Demand Reference/);
+    assert.match(pass2Prompt, /\.\.\/\.\.\/artifacts\/lead_handoff\.md/);
+    assert.match(pass2Prompt, /Reusable Pass 1 Artifacts & Scripts/);
+    assert.match(pass2Prompt, /\.\.\/s1-p1-lead\/proto_client\.py.*binary RPC framing client/);
+    // Anti-anchoring: Pass 1 subjective narrative stays on disk in lead_handoff.md, NOT inlined into Pass 2 initial prompt
+    assert.doesNotMatch(pass2Prompt, /\{\{7\*7\}\}/);
+    const handoffDisk = fs.readFileSync(path.join(store.artifactsDir, "lead_handoff.md"), "utf-8");
+    assert.match(handoffDisk, /\/api\/export returned 500/);
+    assert.match(handoffDisk, /artifacts\/exec_team_s1-p1-w1\.md/);
   } finally {
     fs.rmSync(chDir, { recursive: true, force: true });
   }

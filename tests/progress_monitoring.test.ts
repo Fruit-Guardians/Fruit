@@ -15,6 +15,7 @@ import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import { appendRunEvent, formatChallengeInspectReport, writeRunSummary } from "../src/kernel/report.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import type { Challenge } from "../src/kernel/types.js";
+import { parseConcludeJson, ingestConcludeReport } from "../src/strategy/conclude.js";
 import { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "../src/strategy/team.js";
 import { makeTestProfile } from "./helpers.js";
 
@@ -199,8 +200,59 @@ test("team Pass 1 writes handoff and Pass 2 first prompt preserves verified fact
     assert.match(p2.prompt, /VERIFIED_FACT_PANEL_SQLI/);
     assert.match(p2.prompt, /ADMIN_SECRET_42/);
     assert.match(p2.prompt, /DEAD_END_SSTI_CONFIRMED_FALSE/);
-    assert.match(p2.prompt, /Prior Pass Lead Handoff/);
+    assert.match(p2.prompt, /Prior Pass Lead Handoff \(Optional On-Demand Reference/);
     assert.doesNotMatch(p2.prompt, /UNVERIFIED_OPEN_HYPOTHESIS_MUST_NOT_LEAK/);
+
+    // ADR-0018: warmConclude artifact_refs ingestion validates real files, blocks harness internals, and surfaces workerDir-relative reusable scripts to Pass 2
+    const p1Dir = store.ensureWorkerDir("s1-p1-lead");
+    fs.writeFileSync(path.join(p1Dir, "disasm_main.asm"), "main:\n  ret\n", "utf-8");
+    fs.mkdirSync(path.join(p1Dir, "recon"), { recursive: true });
+    fs.writeFileSync(path.join(p1Dir, "recon", "rpc_client.py"), "import socket\n", "utf-8");
+    fs.mkdirSync(path.join(dir, ".control"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".control", "s1-p1-lead.json"), "{\"workerToken\":\"secret\"}", "utf-8");
+
+    const parsed = parseConcludeJson(
+      JSON.stringify({
+        confirmed_facts: [],
+        credentials: [],
+        internal_hosts: [],
+        dead_ends: [],
+        open_leads: [],
+        artifact_refs: [
+          "disasm_main.asm — objdump disassembly of target binary",
+          { path: "recon/rpc_client.py", note: "working protobuf handshake client" },
+          ".control/s1-p1-lead.json — must be rejected",
+          "../outside_nonexistent.py — must be rejected",
+          "does_not_exist.py",
+        ],
+      }),
+    );
+    assert.ok(parsed);
+    ingestConcludeReport(parsed, store, { proxyPort: 9999 }, "s1-p1-lead", "test_conclude");
+    const savedRefs = store.getArtifactRefs();
+    assert.deepEqual(
+      savedRefs.map((r) => r.path),
+      ["workers/s1-p1-lead/disasm_main.asm", "workers/s1-p1-lead/recon/rpc_client.py"],
+    );
+    assert.equal(savedRefs[0].note, "objdump disassembly of target binary");
+    assert.equal(savedRefs[1].note, "working protobuf handshake client");
+
+    const p2WithRefs = buildTeamLeadInitialPrompt({
+      challenge: ch,
+      challengeDir: dir,
+      store,
+      preflight,
+      workerDir: store.ensureWorkerDir("s1-p2-lead"),
+      pass: 2,
+      segment: 0,
+      maxActiveWorkers: 2,
+      maxWarmWorkers: 3,
+      isContextResetRelay: false,
+    });
+    assert.match(p2WithRefs.prompt, /Reusable Pass 1 Artifacts & Scripts/);
+    assert.match(p2WithRefs.prompt, /\.\.\/s1-p1-lead\/disasm_main\.asm.*objdump disassembly of target binary/);
+    assert.match(p2WithRefs.prompt, /\.\.\/s1-p1-lead\/recon\/rpc_client\.py.*working protobuf handshake client/);
+    assert.doesNotMatch(p2WithRefs.prompt, /\.control\/s1-p1-lead\.json/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

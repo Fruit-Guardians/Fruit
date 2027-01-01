@@ -3075,7 +3075,10 @@ test("C2-23: Dynamic promptAndWait deadline tracks mid-flight extensions, maxTur
     assert.ok(p2Prompt.prompt.includes(longDetail), "Pass 2 preserved fact details >200 chars must not be truncated at 200");
     assert.doesNotMatch(p2Prompt.prompt, /\[f\d+\] Environment bootstrap/, "Boilerplate Environment bootstrap must not consume Pass 2 fact slots");
     assert.match(p2Prompt.prompt, /Container restarted on Pass 2/);
-    assert.doesNotMatch(p2Prompt.prompt, /report_s1-p1-w1_1\.md/, "Unreadable Pass 1 ref tokens must be stripped from clean Pass 2 handoff");
+    assert.match(p2Prompt.prompt, /\.\.\/\.\.\/artifacts\/lead_handoff\.md/, "Pass 2 must expose on-demand pointer to lead_handoff.md");
+    assert.doesNotMatch(p2Prompt.prompt, /confirmed surface/, "Pass 1 failure prose in lead_handoff.md must NOT be inlined into Pass 2 prompt");
+    const handoffAfter = fs.readFileSync(path.join(store.artifactsDir, "lead_handoff.md"), "utf-8");
+    assert.match(handoffAfter, /report_s1-p1-w1_1\.md/, "ADR-0016/0018: real file refs in lead_handoff.md must remain intact on disk");
 
     // 2. Dynamic deadline on PiRpcWorker.promptAndWait: mid-flight extension MUST prevent premature timeout
     const stubPi = new PiRpcWorker({
@@ -3424,9 +3427,15 @@ test("v7 Epoch IP Canonicalizer rewrites stale Pass 1 IPs across Pass 2 facts, d
     assert.ok(p2.prompt.includes("10.0.182.123:8080/debug"), "Critic brief URL must be canonicalized to Epoch 2 IP");
     assert.ok(p2.prompt.includes("[EXPIRED_PRIOR_EPOCH_HOST]"));
     assert.ok(p2.prompt.includes("127.0.0.1:4444"), "Loopback addresses must remain intact");
-    assert.ok(!p2.prompt.includes("artifacts/r1.md"), "Pass 1 (ref: ...) pointer must be stripped from Pass 2 clean-reset prompt");
-    assert.ok(!p2.prompt.includes("exec_team_s1-p1-w2.md"), "Pass 1 `· ref: \\`artifacts/exec_team_*\\`` pointer must be stripped from Pass 2 clean-reset prompt");
-    assert.match(p2.prompt, /EXHAUSTED IN PASS 1 — Reference Only, Do NOT Clone as Primary Plan/);
+    assert.match(p2.prompt, /Prior Pass Lead Handoff \(Optional On-Demand Reference/);
+    assert.match(p2.prompt, /\.\.\/\.\.\/artifacts\/lead_handoff\.md/);
+    assert.ok(!p2.prompt.includes("Analyze binary"), "Pass 1 worker failure narrative must stay on disk, not inlined into Pass 2 prompt");
+    // On-disk lead_handoff.md must have stale Epoch 1 IPs canonicalized while preserving real file ref pointers intact!
+    const canonicalizedHandoff = fs.readFileSync(path.join(store.artifactsDir, "lead_handoff.md"), "utf-8");
+    assert.ok(!canonicalizedHandoff.includes("10.0.182.98"), "On-disk lead_handoff.md must canonicalize stale Epoch 1 IP");
+    assert.ok(canonicalizedHandoff.includes("10.0.182.123:8080/api"), "On-disk lead_handoff.md must rewrite Epoch 1 IP to Epoch 2");
+    assert.ok(canonicalizedHandoff.includes("artifacts/r1.md"), "On-disk lead_handoff.md must preserve real file ref pointers");
+    assert.ok(canonicalizedHandoff.includes("exec_team_s1-p1-w2.md"), "On-disk lead_handoff.md must preserve real exec trace pointers");
     assert.match(p2.prompt, /Optional Independent Critic Brief \(Advisory — Lead Retains Full Autonomy\)/);
   } finally {
     fs.rmSync(chDir, { recursive: true, force: true });

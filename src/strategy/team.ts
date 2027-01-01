@@ -17,7 +17,12 @@ import {
 import type { WaitEventsResponse } from "../kernel/collab_ipc.js";
 import { CollabRuntime } from "../kernel/collab_runtime.js";
 import type { CollabTaskRecord } from "../kernel/collab_tasks.js";
-import { buildChallengeFileIndex, exportWorkerTraceArtifact, writeLeadHandoffArtifact } from "../kernel/evidence_index.js";
+import {
+  buildChallengeFileIndex,
+  collectObjectivePassArtifacts,
+  exportWorkerTraceArtifact,
+  writeLeadHandoffArtifact,
+} from "../kernel/evidence_index.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import { canonicalizePriorEpochText } from "../kernel/snapshot_renderer.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
@@ -174,14 +179,15 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
       "Continue directly from verified facts and artifacts above without repeating completed baseline steps.",
     );
   } else if (isCleanReset) {
-    // 有差别继承：保留已验证事实、有效凭据、客观基建与死胡同清单（已在上方基建与下方块中挂载），
-    // 仅丢弃未验证 hypothesis 与主观叙事，既避免从零重学已证事实，也保留 clean reset 去锚定的原意。
+    // 有差别继承 + 反锚定按需交接（ADR-0016 / ADR-0018）：
+    // - 默认仅内联客观已验事实、有效凭据、确认死胡同与可复用文件路径索引（<=10 条，绝不内联 4KB Pass 1 失败长叙事）；
+    // - 磁盘上的 Pass 1 产物与 `artifacts/lead_handoff.md` 保留可读指针（不再正则撕毁路径），并同步对旧 Epoch 容器 IP 做规范化改写。
     lines.push(
       "",
       "## Clean Fresh-Perspective Reset (Pass 2)",
-      "Pass 1 did not capture all required flags. Unverified Pass 1 hypotheses, subjective narratives, and Pass 1 workspaces/artifacts are intentionally isolated so you are not anchored to a dead end.",
+      "Pass 1 did not capture all required flags. Unverified Pass 1 hypotheses and subjective narratives are intentionally omitted from this initial prompt so you are not anchored to a dead end.",
       "Verified facts, valid credentials, objective infrastructure, and confirmed dead-ends from Pass 1 are preserved below — do not waste budget re-learning them.",
-      `Analyze the target and ${store.roDir} independently from first principles for the remaining attack surface. Your own Pass 2 teammates' workspaces and reports remain accessible to you.`,
+      `Analyze the target and ${store.roDir} independently from first principles. Pass 1 workspace scripts/artifacts remain readable on disk if you choose to inspect or reuse them (write ONLY inside your own workspace), but remember Pass 1 failed to solve — verify any reused script, offset, or assumption before trusting it.`,
     );
 
     const graph = replay(challengeDir);
@@ -218,28 +224,45 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
         lines.push(canonicalizePriorEpochText(rawLine, assets));
       }
     }
+
+    const toWorkerRel = (relFromChallenge: string): string =>
+      path.relative(workerDir, path.join(challengeDir, relFromChallenge)).split(path.sep).join("/");
+
+    const reusableArtifacts = collectObjectivePassArtifacts({
+      challengeDir,
+      workersDir: store.workersDir,
+      artifactRefs: store.getArtifactRefs(),
+      excludeWorkerDir: workerDir,
+      limit: 10,
+    });
+    if (reusableArtifacts.length > 0) {
+      lines.push("", "## Reusable Pass 1 Artifacts & Scripts (Optional Read-Only — Verify Before Trusting)");
+      for (const item of reusableArtifacts) {
+        const notePart = item.note ? ` — ${canonicalizePriorEpochText(item.note, assets)}` : "";
+        lines.push(`- \`${toWorkerRel(item.relPath)}\` (${item.meta})${notePart}`);
+      }
+    }
+
     try {
       const handoffPath = path.join(store.artifactsDir, "lead_handoff.md");
       if (fs.existsSync(handoffPath)) {
-        // 剥离 Pass 1 不可读文件路径指针（CleanContext 禁止读取历史 Pass 文件，兼容 `(ref: ...)` 与 `· ref: \`artifacts/...\`` 两种格式），并改写旧 Epoch IP 防跨轮次污染
-        const rawHandoff = canonicalizePriorEpochText(
-          fs
-            .readFileSync(handoffPath, "utf-8")
-            .replace(/\s*\(ref:[^)]*\)/gi, "")
-            .replace(/\s*·\s*ref:\s*`[^`]*`/gi, "")
-            .replace(/\s*\bref:\s*`[^`]*`/gi, "")
-            .trim()
-            .slice(0, 4200),
-          assets,
-        );
-        if (rawHandoff) {
-          lines.push(
-            "",
-            "## Prior Pass Lead Handoff (EXHAUSTED IN PASS 1 — Reference Only, Do NOT Clone as Primary Plan)",
-            "Pass 1 timed out or stalled on the paths below. Use this solely to avoid repeating already-exhausted avenues; form your own primary strategy from first principles.",
-            rawHandoff,
-          );
+        const rawOnDisk = fs.readFileSync(handoffPath, "utf-8");
+        // 若 Pass 2 重开容器进入新 Epoch，原地规范化交接卡中的旧容器 IP（保留所有真实文件 ref 指针），确保按需 read 零旧 IP 污染
+        if ((assets.instance_epoch ?? 1) > 1 && rawOnDisk.trim()) {
+          const canonicalized = canonicalizePriorEpochText(rawOnDisk, assets);
+          if (canonicalized !== rawOnDisk) {
+            atomicWriteFileSync(handoffPath, canonicalized);
+          }
         }
+        const handoffRel = toWorkerRel("artifacts/lead_handoff.md");
+        const handoffLines = rawOnDisk ? rawOnDisk.split("\n").length : 0;
+        const handoffKb = (Buffer.byteLength(rawOnDisk, "utf-8") / 1024).toFixed(1);
+        lines.push(
+          "",
+          "## Prior Pass Lead Handoff (Optional On-Demand Reference — Do NOT Anchor Primary Plan)",
+          `- Full Pass 1 worker receipts, artifact pointers, and tested frontier are archived at \`${handoffRel}\` (${handoffKb}KB, ${handoffLines}L).`,
+          "- Read it on demand ONLY if you want to check already-exhausted avenues; form your own primary strategy from first principles.",
+        );
       }
     } catch {
       // 交接卡不可读不阻断 Pass 2 启动
@@ -859,8 +882,14 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
   const shouldParkForPass2 = isFlagMode && pass === 1 && !allFlagsCaptured();
   const stats = runtime.getStats();
 
-  // Team 模式 Pass 1 未通关时确定性落盘交接卡，供 Pass 2 首轮挂载“前沿 + 已排雷方向”
+  // Team 模式 Pass 1 未通关时确定性落盘交接卡（含客观可复用产物清单），供 Pass 2 按需只读查阅
   if (pass === 1 && store.acceptedFlagCount() < ch.flag_count) {
+    const reusableArtifacts = collectObjectivePassArtifacts({
+      challengeDir,
+      workersDir: store.workersDir,
+      artifactRefs: store.getArtifactRefs(),
+      limit: 12,
+    });
     writeLeadHandoffArtifact({
       challengeDir,
       artifactsDir: store.artifactsDir,
@@ -868,7 +897,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
       acceptedFlags: store.acceptedFlagCount(),
       flagCount: ch.flag_count,
       leadStatus: exitReason,
-      rationale: `Team Lead Pass 1 finished (${exitReason}); teammates spawned=${stats.spawns}, forks=${stats.forks}, messages=${stats.messages}. Verified facts, credentials and dead-ends are preserved in the Pass 2 first prompt.`,
+      rationale: `Team Lead Pass 1 finished (${exitReason}); teammates spawned=${stats.spawns}, forks=${stats.forks}, messages=${stats.messages}. Verified facts, credentials, dead-ends, and reusable artifact pointers are preserved for Pass 2.`,
       workers: runtime
         .listMemberSnapshots()
         .slice(-12)
@@ -883,6 +912,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           report_preview: m.last_report_preview,
           report_path: m.last_report_path,
         })),
+      reusableArtifacts,
     });
   }
 

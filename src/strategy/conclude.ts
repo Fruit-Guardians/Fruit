@@ -14,7 +14,7 @@ Based strictly on what you directly observed in this session, output ONLY a sing
   "dead_ends": [{ "title": "specific tried method ruled out", "detail": "why ruled out", "evidence_artifact": "artifact path or response proof", "excluded_scope": "exact payloads/params/encodings/conditions tested — NEVER claim an entire endpoint/vulnerability class is dead from partial trials", "failure_class": "access_denied|unmet_precondition|no_observable_effect|input_rejected", "target_scope": "affected service/host/endpoint/component identifier" }],
   "blocking_anomalies": [{ "title": "unexplained expected-vs-observed discrepancy", "detail": "why this blocks progress", "expected": "expected behavior", "observed": "observed behavior", "evidence_artifact": "artifact path or response proof" }],
   "open_leads": [{ "title": "promising next angle", "detail": "concrete next step" }],
-  "artifact_refs": ["relative or absolute artifact paths created"]
+  "artifact_refs": ["path/to/reusable_script_or_disasm — optional 1-line objective purpose (e.g. client script, disassembly)"]
 }
 Rules:
 - Every confirmed_fact and dead_end MUST include a real evidence_artifact (file path or verbatim response digest). Claims without evidence will be automatically downgraded to hypotheses.
@@ -230,6 +230,20 @@ export function ingestConcludeReport(
       confidence: "suspected",
       author: workerId,
     });
+  }
+
+  // 真实消费 artifact_refs（经 ChallengeStateStore 强验落盘且非内部文件后入账，供后续 Pass 按需复用脚本/反编译文件）
+  for (const rawRef of report.artifact_refs ?? []) {
+    if (!rawRef) continue;
+    if (typeof rawRef === "object" && typeof rawRef.path === "string") {
+      store.recordArtifactRef(rawRef.path, workerId, typeof rawRef.note === "string" ? rawRef.note : undefined);
+      continue;
+    }
+    if (typeof rawRef === "string") {
+      const m = /^([^\s—–|]+(?:\s+[^\s—–|]+)*?)\s+(?:—|–|--|\|)\s+(.+)$/.exec(rawRef.trim());
+      if (m) store.recordArtifactRef(m[1], workerId, m[2]);
+      else store.recordArtifactRef(rawRef, workerId);
+    }
   }
 
   store.addGlobalCheckpoint(

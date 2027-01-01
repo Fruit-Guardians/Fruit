@@ -8,7 +8,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readBoundedLineRange, readBoundedTailLines, scanJsonlFile } from "./jsonl_stream.js";
-import type { FrontierCoverageSummary, WorkerExecutionReceipt } from "./types.js";
+import { isHarnessInternalPath } from "./scope_policy.js";
+import type { ArtifactRefAsset, FrontierCoverageSummary, WorkerExecutionReceipt } from "./types.js";
 import { sanitizeInlineText } from "./ui.js";
 import { atomicWriteFileSync } from "./utils.js";
 
@@ -653,10 +654,134 @@ export function formatReceiptHighlight(receipt: WorkerExecutionReceipt): string 
   return sanitizeInlineText(parts.join(" | ") || `${receipt.tool_calls} tool calls`, 140);
 }
 
+const REUSABLE_ARTIFACT_EXTS = new Set([
+  ".py",
+  ".sh",
+  ".js",
+  ".ts",
+  ".c",
+  ".h",
+  ".cpp",
+  ".cc",
+  ".go",
+  ".rs",
+  ".java",
+  ".sage",
+  ".sol",
+  ".asm",
+  ".s",
+  ".md",
+]);
+
+export interface ObjectiveArtifactEntry {
+  relPath: string;
+  meta: string;
+  note?: string;
+}
+
 /**
- * 确定性落盘 Pass 间交接卡 `artifacts/lead_handoff.md`（<=3.6KB）：
- * Pass 1 结束未通关时固化已派 Worker 回执精华、覆盖账本与 Lead 结语，
- * 让 Pass 2 新 Lead（尤其是跨家族 Sniper）首轮即从前沿接续，避免重踩 Pass 1 排雷路径。
+ * 汇总前序 Pass 留存在磁盘上的客观可复用产物指针（优先消费 `warmConclude` 显式声明并核验过的 `artifact_refs`，
+ * 再补充扫描 `workers/` 下的代码/反编译/分析脚本）：
+ * - 严格过滤 Layer 1 内部文件、`.pi-agent`/`.pi-sessions`/`bg_jobs` 与当前 `excludeWorkerDir`；
+ * - 仅返回真实存在文件的路径、体积/行数与简短客观标注，绝不夹带长篇主观推论。
+ */
+export function collectObjectivePassArtifacts(opts: {
+  challengeDir: string;
+  workersDir: string;
+  artifactRefs?: ArtifactRefAsset[];
+  excludeWorkerDir?: string;
+  limit?: number;
+}): ObjectiveArtifactEntry[] {
+  const root = resolveChallengeRoot(opts.challengeDir);
+  const limit = Math.max(1, opts.limit ?? 10);
+  const excludeReal = opts.excludeWorkerDir
+    ? (() => {
+        try { return fs.realpathSync(opts.excludeWorkerDir); } catch { return path.resolve(opts.excludeWorkerDir); }
+      })()
+    : null;
+  const isExcluded = (realAbs: string): boolean => {
+    if (excludeReal && (realAbs === excludeReal || realAbs.startsWith(excludeReal + path.sep))) return true;
+    if (isHarnessInternalPath(realAbs, opts.challengeDir, opts.challengeDir)) return true;
+    return false;
+  };
+
+  const results: ObjectiveArtifactEntry[] = [];
+  const seen = new Set<string>();
+
+  // 1. 优先采用经 Conclude 显式提炼且真实落盘的 artifact_refs
+  for (const ref of [...(opts.artifactRefs ?? [])].sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))) {
+    if (results.length >= limit) break;
+    const safe = resolveSafeChallengePath(opts.challengeDir, ref.path);
+    if (!safe || isExcluded(safe.absPath)) continue;
+    try {
+      if (!fs.statSync(safe.absPath).isFile()) continue;
+    } catch {
+      continue;
+    }
+    const relPosix = safe.relPath.split(path.sep).join("/");
+    if (seen.has(relPosix) || relPosix === "assets.json" || relPosix === "artifacts/lead_handoff.md") continue;
+    seen.add(relPosix);
+    results.push({
+      relPath: relPosix,
+      meta: formatMeta(safe.absPath),
+      ...(ref.note ? { note: sanitizeInlineText(ref.note, 100) } : {}),
+    });
+  }
+
+  // 2. 确定性补充扫描 workers/ 内代码/反编译/分析文件（深度 <= 2，跳过 bg_jobs 与隐藏目录）
+  if (results.length < limit && fs.existsSync(opts.workersDir)) {
+    const scanned: Array<{ relPosix: string; absPath: string; mtimeMs: number }> = [];
+    const scanDir = (cur: string, depth: number): void => {
+      if (depth > 2) return;
+      let entries: fs.Dirent[];
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        if (e.name.startsWith(".") || e.name === "node_modules" || e.name === "bg_jobs" || e.name === "__pycache__") continue;
+        const full = path.join(cur, e.name);
+        if (e.isDirectory()) {
+          scanDir(full, depth + 1);
+          continue;
+        }
+        if (!e.isFile()) continue;
+        const ext = path.extname(e.name).toLowerCase();
+        if (!REUSABLE_ARTIFACT_EXTS.has(ext)) continue;
+        try {
+          const real = fs.realpathSync(full);
+          if (real !== root && !real.startsWith(root + path.sep)) continue;
+          if (isExcluded(real)) continue;
+          const st = fs.statSync(real);
+          if (st.size === 0) continue;
+          const relPosix = path.relative(root, real).split(path.sep).join("/");
+          if (!seen.has(relPosix)) scanned.push({ relPosix, absPath: real, mtimeMs: st.mtimeMs });
+        } catch {
+          // Ignore disappeared file
+        }
+      }
+    };
+    try {
+      for (const wd of fs.readdirSync(opts.workersDir, { withFileTypes: true })) {
+        if (!wd.isDirectory() || wd.name.startsWith(".")) continue;
+        scanDir(path.join(opts.workersDir, wd.name), 0);
+      }
+    } catch {
+      // Ignore unreadable workersDir
+    }
+    scanned.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const item of scanned) {
+      if (results.length >= limit) break;
+      if (seen.has(item.relPosix)) continue;
+      seen.add(item.relPosix);
+      results.push({ relPath: item.relPosix, meta: formatMeta(item.absPath) });
+    }
+  }
+
+  return results;
+}
+
+/**
+ * 确定性落盘 Pass 间交接卡 `artifacts/lead_handoff.md`（<=4.8KB）：
+ * Pass 1 结束未通关时固化已派 Worker 回执精华、客观可复用产物路径与覆盖账本；
+ * Pass 2 按需只读查阅，避免把 Pass 1 失败长叙事直接硬塞进 Pass 2 首轮造成锚定偏误（ADR-0018）。
  */
 export function writeLeadHandoffArtifact(opts: {
   challengeDir: string;
@@ -678,6 +803,7 @@ export function writeLeadHandoffArtifact(opts: {
     report_path?: string;
     receipt?: WorkerExecutionReceipt;
   }>;
+  reusableArtifacts?: ObjectiveArtifactEntry[];
   frontier?: FrontierCoverageSummary;
 }): string | undefined {
   try {
@@ -701,6 +827,12 @@ export function writeLeadHandoffArtifact(opts: {
           : "no receipt";
       lines.push(`- \`${w.worker_id}\` [${w.tier}/${w.status}, ${w.turns}t] **${sanitizeInlineText(w.title, 60)}** — ${hi} · ref: \`${ref}\``);
     }
+    if (opts.reusableArtifacts && opts.reusableArtifacts.length > 0) {
+      lines.push("", "## Reusable Artifacts & Scripts (Verify Before Trusting)");
+      for (const a of opts.reusableArtifacts.slice(0, 12)) {
+        lines.push(`- \`${a.relPath}\` (${a.meta})${a.note ? ` — ${sanitizeInlineText(a.note, 100)}` : ""}`);
+      }
+    }
     if (opts.frontier && (opts.frontier.tested_endpoints.length > 0 || opts.frontier.anomalous_surfaces.length > 0)) {
       lines.push("", "## Global Tested Frontier");
       if (opts.frontier.tested_endpoints.length > 0) {
@@ -713,7 +845,7 @@ export function writeLeadHandoffArtifact(opts: {
         lines.push(`- **Infrastructure**: creds=${opts.frontier.verified_credentials}, shared_ptys=[${opts.frontier.shared_ptys.join(", ") || "none"}]`);
       }
     }
-    const content = lines.join("\n").slice(0, 3600) + "\n";
+    const content = lines.join("\n").slice(0, 4800) + "\n";
     atomicWriteFileSync(fullPath, content);
     const realFull = fs.realpathSync(fullPath);
     return path.relative(resolveChallengeRoot(opts.challengeDir), realFull);

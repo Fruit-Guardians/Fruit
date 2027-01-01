@@ -139,6 +139,13 @@ export interface TeamSyncEvent {
   summary: string;
 }
 
+export interface ArtifactRefAsset {
+  path: string;
+  note?: string;
+  author: string;
+  ts: number;
+}
+
 export interface AssetRegistry {
   unique_code: string;
   instance_epoch: number;
@@ -153,6 +160,7 @@ export interface AssetRegistry {
   flags: FlagAsset[];
   attempts?: AttemptAsset[];
   pocs: string[];
+  artifact_refs?: ArtifactRefAsset[];
   sync_log: TeamSyncEvent[];
 }
 
@@ -348,7 +356,7 @@ export interface ConcludeReport {
     evidence_artifact?: string;
   }>;
   open_leads: Array<{ title: string; detail: string }>;
-  artifact_refs: string[];
+  artifact_refs: Array<string | { path: string; note?: string }>;
 }
 
 export interface PinwhyFrontierMetrics {

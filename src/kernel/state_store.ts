@@ -27,6 +27,7 @@ import {
   type HotColdPartition,
 } from "./snapshot_renderer.js";
 import type {
+  ArtifactRefAsset,
   AssetRegistry,
   AttemptAsset,
   Challenge,
@@ -46,6 +47,7 @@ import {
   sanitizeBoardWrite,
   type ScopeCheckContext,
 } from "./verifier_gate.js";
+import { isHarnessInternalPath } from "./scope_policy.js";
 
 export { partitionHotColdNodes, type HotColdPartition };
 
@@ -136,6 +138,7 @@ export class ChallengeStateStore {
       flags: [],
       attempts: [],
       pocs: [],
+      artifact_refs: [],
       sync_log: [],
     });
 
@@ -154,6 +157,7 @@ export class ChallengeStateStore {
         this.assets.flags ??= [];
         this.assets.attempts ??= [];
         this.assets.pocs ??= [];
+        this.assets.artifact_refs ??= [];
         this.assets.sync_log ??= [];
       } catch {
         // 磁盘损坏时备份原文件并自愈初始化，绝不因单题残缺 assets.json 阻断续跑
@@ -523,6 +527,57 @@ export class ChallengeStateStore {
     this.pushTeamSync(workerId, `New PoC artifact: ${pocPath}`);
     this.saveAssets();
     return true;
+  }
+
+  /**
+   * 校验并登记可复用一手产物指针（如反编译源码、协议客户端脚本、逆向分析记录）：
+   * - 强验路径真实存在、为普通文件、严格落在 `challengeDir` 内且非 Layer 1 框架内部文件；
+   * - 优先按 `workers/<workerId>/` 解析相对路径，再回退 `challengeDir`，统一存为 POSIX 相对路径供跨 Pass 安全查阅。
+   */
+  recordArtifactRef(rawPath: string, workerId: string, note?: string): string | null {
+    const cleaned = rawPath.trim().replace(/^`+|`+$/g, "");
+    if (!cleaned || cleaned.includes("\0")) return null;
+    const rootReal = (() => {
+      try { return fs.realpathSync(this.challengeDir); } catch { return path.resolve(this.challengeDir); }
+    })();
+    const candidates = path.isAbsolute(cleaned)
+      ? [path.resolve(cleaned)]
+      : [path.resolve(this.workersDir, workerId, cleaned), path.resolve(this.challengeDir, cleaned)];
+    let resolvedReal: string | null = null;
+    for (const c of candidates) {
+      try {
+        const real = fs.realpathSync(c);
+        if (real !== rootReal && real.startsWith(rootReal + path.sep) && fs.statSync(real).isFile()) {
+          resolvedReal = real;
+          break;
+        }
+      } catch {
+        // Try next candidate
+      }
+    }
+    if (!resolvedReal) return null;
+    if (isHarnessInternalPath(resolvedReal, this.challengeDir, this.challengeDir)) return null;
+    const relPosix = path.relative(rootReal, resolvedReal).split(path.sep).join("/");
+    if (!relPosix || relPosix === "assets.json" || relPosix === "artifacts/lead_handoff.md") return null;
+
+    this.assets.artifact_refs ??= [];
+    const cleanNote = note?.replace(/\s+/g, " ").trim().slice(0, 120) || undefined;
+    const existing = this.assets.artifact_refs.find((a) => a.path === relPosix);
+    if (existing) {
+      if (cleanNote && !existing.note) existing.note = cleanNote;
+      existing.ts = Date.now();
+    } else {
+      this.assets.artifact_refs.push({ path: relPosix, ...(cleanNote ? { note: cleanNote } : {}), author: workerId, ts: Date.now() });
+      if (this.assets.artifact_refs.length > 32) {
+        this.assets.artifact_refs.splice(0, this.assets.artifact_refs.length - 32);
+      }
+    }
+    this.saveAssets();
+    return relPosix;
+  }
+
+  getArtifactRefs(): ArtifactRefAsset[] {
+    return this.assets.artifact_refs ?? [];
   }
 
   recordFlag(flagValue: string, status: FlagAsset["status"], source: string, workerId: string): boolean {
