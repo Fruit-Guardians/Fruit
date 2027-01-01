@@ -103,6 +103,8 @@ export interface SpawnWorkerOpts {
   getBudgetSuffix?: () => string;
   /** 可选附加 `[TEAM SYNC]` 行提供器（仅针对当前 Worker 消费，如 Lead 专属异步 Critic 软提示，绝不污染 clean 队友） */
   getExtraTeamSync?: () => string[];
+  /** 可选：为同会话压缩重注当前活跃团队池与共享任务板快照（仅 Lead 传入） */
+  getCompactionTeamContext?: () => string;
 }
 
 export interface TaskSessionSharedRegistries {

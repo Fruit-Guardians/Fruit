@@ -447,6 +447,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         systemPromptOverride:
           ctx.leadSystemPromptOverride ?? buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline }),
         getExtraTeamSync: () => pendingLeadTeamSyncNotices.splice(0),
+        getCompactionTeamContext: () =>
+          formatRelayTeamRosterBlock(runtime.listMemberSnapshots(), runtime.taskBoard.listTasks()),
         getBudgetSuffix: () => {
           leadToolTicks += 1;
           const outcomeMark = store.acceptedFlagCount() + recordedFindingsCount;

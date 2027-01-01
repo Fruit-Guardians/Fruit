@@ -20,6 +20,7 @@ import {
   runWorkerWithAnnouncedContinue as execWorkerWithAnnouncedContinue,
 } from "./attempt_control.js";
 import { createWorkerIpcCallbacks } from "./challenge_ipc.js";
+import { buildCompactionRehydrationBlock } from "./compaction_policy.js";
 import { createDelegateHandler } from "./delegation.js";
 import {
   AttemptLease,
@@ -30,6 +31,7 @@ import {
 } from "./lifecycle.js";
 import { computeFailureTags, inferDomain } from "./mission_accounting.js";
 import { PiRpcWorker } from "./pi_runner.js";
+import { listSharedPtySessions } from "./pty_tool.js";
 import { appendRunEvent, type RunEventKind } from "./report.js";
 import {
   DEFAULT_SYSTEM_PROMPT,
@@ -355,6 +357,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           collabMode: workerOpts?.collabMode,
           ...(workerOpts?.readOnly ? { readOnly: true } : {}),
           maxTurns: workerOpts?.maxTurns,
+          contextResetTokens: opts.profile.contextResetTokens,
           piBinary: opts.piBinary,
           onEvent: !isSubagent
             ? (rec) => {
@@ -493,6 +496,56 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             if (payload.kind === "doom_loop_stop") {
               intentionalAbortWorkers.add(workerId);
             }
+            // Pi 原生同会话压缩完成：立即清零 L2 掩码切点并记录遥测，绝不打断或杀死当前会话
+            if (payload.kind === "compaction_done") {
+              const tokensBefore = Number(payload.tokensBefore ?? 0);
+              const reason = String(payload.reason ?? "threshold");
+              opts.proxy.resetWorkerMaskState(workerId);
+              emitLog(
+                "INFO",
+                ch.unique_code,
+                `COMPACT (${Math.round(tokensBefore / 1000)}k, ${reason}) completed in-session on ${workerId}`,
+                {
+                  kind: "guard",
+                  data: {
+                    guard: "in_session_compaction",
+                    worker: workerId,
+                    reason,
+                    tokens_before: tokensBefore,
+                    pass,
+                  },
+                },
+              );
+              return { accepted: true };
+            }
+            // 仅当原生压缩连续失败熔断或达到单进程次数上限时，才降级为应急安全换段（防止无限压缩死循环）
+            if (payload.kind === "compaction_circuit_open") {
+              const reason = String(payload.reason ?? "circuit_open");
+              const tokensBefore = Number(payload.tokensBefore ?? 0);
+              emitLog(
+                "RESET",
+                ch.unique_code,
+                `COMPACT-BREAKER (${reason}, ${Math.round(tokensBefore / 1000)}k) aborting ${workerId} for fallback relay`,
+                {
+                  kind: "guard",
+                  data: {
+                    guard: "ctx_reset",
+                    worker: workerId,
+                    reason: `compaction_circuit_open:${reason}`,
+                    ctx_tokens: tokensBefore,
+                    limit: opts.profile.contextResetTokens,
+                    pass,
+                  },
+                },
+              );
+              contextResetCount += 1;
+              if (workerOpts?.collabRole !== "member") {
+                lastRunHitContextReset = true;
+              }
+              intentionalAbortWorkers.add(workerId);
+              void worker.abort();
+              return { accepted: true };
+            }
             const res = await onAsset(payload);
             const kind = String(payload.kind ?? "");
             if (res.accepted && (kind === "credential" || kind === "pivot")) {
@@ -502,27 +555,13 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           },
           onDelegate: !isSubagent && workerOpts?.collabRole !== "member" ? handleDelegate : undefined,
           onCollab: workerOpts?.onCollab,
-          onContextThreshold: !isSubagent
-            ? (wid, ctxTokens) => {
-                emitLog("RESET", ch.unique_code, `CTX-RESET (${Math.round(ctxTokens / 1000)}k) aborting ${wid} for warm Conclude`, {
-                  kind: "guard",
-                  data: {
-                    guard: "ctx_reset",
-                    worker: wid,
-                    ctx_tokens: ctxTokens,
-                    limit: opts.profile.contextResetTokens,
-                    pass,
-                  },
-                });
-                contextResetCount += 1;
-                // 仅非 member 主控（Lead / Deep / Wave）触发上限时才标记主会话接力，防止队友超限误触发 Lead 重置
-                if (workerOpts?.collabRole !== "member") {
-                  lastRunHitContextReset = true;
-                }
-                intentionalAbortWorkers.add(wid);
-                void worker.abort();
-              }
-            : undefined,
+          getCompactionState: () =>
+            buildCompactionRehydrationBlock({
+              challenge: ch,
+              store,
+              sharedPtys: listSharedPtySessions(ch.unique_code),
+              teamRosterBlock: workerOpts?.getCompactionTeamContext?.(),
+            }),
           getTeamSync: () => {
             const base = store.drainTeamSync(workerId);
             const extra = workerOpts?.getExtraTeamSync?.() ?? [];

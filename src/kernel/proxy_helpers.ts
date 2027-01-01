@@ -5,6 +5,7 @@
  * - 带超时的上游响应体读取，避免非流式/重试错体卡死代理线程。
  */
 import type http from "node:http";
+import type { LlmUsageRecord } from "./types.js";
 
 export const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024;
 export const MAX_PROXY_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -371,4 +372,77 @@ export function applyObservationMasking(
   });
 
   return { messages: out, maskedCount, savedChars };
+}
+
+/** 构造代理失败遥测记录（供 `llm_proxy.ts` 落盘 `llm_proxy.jsonl`） */
+export function buildProxyFailureRecord(opts: {
+  workerId: string;
+  role: LlmUsageRecord["role"];
+  model: string;
+  status: number;
+  errText: string;
+  totalMs: number;
+  pass?: number;
+  retries: number;
+  isFallback: boolean;
+  guards: Set<string>;
+}): LlmUsageRecord {
+  const errMax = process.env.FRUIT_DEBUG === "1" ? 400 : 160;
+  const errSnippet = opts.errText.replace(/\s+/g, " ").trim().slice(0, errMax) || `http_${opts.status}`;
+  return {
+    ts: Date.now(),
+    workerId: opts.workerId,
+    role: opts.role,
+    model: opts.model,
+    keyIndex: -1,
+    status: opts.status,
+    prompt_tokens: 0,
+    cached_tokens: 0,
+    completion_tokens: 0,
+    ttft_ms: 0,
+    total_ms: opts.totalMs,
+    finish_reason: "error",
+    ...(opts.pass ? { pass: opts.pass } : {}),
+    ...(opts.retries > 0 ? { retries: opts.retries } : {}),
+    ...(opts.isFallback ? { fallback: true } : {}),
+    ...(opts.guards.size > 0 ? { guards: Array.from(opts.guards) } : {}),
+    error: errSnippet,
+  };
+}
+
+export interface UpstreamTargetSpec {
+  baseUrl: string;
+  keys: string[];
+  overrideModel?: string;
+  attempts: number;
+  isFallback: boolean;
+}
+
+/** 构造有序容灾上游目标链：主上游（多 Key 轮询）优先，失败后在首字节前无损切入备用供应商/模型 */
+export function buildUpstreamTargets(opts: {
+  activeBaseUrl: string;
+  activeKeys: string[];
+  totalAttempts: number;
+  fallbackBaseUrl?: string;
+  fallbackApiKey?: string;
+  fallbackModel?: string;
+}): UpstreamTargetSpec[] {
+  const targets: UpstreamTargetSpec[] = [
+    {
+      baseUrl: opts.activeBaseUrl,
+      keys: opts.activeKeys,
+      attempts: opts.totalAttempts,
+      isFallback: false,
+    },
+  ];
+  if (opts.fallbackBaseUrl || opts.fallbackModel) {
+    targets.push({
+      baseUrl: opts.fallbackBaseUrl || opts.activeBaseUrl,
+      keys: opts.fallbackApiKey ? [opts.fallbackApiKey] : opts.activeKeys,
+      overrideModel: opts.fallbackModel,
+      attempts: 1,
+      isFallback: true,
+    });
+  }
+  return targets;
 }

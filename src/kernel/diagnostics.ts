@@ -37,6 +37,7 @@ export interface RunDiagnostics {
     peakTokensMax: number | null;
     resetLimit: number | null;
     ctxResetCount: number;
+    compactionCount: number;
   };
   llmByRole: Record<string, RoleLlmStats>;
   streamGuards: Record<string, number>;
@@ -480,6 +481,7 @@ export function buildRunDiagnostics(
   const peakTokensP95 = percentile(workerPeaks, 0.95);
   const peakTokensMax = workerPeaks.length > 0 ? Math.max(...workerPeaks) : null;
   const ctxResetCount = guardCounts.ctx_reset ?? 0;
+  const compactionCount = guardCounts.in_session_compaction ?? 0;
   const downgradeRatePct =
     factsWritten > 0 ? Number(((downgraded / factsWritten) * 100).toFixed(1)) : null;
 
@@ -549,7 +551,7 @@ export function buildRunDiagnostics(
   return {
     accounting: ledger.finish(absDir, meta),
     ...(terminal ? { runtimeHealth: health } : {}),
-    context: { peakTokensP50, peakTokensP95, peakTokensMax, resetLimit, ctxResetCount },
+    context: { peakTokensP50, peakTokensP95, peakTokensMax, resetLimit, ctxResetCount, compactionCount },
     llmByRole,
     streamGuards,
     pacing: {
@@ -652,7 +654,7 @@ export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSumm
   const ctx = diag.context;
   if (ctx.peakTokensMax !== null) {
     out.push(
-      `- **Context Window**: Worker 峰值 P50=\`${formatTokens(ctx.peakTokensP50 ?? 0)}\` · P95=\`${formatTokens(ctx.peakTokensP95 ?? 0)}\` · Max=\`${formatTokens(ctx.peakTokensMax)}\`${ctx.resetLimit ? ` (limit \`${formatTokens(ctx.resetLimit)}\`)` : ""} · \`ctx_reset\`: ${ctx.ctxResetCount}`,
+      `- **Context Window**: Worker 峰值 P50=\`${formatTokens(ctx.peakTokensP50 ?? 0)}\` · P95=\`${formatTokens(ctx.peakTokensP95 ?? 0)}\` · Max=\`${formatTokens(ctx.peakTokensMax)}\`${ctx.resetLimit ? ` (limit \`${formatTokens(ctx.resetLimit)}\`)` : ""} · \`compactions\`: ${ctx.compactionCount} · \`ctx_reset\`: ${ctx.ctxResetCount}`,
     );
   }
   const roleEntries = Object.entries(diag.llmByRole).sort((a, b) => b[1].requests - a[1].requests);

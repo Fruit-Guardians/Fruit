@@ -11,8 +11,13 @@ import {
   recordDockerActivityFromToolArgs,
   supportsPidNamespace,
 } from "./process_isolation.js";
+import { resolvePiCompactionSettings } from "./compaction_policy.js";
 import { killPtyServer } from "./pty_tool.js";
-import { resolveEffectiveContextWindow, resolveEffectiveMaxTokens } from "./proxy_helpers.js";
+import {
+  resolveEffectiveContextResetTokens,
+  resolveEffectiveContextWindow,
+  resolveEffectiveMaxTokens,
+} from "./proxy_helpers.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
 import { stripSensitiveEnv } from "./utils.js";
@@ -74,6 +79,8 @@ export interface PiWorkerSpawnOptions {
   enableCodemode?: boolean;
   laneIndex?: number;
   maxTurns?: number;
+  /** 可选目标同会话压缩水位（映射至 Pi settings.json compaction.reserveTokens，缺省随物理窗口自动推导） */
+  contextResetTokens?: number;
   /** 可选覆盖 Pi CLI `--thinking` 推理深度档位（默认由 FRUIT_THINKING_LEVEL / DeepSeek->"high" 决定） */
   thinkingLevel?: PiThinkingLevel;
   /** 启用会话持久化目录（传入 Pi `--session-dir`，不传 `--no-session`，支持原生 `--fork` 与恢复） */
@@ -166,6 +173,7 @@ export function writeIsolatedModelsJson(
   role: LlmUsageRecord["role"],
   laneIndex?: number,
   proxyAuthToken?: string,
+  targetCompactTokens?: number,
 ): void {
   fs.mkdirSync(agentDir, { recursive: true });
   const isDeepSeek = modelId.toLowerCase().includes("deepseek");
@@ -222,6 +230,21 @@ export function writeIsolatedModelsJson(
     },
   };
   fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify(modelsConfig, null, 2), {
+    mode: 0o600,
+  });
+
+  // 同步写入隔离 settings.json 启用 Pi 原生同会话压缩（阈值与 keepRecentTokens 随物理窗口单调收敛，取代半空中 abort 硬杀）
+  const effectiveTarget = resolveEffectiveContextResetTokens(
+    targetCompactTokens ?? 650_000,
+    modelId,
+    process.env,
+  );
+  const compaction = resolvePiCompactionSettings({
+    contextWindow,
+    maxTokens,
+    targetCompactTokens: effectiveTarget,
+  });
+  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ compaction }, null, 2), {
     mode: 0o600,
   });
 }
@@ -341,6 +364,7 @@ export class PiRpcWorker {
   private shutdownPromise: Promise<void> | null = null;
   private lastHeartbeat = Date.now();
   private turnCount = 0;
+  private compactionCount = 0;
   private turnBudgetLimit?: number;
   private wrapUpSteered = false;
   private sessionFile?: string;
@@ -368,6 +392,7 @@ export class PiRpcWorker {
   getLastStopReason(): string { return this.lastAssistantStopReason; }
   getLastOutputTokens(): number { return this.lastAssistantOutputTokens; }
   getTurnCount(): number { return this.turnCount; }
+  getCompactionCount(): number { return this.compactionCount; }
 
   /** 热唤醒已进入 idle 的队友时追加新一轮额度，避免累计 turnCount 触发 1 轮秒死 */
   extendTurnBudget(extraTurns: number): void {
@@ -427,6 +452,7 @@ export class PiRpcWorker {
       this.options.role ?? "executor",
       this.options.laneIndex,
       this.workerToken,
+      this.options.contextResetTokens,
     );
 
     const workerCfg: WorkerConfigFile = {
@@ -747,6 +773,10 @@ export class PiRpcWorker {
           void this.abort();
         }
       }
+    }
+
+    if (record.type === "compaction_end" && !record.aborted && record.result) {
+      this.compactionCount += 1;
     }
 
     if (record.type === "agent_settled") {

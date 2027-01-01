@@ -1,6 +1,6 @@
 # ADR-0003：Prefix Cache First 与四级确定性上下文压缩
 
-- **状态**：Accepted
+- **状态**：Partially Superseded by [ADR-0014](0014-native-in-session-compaction-over-mid-turn-abort.md)（静态前缀与 L1/L2 粘性台阶掩码保留生效；L3 已由 ADR-0014 演进为 Pi 原生同会话压缩 + L0 态重注，取代半空中 `abort` 硬杀）
 - **日期**：2026-12-27
 - **代码锚点**：`src/kernel/proxy_helpers.ts`、`src/kernel/llm_proxy.ts`、`src/kernel/pi_runner.ts`、`src/pi-extensions/output-and-pacing.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/strategy/conclude.ts`
 - **验证测试**：`tests/proxy_and_client.test.ts`（Sticky Watermark 掩码保活）、`tests/harness_invariants.test.ts`（`P1-22`、`P1-25`、`P1-31`、`P1-32` Lead/Worker 压缩、全窗口自动收敛与推理深度）、`tests/phase0_baseline_contract.test.ts`（静态 Prompt/Schema 基线）、`tests/runtime_and_extensions.test.ts`

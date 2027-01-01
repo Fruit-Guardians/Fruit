@@ -4,6 +4,8 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import {
   applyObservationMasking,
+  buildProxyFailureRecord,
+  buildUpstreamTargets,
   computeNextMaskThreshold,
   extractBearerToken,
   extractUsageFromJson,
@@ -67,6 +69,8 @@ export interface RegisteredWorkerContext {
   getFlagStatus: () => { collected: number; total: number; completed: boolean };
   /** 可选客观运行态后缀（例如 Team Lead 的 `Team: 0 active, 1 idle (cap 5)`），仅追加在 [Budget] 尾部、零缓存破坏 */
   getBudgetSuffix?: () => string;
+  /** 可选同会话压缩实时态重注提供器（供 `GET /internal/compaction-state` 拉取靶机/凭据/活 PTY/Team Lead 热池花名册） */
+  getCompactionState?: () => string;
 }
 
 export interface LlmProxyOptions {
@@ -283,6 +287,18 @@ export class LocalLlmProxy {
     this.workersByToken.delete(workerToken);
   }
 
+  /** 同会话原生压缩完成后清零 L2 粘性掩码切点与旧水位，让新压缩段从干净前缀重建高命中 KV-Cache */
+  resetWorkerMaskState(workerId: string, estimatedTokensAfter?: number): void {
+    this.workerMaskedCutIndex.delete(workerId);
+    this.workerLastMaskWatermark.delete(workerId);
+    this.contextThresholdFired.delete(workerId);
+    if (typeof estimatedTokensAfter === "number" && Number.isFinite(estimatedTokensAfter) && estimatedTokensAfter >= 0) {
+      this.workerContextTokens.set(workerId, Math.floor(estimatedTokensAfter));
+    } else {
+      this.workerContextTokens.set(workerId, 0);
+    }
+  }
+
   getWorkerContextTokens(workerId: string): number {
     return this.workerContextTokens.get(workerId) ?? 0;
   }
@@ -378,13 +394,20 @@ export class LocalLlmProxy {
         budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | Flags: ${flagStatus.collected}/${flagStatus.total}${budgetSuffix ? ` | ${budgetSuffix}` : ""}]`,
         teamSyncLines: worker.getTeamSync(),
         contextTokens: ctxTokens,
-        shouldConclude: ctxTokens >= worker.contextResetTokens || remainingSec <= 15,
+        // 上下文增长由 Pi 原生同会话压缩平滑接管，shouldConclude 仅响应真实时间预算耗尽
+        shouldConclude: remainingSec <= 15,
         flagsCollected: flagStatus.collected,
         flagCount: flagStatus.total,
         completed: flagStatus.completed,
       };
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
+      return;
+    }
+
+    if (urlPath === "/internal/compaction-state" && req.method === "GET") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ state: worker.getCompactionState?.() ?? "" }));
       return;
     }
 
@@ -484,7 +507,10 @@ export class LocalLlmProxy {
     const rawBody = await readRequestBody(req);
     if (res.destroyed || res.writableEnded) return;
     const workerId = authedWorker ? authedWorker.workerId : String(req.headers["x-fruit-worker-id"] ?? "unknown");
-    const role = (String(req.headers["x-fruit-role"] ?? "executor") as LlmUsageRecord["role"]);
+    const isCompactionReq = req.headers["x-fruit-compaction"] === "1";
+    const role = (isCompactionReq
+      ? "conclude"
+      : String(req.headers["x-fruit-role"] ?? "executor")) as LlmUsageRecord["role"];
     const headerChallengeCode = authedWorker
       ? authedWorker.challengeCode
       : String(req.headers["x-fruit-challenge-code"] ?? "").trim();
@@ -531,6 +557,7 @@ export class LocalLlmProxy {
         // - 对持续在线 Lead 长会话（含 lead / lead-p1 / s1-p1-lead）：保留最近 6 条 tool 消息原貌，折叠更早大段切片并保留 [Ref: ...]。
         const isLeadSession = isLeadWorkerId(workerId);
         if (
+          !isCompactionReq &&
           Array.isArray(parsed.messages) &&
           (role === "executor" || role === "sniper" || role === "conclude" || isLeadSession)
         ) {
@@ -625,60 +652,32 @@ export class LocalLlmProxy {
     const appendProxyFailureLog = (status: number, errText: string, effModel: string, isFb: boolean): void => {
       const { logOwner } = resolveLogOwner();
       if (!logOwner) return;
-      const errMax = process.env.FRUIT_DEBUG === "1" ? 400 : 160;
-      const errSnippet = errText.replace(/\s+/g, " ").trim().slice(0, errMax) || `http_${status}`;
-      const failRecord: LlmUsageRecord = {
-        ts: Date.now(),
+      const failRecord = buildProxyFailureRecord({
         workerId: workerId !== "unknown" ? workerId : (logOwner.workerId ?? "control"),
         role,
         model: effModel,
-        keyIndex: -1,
         status,
-        prompt_tokens: 0,
-        cached_tokens: 0,
-        completion_tokens: 0,
-        ttft_ms: 0,
-        total_ms: Date.now() - startTs,
-        finish_reason: "error",
-        ...(logOwner.pass ? { pass: logOwner.pass } : {}),
-        ...(reqRetries > 0 ? { retries: reqRetries } : {}),
-        ...(isFb ? { fallback: true } : {}),
-        ...(reqGuards.size > 0 ? { guards: Array.from(reqGuards) } : {}),
-        error: errSnippet,
-      };
+        errText,
+        totalMs: Date.now() - startTs,
+        pass: logOwner.pass,
+        retries: reqRetries,
+        isFallback: isFb,
+        guards: reqGuards,
+      });
       try {
         fs.appendFileSync(logOwner.proxyLogPath, `${JSON.stringify(failRecord)}\n`);
-      } catch {
-        // Ignore proxy log write error
-      }
+      } catch { /* Ignore proxy log write error */ }
     };
 
-    // 构建有序容灾目标链：主上游（多 Key 轮询 + 退避重试）优先，失败后切入备用供应商/模型。
-    // 硬不变量：故障转移仅允许在尚未向客户端写出任何响应字节前发生（pre-first-byte 安全窗口）。
-    type UpstreamTarget = {
-      baseUrl: string;
-      keys: string[];
-      overrideModel?: string;
-      attempts: number;
-      isFallback: boolean;
-    };
-    const targets: UpstreamTarget[] = [
-      {
-        baseUrl: activeBaseUrl,
-        keys: activeKeys,
-        attempts: totalAttempts,
-        isFallback: false,
-      },
-    ];
-    if (this.fallbackBaseUrl || this.fallbackModel) {
-      targets.push({
-        baseUrl: this.fallbackBaseUrl || activeBaseUrl,
-        keys: this.fallbackApiKey ? [this.fallbackApiKey] : activeKeys,
-        overrideModel: this.fallbackModel,
-        attempts: 1,
-        isFallback: true,
-      });
-    }
+    // 构建有序容灾目标链（故障转移仅允许在首字节前安全窗口发生）
+    const targets = buildUpstreamTargets({
+      activeBaseUrl,
+      activeKeys,
+      totalAttempts,
+      fallbackBaseUrl: this.fallbackBaseUrl,
+      fallbackApiKey: this.fallbackApiKey,
+      fallbackModel: this.fallbackModel,
+    });
 
     for (let tIdx = 0; tIdx < targets.length; tIdx++) {
       const target = targets[tIdx];
@@ -940,8 +939,8 @@ export class LocalLlmProxy {
             }
           }
 
-          // 仅当 Lead 所属挑战未被显式离槽时更新内存上下文水位，杜绝在途请求晚于 unregister 返回时回填泄漏 Map
-          if (capturedUsage && isLeadWorkerId(workerId) && (!effectiveChallengeCode || !this.unregisteredChallenges.has(effectiveChallengeCode))) {
+          // 仅当 Lead 所属挑战未被显式离槽且非同会话压缩子请求时更新内存上下文水位
+          if (!isCompactionReq && capturedUsage && isLeadWorkerId(workerId) && (!effectiveChallengeCode || !this.unregisteredChallenges.has(effectiveChallengeCode))) {
             // 存储实时 prompt_tokens（非单调 Math.max），使掩码后的真实降幅与二次水位增长均准确可见
             if (usageVals.prompt > 0) {
               this.workerContextTokens.set(workerId, usageVals.prompt);
@@ -958,6 +957,7 @@ export class LocalLlmProxy {
           }
 
           if (
+            !isCompactionReq &&
             capturedUsage &&
             exactWorker &&
             this.workersByToken.has(exactWorker.workerToken) &&

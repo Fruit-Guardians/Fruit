@@ -8,7 +8,7 @@
 | :--- | :--- | :--- | :--- |
 | [0001](0001-live-lead-pool-over-batch-waves.md) | 用持续在线 Lead + `LiveWorkerPool` 取代固定批处理 Waves | Superseded by 0008 | 原 `lead.ts` / `worker_pool.ts` 已退役；保留 `deep.ts`, `evidence_index.ts` |
 | [0002](0002-worker-zero-bookkeeping-and-authority-separation.md) | Worker 零记账、外部验收唯一权威与禁止 Worker 间私聊 | Accepted | `src/strategy/conclude.ts`, `src/kernel/scheduler.ts`, `src/kernel/lifecycle.ts` |
-| [0003](0003-prefix-cache-first-and-four-tier-compression.md) | Prefix Cache First 与四级确定性上下文压缩（禁用内置 compact） | Accepted | `src/kernel/llm_proxy.ts`, `src/pi-extensions/output-and-pacing.ts`, `src/pi-extensions/env-and-scope-guard.ts` |
+| [0003](0003-prefix-cache-first-and-four-tier-compression.md) | Prefix Cache First 与四级确定性上下文压缩 | Partially Superseded by 0014 | 保留静态前缀与 L1/L2 粘性掩码（`llm_proxy.ts`、`output-and-pacing.ts`）；L3 见 0014 |
 | [0004](0004-single-source-of-truth-and-evidence-gate.md) | Pinwhy + `assets.json` 双投影、统一证据门禁与进展/知识解耦 | Accepted | `src/kernel/state_store.ts`, `src/kernel/evidence_gate.ts`, `src/kernel/snapshot_renderer.ts`, `src/kernel/mission_accounting.ts` |
 | [0005](0005-three-layer-scope-policy-and-clean-room.md) | 双重密钥洁净室、三层 Fail-Closed 安全边界与 5 环扩展顺序 | Accepted | `src/kernel/scope_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/` |
 | [0006](0006-studio-physical-isolation.md) | Fruit Studio 物理隔离架构（L1 只读数据面 + L2 受管启动器） | Accepted | `studio/server/index.ts`, `studio/server/security.ts`, `studio/server/launcher.ts`, `studio/server/workspace_db.ts` |
@@ -19,6 +19,7 @@
 | [0011](0011-deterministic-progress-snapshot-and-budget-renewal.md) | 确定性进展快照、预算检查点续期与 Team Pass 2 有差别继承 | Partially Superseded by 0013 | 保留第 3 节 Pass 2 继承（`team.ts`、`conclude.ts`）；第 1/2/4 节已由 0013 移除 |
 | [0012](0012-platform-agnostic-task-session-and-arena-adapter.md) | 平台无关单任务攻坚内核（`TaskSessionEngine`）与统一适配器契约（`ArenaAdapter`） | Accepted | `src/kernel/arena_adapter.ts`, `src/kernel/task_session.ts`, `src/kernel/scheduler.ts`, `src/runners/mission/runner.ts` |
 | [0013](0013-honest-budget-window-and-semantic-critic-gate.md) | 移除正则里程碑与单旗隐式续命，改为诚实单窗与语义静默门控 Critic | Accepted | `src/kernel/attempt_control.ts`, `src/kernel/task_session.ts`, `src/pi-extensions/flag-sniffer.ts`, `src/strategy/critic.ts`, `src/strategy/team.ts` |
+| [0014](0014-native-in-session-compaction-over-mid-turn-abort.md) | 以 Pi 原生同会话压缩取代半空中 `CTX-RESET abort` 硬杀 | Accepted | `src/kernel/compaction_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/task_session.ts` |
 
 ---
 

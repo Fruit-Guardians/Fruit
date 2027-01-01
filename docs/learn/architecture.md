@@ -83,10 +83,10 @@ Execution Worker 保留 Pi 原生 7 工具（`read`/`write`/`edit`/`bash`/`grep`
 flowchart LR
     RAW["工具原始输出"]
     --> E1["1. pty_tool\n宽终端回显"]
-    --> E2["2. flag-sniffer / finding-recorder\n最先见未截断原文\n解码提旗/里程碑 (跳过静态 read)"]
+    --> E2["2. flag-sniffer / finding-recorder\n最先见未截断原文\n解码提旗/资产 (跳过静态 read)"]
     --> E3["3. output-and-pacing\n顶层长 sleep/停滞轮询守卫\n去 ANSI/CR -> 裁剪归档/HTML骨架\n尾部追加 [Budget] & [TEAM SYNC]"]
     --> E4["4. doom-loop-breaker\n纯物理逐字死循环熔断\n连续 4x 同命令+同输出才介入\n零正则/进展猜测"]
-    --> E5["5. env-and-scope-guard\n执行前拦安全边界 + 进程隔离兜底 + BashSpawnHook\n接管 project_trust / 禁内置 compact\n输出最末包 <untrusted_tool_output>"]
+    --> E5["5. env-and-scope-guard\n执行前拦安全边界 + 进程隔离兜底 + BashSpawnHook\n接管 project_trust / 原生同会话压缩(预裁剪+重注+熔断)\n输出最末包 <untrusted_tool_output>"]
 ```
 
 > 动态预算（`[Budget: XmYs left | Ctx: Ak/Bk | Flags: C/T]`）与经门禁校验的增量团队广播（`[TEAM SYNC]`）**只在第 3 环追加到 `tool_result` 尾部**，确保静态 System Prompt 与历史前缀零字节变化。
@@ -95,13 +95,13 @@ flowchart LR
 
 ## 5. 上下文是怎么压缩的（四级压缩与缓存保活）
 
-`env-and-scope-guard` 在第 5 环拦截 `session_before_compact` 并直接 `cancel`，**显式禁用 Pi 内置不可控摘要压缩**，改用四级确定性、缓存友好的压缩体系（取舍见 [ADR-0003](../adr/0003-prefix-cache-first-and-four-tier-compression.md)）：
+`env-and-scope-guard` 在第 5 环深度接管 Pi 1.11.0 原生 `session_before_compact` / `session_compact`，与 L1 归档整形及 L2 代理粘性掩码组成**无半路硬杀的四级缓存友好压缩体系**（取舍见 [ADR-0003](../adr/0003-prefix-cache-first-and-four-tier-compression.md) 与 [ADR-0014](../adr/0014-native-in-session-compaction-over-mid-turn-abort.md)）：
 
 | 压缩级别 | 触发条件与实现 | 具体策略 | 为什么不伤效果 / 缓存 |
 | :--- | :--- | :--- | :--- |
 | **L1 · 单条输出级** | `> 16KB` 或 `> 300` 行（`output-and-pacing.ts`） | 先剥离上游可信 L0 通知（`[FLAG ACCEPTED]` 等），跳过 L0 控制面工具（`team_*`/`delegate` 等）；其余超大输出完整落盘 `artifacts/<wid>/step_XXXX_<tool>.log`（超 50KB 优先复制 Pi `fullOutputPath`），正文缩为「头 80 + 尾 140 行 + 归档指针」（单行按头尾 6000 字符切片防翻倍；HTML 提炼语义骨架），并无损保留 `image` 等非文本块。 | 保留中等体量源码、原生多模态图像、收旗通知与 `team_wait` 分页报告完整性，同时超大输出零丢失随时可 `read`/`grep`。 |
-| **L2 · 会话内历史级** | `prompt_tokens` 越过动态水位 `W` 后按真台阶递增（`computeNextMaskThreshold`: `step = clamp(0.5×W, min(W, 40k), 120k)`，`llm_proxy.ts` **粘性水位线观测掩码**） | 单调推进 `(lastWatermark, cutIndex)` 至倒数第 8 条（Execution Worker）或倒数第 6 条（Lead 长会话）`tool` 消息前；将 `cutIndex` 前 `>= 600` 字符的旧 `tool` 消息折为 `[masked-observation: N chars omitted; ...]`（Worker 保留 Flag/UID/私钥/`[TEAM SYNC]`；Lead 仅强制豁免 `[FLAG ACCEPTED]`/`[SYSTEM]` 并保留无损 `[Ref: path:start-end]` 切片句柄，防止长会话被旧读切片撑爆）。 | 两台阶间所有轮次**绝对复用同一 `cutIndex`**（即使掩码后未降回 `W` 以下也不会每轮滚动前推），前缀哈希稳定不破 KV-Cache；完整保留全部 `assistant` 推理链与最近工具原文。 |
-| **L3 · 会话终结/超限级** | 达 `contextResetTokens`（由 `proxy_helpers.ts` 随生效 `contextWindow` 自动收敛：1M→650k、262k→204k、128k→102k）、停滞或结束（`conclude.ts` + `pi_runner.ts`） | 先 `abort` + `waitForIdleAfterAbort(2500)` 等 RPC 空闲收敛；在**原会话、同 `cutIndex`、同 `tools` Schema** 上跑 1 轮温热 `warmConclude`（默认 120s / 主动止损 15s 超时，吃满缓存）提纯 JSON（失败则 `fallbackConclude` 尾扫 `trace.jsonl`）→ 经门禁入库 → 销毁进程并干净重启。 | 用「结构化验证记忆 + Clean Reset」替代无限拉长单会话；仅 `executor`/`sniper` 计入上下文阈值，防 `reasoner`/`advisor` 污染计数（[PM-002](../postmortems/002-proxy-context-pollution-and-keepalive-stalls.md)）。 |
+| **L2 · 会话内历史级** | `prompt_tokens` 越过动态水位 `W` 后按真台阶递增（`computeNextMaskThreshold`: `step = clamp(0.5×W, min(W, 40k), 120k)`，`llm_proxy.ts` **粘性水位线观测掩码**） | 单调推进 `(lastWatermark, cutIndex)` 至倒数第 8 条（Execution Worker）或倒数第 6 条（Lead 长会话）`tool` 消息前；将 `cutIndex` 前 `>= 600` 字符的旧 `tool` 消息折为 `[masked-observation: N chars omitted; ...]`（Worker 保留 Flag/UID/私钥/`[TEAM SYNC]`；Lead 仅强制豁免 `[FLAG ACCEPTED]`/`[SYSTEM]` 并保留无损 `[Ref: path:start-end]` 切片句柄，防止长会话被旧读切片撑爆）。 | 两台阶间所有轮次**绝对复用同一 `cutIndex`**（即使掩码后未降回 `W` 以下也不会每轮滚动前推），前缀哈希稳定不破 KV-Cache；完整保留全部 `assistant` 推理链与最近工具原文，大幅推迟 L3 触发。 |
+| **L3 · 原生同会话压缩级** | 自然回合边界越过目标水位（由 `pi_runner.ts` 写入隔离 `settings.json` 的 `reserveTokens` 映射 `contextResetTokens`：1M→650k、262k→204k、128k→102k）或意外溢出自愈（`compaction_policy.ts` + `env-and-scope-guard.ts`） | **绝不半空中 `worker.abort()` 硬杀**：压缩前先对旧 `toolResult` 做确定性预折叠封顶（保留 `[Ref: ...]` 指针防摘要调用溢出）→ 注入安全领域结构化增量摘要指令（`x-fruit-compaction: 1` 绕过 L2 掩码且不污染水位）→ 保留最近 `6k–32k` 原文尾窗 → 从 L0 `GET /internal/compaction-state` 幂等重注实时客观态（靶机/凭据/活 PTY/Team Lead 热池与任务板）→ 写入一等 `CompactionEntry` 后通知 L0 清零 L2 旧水位；仅当连续失败 2 次或达 8 次上限触发熔断器时才降级应急换段。 | Lead 与 Teammate 均在**同一活进程内无缝跨越上下文天花板**，保留近期正在调试的完整原文现场与全部活跃队友感知，压缩后新前缀立刻重建 95%+ KV-Cache，且完全兼容 `--fork`。 |
 | **L4 · 跨 Agent 交接级** | 轨迹导出与 Lead 查阅/派工（`evidence_index.ts`） | 运行中仅 O(1) 尾读最近 6 步至 `artifacts/live_<wid>.md`；结束导出 `exec_live_<wid>.md`；Lead 单次 `read_file` 上限 200 行，`focus_files`/`attach_files` 仅挂载精确行切片或尾 100 行。 | 避免整份历史轨迹二次灌入新 Worker 上下文。 |
 
 ---

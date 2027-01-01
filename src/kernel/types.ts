@@ -568,6 +568,8 @@ export interface TeamSessionContext {
       systemPromptOverride?: string;
       getBudgetSuffix?: () => string;
       getExtraTeamSync?: () => string[];
+      /** 可选：为同会话压缩重注当前活跃团队池与共享任务板快照（仅 Lead 传入） */
+      getCompactionTeamContext?: () => string;
       onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity?: (toolName: string, action: string) => void;
     },

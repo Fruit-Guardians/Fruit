@@ -1,9 +1,16 @@
 import {
+  compact,
   createBashToolDefinition,
   isToolCallEventType,
   type BashSpawnHook,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import {
+  CompactionCircuitBreaker,
+  mergeCompactionRehydration,
+  pruneMessagesForCompaction,
+  SECURITY_COMPACTION_INSTRUCTIONS,
+} from "../kernel/compaction_policy.js";
 import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/offline_guard.js";
 import { checkProcessKillCommand } from "../kernel/process_isolation.js";
 import {
@@ -26,19 +33,117 @@ import {
 
 /**
  * Pi 1.11.0 透明扩展（执行链第 4 环，最后执行 `tool_result`，参见 `pi_runner.ts` 与 `docs/postmortems/001`）：
- * 1. 无头确定性生命周期接管：`project_trust -> yes`、禁用 Pi 内置压缩（`session_before_compact -> cancel`，交由 L0 粘性掩码+热总结管理）、关闭缓存预热；
- * 2. 复写内置 `bash` 工具：通过 `BashSpawnHook` 再次物理剥离敏感环境变量（双重洁净室保险），并收敛默认 45s / 上限 90s 超时防卡死；
+ * 1. 无头确定性生命周期接管：`project_trust -> yes`、接管 Pi 原生同会话压缩（`session_before_compact` 预裁剪防溢出 + 安全领域结构化摘要 + L0 实时态重注 + 反抖动熔断；`session_compact` 同步 L0 清零 L2 掩码水位）、关闭缓存预热；
+ * 2. 复写内置 `bash` 工具：通过 `BashSpawnHook` 再次物理剥离敏感环境变量（双重洁净室保险），并收敛默认 45s / 上限 180s 超时防卡死；
  * 3. `tool_call` 反作弊作用域拦截：校验 `bash` 与 `pty` 命令，拦截默认网关、平台 API 与 L0 代理端口，同时放行其他本地高位端口做隧道；
  * 4. `tool_result` 提示词注入隔离：仅包裹不可信的靶机命令输出体，将 L0 追加的可信尾部状态行留在标签外部。
  */
 export default function envAndScopeGuard(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
   const readPathByCallId = new Map<string, string>();
+  const compactionBreaker = new CompactionCircuitBreaker();
 
   // Lifecycle overrides for deterministic headless execution
   pi.on("project_trust", () => ({ trusted: "yes" as const }));
-  pi.on("session_before_compact", () => ({ cancel: true }));
   pi.on("cache_warming_decision", () => ({ action: "stop" as const }));
+
+  // 原生同会话上下文压缩（取代半空中 worker.abort() 硬杀）：
+  // 1) 压缩前对旧 toolResult 预折叠封顶（杜绝摘要调用自身溢出）；
+  // 2) 注入安全工程专属结构化指令保留精确锚点/已排雷条件/时序区分；
+  // 3) 压缩后向 L0 拉取最新客观态重注块（靶机/凭据/活 PTY/Team Lead 热池花名册）并幂等合并；
+  // 4) 连续失败 2 次或单会话超 8 次时熔断并通知 L0 降级为安全换段。
+  pi.on("session_before_compact", async (event, ctx) => {
+    const check = compactionBreaker.canCompact();
+    if (!check.allowed) {
+      if (cfg) {
+        void callInternal(cfg, "/internal/asset", "POST", {
+          kind: "compaction_circuit_open",
+          reason: check.reason,
+          tokensBefore: event.preparation.tokensBefore,
+        });
+      }
+      return { cancel: true };
+    }
+    const model = ctx.model;
+    if (!model) return;
+
+    try {
+      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+      if (!auth.ok) {
+        throw new Error(auth.error || "compaction_auth_failed");
+      }
+      const contextWindow = model.contextWindow > 0 ? model.contextWindow : 262_144;
+      const prunedHistory = pruneMessagesForCompaction(event.preparation.messagesToSummarize, contextWindow);
+      const prunedPrefix = pruneMessagesForCompaction(event.preparation.turnPrefixMessages, contextWindow);
+      const prunedPreparation = {
+        ...event.preparation,
+        messagesToSummarize: prunedHistory.messages,
+        turnPrefixMessages: prunedPrefix.messages,
+      };
+      const customInstructions = event.customInstructions
+        ? `${SECURITY_COMPACTION_INSTRUCTIONS}\n\n${event.customInstructions}`
+        : SECURITY_COMPACTION_INSTRUCTIONS;
+      // 携带 x-fruit-compaction=1 通知 L0 代理跳过 L2 掩码且不污染该 Worker 的上下文水位
+      const headers: Record<string, string> = {
+        ...(auth.headers ? Object.fromEntries(Object.entries(auth.headers).filter((e): e is [string, string] => typeof e[1] === "string")) : {}),
+        "x-fruit-compaction": "1",
+      };
+      const result = await compact(
+        prunedPreparation,
+        model,
+        auth.apiKey ?? "",
+        headers,
+        customInstructions,
+        event.signal,
+      );
+
+      let finalSummary = result.summary;
+      if (cfg) {
+        const liveState = await callInternal<{ state?: string }>(cfg, "/internal/compaction-state", "GET");
+        if (liveState?.state) {
+          finalSummary = mergeCompactionRehydration(finalSummary, liveState.state);
+        }
+      }
+      compactionBreaker.recordSuccess();
+      return {
+        compaction: {
+          ...result,
+          summary: finalSummary,
+        },
+      };
+    } catch (err) {
+      if (!event.signal.aborted) {
+        const failure = compactionBreaker.recordFailure();
+        if (cfg) {
+          const detail = err instanceof Error ? err.message.slice(0, 140) : String(err).slice(0, 140);
+          void callInternal(cfg, "/internal/asset", "POST", {
+            kind: "telemetry_guard",
+            guard: "compaction_failed",
+            detail,
+          });
+          if (failure.tripped) {
+            void callInternal(cfg, "/internal/asset", "POST", {
+              kind: "compaction_circuit_open",
+              reason: failure.reason ?? "consecutive_failures",
+              tokensBefore: event.preparation.tokensBefore,
+            });
+          }
+        }
+      }
+      throw err;
+    }
+  });
+
+  // 压缩落盘后即时通知 L0 清零 L2 掩码切点并记录遥测，让新压缩段立刻重建 95%+ KV-Cache
+  pi.on("session_compact", async (event) => {
+    if (!cfg) return;
+    await callInternal(cfg, "/internal/asset", "POST", {
+      kind: "compaction_done",
+      reason: event.reason,
+      tokensBefore: event.compactionEntry.tokensBefore,
+      fromExtension: event.fromExtension,
+    });
+  });
 
   // Override `bash` tool with clean-room BashSpawnHook (物理剥离密钥 + 离线模式自动注入 L0 出网守卫代理)；
   // 物理只读成员（cfg.readOnly）绝不注册 bash 工具，保证并行只读调研零副作用
