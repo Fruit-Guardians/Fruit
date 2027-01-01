@@ -243,7 +243,49 @@ export function resolveNextArtifactStepOffset(workerArtifactsDir: string): numbe
 }
 
 /**
- * 剥离 heredoc 正文、HTTP URL 与单/双引号字符串，仅保留顶层 shell 骨架供 sleep 轮询守卫检测（Issue #6）：
+ * 扫描顶层命令并展开显式内联 shell 调用（`bash/sh/zsh/dash/ash -c '...'` / `"..."`），同时剥离其余非 shell 引号字面量：
+ * - 防止 `timeout 400 bash -c 'while ! ...; do sleep 5; done'` 借引号躲过轮询守卫；
+ * - 保留 `echo "bash -c 'sleep 30'"`、`python3 -c 'time.sleep(60)'` 等非 shell 引号字面量被直接剥离，杜绝误伤。
+ */
+function stripQuotesUnwrappingInlineShell(src: string, depth = 0): string {
+  const inlineShellRe = /(?:^|[;&|\n(){}\s])(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|a)?sh\s+-[a-zA-Z]*c\s*$/;
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let j = i + 1;
+      let inner = "";
+      while (j < src.length) {
+        if (quote === '"' && src[j] === "\\" && j + 1 < src.length) {
+          inner += src[j + 1];
+          j += 2;
+          continue;
+        }
+        if (src[j] === quote) break;
+        inner += src[j];
+        j += 1;
+      }
+      const hasClosing = j < src.length && src[j] === quote;
+      const preceding = out.slice(-48);
+      if (hasClosing && depth < 2 && inlineShellRe.test(preceding)) {
+        const cleanedInner = inner.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
+        out += ` ${stripQuotesUnwrappingInlineShell(cleanedInner, depth + 1)} `;
+      } else {
+        out += " ";
+      }
+      i = hasClosing ? j + 1 : src.length;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * 剥离 heredoc 正文、HTTP URL 与单/双引号字符串（展开顶层 `sh/bash -c` 内联脚本），仅保留顶层 shell 骨架供 sleep 轮询守卫检测（Issue #6）：
  * 严禁误伤脚本内的 `time.sleep(...)`、heredoc 写入或数据字面量。
  */
 function stripNonTopLevelShellText(command: string): string {
@@ -259,10 +301,7 @@ function stripNonTopLevelShellText(command: string): string {
     const m = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?=\s|$|[;&|)])/.exec(line);
     if (m?.[2]) closingDelim = m[2];
   }
-  return kept
-    .join("\n")
-    .replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ")
-    .replace(/'[^']*'|"[^"]*"/g, " ");
+  return stripQuotesUnwrappingInlineShell(kept.join("\n")).replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
 }
 
 function parseSleepDurationSec(raw: string): number {

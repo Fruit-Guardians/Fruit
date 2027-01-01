@@ -102,6 +102,27 @@ export class KernelWatchdog {
     }
   }
 
+  /**
+   * ADR-0009 运行期自愈对账：仅针对本进程已登记且释放失败留存的 `unconfirmedContainers`
+   * （跳过仍在活跃租约中的任务）重发 `/close`，彻底消除瞬态断网导致槽位永久 409 死锁，且绝不误杀外部/并发任务。
+   */
+  async reconcileUnconfirmedContainers(): Promise<{ attempted: string[]; reclaimed: string[]; remaining: string[] }> {
+    const activeLeaseCodes = new Set(Array.from(this.activeLeases.values()).map((l) => l.missionCode));
+    const candidates = Array.from(this.unconfirmedContainers).filter((c) => !activeLeaseCodes.has(c));
+    const reclaimed: string[] = [];
+    for (const code of candidates) {
+      try {
+        await this.closeRemoteContainer(code);
+        this.unconfirmedContainers.delete(code);
+        this.activeContainers.delete(code);
+        reclaimed.push(code);
+      } catch {
+        // 仍未确认释放时诚实保留在 unconfirmedContainers
+      }
+    }
+    return { attempted: candidates, reclaimed, remaining: Array.from(this.unconfirmedContainers) };
+  }
+
   gracefulShutdown(timeoutMs = 8_000): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.shuttingDown = true;

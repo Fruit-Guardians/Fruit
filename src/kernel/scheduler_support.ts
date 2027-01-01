@@ -103,6 +103,8 @@ export interface SpawnWorkerOpts {
   laneIndex?: number;
   systemPromptOverride?: string;
   getBudgetSuffix?: () => string;
+  /** 可选附加 `[TEAM SYNC]` 行提供器（仅针对当前 Worker 消费，如 Lead 专属异步 Critic 软提示，绝不污染 clean 队友） */
+  getExtraTeamSync?: () => string[];
 }
 
 export interface TaskSessionSharedRegistries {

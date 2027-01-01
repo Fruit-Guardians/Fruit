@@ -227,9 +227,13 @@ export function checkProcessKillCommand(command: string, opts: ProcessKillOption
   }
 
   const safePidVars = extractSafeSelfPidVars(cleaned);
+  // 先剥离含 `&` 的标准 FD 重定向（如 `2>&1`、`&>/dev/null`），防止 `[^\n;&|)]*` 在 `&` 处把 `2>&1` 截断成孤立的 `2>`
+  const cleanedForKillScan = cleaned
+    .replace(/(?:^|\s)(?:\d+)?>&\d+(?=\s|$|[;&|)])/g, " ")
+    .replace(/(?:^|\s)&>>?\s*[^\s;&|`$()]+/g, " ");
   const killCmdRe = /(?:^|[;&|(){}\n]|\bdo\b|\bthen\b|\belse\b|\|\||&&)\s*(?:sudo\s+)?kill\b([^\n;&|)]*)/gi;
   let m: RegExpExecArray | null;
-  while ((m = killCmdRe.exec(cleaned))) {
+  while ((m = killCmdRe.exec(cleanedForKillScan))) {
     const verdict = verifyKillArgs(m[1] ?? "", opts, safePidVars);
     if (verdict.forbidden) return verdict;
   }

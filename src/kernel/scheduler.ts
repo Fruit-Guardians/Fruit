@@ -298,7 +298,8 @@ export class DualTrackScheduler {
             expected: task.challenge.flag_count,
           });
 
-          // 启动错误不能证明其他活跃实例是孤儿；禁止在这里按账户批量关闭（ADR-0009）。
+          // 启动错误不能证明其他活跃实例是孤儿；禁止在这里按账户批量关闭（ADR-0009），
+          // 但允许对本进程已知释放未确认的 `unconfirmedContainers` 做归属内自愈对账，解开 409 容量死锁。
           const retryPlan = this.platformRetry.planRequeue({
             msg,
             code,
@@ -309,6 +310,12 @@ export class DualTrackScheduler {
               !this.opts.watchdog.isShuttingDown() &&
               this.remainingGlobalSec() > this.opts.profile.endgameNoNewSec,
           });
+          if (retryPlan.isPlatformCapacityErr && this.opts.watchdog.unconfirmedContainers.size > 0) {
+            const rec = await this.opts.watchdog.reconcileUnconfirmedContainers();
+            if (rec.reclaimed.length > 0) {
+              this.log("WARN", `slot-${slotId}`, `Reclaimed ${rec.reclaimed.length} unconfirmed container(s): ${rec.reclaimed.join(", ")}`);
+            }
+          }
           if (retryPlan.haltsQueue) {
             platformTaskFinished = true;
             primaryQueue.length = 0;

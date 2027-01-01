@@ -1408,3 +1408,40 @@ with tarfile.open(sym_tar_path, "w:gz") as tf:
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Preflight downloads direct root Content-Disposition binary attachment into ro/ using server filename", async () => {
+  const dir = makeTempDir("fruit-preflight-direct-bin-");
+  const payload = Buffer.from("PK\x03\x04FAKE_APK_PAYLOAD_DATA");
+  const targetSrv = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      "Content-Type": "application/vnd.android.package-archive",
+      "Content-Disposition": 'attachment; filename="challenge_app.apk"',
+    });
+    res.end(payload);
+  });
+  await new Promise<void>((r) => targetSrv.listen(0, "127.0.0.1", () => r()));
+  const targetPort = (targetSrv.address() as AddressInfo).port;
+
+  try {
+    const ch: Challenge = {
+      unique_code: "direct-bin-01",
+      name: "Direct APK Download",
+      description: "Download and analyze the root attachment.",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(dir, ch);
+    const addr = `127.0.0.1:${targetPort}`;
+    store.registerContainerEpoch([addr], false);
+
+    const res = await runPreflight(ch, { unique_code: ch.unique_code, container_addr: [addr], reused: false }, store);
+    assert.equal(res.ready, true);
+    const savedPath = path.join(store.roDir, "challenge_app.apk");
+    assert.equal(fs.existsSync(savedPath), true, "Direct root attachment must be materialized into ro/challenge_app.apk");
+    assert.deepEqual(fs.readFileSync(savedPath), payload);
+  } finally {
+    await new Promise<void>((r) => targetSrv.close(() => r()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

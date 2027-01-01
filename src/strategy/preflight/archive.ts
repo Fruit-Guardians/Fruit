@@ -361,8 +361,31 @@ export async function safeDownload(url: string, destDir: string, signal: AbortSi
     if (buf.byteLength === 0 || buf.byteLength > MAX_DOWNLOAD_BYTES) return null;
 
     const urlObj = new URL(url);
+    const contentDisp = res.headers.get("content-disposition") ?? "";
+    const dispMatch =
+      /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)/i.exec(contentDisp) ??
+      /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(contentDisp);
+    let dispName = "";
+    if (dispMatch?.[1]) {
+      try {
+        dispName = decodeURIComponent(dispMatch[1].trim());
+      } catch {
+        dispName = dispMatch[1].trim();
+      }
+      dispName = path.basename(dispName).replace(/[^a-zA-Z0-9._-]/g, "_");
+    }
     const rawBase = path.basename(urlObj.pathname).replace(/[^a-zA-Z0-9._-]/g, "_");
-    const baseName = rawBase && rawBase !== "." && rawBase !== ".." ? rawBase : "download.bin";
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    const fallbackName = ct.includes("android.package-archive")
+      ? "download.apk"
+      : ct.includes("zip")
+        ? "download.zip"
+        : "download.bin";
+    const baseName = dispName && dispName !== "." && dispName !== ".."
+      ? dispName
+      : rawBase && rawBase !== "." && rawBase !== ".."
+        ? rawBase
+        : fallbackName;
     fs.mkdirSync(destDir, { recursive: true });
     // 同名附件防覆盖（多个 URL 末段同名时追加 _2/_3 后缀）
     let outPath = path.join(destDir, baseName);

@@ -19,6 +19,7 @@ import { CollabRuntime } from "../kernel/collab_runtime.js";
 import type { CollabTaskRecord } from "../kernel/collab_tasks.js";
 import { buildChallengeFileIndex, exportWorkerTraceArtifact, writeLeadHandoffArtifact } from "../kernel/evidence_index.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
+import { canonicalizePriorEpochText } from "../kernel/snapshot_renderer.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import {
   extractFruitGuardReason,
@@ -26,7 +27,8 @@ import {
   isFruitGuardAbortMessage,
 } from "../kernel/stream_guards.js";
 import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult } from "../kernel/types.js";
-import { isFlagGoalComplete } from "../kernel/utils.js";
+import { atomicWriteFileSync, isFlagGoalComplete } from "../kernel/utils.js";
+import { formatCriticTeamSyncNotice } from "./critic.js";
 import { buildTeamLeadSystemPrompt } from "./pacing.js";
 
 const MAX_LEAD_SEGMENTS = 3;
@@ -38,10 +40,19 @@ const DEFAULT_AUTO_WAKE_STALL_THRESHOLD_MS = 300_000;
 const BUDGET_WRAP_UP_WINDOW_MS = 90_000;
 const MIN_REMAINING_START_MS = 30_000;
 const MIN_REMAINING_RELAY_MS = 60_000;
-/** Lead 连续单兵推进超过该轮数且无新里程碑/旗帜时，在 tool_result 尾部追加零缓存破坏的并发分叉提醒 */
+/** Lead 连续推进超过该轮数且无新里程碑/旗帜、且当前无运行中队友时，在 tool_result 尾部追加零缓存破坏的反锚定提醒 */
 const SOLO_STAGNATION_HINT_TURNS = 22;
+/** Trigger B 异步停滞 Critic 的 4 项保守守卫默认值（每 Pass 最多 1 次） */
+const DEFAULT_CRITIC_STAGNATION_TURNS = 28;
+const DEFAULT_CRITIC_MIN_ELAPSED_MS = 8 * 60_000;
+const DEFAULT_CRITIC_MIN_REMAINING_MS = 5 * 60_000;
 
-/** 拼装 Lead 尾部 `[Budget: ...]` 团队状态与单兵停滞分叉提醒（不触碰静态 System Prompt，零 Prefix Cache 破坏） */
+/**
+ * 拼装 Lead 尾部 `[Budget: ...]` 团队状态与反锚定停滞提醒（不触碰静态 System Prompt，零 Prefix Cache 破坏）：
+ * - 当当前无运行中队友（`active === 0`）且连续停滞达到阈值时，无论此前是否已 fork/spawn 过，
+ *   均优先软建议用 `team_spawn(mode='clean')` 引入无锚定新鲜视角，避免陷入同源 fork 群体思维；
+ * - 若已有队友正在运行（`active > 0`），不每轮刷屏催促（长停滞交由后台异步 Trigger B Critic 处理）。
+ */
 export function formatLeadBudgetSuffix(opts: {
   active: number;
   warm: number;
@@ -52,8 +63,13 @@ export function formatLeadBudgetSuffix(opts: {
 }): string {
   const idle = Math.max(0, opts.warm - opts.active);
   const base = `Team: ${opts.active} active, ${idle} idle (cap ${opts.maxActiveWorkers})`;
-  if (opts.spawns === 0 && opts.turnsSinceProgress >= SOLO_STAGNATION_HINT_TURNS && opts.remainingMs > 180_000) {
-    return `${base} | Hint: ${opts.turnsSinceProgress} turns solo w/o new milestone — branch via team_fork(source='self') or team_spawn(mode='clean')`;
+  if (opts.turnsSinceProgress >= SOLO_STAGNATION_HINT_TURNS && opts.remainingMs > 180_000) {
+    if (opts.spawns === 0) {
+      return `${base} | Hint: ${opts.turnsSinceProgress} turns solo w/o new milestone — branch via team_spawn(mode='clean') for a fresh unanchored angle or team_fork(source='self')`;
+    }
+    if (opts.active === 0) {
+      return `${base} | Hint: ${opts.turnsSinceProgress} turns w/o new milestone — consider a fresh unanchored perspective via team_spawn(mode='clean') instead of cloning current context via team_fork`;
+    }
   }
   return base;
 }
@@ -70,6 +86,8 @@ export interface TeamLeadPromptOptions {
   maxWarmWorkers: number;
   isContextResetRelay: boolean;
   previousArtifactPath?: string;
+  /** 可选：Trigger A 独立稀疏 Critic 产出的非强制软引导建议卡（仅 Pass 2 首段注入） */
+  criticBrief?: string;
   /** Lead 上下文接力换段时注入当前仍在池中的队友与任务板快照，防止换段丢失在途协作状态 */
   liveMembers?: CollabMemberSnapshot[];
   sharedTasks?: CollabTaskRecord[];
@@ -195,13 +213,14 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
       .slice(0, 12);
     if (verifiedFacts.length > 0) {
       lines.push("", "## Verified Facts Preserved from Pass 1 (Confirmed — Do Not Re-Verify)");
-      if ((store.getAssets().instance_epoch ?? 1) > 1) {
+      if ((assets.instance_epoch ?? 1) > 1) {
         lines.push(
-          "- Note: Container restarted on Pass 2 (new epoch); passwords/sessions mutated during Pass 1 may require re-applying the proven exploit/auth mechanism below.",
+          "- Note: Container restarted on Pass 2 (new epoch); prior-epoch target IPs below have been canonicalized to current targets, and passwords/sessions mutated during Pass 1 may require re-applying the proven exploit/auth mechanism.",
         );
       }
       for (const f of verifiedFacts) {
-        lines.push(`- [${f.id}] ${String(f.title ?? "").slice(0, 180)}${f.detail ? ` — ${String(f.detail).slice(0, 500)}` : ""}`);
+        const rawLine = `- [${f.id}] ${String(f.title ?? "").slice(0, 180)}${f.detail ? ` — ${String(f.detail).slice(0, 500)}` : ""}`;
+        lines.push(canonicalizePriorEpochText(rawLine, assets));
       }
     }
     const deadEnds = nodes
@@ -211,24 +230,40 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     if (deadEnds.length > 0) {
       lines.push("", "## Confirmed Dead Ends (Do NOT Repeat)");
       for (const d of deadEnds) {
-        lines.push(`- [${d.id}] ${String(d.title ?? "").slice(0, 180)}${d.detail ? ` — ${String(d.detail).slice(0, 500)}` : ""}`);
+        const rawLine = `- [${d.id}] ${String(d.title ?? "").slice(0, 180)}${d.detail ? ` — ${String(d.detail).slice(0, 500)}` : ""}`;
+        lines.push(canonicalizePriorEpochText(rawLine, assets));
       }
     }
     try {
       const handoffPath = path.join(store.artifactsDir, "lead_handoff.md");
       if (fs.existsSync(handoffPath)) {
-        // 剥离 Pass 1 不可读文件路径指针（CleanContext 禁止读取历史 Pass 文件），保留纯文本结语防误踩隔离红线
-        const rawHandoff = fs
-          .readFileSync(handoffPath, "utf-8")
-          .replace(/\s*\(ref:[^)]*\)/gi, "")
-          .trim()
-          .slice(0, 4200);
+        // 剥离 Pass 1 不可读文件路径指针（CleanContext 禁止读取历史 Pass 文件），并改写旧 Epoch IP 防跨轮次污染
+        const rawHandoff = canonicalizePriorEpochText(
+          fs
+            .readFileSync(handoffPath, "utf-8")
+            .replace(/\s*\(ref:[^)]*\)/gi, "")
+            .trim()
+            .slice(0, 4200),
+          assets,
+        );
         if (rawHandoff) {
-          lines.push("", "## Prior Pass Lead Handoff (Verified Frontier — Do Not Repeat Dead Ends)", rawHandoff);
+          lines.push(
+            "",
+            "## Prior Pass Lead Handoff (EXHAUSTED IN PASS 1 — Reference Only, Do NOT Clone as Primary Plan)",
+            "Pass 1 timed out or stalled on the paths below. Use this solely to avoid repeating already-exhausted avenues; form your own primary strategy from first principles.",
+            rawHandoff,
+          );
         }
       }
     } catch {
       // 交接卡不可读不阻断 Pass 2 启动
+    }
+    if (opts.criticBrief?.trim()) {
+      lines.push(
+        "",
+        "## Optional Independent Critic Brief (Advisory — Lead Retains Full Autonomy)",
+        canonicalizePriorEpochText(opts.criticBrief.trim(), assets),
+      );
     }
   }
 
@@ -289,6 +324,19 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
   let exitReason = "completed";
   let lastArtifactPath: string | undefined;
   let lastSegmentHitCtxReset = false;
+  const passStartMs = Date.now();
+  const passAbortController = new AbortController();
+  const onOuterAbort = () => passAbortController.abort();
+  if (ctx.externalAbortSignal?.aborted) {
+    passAbortController.abort();
+  } else {
+    ctx.externalAbortSignal?.addEventListener("abort", onOuterAbort, { once: true });
+  }
+  const pendingLeadTeamSyncNotices: string[] = [];
+  let stagnationCriticTriggered = false;
+  const criticMinTurns = Math.max(1, ctx.criticStagnationTurns ?? DEFAULT_CRITIC_STAGNATION_TURNS);
+  const criticMinElapsedMs = Math.max(0, ctx.criticStagnationMinElapsedMs ?? DEFAULT_CRITIC_MIN_ELAPSED_MS);
+  const criticMinRemainingMs = Math.max(0, ctx.criticStagnationMinRemainingMs ?? DEFAULT_CRITIC_MIN_REMAINING_MS);
 
   try {
     for (let seg = 0; seg < MAX_LEAD_SEGMENTS; seg++) {
@@ -303,6 +351,66 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
       if (ctx.getDeadlineMs() - Date.now() <= MIN_REMAINING_START_MS) {
         exitReason = "timeout";
         break;
+      }
+
+      // Trigger A：Pass 1 -> Pass 2 切入前短暂触发独立稀疏 Critic（硬超时 + Fail-Open，绝不阻断 Pass 2 启动）
+      let pass2CriticBrief: string | undefined;
+      if (
+        pass === 2 &&
+        seg === 0 &&
+        ctx.runSparseCritic &&
+        !allFlagsCaptured() &&
+        !passAbortController.signal.aborted &&
+        ctx.getDeadlineMs() - Date.now() > MIN_REMAINING_RELAY_MS
+      ) {
+        ctx.onUiPhase("Critic (P2)", "anti-anchoring brief");
+        try {
+          const cRes = await ctx.runSparseCritic({
+            trigger: "pass2_handoff",
+            pass,
+            signal: passAbortController.signal,
+          });
+          if (cRes.ok && cRes.briefMarkdown) {
+            pass2CriticBrief = cRes.briefMarkdown;
+            try {
+              fs.mkdirSync(store.artifactsDir, { recursive: true });
+              atomicWriteFileSync(path.join(store.artifactsDir, "critic_brief_p2.md"), `${pass2CriticBrief}\n`);
+            } catch {
+              // Ignore archival failure
+            }
+            ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
+              pass,
+              action: "critic_brief",
+              trigger: "pass2_handoff",
+              ok: true,
+              chars: pass2CriticBrief.length,
+              duration_ms: cRes.durationMs,
+              files_inspected: cRes.filesInspected.length,
+            });
+            ctx.log(
+              "INFO",
+              ch.unique_code,
+              `[TEAM][CRITIC] Pass 2 advisory brief ready (${pass2CriticBrief.length} chars, ${Math.round(cRes.durationMs / 1000)}s)`,
+            );
+          } else {
+            ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
+              pass,
+              action: "critic_brief",
+              trigger: "pass2_handoff",
+              ok: false,
+              reason: cRes.reason ?? "empty",
+              duration_ms: cRes.durationMs,
+            });
+          }
+        } catch (err) {
+          ctx.recordEvent("WARN", ch.unique_code, "team:critic_brief", "team", {
+            pass,
+            action: "critic_brief",
+            trigger: "pass2_handoff",
+            ok: false,
+            reason: err instanceof Error ? err.message.slice(0, 120) : "error",
+          });
+        }
       }
 
       ctx.consumeContextResetFlag();
@@ -324,6 +432,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         maxWarmWorkers: runtime.maxWarmWorkers,
         isContextResetRelay: isRelay,
         previousArtifactPath: lastArtifactPath,
+        ...(pass2CriticBrief ? { criticBrief: pass2CriticBrief } : {}),
         ...(isRelay
           ? { liveMembers: runtime.listMemberSnapshots(), sharedTasks: runtime.taskBoard.listTasks() }
           : {}),
@@ -346,6 +455,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         collabMode: "team",
         systemPromptOverride:
           ctx.leadSystemPromptOverride ?? buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline }),
+        getExtraTeamSync: () => pendingLeadTeamSyncNotices.splice(0),
         getBudgetSuffix: () => {
           leadToolTicks += 1;
           const progressMark = store.currentEpochMilestoneCount() + store.acceptedFlagCount();
@@ -353,14 +463,89 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             lastProgressMark = progressMark;
             lastProgressTick = leadToolTicks;
           }
+          const turnsSinceProgress = leadToolTicks - lastProgressTick;
+          const nowMs = Date.now();
+          const elapsedMs = nowMs - passStartMs;
+          const remainingMs = Math.max(0, ctx.getDeadlineMs() - nowMs);
           const s = runtime.getStats();
+
+          // Trigger B：单 Pass 内满足 4 项保守停滞条件时后台异步触发 Critic（每 Pass 最多 1 次，经 Lead 专属 [TEAM SYNC] 零缓存破坏送达）
+          if (
+            !stagnationCriticTriggered &&
+            ctx.runSparseCritic &&
+            turnsSinceProgress >= criticMinTurns &&
+            elapsedMs >= criticMinElapsedMs &&
+            remainingMs > criticMinRemainingMs &&
+            !allFlagsCaptured() &&
+            !passAbortController.signal.aborted
+          ) {
+            stagnationCriticTriggered = true;
+            const memberBrief = runtime
+              .listMemberSnapshots()
+              .slice(-6)
+              .map((m) => `- ${m.worker_id} [${m.status}, ${m.turns}t] ${m.title}${m.last_report_preview ? `: ${m.last_report_preview.slice(0, 120)}` : ""}`)
+              .join("\n");
+            const recentSummary = [
+              `Lead ${leadId}: ${turnsSinceProgress} tool turns without new milestone/flag (${Math.round(elapsedMs / 1000)}s elapsed, ${Math.round(remainingMs / 1000)}s remaining).`,
+              `Team stats: spawns=${s.spawns}, forks=${s.forks}, active=${s.active}, warm=${s.warm}.`,
+              ...(memberBrief ? ["Recent teammates:", memberBrief] : []),
+            ].join("\n");
+
+            void ctx
+              .runSparseCritic({
+                trigger: "stagnation",
+                pass,
+                recentSummary,
+                signal: passAbortController.signal,
+              })
+              .then((cRes) => {
+                if (passAbortController.signal.aborted || allFlagsCaptured()) return;
+                if (cRes.ok && cRes.briefMarkdown) {
+                  let relArtifact: string | undefined;
+                  try {
+                    fs.mkdirSync(store.artifactsDir, { recursive: true });
+                    const fileName = `critic_brief_p${pass}_stagnation.md`;
+                    atomicWriteFileSync(path.join(store.artifactsDir, fileName), `${cRes.briefMarkdown}\n`);
+                    relArtifact = `artifacts/${fileName}`;
+                  } catch {
+                    // Ignore archival failure
+                  }
+                  pendingLeadTeamSyncNotices.push(formatCriticTeamSyncNotice(cRes.briefMarkdown, relArtifact));
+                  ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
+                    pass,
+                    action: "critic_brief",
+                    trigger: "stagnation",
+                    ok: true,
+                    chars: cRes.briefMarkdown.length,
+                    duration_ms: cRes.durationMs,
+                    files_inspected: cRes.filesInspected.length,
+                  });
+                  ctx.log(
+                    "INFO",
+                    ch.unique_code,
+                    `[TEAM][CRITIC] Async stagnation advisory queued for Lead (${cRes.briefMarkdown.length} chars)`,
+                  );
+                } else {
+                  ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
+                    pass,
+                    action: "critic_brief",
+                    trigger: "stagnation",
+                    ok: false,
+                    reason: cRes.reason ?? "empty",
+                    duration_ms: cRes.durationMs,
+                  });
+                }
+              })
+              .catch(() => undefined);
+          }
+
           return formatLeadBudgetSuffix({
             active: s.active,
             warm: s.warm,
             maxActiveWorkers: runtime.maxActiveWorkers,
             spawns: s.spawns,
-            turnsSinceProgress: leadToolTicks - lastProgressTick,
-            remainingMs: Math.max(0, ctx.getDeadlineMs() - Date.now()),
+            turnsSinceProgress,
+            remainingMs,
           });
         },
         onCollab: (subPath, body) => runtime.handleInternalRequest("lead", subPath, body),
@@ -660,6 +845,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
       }
     }
   } finally {
+    passAbortController.abort();
+    ctx.externalAbortSignal?.removeEventListener("abort", onOuterAbort);
     await runtime.shutdownAll();
     ctx.bindRuntimeHooks?.(null);
   }

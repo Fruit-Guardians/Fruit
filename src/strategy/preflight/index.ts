@@ -404,12 +404,24 @@ async function probeTargetEndpoint(
     const rootRes = await fetch(`${base}/`, { signal: httpTimeout.signal });
     const serverHdr = rootRes.headers.get("server") ?? "";
     const poweredBy = rootRes.headers.get("x-powered-by") ?? "";
-    const html = (await rootRes.text()).slice(0, 16_384);
+    const contentType = (rootRes.headers.get("content-type") ?? "").toLowerCase();
+    const contentDisp = rootRes.headers.get("content-disposition") ?? "";
+    const isDirectAttachment =
+      /attachment/i.test(contentDisp) ||
+      /application\/(?:vnd\.android\.package-archive|zip|gzip|x-tar|octet-stream)/i.test(contentType);
+    let html = "";
+    let pageAssets = { attachments: [] as string[], scripts: [] as string[] };
+    if (isDirectAttachment) {
+      pageAssets = { attachments: [`${base}/`], scripts: [] };
+      void rootRes.body?.cancel().catch(() => undefined);
+    } else {
+      html = (await rootRes.text()).slice(0, 16_384);
+      pageAssets = extractSameOriginPageAssets(base, html);
+    }
     const title = /<title[^>]*>([^<]{1,80})<\/title>/i.exec(html)?.[1]?.trim() ?? "";
     const headerAndBody = `${serverHdr} ${poweredBy} ${html.slice(0, 1024)}`;
     const detectedWaf = /mod_?security|coraza|naxsi|cloudflare/i.test(headerAndBody);
     const detectedJava = /whitelabel error page|apache-coyote|tomcat|spring/i.test(headerAndBody);
-    const pageAssets = extractSameOriginPageAssets(base, html);
 
     store.upsertService({
       target_alias: alias,

@@ -6,6 +6,7 @@
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { Challenge, StartResult, StrategyHooks } from "../kernel/types.js";
 import { runFallbackConclude, runWarmConclude } from "./conclude.js";
+import { formatCriticBriefMarkdown, formatCriticTeamSyncNotice, parseCriticReport, runSparseCritic } from "./critic.js";
 import { buildDeepInitialPrompt, runDeepOrchestrator } from "./deep.js";
 import { buildStaticSystemPrompt } from "./pacing.js";
 import { runPreflight } from "./preflight/index.js";
@@ -14,6 +15,7 @@ import { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "./team.js";
 
 export { buildStaticSystemPrompt, loadDomainSop } from "./pacing.js";
 export { runFallbackConclude, runWarmConclude } from "./conclude.js";
+export { formatCriticBriefMarkdown, formatCriticTeamSyncNotice, parseCriticReport, runSparseCritic } from "./critic.js";
 export { buildDeepInitialPrompt, runDeepOrchestrator } from "./deep.js";
 export { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "./team.js";
 export { runPreflight, safeExtractArchive, safeExtractArchiveDetailed } from "./preflight/index.js";
@@ -59,5 +61,11 @@ export function createDefaultStrategyHooks(options: {
       }),
     runDeepSession: async (ctx) => runDeepOrchestrator(ctx),
     runTeamSession: async (ctx) => runTeamOrchestrator(ctx),
+    runSparseCritic: async (ch, store, preflight, input) =>
+      runSparseCritic(ch, store, preflight, input, {
+        proxyPort: options.proxyPort(),
+        proxyAuthToken: options.proxyAuthToken?.(),
+        modelId: options.modelId,
+      }),
   };
 }

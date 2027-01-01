@@ -10,10 +10,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { createAttemptBudget } from "../src/kernel/attempt_control.js";
 import { createStaticTargetAdapter, type ArenaAdapter } from "../src/kernel/arena_adapter.js";
 import { buildTeammateInitialPrompt } from "../src/kernel/collab_context.js";
 import { CollabRuntime } from "../src/kernel/collab_runtime.js";
-import { mapExitReasonToTerminationReason } from "../src/kernel/lifecycle.js";
+import { AttemptLease, mapExitReasonToTerminationReason } from "../src/kernel/lifecycle.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
@@ -536,4 +537,59 @@ test("Lifecycle exitReason mapping & open-assessment prompts stay semantically c
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("v7 kernel resilience: createAttemptBudget compensates host suspend jump and Watchdog reconciles unconfirmed containers (ADR-0009)", async () => {
+  // 1. Host suspend wall-clock jump compensation
+  const t0 = Date.now();
+  const shifts: number[] = [];
+  const budget = createAttemptBudget({
+    profile: makeTestProfile({ singleFlagWebTimeoutSec: 300, totalBudgetSec: 3600, endgameGraceSec: 60 }),
+    domain: "web",
+    isMultiFlag: false,
+    startMs: t0,
+    benchmarkStartMs: t0,
+    onHostSuspendCompensated: (sec) => shifts.push(sec),
+  });
+  const beforeDeadline = budget.getDeadlineMs();
+  const beforeHardCap = budget.getHardCapMs();
+  assert.equal(budget.compensateWallClockJump(t0 + 5_000), 0, "Normal 5s tick must not shift budget");
+  // Simulate 185s host sleep jump -> shifts by 180_000ms (185_000 - 5_000)
+  const shiftedMs = budget.compensateWallClockJump(t0 + 190_000);
+  assert.ok(Math.abs(shiftedMs - 180_000) <= 50, `Expected ~180000ms shift, got ${shiftedMs}`);
+  assert.equal(shifts.length, 1);
+  assert.ok(Math.abs(shifts[0] - 180) <= 1);
+  assert.ok(Math.abs((budget.getDeadlineMs() - beforeDeadline) - 180_000) <= 50);
+  assert.ok(Math.abs((budget.getHardCapMs() - beforeHardCap) - 180_000) <= 50);
+
+  // 2. Watchdog reconcileUnconfirmedContainers strictly closes only own unconfirmed containers not held by active leases
+  const closedCodes: string[] = [];
+  const fakeClient = {
+    closeWithRetry: async (code: string) => {
+      closedCodes.push(code);
+      if (code === "ch-still-stuck") throw new Error("close_failed_network");
+    },
+  };
+  const watchdog = new KernelWatchdog(fakeClient as unknown as ConstructorParameters<typeof KernelWatchdog>[0]);
+  watchdog.unconfirmedContainers.add("ch-reclaim-me");
+  watchdog.unconfirmedContainers.add("ch-still-stuck");
+  watchdog.unconfirmedContainers.add("ch-active-lease");
+
+  const activeLease = new AttemptLease({
+    missionCode: "ch-active-lease",
+    slotId: 1,
+    runningMissions: new Set(["ch-active-lease"]),
+    activeTargetIpsByMission: new Map(),
+    activeWorkersByMission: new Map(),
+    closeContainer: async () => undefined,
+  });
+  watchdog.trackLease(activeLease);
+
+  const rec = await watchdog.reconcileUnconfirmedContainers();
+  assert.deepEqual(rec.reclaimed, ["ch-reclaim-me"]);
+  assert.deepEqual(rec.remaining.sort(), ["ch-active-lease", "ch-still-stuck"]);
+  assert.ok(!closedCodes.includes("ch-active-lease"), "Active leased container must never be closed by reconcile");
+  assert.equal(watchdog.unconfirmedContainers.has("ch-reclaim-me"), false);
+  assert.equal(watchdog.unconfirmedContainers.has("ch-still-stuck"), true);
+  assert.equal(watchdog.unconfirmedContainers.has("ch-active-lease"), true);
 });

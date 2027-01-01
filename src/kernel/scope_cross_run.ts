@@ -195,7 +195,7 @@ export function isClientIpSpoofHeaderGatewayMatch(command: string, matchIndex: n
 const HARNESS_SENSITIVE_TAIL_RE =
   /(?:^|\/)(?:assets\.json|\.pinwhy|\.control|mailbox\.jsonl|trace\.jsonl|llm_proxy\.jsonl|progress_snapshot\.json|lead_handoff\.md|workers|artifacts|runs)(?:\/|$)/i;
 const REMOTE_HTTP_OR_DOC_CMD_RE =
-  /\b(?:curl|wget|httpie|requests\.|httpx\.|urllib|http\.client|aiohttp|fetch\()\b|cat\s+>{1,2}\s*[^\s;|&]+\.(?:md|txt|log)\b/i;
+  /\b(?:curl|wget|httpie|requests\.|httpx\.|urllib|http\.client|aiohttp|fetch\()\b|cat\s+>{1,2}\s*[^\s;|&]+\.(?:md|txt|log|py)\b/i;
 const LOCAL_PROC_READ_PRIMITIVE_RE =
   /(?:^|[\s;|&`(])(?:cat(?!\s*>)|head|tail|less|more|strings|ls|find|grep|rg|sed|awk|readlink|realpath|stat|file|od|xxd|hexdump|base64|tr|cp|tar|dd|ln|cd)\b|<\s*\/proc\/|\b(?:open|readFile|readFileSync|readlink|readlinkSync|listdir|scandir|walk|fopen|Path|ReadFile)\s*\(|\$\(|`/i;
 const NON_SELF_PROC_PID_RE = /\/proc\/(?!self\/|1\/|thread-self\/)(?:\d+|\*|\$|\[)/i;
