@@ -30,7 +30,7 @@
     "verify:all": "npm run verify && npm --prefix studio run typecheck && npm --prefix studio test"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^1.11.0",
+    "@earendil-works/pi-coding-agent": "^1.12.0",
     "typebox": "^1.0.0",
     "yaml": "^2.7.0"
   },
