@@ -299,8 +299,10 @@ export function hasCrossRunIsolationViolation(
     const token = m[1];
     if (!token) continue;
     if (token.startsWith("~") || token.startsWith("$")) {
-      if (/\/runs(?:\/|$)/.test(token) && !token.includes(challengeRoot)) return true;
-      if (checkCandidate(path.resolve(expandHomePrefix(token)))) return true;
+      const expanded = expandHomePrefix(token);
+      // 仅对无法展开的 `$VAR/runs/...` 执行字面拦截；可展开的 `~/` 与 `$HOME/` 统一交给 checkCandidate 精确判定，避免误拦当前题目录
+      if (expanded === token && /\/runs(?:\/|$)/.test(token) && !token.includes(challengeRoot)) return true;
+      if (checkCandidate(path.resolve(expanded))) return true;
       continue;
     }
     if (checkCandidate(path.resolve(token))) return true;
@@ -321,10 +323,13 @@ export function hasCrossRunIsolationViolation(
       }
     }
 
+    // 跳过已校验过的 cd/pushd 参数前缀，避免 `cd ../..` 更新 simCwd 后再被同一子句二次叠加解析成 `../../../..` 误拦
+    const postCdClause = cdMatch ? clause.slice(cdMatch[0].length) : clause;
+
     // 剥离引号内明显的 Web 路径穿越参数（如 `'/..;/flag'`、`%2e%2e`）与 `sed` 替换表达式，避免非本地文件操作字面量误杀
-    const relClause = /^\s*sed\b/i.test(clause)
-      ? clause.replace(/'[^']*'|"[^"]*"/g, " ")
-      : clause.replace(/['"][^'"]*(?:\.\.;|%2e%2e)[^'"]*['"]/gi, " ");
+    const relClause = /^\s*sed\b/i.test(postCdClause)
+      ? postCdClause.replace(/'[^']*'|"[^"]*"/g, " ")
+      : postCdClause.replace(/['"][^'"]*(?:\.\.;|%2e%2e)[^'"]*['"]/gi, " ");
 
     // 涵盖 `../foo`、`../../` 以及裸 `..` 相对父目录令牌
     for (const token of relClause.match(/(?:^|[\s"'`=])((?:\.\.?\/)+[^\s"'`;|&<>(){}]*|\.\.(?=$|[\s"'`;|&<>(){}]))/g) ?? []) {

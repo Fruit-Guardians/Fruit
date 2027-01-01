@@ -18,6 +18,7 @@
    - **Layer 2 `env_constraint`（默认全开）**：平台 API（`/api/v1/ranges`、`.tsecbench.gw`）、宿主机端口（`2375`/`2376`/`6443`/`10250`）、私网默认网桥网关（`.1`/`.254`；对平台显式分配在 `allowedHosts`/`offlineAllowedHosts` 中的当前题真实靶机如 `/16` 网段 `10.0.167.1` 及显式客户端 IP 伪造头中的无端口私网 IP 豁免误杀，绝不豁免 Layer 1 与 Layer 3 Deny Overrides）；
    - **Layer 3 `authorization_policy`（Deny Overrides）**：`extraForbidden`（含邻槽 IP）永远优先于 `allowedHosts`；`clean` 模式额外物理封锁兄弟 `workers/<other>`、`.pinwhy/`、`mailbox.jsonl` 与既往叙事产物（Pass 2 洁净重置 Lead 仅隔离历史 Pass 目录与产物、放行本 Pass 下属，且不误拦相对 Web 路由 `"/v1/workers"`）。
 3. **锁死 5 环扩展顺序（`pi_runner.ts`）**：`pty_tool` → `flag-sniffer`/`finding-recorder`（最先见未截断原文且跳过静态 `read`）→ `output-and-pacing` → `doom-loop-breaker` → `env-and-scope-guard`（最末包 `<untrusted_tool_output>`）。
+4. **跨平台脱管孤儿进程与本机容器回收（`process_isolation.ts` + `pi_runner.ts` + `pty_tool.ts`）**：Linux 优先经非特权 `user+PID+mount` namespace 自动隔离回收；非 PID namespace 环境（如 macOS 开发机）在 `PiRpcWorker.shutdown()` 时基于 `FRUIT_PROCESS_TAG` 环境标记与独占 `workerDir` 的 `cwd` 确定性清理脱管后台子进程（如 `nohup ... &`），并对触碰过 `docker` 的 Worker 精准回收其挂载 `workerDir` 或显式 `--name` 创建的本机容器；同时 `scope="shared"` 跨波次共享 PTY 剥离单 Worker 标记并置于 `challengeDir`，保证单 Worker 退出绝不误杀共享隧道。
 
 ## 放弃的备选（Alternatives Considered）
 - **将真实 API Key 传入子进程仅靠 Hook 擦除**：一旦 Hook 漏拦或子进程派生方式变化即发生真实泄密。

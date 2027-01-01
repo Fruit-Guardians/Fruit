@@ -17,7 +17,13 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { isFrameworkMetaNoise, sanitizeBoardWrite } from "../src/kernel/evidence_gate.js";
 import { buildWorkerCommandEnv, OfflineEgressProxy } from "../src/kernel/offline_guard.js";
-import { buildWorkerIsolationLaunch, checkProcessKillCommand } from "../src/kernel/process_isolation.js";
+import {
+  buildWorkerIsolationLaunch,
+  checkProcessKillCommand,
+  extractDockerContainerNames,
+  findWorkerOrphanPids,
+  reapWorkerOrphanProcesses,
+} from "../src/kernel/process_isolation.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
@@ -867,8 +873,84 @@ test("Hardening regression: host $HOME read/write isolation, client-IP spoof hea
     assert.equal(hasCrossRunIsolationViolation("cat ../../../../etc/../run-a/ch-other/assets.json", chDir, wDir, runDir), true);
     assert.equal(hasCrossRunIsolationViolation(`ls -la ${runsRoot}`, chDir, wDir, runDir), true);
     assert.equal(hasCrossRunIsolationViolation("cd ../../../../tmp && ls", chDir, wDir, runDir), true, "cd out of challengeRoot must still be blocked");
+    // P1 regression: `cd ../..` from workers/<wid> lands inside challengeRoot and MUST NOT be double-applied!
+    assert.equal(hasCrossRunIsolationViolation("cd ../.. && ls -laR . && cat assets.json", chDir, wDir, runDir), false);
+    assert.equal(hasCrossRunIsolationViolation("cd ../.. && file ro/chall && objdump -d ro/chall", chDir, wDir, runDir), false);
+    assert.equal(hasCrossRunIsolationViolation("cd ../.. && ls ..", chDir, wDir, runDir), true, "escaping challengeRoot AFTER cd ../.. must stay blocked");
+    assert.equal(hasCrossRunIsolationViolation("cd ../.. && cat ../ch-other/assets.json", chDir, wDir, runDir), true);
+    assert.equal(hasCrossRunIsolationViolation("cd ../../..", chDir, wDir, runDir), true);
+    // Home-relative path inside current challengeDir (`~/.../runs/...`) must NOT false-positive, while sibling runs via `~/` MUST stay blocked
+    const homeRunsRoot = path.join(os.homedir(), ".fruit-test-tmp-runs");
+    const homeRunDir = path.join(homeRunsRoot, "run-x");
+    const homeChDir = path.join(homeRunDir, "ch-self");
+    const homeWDir = path.join(homeChDir, "workers", "s1-p1-lead");
+    assert.equal(
+      hasCrossRunIsolationViolation("cd ~/.fruit-test-tmp-runs/run-x/ch-self/workers/s1-p1-lead && ls", homeChDir, homeWDir, homeRunDir),
+      false,
+      "~/-prefixed path inside current challengeRoot must be allowed",
+    );
+    assert.equal(
+      hasCrossRunIsolationViolation("cat ~/.fruit-test-tmp-runs/run-x/ch-other/assets.json", homeChDir, homeWDir, homeRunDir),
+      true,
+      "~/-prefixed path to sibling challenge must stay blocked",
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("P0 orphan reaper: extracts docker container names, rejects unsafe roots, and reaps detached nohup descendants", async () => {
+  // 1. Docker container name extraction
+  assert.deepEqual(
+    extractDockerContainerNames("docker run -d --name meitrace -v $PWD:/w debian sleep infinity; docker container create --name='tos_box' ubuntu"),
+    ["meitrace", "tos_box"],
+  );
+  assert.deepEqual(extractDockerContainerNames("docker run --name $DYN_NAME debian true"), []);
+  assert.deepEqual(extractDockerContainerNames("docker exec --name ignored_not_run foo ls"), []);
+
+  // 2. Safety invariant: broad/host directories are NEVER scanned for cwd reaping
+  assert.deepEqual(findWorkerOrphanPids({ workerDir: os.tmpdir() }), []);
+  assert.deepEqual(findWorkerOrphanPids({ workerDir: os.homedir() }), []);
+  assert.deepEqual(findWorkerOrphanPids({ workerDir: process.cwd() }), []);
+
+  // 3. Real OS test: detached `nohup` Node child carrying FRUIT_PROCESS_TAG in workerDir is found & killed cleanly
+  if (process.platform === "win32") return;
+  const tmp = makeTempDir("fruit-reap-");
+  const wDir = path.join(tmp, "workers", "s1-p1-lead");
+  fs.mkdirSync(wDir, { recursive: true });
+  const tag = `fruit:test-reap:w1:${Date.now()}`;
+  let spawnedPid = 0;
+  try {
+    const { stdout } = await execFileAsync(
+      "bash",
+      [
+        "-c",
+        `nohup "${process.execPath}" -e "setTimeout(() => {}, 60000)" >/dev/null 2>&1 & echo $!`,
+      ],
+      { cwd: wDir, env: { ...process.env, FRUIT_PROCESS_TAG: tag } },
+    );
+    spawnedPid = Number(stdout.trim());
+    assert.ok(Number.isSafeInteger(spawnedPid) && spawnedPid > 1, `expected valid spawned pid, got ${stdout}`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const found = findWorkerOrphanPids({ processTag: tag, workerDir: wDir });
+    assert.ok(found.includes(spawnedPid), `expected orphan pid ${spawnedPid} in ${JSON.stringify(found)}`);
+    assert.ok(!found.includes(process.pid), "must never include current harness pid");
+
+    const reaped = await reapWorkerOrphanProcesses({ processTag: tag, workerDir: wDir, graceMs: 400 });
+    assert.ok(reaped >= 1);
+    let alive = true;
+    try {
+      process.kill(spawnedPid, 0);
+    } catch {
+      alive = false;
+    }
+    assert.equal(alive, false, "detached nohup orphan process must be dead after reapWorkerOrphanProcesses");
+  } finally {
+    if (spawnedPid > 1) {
+      try { process.kill(spawnedPid, "SIGKILL"); } catch { /* already dead */ }
+    }
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
 

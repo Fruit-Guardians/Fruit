@@ -5,7 +5,12 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildGitCeilingDirectories } from "./offline_guard.js";
-import { buildWorkerIsolationLaunch, supportsPidNamespace } from "./process_isolation.js";
+import {
+  buildWorkerIsolationLaunch,
+  reapWorkerDetachedResources,
+  recordDockerActivityFromToolArgs,
+  supportsPidNamespace,
+} from "./process_isolation.js";
 import { killPtyServer } from "./pty_tool.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
@@ -348,6 +353,10 @@ export class PiRpcWorker {
   private turnBudgetLimit?: number;
   private wrapUpSteered = false;
   private sessionFile?: string;
+  private processTag = "";
+  private pidIsolated = false;
+  private mayHaveSpawnedDocker = false;
+  private readonly dockerContainerNames = new Set<string>();
 
   constructor(options: PiWorkerSpawnOptions) {
     this.options = options;
@@ -416,6 +425,8 @@ export class PiRpcWorker {
 
     const pidIsolated = supportsPidNamespace();
     const processTag = `fruit:${this.challengeCode}:${this.workerId}:${crypto.randomUUID().slice(0, 8)}`;
+    this.pidIsolated = pidIsolated;
+    this.processTag = processTag;
 
     writeIsolatedModelsJson(
       this.agentDir,
@@ -694,6 +705,13 @@ export class PiRpcWorker {
       return;
     }
 
+    if (record.type === "tool_execution_start") {
+      const argsObj = record.args && typeof record.args === "object" ? (record.args as Record<string, unknown>) : undefined;
+      if (recordDockerActivityFromToolArgs(String(record.toolName ?? record.name ?? ""), argsObj, this.dockerContainerNames)) {
+        this.mayHaveSpawnedDocker = true;
+      }
+    }
+
     if (record.type === "message_end") {
       const msg = record.message as Record<string, unknown> | undefined;
       if (msg?.role === "assistant") {
@@ -914,44 +932,36 @@ export class PiRpcWorker {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.intentionalShutdown = true;
     this.shutdownPromise = (async () => {
+      const finishCleanup = async (): Promise<void> => {
+        killPtyServer(this.challengeCode, this.workerId);
+        await reapWorkerDetachedResources({
+          pidIsolated: this.pidIsolated,
+          processTag: this.processTag,
+          workerDir: this.options.workerDir,
+          mayHaveSpawnedDocker: this.mayHaveSpawnedDocker,
+          dockerContainerNames: this.dockerContainerNames,
+        });
+      };
       if (!this.child || this.exited) {
         this.stdoutBuf = Buffer.alloc(0);
-        killPtyServer(this.challengeCode, this.workerId);
+        await finishCleanup();
         return;
       }
       const child = this.child;
       const killTree = (sig: NodeJS.Signals) => {
         if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
-          try {
-            process.kill(-child.pid, sig);
-            return;
-          } catch {
-            // Fall back to direct child signal if process group already gone
-          }
+          try { process.kill(-child.pid, sig); return; } catch { /* fall back below */ }
         }
-        try {
-          child.kill(sig);
-        } catch {
-          // Ignore already dead
-        }
+        try { child.kill(sig); } catch { /* ignore already dead */ }
       };
       const exitPromise = new Promise<void>((resolve) => {
-        if (this.exited) {
-          resolve();
-          return;
-        }
+        if (this.exited) { resolve(); return; }
         child.once("exit", () => resolve());
         child.once("error", () => resolve());
       });
-      try {
-        child.stdin?.end();
-      } catch {
-        // Ignore already ended
-      }
+      try { child.stdin?.end(); } catch { /* ignore */ }
       killTree("SIGTERM");
-      const timer = setTimeout(() => {
-        if (!this.exited) killTree("SIGKILL");
-      }, graceMs);
+      const timer = setTimeout(() => { if (!this.exited) killTree("SIGKILL"); }, graceMs);
       timer.unref();
       await exitPromise;
       clearTimeout(timer);
@@ -959,7 +969,7 @@ export class PiRpcWorker {
       try { child.stdin?.destroy(); } catch { /* ignore */ }
       try { child.stdout?.destroy(); } catch { /* ignore */ }
       try { child.stderr?.destroy(); } catch { /* ignore */ }
-      killPtyServer(this.challengeCode, this.workerId);
+      await finishCleanup();
     })();
     return this.shutdownPromise;
   }
