@@ -11,42 +11,32 @@ import {
   recordDockerActivityFromToolArgs,
   supportsPidNamespace,
 } from "./process_isolation.js";
-import { resolvePiCompactionSettings } from "./compaction_policy.js";
-import { killPtyServer } from "./pty_tool.js";
 import {
-  resolveEffectiveContextResetTokens,
-  resolveEffectiveContextWindow,
-  resolveEffectiveMaxTokens,
-} from "./proxy_helpers.js";
+  resolveModelReasoningProfile,
+  resolveThinkingLevel,
+  writeIsolatedModelsJson,
+  type ModelCompatConfig,
+  type ModelReasoningProfile,
+  type PiThinkingFormat,
+  type PiThinkingLevel,
+} from "./model_profile.js";
+import { killPtyServer } from "./pty_tool.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
 import { stripSensitiveEnv } from "./utils.js";
 
+export {
+  resolveModelReasoningProfile,
+  resolveThinkingLevel,
+  writeIsolatedModelsJson,
+  type ModelCompatConfig,
+  type ModelReasoningProfile,
+  type PiThinkingFormat,
+  type PiThinkingLevel,
+};
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
-
-export type PiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-
-const VALID_THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
-
-/**
- * 解析 Pi Worker 的推理深度参数（`--thinking`）：
- * 优先显式入参，其次读取 `FRUIT_THINKING_LEVEL` 环境变量；
- * 未配置时 DeepSeek 推理模型默认启用 `"high"`（取代 Pi 内置默认的 `"medium"`），
- * 并在整个会话含温热 Conclude 阶段保持一致以保护 KV-Cache 前缀命中。
- */
-export function resolveThinkingLevel(
-  modelId: string,
-  explicit?: PiThinkingLevel,
-  envValue: string | undefined = process.env.FRUIT_THINKING_LEVEL,
-): PiThinkingLevel | undefined {
-  if (explicit && VALID_THINKING_LEVELS.has(explicit)) return explicit;
-  const normalizedEnv = (envValue ?? "").trim().toLowerCase();
-  if (normalizedEnv && VALID_THINKING_LEVELS.has(normalizedEnv)) {
-    return normalizedEnv as PiThinkingLevel;
-  }
-  return modelId.toLowerCase().includes("deepseek") ? "high" : undefined;
-}
 
 export interface PiWorkerSpawnOptions {
   workerId: string;
@@ -157,96 +147,6 @@ export function resolveCodemodeExtensionPath(): string | null {
   } catch {
     return null;
   }
-}
-
-/**
- * 为单个 Worker 生成隔离的 `models.json`：
- * - `baseUrl` 强指向 L0 本地 127.0.0.1 代理，`apiKey` 仅为占位符 `local-proxy`；
- * - 通过自定义请求头 `x-fruit-worker-id` / `x-fruit-role` / `x-fruit-lane-index` 供 L0 路由与遥测；
- * - 显式声明 `cost` 与 DeepSeek `compat`（含 `requiresReasoningContentOnAssistantMessages`），避免 Pi 校验报错。
- */
-export function writeIsolatedModelsJson(
-  agentDir: string,
-  proxyPort: number,
-  modelId: string,
-  workerId: string,
-  role: LlmUsageRecord["role"],
-  laneIndex?: number,
-  proxyAuthToken?: string,
-  targetCompactTokens?: number,
-): void {
-  fs.mkdirSync(agentDir, { recursive: true });
-  const isDeepSeek = modelId.toLowerCase().includes("deepseek");
-  const compat = isDeepSeek
-    ? {
-        thinkingFormat: "deepseek",
-        requiresReasoningContentOnAssistantMessages: true,
-        supportsDeveloperRole: false,
-        supportsStore: false,
-        supportsMidConvoSystemMessages: false,
-      }
-    : {
-        supportsDeveloperRole: false,
-        supportsStore: false,
-        supportsMidConvoSystemMessages: false,
-      };
-
-  // 上下文窗口与单轮输出上限统一由 proxy_helpers 单一事实源推导，避免按模型名砍半 max_tokens
-  const contextWindow = resolveEffectiveContextWindow(modelId, process.env);
-  const maxTokens = resolveEffectiveMaxTokens(contextWindow, process.env);
-
-  const envModelVision = (process.env.FRUIT_MODEL_VISION ?? "").trim().toLowerCase();
-  const supportsImageInput = envModelVision === "true" || envModelVision === "1";
-
-  const modelsConfig = {
-    providers: {
-      deepseek: {
-        baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
-        api: "openai-completions",
-        apiKey: proxyAuthToken || "local-proxy",
-        headers: {
-          "x-fruit-worker-id": workerId,
-          "x-fruit-role": role,
-          ...(laneIndex !== undefined ? { "x-fruit-lane-index": String(laneIndex) } : {}),
-        },
-        models: [
-          {
-            id: modelId,
-            name: `Model (${modelId})`,
-            contextWindow,
-            maxTokens,
-            input: supportsImageInput ? ["text", "image"] : ["text"],
-            cost: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-            },
-            reasoning: isDeepSeek,
-            compat,
-          },
-        ],
-      },
-    },
-  };
-  fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify(modelsConfig, null, 2), {
-    mode: 0o600,
-  });
-
-  // 同步写入隔离 settings.json 启用 Pi 原生同会话压缩（阈值与 keepRecentTokens 随物理窗口单调收敛，取代半空中 abort 硬杀）
-  const effectiveTarget = resolveEffectiveContextResetTokens(
-    targetCompactTokens ?? 650_000,
-    modelId,
-    process.env,
-  );
-  const compaction = resolvePiCompactionSettings({
-    contextWindow,
-    maxTokens,
-    targetCompactTokens: effectiveTarget,
-  });
-  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ compaction }, null, 2), {
-    mode: 0o600,
-  });
 }
 
 export interface WorkerRuntimeSpec {

@@ -10,9 +10,11 @@ import {
   DEFAULT_BASH_FG_TIMEOUT_SEC,
   formatBackgroundedToolText,
   formatBgLimitExceededText,
+  formatBgWakeupMessage,
   MAX_BASH_FG_TIMEOUT_SEC,
   SHORT_PROBE_KILL_THRESHOLD_SEC,
 } from "../kernel/bg_jobs.js";
+import type { PacingAndSyncResponse } from "../kernel/types.js";
 import {
   CompactionCircuitBreaker,
   mergeCompactionRehydration,
@@ -51,13 +53,77 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
   const compactionBreaker = new CompactionCircuitBreaker();
   const bashCwd = cfg?.workerDir ?? process.cwd();
   const bgManager = !cfg?.readOnly ? new BackgroundJobManager({ workerDir: bashCwd }) : null;
+  let isShuttingDown = false;
 
   if (bgManager) {
     pi.on("session_shutdown", async () => {
+      isShuttingDown = true;
       await bgManager.killAll();
     });
     process.once("exit", () => {
+      isShuttingDown = true;
       bgManager.killAllSync();
+    });
+
+    // 反应式后台作业唤醒（ADR-0019，闭环 ADR-0017）：
+    // 当 Agent 在存在活跃后台 bash 作业时主动结束本轮（未调工具）等待结果：
+    // 1) 若已有完成通知立刻注入纯元数据 `[BG JOB WAKEUP]` 并续跑同一热会话；
+    // 2) 若作业仍在运行则事件驱动零 Token 静默等待（作业退出 0ms 唤醒；每 1s 零副作用 peek L0 检查预算/完成/中止/外部协作事件，绝不阻塞 warmConclude、abort 或队友消息）。
+    pi.on("agent_before_settle", async (event, ctx) => {
+      if (isShuttingDown || event.outcome !== "completed" || ctx.hasPendingMessages()) return;
+
+      // 绝不拦截 warmConclude 提纯指令（防死锁或污染 JSON 返回）
+      const lastUser = [...(event.context.contextMessages ?? [])]
+        .reverse()
+        .find((m) => (m as { role?: string }).role === "user") as { content?: unknown } | undefined;
+      const lastUserText =
+        typeof lastUser?.content === "string"
+          ? lastUser.content
+          : extractTextContent(lastUser?.content);
+      if (
+        lastUserText.includes("STOP calling any tools.") ||
+        lastUserText.includes("failed JSON.parse()")
+      ) {
+        return;
+      }
+
+      const emitWakeup = () => {
+        const notices = bgManager.drainCompletedNotices();
+        if (notices.length === 0) return undefined;
+        return {
+          entries: [
+            {
+              type: "custom_message" as const,
+              customType: "bg_job_wakeup",
+              content: formatBgWakeupMessage(notices, bgManager.formatActiveSummary()),
+              display: true,
+            },
+          ],
+          continue: true,
+        };
+      };
+
+      if (bgManager.hasPendingCompletedNotices()) {
+        return emitWakeup();
+      }
+      if (bgManager.getActiveCount() === 0) return;
+
+      while (!isShuttingDown && !ctx.hasPendingMessages() && bgManager.getActiveCount() > 0) {
+        if (cfg) {
+          const pacing = await callInternal<PacingAndSyncResponse>(cfg, "/internal/pacing-and-sync?peek=1", "GET", undefined, 3_000);
+          if (!pacing || pacing.completed || pacing.shouldConclude || pacing.hasExternalWake) {
+            return;
+          }
+        }
+        const gotCompletion = await bgManager.waitForNextCompletion(1_000);
+        if (gotCompletion || bgManager.hasPendingCompletedNotices()) {
+          return emitWakeup();
+        }
+      }
+
+      if (!isShuttingDown && bgManager.hasPendingCompletedNotices()) {
+        return emitWakeup();
+      }
     });
   }
 

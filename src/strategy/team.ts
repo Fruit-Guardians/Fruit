@@ -467,6 +467,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         sessionDir: leadSessionDir,
         collabRole: "lead",
         collabMode: "team",
+        hasExternalWake: () => runtime.hasPendingLeadUpdates() || pendingLeadTeamSyncNotices.length > 0,
         systemPromptOverride:
           ctx.leadSystemPromptOverride ?? buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline }),
         getExtraTeamSync: () => pendingLeadTeamSyncNotices.splice(0),

@@ -108,6 +108,8 @@ export interface CollabRuntimeOptions {
       sessionDir: string;
       forkFromSessionPath?: string;
       resumeSessionPath?: string;
+      inheritMaskFromWorkerId?: string;
+      hasExternalWake?: () => boolean;
       collabRole: "member";
       collabMode: CollabMode;
       readOnly?: boolean;

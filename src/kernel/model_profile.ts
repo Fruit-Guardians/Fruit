@@ -1,0 +1,300 @@
+/**
+ * 模型推理能力与 OpenAI-Compatible 协议画像（ADR-0020）：
+ *
+ * 为什么独立成模块？
+ * - 此前 `pi_runner.ts` 将 `reasoning`、`thinkingFormat` 与默认 `--thinking` 全部硬编码为 `isDeepSeek`，
+ *   导致运行 Qwen4/QwQ、GPT-5/Codex/o3、GLM-5、Kimi、Claude 4、Gemini 2.5+/3+ 或自定义思考模型时，
+ *   Pi 的 `models.json` 落盘 `reasoning: false`，静默关闭深度思考并可能丢失多轮 `reasoning_content` 回传。
+ * - 本模块统一按「显式环境变量覆写 > 通用推理模型族特征 > 保守中性默认」解析 `reasoning`、`compat` 与 `--thinking`，
+ *   同时完整保留对非思考模型（如 `qwen3-coder`、`gpt-4o`）的零污染兼容，并让 `pi_runner.ts` 保持精简（< 900 行）。
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { resolvePiCompactionSettings } from "./compaction_policy.js";
+import {
+  resolveEffectiveContextResetTokens,
+  resolveEffectiveContextWindow,
+  resolveEffectiveMaxTokens,
+} from "./proxy_helpers.js";
+import type { LlmUsageRecord } from "./types.js";
+
+export type PiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export type PiThinkingFormat =
+  | "deepseek"
+  | "qwen"
+  | "qwen-chat-template"
+  | "openai"
+  | "openrouter"
+  | "zai"
+  | "together"
+  | "string-thinking";
+
+const VALID_THINKING_LEVELS = new Set<string>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const VALID_THINKING_FORMATS = new Set<string>([
+  "deepseek",
+  "qwen",
+  "qwen-chat-template",
+  "openai",
+  "openrouter",
+  "zai",
+  "together",
+  "string-thinking",
+]);
+
+export interface ModelCompatConfig {
+  thinkingFormat?: PiThinkingFormat;
+  requiresReasoningContentOnAssistantMessages?: boolean;
+  supportsReasoningEffort?: boolean;
+  supportsDeveloperRole: false;
+  supportsStore: false;
+  supportsMidConvoSystemMessages: false;
+}
+
+export interface ModelReasoningProfile {
+  reasoning: boolean;
+  defaultThinkingLevel?: PiThinkingLevel;
+  compat: ModelCompatConfig;
+}
+
+function parseOptionalBool(raw?: string): boolean | undefined {
+  const v = (raw ?? "").trim().toLowerCase();
+  if (v === "true" || v === "1" || v === "yes") return true;
+  if (v === "false" || v === "0" || v === "no") return false;
+  return undefined;
+}
+
+function detectFamilyReasoningProfile(modelId: string): ModelReasoningProfile {
+  const m = modelId.trim().toLowerCase();
+  const baseCompat = {
+    supportsDeveloperRole: false as const,
+    supportsStore: false as const,
+    supportsMidConvoSystemMessages: false as const,
+  };
+
+  if (m.includes("deepseek")) {
+    return {
+      reasoning: true,
+      defaultThinkingLevel: "high",
+      compat: {
+        thinkingFormat: "deepseek",
+        requiresReasoningContentOnAssistantMessages: true,
+        ...baseCompat,
+      },
+    };
+  }
+
+  // Qwen 推理系列（qwen4 / qwq / qwen3 通用思考 / *-thinking），显式排除非思考的 coder/instruct 变体
+  const isNonThinkingQwenVariant = /\bqwen[\w.-]*(?:coder|instruct)\b/.test(m);
+  if (
+    !isNonThinkingQwenVariant &&
+    (/\bqwq\b|\bqwen4\b|qwen4[-_.]|\bqwen3(?:\.\d+)?[-_.](?!coder|instruct)|qwen[\w.-]*(?:thinking|reason)/.test(m))
+  ) {
+    return {
+      reasoning: true,
+      defaultThinkingLevel: "high",
+      compat: {
+        thinkingFormat: "qwen",
+        requiresReasoningContentOnAssistantMessages: true,
+        supportsReasoningEffort: true,
+        ...baseCompat,
+      },
+    };
+  }
+
+  // Zhipu GLM-4.5+ / GLM-5 思考系列
+  if (/(?:^|[-_/])glm[-_]?(?:4\.[5-9]|5)(?:\b|[-_.])/.test(m)) {
+    return {
+      reasoning: true,
+      defaultThinkingLevel: "high",
+      compat: {
+        thinkingFormat: "zai",
+        requiresReasoningContentOnAssistantMessages: true,
+        supportsReasoningEffort: true,
+        ...baseCompat,
+      },
+    };
+  }
+
+  // Kimi / Moonshot 思考系列
+  if (/kimi[-_.]?k2|kimi[\w.-]*thinking/.test(m)) {
+    return {
+      reasoning: true,
+      defaultThinkingLevel: "high",
+      compat: {
+        thinkingFormat: "openai",
+        requiresReasoningContentOnAssistantMessages: true,
+        supportsReasoningEffort: true,
+        ...baseCompat,
+      },
+    };
+  }
+
+  // OpenAI 推理系（o1/o3/o4、gpt-5/6、codex）、Claude 3.7+/4+、Gemini 2.5+/3+/4+ 与显式 thinking/reasoner 命名模型
+  if (
+    /(?:^|[/-])(?:o1|o3|o4)(?:\b|[-_.])|gpt[-_.]?[56]|codex|claude-(?:3[.-]7|4|sonnet-4|opus-4)|gemini-(?:2\.5|3|4)|(?:^|[-_/])(?:thinking|reasoner)(?:\b|[-_.])/.test(
+      m,
+    )
+  ) {
+    return {
+      reasoning: true,
+      defaultThinkingLevel: "high",
+      compat: {
+        thinkingFormat: "openai",
+        supportsReasoningEffort: true,
+        ...baseCompat,
+      },
+    };
+  }
+
+  return { reasoning: false, compat: baseCompat };
+}
+
+/**
+ * 解析模型推理能力与 Pi `compat` 协议画像：
+ * 优先级：`FRUIT_MODEL_REASONING` / `FRUIT_THINKING_FORMAT` / `FRUIT_THINKING_LEVEL` 显式配置 > 通用模型族检测 > 中性默认。
+ */
+export function resolveModelReasoningProfile(
+  modelId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ModelReasoningProfile {
+  const detected = detectFamilyReasoningProfile(modelId);
+  const explicitReasoning = parseOptionalBool(env.FRUIT_MODEL_REASONING);
+  const rawFormat = (env.FRUIT_THINKING_FORMAT ?? "").trim().toLowerCase();
+  const explicitFormat = VALID_THINKING_FORMATS.has(rawFormat) ? (rawFormat as PiThinkingFormat) : undefined;
+  const rawLevel = (env.FRUIT_THINKING_LEVEL ?? "").trim().toLowerCase();
+  const explicitNonOffLevel = VALID_THINKING_LEVELS.has(rawLevel) && rawLevel !== "off";
+
+  const baseCompat = {
+    supportsDeveloperRole: false as const,
+    supportsStore: false as const,
+    supportsMidConvoSystemMessages: false as const,
+  };
+
+  if (explicitReasoning === false) {
+    return { reasoning: false, compat: baseCompat };
+  }
+
+  const reasoning = explicitReasoning === true || explicitNonOffLevel || Boolean(explicitFormat) || detected.reasoning;
+  if (!reasoning) {
+    return { reasoning: false, compat: baseCompat };
+  }
+
+  const compat: ModelCompatConfig = { ...detected.compat };
+  if (explicitFormat) {
+    compat.thinkingFormat = explicitFormat;
+    if (explicitFormat === "deepseek" || explicitFormat === "qwen" || explicitFormat === "zai") {
+      compat.requiresReasoningContentOnAssistantMessages = true;
+    }
+    if (explicitFormat !== "deepseek" && explicitFormat !== "qwen-chat-template") {
+      compat.supportsReasoningEffort = true;
+    }
+  } else if (!detected.reasoning) {
+    // 未知/自定义模型通过环境变量显式开启推理时，默认采用标准 OpenAI `reasoning_effort`
+    compat.thinkingFormat = "openai";
+    compat.supportsReasoningEffort = true;
+  }
+
+  return {
+    reasoning: true,
+    defaultThinkingLevel: detected.defaultThinkingLevel ?? "high",
+    compat,
+  };
+}
+
+/**
+ * 解析 Pi Worker 的推理深度参数（`--thinking`）：
+ * 优先显式入参，其次读取 `FRUIT_THINKING_LEVEL` 环境变量，最后按通用推理模型族画像决定默认值；
+ * 全会话含温热 Conclude 阶段保持一致以保护 KV-Cache 前缀命中。
+ */
+export function resolveThinkingLevel(
+  modelId: string,
+  explicit?: PiThinkingLevel,
+  envValue: string | undefined = process.env.FRUIT_THINKING_LEVEL,
+  env: NodeJS.ProcessEnv = process.env,
+): PiThinkingLevel | undefined {
+  if (explicit && VALID_THINKING_LEVELS.has(explicit)) return explicit;
+  const normalizedEnv = (envValue ?? "").trim().toLowerCase();
+  if (normalizedEnv && VALID_THINKING_LEVELS.has(normalizedEnv)) {
+    return normalizedEnv as PiThinkingLevel;
+  }
+  const effectiveEnv = envValue !== undefined ? { ...env, FRUIT_THINKING_LEVEL: envValue } : env;
+  return resolveModelReasoningProfile(modelId, effectiveEnv).defaultThinkingLevel;
+}
+
+/**
+ * 为单个 Worker 生成隔离的 `models.json` 与 `settings.json`：
+ * - `baseUrl` 强指向 L0 本地 127.0.0.1 代理，`apiKey` 仅为会话绑定令牌或占位符 `local-proxy`；
+ * - 按 `resolveModelReasoningProfile` 为所有推理模型族正确声明 `reasoning` 与 `compat`（不再硬编码 `isDeepSeek`）；
+ * - 同步写入隔离 `settings.json` 启用 Pi 原生同会话压缩（ADR-0014）。
+ */
+export function writeIsolatedModelsJson(
+  agentDir: string,
+  proxyPort: number,
+  modelId: string,
+  workerId: string,
+  role: LlmUsageRecord["role"],
+  laneIndex?: number,
+  proxyAuthToken?: string,
+  targetCompactTokens?: number,
+): void {
+  fs.mkdirSync(agentDir, { recursive: true });
+  const profile = resolveModelReasoningProfile(modelId, process.env);
+
+  // 上下文窗口与单轮输出上限统一由 proxy_helpers 单一事实源推导，避免按模型名砍半 max_tokens
+  const contextWindow = resolveEffectiveContextWindow(modelId, process.env);
+  const maxTokens = resolveEffectiveMaxTokens(contextWindow, process.env);
+
+  const envModelVision = (process.env.FRUIT_MODEL_VISION ?? "").trim().toLowerCase();
+  const supportsImageInput = envModelVision === "true" || envModelVision === "1";
+
+  const modelsConfig = {
+    providers: {
+      deepseek: {
+        baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
+        api: "openai-completions",
+        apiKey: proxyAuthToken || "local-proxy",
+        headers: {
+          "x-fruit-worker-id": workerId,
+          "x-fruit-role": role,
+          ...(laneIndex !== undefined ? { "x-fruit-lane-index": String(laneIndex) } : {}),
+        },
+        models: [
+          {
+            id: modelId,
+            name: `Model (${modelId})`,
+            contextWindow,
+            maxTokens,
+            input: supportsImageInput ? ["text", "image"] : ["text"],
+            cost: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+            },
+            reasoning: profile.reasoning,
+            compat: profile.compat,
+          },
+        ],
+      },
+    },
+  };
+  fs.writeFileSync(path.join(agentDir, "models.json"), JSON.stringify(modelsConfig, null, 2), {
+    mode: 0o600,
+  });
+
+  // 同步写入隔离 settings.json 启用 Pi 原生同会话压缩（阈值与 keepRecentTokens 随物理窗口单调收敛，取代半空中 abort 硬杀）
+  const effectiveTarget = resolveEffectiveContextResetTokens(
+    targetCompactTokens ?? 650_000,
+    modelId,
+    process.env,
+  );
+  const compaction = resolvePiCompactionSettings({
+    contextWindow,
+    maxTokens,
+    targetCompactTokens: effectiveTarget,
+  });
+  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ compaction }, null, 2), {
+    mode: 0o600,
+  });
+}

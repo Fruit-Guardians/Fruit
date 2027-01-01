@@ -481,6 +481,9 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           deadlineMs: budget.getDeadlineMs(),
           getDeadlineMs: () => budget.getDeadlineMs(),
           contextResetTokens: opts.profile.contextResetTokens,
+          ...(workerOpts?.inheritMaskFromWorkerId ? { inheritMaskFromWorkerId: workerOpts.inheritMaskFromWorkerId } : {}),
+          isAbortRequested: () => worker.wasAbortRequested(),
+          ...(workerOpts?.hasExternalWake ? { hasExternalWake: workerOpts.hasExternalWake } : {}),
           onFlag,
           onAsset: async (payload) => {
             if (opts.onCustomAsset) {

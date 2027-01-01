@@ -275,6 +275,7 @@ test("REAL Pi 1.11.0 RPC E2E: bash auto-backgrounds, injects trusted [BG JOB DON
   let leakedStdoutInFooter = false;
   let sawFullLogInRead = false;
   let sawActiveBgSummaryOnNonBashTool = false;
+  let challengeCompleted = false;
 
   const mockLlm = new MockLlmServer([], {
     onRoleRequest: (_role, messages) => {
@@ -385,6 +386,8 @@ test("REAL Pi 1.11.0 RPC E2E: bash auto-backgrounds, injects trusted [BG JOB DON
       if (lastToolText.includes("[BG JOBS] 1 running: bg_2(")) {
         sawActiveBgSummaryOnNonBashTool = true;
       }
+      // Simulate challenge completion while bg_2 (sleep 60) is still running so agent_before_settle releases immediately and shutdown() reaps bg_2
+      challengeCompleted = true;
       return { content: "BG_E2E_ALL_DONE" };
     },
   });
@@ -445,7 +448,7 @@ test("REAL Pi 1.11.0 RPC E2E: bash auto-backgrounds, injects trusted [BG JOB DON
       onFlag: async () => ({ accepted: false }),
       onAsset: async () => ({ accepted: true }),
       getTeamSync: () => [],
-      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+      getFlagStatus: () => ({ collected: challengeCompleted ? 1 : 0, total: 1, completed: challengeCompleted }),
     });
 
     await worker.start();
@@ -478,6 +481,208 @@ test("REAL Pi 1.11.0 RPC E2E: bash auto-backgrounds, injects trusted [BG JOB DON
     await mockLlm.stop();
     if (prevFgTimeout !== undefined) process.env.FRUIT_BASH_FG_TIMEOUT_SEC = prevFgTimeout;
     else delete process.env.FRUIT_BASH_FG_TIMEOUT_SEC;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("REAL Pi 1.11.0 RPC E2E (ADR-0019): agent_before_settle reactively wakes idle-waiting worker on bg_job completion without killing it, and never blocks warmConclude", async () => {
+  const dir = makeTempDir("fruit-real-bg-wakeup-");
+  let turn = 0;
+  let sawBgWakeupPrompt = false;
+  let leakedStdoutInWakeup = false;
+  let sawCompletedPayloadAfterRead = false;
+  let concludeSettledImmediately = false;
+  let longBgPid = 0;
+
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const joined = messages
+        .map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")))
+        .join("\n");
+      const lastMsg = messages[messages.length - 1];
+      const lastText =
+        typeof lastMsg?.content === "string" ? lastMsg.content : JSON.stringify(lastMsg?.content ?? "");
+
+      // Warm conclude prompt must NEVER be blocked by an active background job
+      if (lastText.includes("STOP calling any tools.")) {
+        concludeSettledImmediately = true;
+        return {
+          content: JSON.stringify({
+            confirmed_facts: [],
+            credentials: [],
+            internal_hosts: [],
+            dead_ends: [],
+            open_leads: [],
+            artifact_refs: [],
+          }),
+        };
+      }
+
+      turn += 1;
+      if (turn === 1) {
+        return {
+          toolCalls: [
+            {
+              id: "tc_wake_1",
+              name: "bash",
+              arguments: {
+                command: `python3 -c 'import time; time.sleep(1.1); print("REACTIVE_WAKEUP_PAYLOAD_999", flush=True)'`,
+                background: true,
+              },
+            },
+          ],
+        };
+      }
+
+      if (turn === 2) {
+        // Agent pauses with NO tool calls to wait for bg_1 -> agent_before_settle must keep session alive & wake on completion!
+        return { content: "Waiting for bg_1 to finish before inspecting results." };
+      }
+
+      if (turn === 3) {
+        if (lastText.includes("[BG JOB WAKEUP]") && lastText.includes("[BG JOB DONE] bg_1")) {
+          sawBgWakeupPrompt = true;
+        }
+        if (lastText.includes("REACTIVE_WAKEUP_PAYLOAD_999")) {
+          leakedStdoutInWakeup = true;
+        }
+        return {
+          toolCalls: [
+            {
+              id: "tc_wake_2",
+              name: "read",
+              arguments: { path: "bg_jobs/bg_1.log" },
+            },
+          ],
+        };
+      }
+
+      if (turn === 4) {
+        if (joined.includes("REACTIVE_WAKEUP_PAYLOAD_999")) {
+          sawCompletedPayloadAfterRead = true;
+        }
+        // Start a 60s background job so we can test that warmConclude settles immediately without waiting 60s
+        return {
+          toolCalls: [
+            {
+              id: "tc_wake_3",
+              name: "bash",
+              arguments: {
+                command: `python3 -c 'import time; time.sleep(60)'`,
+                background: true,
+              },
+            },
+          ],
+        };
+      }
+
+      const pidMatch = /- pid: (\d+)/.exec(lastText);
+      if (pidMatch) longBgPid = Number(pidMatch[1]);
+      return { content: "REACTIVE_WAKEUP_VERIFIED" };
+    },
+  });
+
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: llmUrl,
+    apiKeys: ["bg-wakeup-test-key"],
+    hosted: false,
+    requireV1Auth: true,
+  });
+  await proxy.start();
+
+  let worker: PiRpcWorker | null = null;
+  let allowExternalWake = false;
+  try {
+    const chDir = path.join(dir, "bg-wake-01");
+    const ch = {
+      unique_code: "bg-wake-01",
+      name: "Background Reactive Wakeup E2E",
+      description: "Verify Pi agent_before_settle wakes on bg_job completion",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(chDir, ch);
+    const workerDir = store.ensureWorkerDir("w1");
+    const sessionDir = path.join(workerDir, ".pi-sessions");
+
+    worker = new PiRpcWorker({
+      workerId: "w1",
+      challengeCode: ch.unique_code,
+      challengeDir: chDir,
+      workerDir,
+      roDir: store.roDir,
+      artifactsDir: store.artifactsDir,
+      proxyPort: proxy.getPort(),
+      modelId: "deepseek-v4.1-flash",
+      role: "executor",
+      systemPrompt: "You are an autonomous security engineer.",
+      allowedTargets: [],
+      forbiddenHosts: [],
+      domain: "general",
+      maxNoProgressTurns: 10,
+      maxTurns: 10,
+      sessionDir,
+      enableCodemode: false,
+    });
+
+    proxy.registerWorker({
+      workerId: worker.workerId,
+      workerToken: worker.workerToken,
+      challengeCode: ch.unique_code,
+      challengeDir: chDir,
+      proxyLogPath: store.proxyLogPath,
+      pass: 1,
+      deadlineMs: Date.now() + 120_000,
+      contextResetTokens: 650_000,
+      isAbortRequested: () => worker!.wasAbortRequested(),
+      hasExternalWake: () => allowExternalWake,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    await worker.start();
+    // After turn 4 spawns a 60s bg_2 and turn 5 says REACTIVE_WAKEUP_VERIFIED, trigger external wake so prompt settles cleanly!
+    const wakeFlipTimer = setInterval(() => {
+      if (turn >= 5) allowExternalWake = true;
+    }, 100);
+    wakeFlipTimer.unref();
+    try {
+      const out = await worker.promptAndWait("Run background job and wait reactively for completion.", 25_000);
+      assert.match(out, /REACTIVE_WAKEUP_VERIFIED/);
+    } finally {
+      clearInterval(wakeFlipTimer);
+    }
+
+    assert.equal(sawBgWakeupPrompt, true, "agent_before_settle must wake worker with [BG JOB WAKEUP] when bg_1 finishes");
+    assert.equal(leakedStdoutInWakeup, false, "Wakeup message must NEVER leak raw untrusted stdout");
+    assert.equal(sawCompletedPayloadAfterRead, true, "Worker must read bg_jobs/bg_1.log cleanly after reactive wakeup");
+
+    // Verify warmConclude settles immediately (< 3s) even while bg_2 (sleep 60) is still running and allowExternalWake=false!
+    allowExternalWake = false;
+    const tConclude = Date.now();
+    const concludeOut = await worker.promptAndWait(
+      "STOP calling any tools. Do NOT run commands. Output JSON.",
+      8_000,
+    );
+    assert.ok(Date.now() - tConclude < 4_000, "warmConclude must settle immediately even while bg_2 is active");
+    assert.equal(concludeSettledImmediately, true);
+    assert.match(concludeOut, /confirmed_facts/);
+
+    await worker.shutdown();
+    worker = null;
+
+    if (longBgPid > 1) {
+      const dead = await waitForCondition(() => !isPidAlive(longBgPid), 3_000);
+      assert.equal(dead, true, `Background job PID ${longBgPid} must be reaped cleanly on shutdown`);
+    }
+  } finally {
+    if (worker) await worker.shutdown();
+    await proxy.stop();
+    await mockLlm.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

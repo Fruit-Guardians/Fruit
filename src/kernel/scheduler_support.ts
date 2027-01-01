@@ -91,6 +91,8 @@ export interface SpawnWorkerOpts {
   sessionDir?: string;
   forkFromSessionPath?: string;
   resumeSessionPath?: string;
+  inheritMaskFromWorkerId?: string;
+  hasExternalWake?: () => boolean;
   collabRole?: "lead" | "member";
   collabMode?: "team" | "clean";
   readOnly?: boolean;

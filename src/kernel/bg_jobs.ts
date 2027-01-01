@@ -253,7 +253,7 @@ export function formatBackgroundedToolText(res: Extract<BgExecResult, { kind: "b
     `- job_id: ${res.jobId}`,
     `- pid: ${res.pid}`,
     `- log: ${res.logRelPath} (${formatCompactBytes(res.bytesWritten)}, ${res.linesWritten} lines written so far)`,
-    `- control: You will automatically receive a [BG JOB DONE] notice on a future tool result when it finishes — DO NOT busy-poll with sleep loops. Work on other tasks, inspect partial output via \`read ${res.logRelPath}\`, or stop it via \`kill ${res.pid}\`.`,
+    `- control: You will automatically receive a [BG JOB DONE] notice when it finishes — DO NOT busy-poll with sleep loops. Work on other tasks, inspect partial output via \`read ${res.logRelPath}\`, or if you finish your turn while it is still running the harness will wait silently and wake you automatically on completion (run \`kill ${res.pid}\` first if you no longer need it).`,
   ];
   if (res.tailPreview.trim()) {
     lines.push("", `--- Last ${BG_HANDOFF_TAIL_LINES} lines of output so far ---`, res.tailPreview.trimEnd());
@@ -274,6 +274,17 @@ export function formatBgLimitExceededText(res: Extract<BgExecResult, { kind: "bg
   return res.output.trim() ? `${res.output.trimEnd()}\n\n${head}` : head;
 }
 
+/** 格式化后台作业完成触发的零轮询反应式唤醒消息（严守提示词注入边界：仅含纯 L0 元数据，绝不夹带不可信 stdout） */
+export function formatBgWakeupMessage(notices: string[], activeSummary: string | null): string {
+  const lines = [
+    "[BG JOB WAKEUP] Background bash job(s) finished while you were waiting:",
+    ...notices,
+  ];
+  if (activeSummary) lines.push(activeSummary);
+  lines.push("", "Inspect the completed log file(s) via `read` or `grep` and proceed with your next step.");
+  return lines.join("\n");
+}
+
 export class BackgroundJobManager {
   private readonly workerDir: string;
   private readonly maxConcurrentBgJobs: number;
@@ -290,6 +301,7 @@ export class BackgroundJobManager {
   private readonly activeForegroundPids = new Set<number>();
   private readonly tempSpillFiles = new Set<string>();
   private readonly completedNotices: string[] = [];
+  private readonly completionWaiters = new Set<() => void>();
 
   constructor(opts: BackgroundJobManagerOptions) {
     this.workerDir = opts.workerDir;
@@ -310,9 +322,41 @@ export class BackgroundJobManager {
     return this.activeJobs.size;
   }
 
+  /** 是否存在尚未被消费的后台完成通知 */
+  hasPendingCompletedNotices(): boolean {
+    return this.completedNotices.length > 0;
+  }
+
   /** 取出并清空已完成后台作业的纯 L0 元数据通知（单次投递，严禁夹带不可信 stdout） */
   drainCompletedNotices(): string[] {
     return this.completedNotices.length > 0 ? this.completedNotices.splice(0, this.completedNotices.length) : [];
+  }
+
+  /** 事件驱动等待任意后台作业完成或单个切片超时（零轮询开销，后台作业退出瞬间 0ms 唤醒） */
+  waitForNextCompletion(timeoutMs = 1_000): Promise<boolean> {
+    if (this.completedNotices.length > 0 || this.activeJobs.size === 0) {
+      return Promise.resolve(this.completedNotices.length > 0);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (completed: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.completionWaiters.delete(onNotify);
+        resolve(completed);
+      };
+      const onNotify = () => done(this.completedNotices.length > 0);
+      this.completionWaiters.add(onNotify);
+      const timer = setTimeout(() => done(this.completedNotices.length > 0), Math.max(20, timeoutMs));
+    });
+  }
+
+  private notifyCompletionWaiters(): void {
+    if (this.completionWaiters.size === 0) return;
+    const waiters = Array.from(this.completionWaiters);
+    this.completionWaiters.clear();
+    for (const wake of waiters) wake();
   }
 
   /** 仅当存在运行中后台作业时返回单行紧凑摘要，无作业时返回 null（零额外 Token 噪音） */
@@ -467,7 +511,10 @@ export class BackgroundJobManager {
       snapshot.signalCode = job.signalCode;
       this.activeJobs.delete(jobId);
 
-      if (snapshot.status === "killed_shutdown") return;
+      if (snapshot.status === "killed_shutdown") {
+        this.notifyCompletionWaiters();
+        return;
+      }
       const elapsedStr = formatCompactElapsed((snapshot.endedAtMs - snapshot.startedAtMs) / 1000);
       const sizeStr = formatCompactBytes(snapshot.bytesWritten);
       const truncSuffix = snapshot.logTruncated ? ", truncated" : "";
@@ -483,6 +530,7 @@ export class BackgroundJobManager {
           `[BG JOB DONE] ${jobId} (pid=${pid}, exit=${resolved}${sigPart}, ${elapsedStr}, ${sizeStr}/${snapshot.linesWritten}L${truncSuffix}) -> read ${logRelPath}`,
         );
       }
+      this.notifyCompletionWaiters();
     };
     job.finalizeClose = finalizeJob;
 
@@ -825,6 +873,7 @@ export class BackgroundJobManager {
 
   /** 会话退出时异步回收全部活跃后台与前台进程组（`SIGTERM` -> `SIGKILL`），保证零孤儿残留 */
   async killAll(graceMs = 350): Promise<void> {
+    this.notifyCompletionWaiters();
     this.cleanupTempSpillFiles();
     const pidsToKill = new Set<number>(this.activeForegroundPids);
     for (const job of Array.from(this.activeJobs.values())) {
@@ -851,6 +900,7 @@ export class BackgroundJobManager {
 
   /** 进程 `exit` 事件的同步最后防线：立刻向所有仍存活进程组发 `SIGTERM` */
   killAllSync(): void {
+    this.notifyCompletionWaiters();
     this.cleanupTempSpillFiles();
     for (const pid of this.activeForegroundPids) killProcessGroup(pid, "SIGTERM");
     this.activeForegroundPids.clear();

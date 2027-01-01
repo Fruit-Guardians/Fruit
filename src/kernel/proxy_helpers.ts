@@ -5,7 +5,8 @@
  * - 带超时的上游响应体读取，避免非流式/重试错体卡死代理线程。
  */
 import type http from "node:http";
-import type { LlmUsageRecord } from "./types.js";
+import type { ReasoningLoopGuardOptions, RunawayToolInputOptions } from "./stream_guards.js";
+import type { DelegateRequest, DelegateResponse, LlmUsageRecord } from "./types.js";
 
 export const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024;
 export const MAX_PROXY_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -445,4 +446,71 @@ export function buildUpstreamTargets(opts: {
     });
   }
   return targets;
+}
+
+export interface RegisteredWorkerContext {
+  workerId: string;
+  workerToken: string;
+  challengeCode: string;
+  challengeDir: string;
+  proxyLogPath: string;
+  pass?: number;
+  deadlineMs: number;
+  getDeadlineMs?: () => number;
+  contextResetTokens: number;
+  /** fork 分叉时继承父会话的 L2 粘性掩码切点与水位，首轮即命中父会话 KV-Cache */
+  inheritMaskFromWorkerId?: string;
+  /** 是否已被控制面请求 abort（供 `/internal/pacing-and-sync?peek=1` 及时退出后台等待） */
+  isAbortRequested?: () => boolean;
+  /** 是否有待消费的外部协作事件或未读信箱（供后台 bash 等待循环及时让出控制权） */
+  hasExternalWake?: () => boolean;
+  onFlag: (
+    flag: string,
+    source: string,
+  ) => Promise<{
+    accepted: boolean;
+    duplicate?: boolean;
+    previouslyRejected?: boolean;
+    transientError?: boolean;
+    completed?: boolean;
+  }>;
+  onAsset: (payload: Record<string, unknown>) => Promise<{ accepted: boolean; reason?: string }>;
+  onDelegate?: (req: DelegateRequest) => Promise<DelegateResponse>;
+  /** Collab V2 内部协作路由回调（处理 /internal/collab/* 请求） */
+  onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onContextThreshold?: (workerId: string, contextTokens: number) => void;
+  getTeamSync: () => string[];
+  getFlagStatus: () => { collected: number; total: number; completed: boolean };
+  /** 可选客观运行态后缀（例如 Team Lead 的 `Team: 0 active, 1 idle (cap 5)`），仅追加在 [Budget] 尾部、零缓存破坏 */
+  getBudgetSuffix?: () => string;
+  /** 可选同会话压缩实时态重注提供器（供 `GET /internal/compaction-state` 拉取靶机/凭据/活 PTY/Team Lead 热池花名册） */
+  getCompactionState?: () => string;
+}
+
+export interface LlmProxyOptions {
+  upstreamBaseUrl: string;
+  apiKeys: string[];
+  hosted?: boolean;
+  plannerModel?: string;
+  plannerBaseUrl?: string;
+  plannerApiKey?: string;
+  advisorModel?: string;
+  sniperModel?: string;
+  sniperModels?: string[];
+  fallbackBaseUrl?: string;
+  fallbackApiKey?: string;
+  fallbackModel?: string;
+  visionBaseUrl?: string;
+  visionApiKey?: string;
+  visionModel?: string;
+  visionTimeoutMs?: number;
+  observationMaskWatermarkTokens?: number;
+  upstreamHeadersTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
+  reasoningLoopOptions?: ReasoningLoopGuardOptions;
+  runawayToolInputOptions?: RunawayToolInputOptions;
+  retryBackoffMs?: number[];
+  /** 可选：强制 `/v1/chat/completions` 校验已注册 Worker Token 或 L0 内部令牌（默认兼容单测，生产入口可显式开启） */
+  requireV1Auth?: boolean;
+  onFirstUsage?: (rawUsage: Record<string, unknown>) => void;
 }

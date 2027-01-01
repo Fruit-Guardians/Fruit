@@ -56,7 +56,8 @@
 | `FRUIT_MODEL_VISION` | `false`；主模型自身原生支持多模态图像输入时设 `true` 放开 `models.json` 的 `input: ["text", "image"]` |
 | `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式（`team\|deep\|waves`，默认 `team`；旧值 `lead` 自动告警映射至 `team`）、活队友上限与并发槽数 |
 | `FRUIT_TEAM_LEAD_TIER` | 可选异构 Team Lead 路由（`executor` 默认 \| `sniper`）；设为 `sniper` 时 Pass 1 与 Mission 的 Team Lead 路由至强模型池，队友默认仍走低成本 `executor`（按需单路 `tier="sniper"` 升级） |
-| `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；DeepSeek 默认 `high`） |
+| `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；已识别的推理模型族默认 `high`，非思考模型默认关闭） |
+| `FRUIT_MODEL_REASONING` / `FRUIT_THINKING_FORMAT` | 可选显式覆写隔离 `models.json` 的 `reasoning` 开关（`true\|false`）与 Pi `compat.thinkingFormat`（`deepseek\|qwen\|qwen-chat-template\|openai\|openrouter\|zai\|together\|string-thinking`），用于适配任意自定义/私有思考模型（见 [ADR-0019](../adr/0019-reactive-bg-wakeup-model-profiles-and-fork-cache.md)） |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
 | `FRUIT_OFFLINE` | `false`；`true`/`1`（或 `--offline`/`--no-internet`）启用离线评测模式：静态 `scope_policy` + L0 `OfflineEgressProxy` 双层封锁 Worker 公网外连，仅放行私网靶机、当前题显式活跃靶机（`allowedTargets`）与非代理回环 |
 | `FRUIT_MAX_TOKENS` | 单轮输出 token 上限（所有模型统一默认 `16384`，不再按模型名砍半；仅 32k 极小窗口自动降为 `8192`；显式配置 `>= 1024` 始终优先） |

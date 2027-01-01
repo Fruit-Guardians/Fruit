@@ -109,12 +109,32 @@ export function listSharedPtySessions(challengeCode: string): SharedPtyInfo[] {
   return sessions;
 }
 
+export const PTY_CONTROL_KEYS = [
+  "C-c",
+  "C-d",
+  "C-z",
+  "C-l",
+  "Escape",
+  "Tab",
+  "Up",
+  "Down",
+  "Enter",
+] as const;
+
+export type PtyControlKey = (typeof PTY_CONTROL_KEYS)[number];
+
+const VALID_PTY_CONTROL_KEYS = new Set<string>(PTY_CONTROL_KEYS);
+
 export interface PtyActionParams {
   action: "open" | "send" | "read" | "close" | "list";
   session?: string;
   scope?: "worker" | "shared";
   cmd?: string;
   input?: string;
+  /** 发送交互式控制键（如 `C-c` 中断卡死命令、`C-d` 发送 EOF、`Escape`/`Tab`/`Up`/`Down`），严格白名单防注入 */
+  control_key?: PtyControlKey;
+  /** 仅发送字面量 `input` 而不自动附加回车（适用于交互菜单/确认提示/分页器按键） */
+  no_enter?: boolean;
   wait_ms?: number;
   lines?: number;
 }
@@ -233,6 +253,10 @@ export async function executePtyAction(
       return `[pty send:${sess}] session already exited${beforeState.exitCode !== undefined ? ` (code ${beforeState.exitCode})` : ""}; final output:\n${out.trimEnd()}`;
     }
     const text = params.input ?? "";
+    const controlKey = typeof params.control_key === "string" ? params.control_key.trim() : "";
+    if (controlKey && !VALID_PTY_CONTROL_KEYS.has(controlKey)) {
+      throw new Error(`Unsupported pty control_key: ${controlKey}`);
+    }
     if (text === ";") {
       // 独立 `;` 会被 tmux 当作子命令分隔符，使用十六进制字面量安全送入
       runTmux(socket, ["send-keys", "-t", paneTarget, "-H", "3b"], 10_000, env);
@@ -240,7 +264,11 @@ export async function executePtyAction(
       // `--` 终止选项解析，确保 `-1`/`--help`/`-R` 等输入不会触发 tmux 选项错误或选项注入
       runTmux(socket, ["send-keys", "-t", paneTarget, "-l", "--", text], 10_000, env);
     }
-    runTmux(socket, ["send-keys", "-t", paneTarget, "Enter"], 10_000, env);
+    if (controlKey) {
+      runTmux(socket, ["send-keys", "-t", paneTarget, controlKey], 10_000, env);
+    } else if (!params.no_enter) {
+      runTmux(socket, ["send-keys", "-t", paneTarget, "Enter"], 10_000, env);
+    }
     const waitMs = Math.min(Math.max(params.wait_ms ?? 500, 50), 15_000);
     await sleep(waitMs);
     const afterState = inspectPaneState(socket, sess, env);
@@ -297,7 +325,26 @@ const PtyParamsSchema = Type.Object({
     }),
   ),
   cmd: Type.Optional(Type.String({ description: "Initial command for action='open' (default /bin/bash)" })),
-  input: Type.Optional(Type.String({ description: "Input line to send for action='send'" })),
+  input: Type.Optional(Type.String({ description: "Input text to send for action='send'" })),
+  control_key: Type.Optional(
+    Type.Union(
+      [
+        Type.Literal("C-c"),
+        Type.Literal("C-d"),
+        Type.Literal("C-z"),
+        Type.Literal("C-l"),
+        Type.Literal("Escape"),
+        Type.Literal("Tab"),
+        Type.Literal("Up"),
+        Type.Literal("Down"),
+        Type.Literal("Enter"),
+      ],
+      { description: "Optional control/navigation key for action='send' (e.g. 'C-c' to interrupt, 'C-d' for EOF, 'Escape', 'Tab')." },
+    ),
+  ),
+  no_enter: Type.Optional(
+    Type.Boolean({ description: "If true, send 'input' literally without appending Enter (for raw prompts/pagers)." }),
+  ),
   wait_ms: Type.Optional(Type.Number({ description: "Wait milliseconds before capturing output (default 500)" })),
   lines: Type.Optional(Type.Number({ description: "Number of history lines to capture (default 120)" })),
 });

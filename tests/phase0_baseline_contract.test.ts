@@ -176,7 +176,7 @@ test("Phase 0 historical baseline: complete recursive Tool JSON Schemas & real r
     assert.deepEqual(
       registered.map((t) => [t.name, sha16(JSON.stringify(t))]),
       [
-        ["pty", "39aadf2dd428c9f6"],
+        ["pty", "068adf7c844d336d"],
         ["submit_flag", "3dfabe2efc7214bf"],
         ["delegate", "127e0bb8ce0a8bc6"],
       ],

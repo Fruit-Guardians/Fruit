@@ -17,6 +17,8 @@ import {
   readRequestBody,
   resolveObservationMaskWatermark,
   validateV1ForwardRequest,
+  type LlmProxyOptions,
+  type RegisteredWorkerContext,
 } from "./proxy_helpers.js";
 import {
   forwardSseStream,
@@ -38,68 +40,13 @@ import type {
   PacingAndSyncResponse,
 } from "./types.js";
 
-export { applyObservationMasking, computeNextMaskThreshold, resolveObservationMaskWatermark };
-
-export interface RegisteredWorkerContext {
-  workerId: string;
-  workerToken: string;
-  challengeCode: string;
-  challengeDir: string;
-  proxyLogPath: string;
-  pass?: number;
-  deadlineMs: number;
-  getDeadlineMs?: () => number;
-  contextResetTokens: number;
-  onFlag: (
-    flag: string,
-    source: string,
-  ) => Promise<{
-    accepted: boolean;
-    duplicate?: boolean;
-    previouslyRejected?: boolean;
-    transientError?: boolean;
-    completed?: boolean;
-  }>;
-  onAsset: (payload: Record<string, unknown>) => Promise<{ accepted: boolean; reason?: string }>;
-  onDelegate?: (req: DelegateRequest) => Promise<DelegateResponse>;
-  /** Collab V2 内部协作路由回调（处理 /internal/collab/* 请求） */
-  onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  onContextThreshold?: (workerId: string, contextTokens: number) => void;
-  getTeamSync: () => string[];
-  getFlagStatus: () => { collected: number; total: number; completed: boolean };
-  /** 可选客观运行态后缀（例如 Team Lead 的 `Team: 0 active, 1 idle (cap 5)`），仅追加在 [Budget] 尾部、零缓存破坏 */
-  getBudgetSuffix?: () => string;
-  /** 可选同会话压缩实时态重注提供器（供 `GET /internal/compaction-state` 拉取靶机/凭据/活 PTY/Team Lead 热池花名册） */
-  getCompactionState?: () => string;
-}
-
-export interface LlmProxyOptions {
-  upstreamBaseUrl: string;
-  apiKeys: string[];
-  hosted?: boolean;
-  plannerModel?: string;
-  plannerBaseUrl?: string;
-  plannerApiKey?: string;
-  advisorModel?: string;
-  sniperModel?: string;
-  sniperModels?: string[];
-  fallbackBaseUrl?: string;
-  fallbackApiKey?: string;
-  fallbackModel?: string;
-  visionBaseUrl?: string;
-  visionApiKey?: string;
-  visionModel?: string;
-  visionTimeoutMs?: number;
-  observationMaskWatermarkTokens?: number;
-  upstreamHeadersTimeoutMs?: number;
-  streamIdleTimeoutMs?: number;
-  reasoningLoopOptions?: ReasoningLoopGuardOptions;
-  runawayToolInputOptions?: RunawayToolInputOptions;
-  retryBackoffMs?: number[];
-  /** 可选：强制 `/v1/chat/completions` 校验已注册 Worker Token 或 L0 内部令牌（默认兼容单测，生产入口可显式开启） */
-  requireV1Auth?: boolean;
-  onFirstUsage?: (rawUsage: Record<string, unknown>) => void;
-}
+export {
+  applyObservationMasking,
+  computeNextMaskThreshold,
+  resolveObservationMaskWatermark,
+  type LlmProxyOptions,
+  type RegisteredWorkerContext,
+};
 
 /**
  * L0 本地 127.0.0.1 HTTP 代理（控制面核心枢纽），承担两类职责：
@@ -245,6 +192,20 @@ export class LocalLlmProxy {
 
   registerWorker(ctx: RegisteredWorkerContext): void {
     this.workersByToken.set(ctx.workerToken, ctx);
+    // 原生 --fork 子队友继承父会话的 L2 粘性掩码切点与水位，首轮即命中父会话 KV-Cache 且防未掩码突然撑爆窗口
+    if (ctx.inheritMaskFromWorkerId) {
+      const parentCut = this.workerMaskedCutIndex.get(ctx.inheritMaskFromWorkerId);
+      const parentWatermark = this.workerLastMaskWatermark.get(ctx.inheritMaskFromWorkerId);
+      const parentCtx = this.workerContextTokens.get(ctx.inheritMaskFromWorkerId) ?? 0;
+      if (parentCut && parentCut > 0) {
+        this.workerMaskedCutIndex.set(ctx.workerId, parentCut);
+        if (parentWatermark && parentWatermark > 0) {
+          this.workerLastMaskWatermark.set(ctx.workerId, parentWatermark);
+        }
+      }
+      this.workerContextTokens.set(ctx.workerId, parentCtx);
+      return;
+    }
     this.workerContextTokens.set(ctx.workerId, 0);
   }
 
@@ -379,7 +340,9 @@ export class LocalLlmProxy {
       return;
     }
 
-    if (urlPath === "/internal/pacing-and-sync" && req.method === "GET") {
+    const internalPath = urlPath.split("?")[0];
+    if (internalPath === "/internal/pacing-and-sync" && req.method === "GET") {
+      const isPeek = urlPath.includes("peek=1");
       const liveDeadlineMs = worker.getDeadlineMs ? worker.getDeadlineMs() : worker.deadlineMs;
       const remainingSec = Math.max(0, Math.floor((liveDeadlineMs - Date.now()) / 1000));
       const mins = Math.floor(remainingSec / 60);
@@ -388,17 +351,21 @@ export class LocalLlmProxy {
       const ctxK = Math.round(ctxTokens / 1000);
       const resetK = Math.round(worker.contextResetTokens / 1000);
       const flagStatus = worker.getFlagStatus();
-      const budgetSuffix = worker.getBudgetSuffix?.()?.trim();
+      // peek=1 为后台作业等待循环的零副作用只读心跳：不推进 sync 游标，也不触发 Lead 轮次计数
+      const budgetSuffix = isPeek ? undefined : worker.getBudgetSuffix?.()?.trim();
+      const abortRequested = Boolean(worker.isAbortRequested?.());
+      const hasExternalWake = Boolean(worker.hasExternalWake?.());
 
       const payload: PacingAndSyncResponse = {
         budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | Flags: ${flagStatus.collected}/${flagStatus.total}${budgetSuffix ? ` | ${budgetSuffix}` : ""}]`,
-        teamSyncLines: worker.getTeamSync(),
+        teamSyncLines: isPeek ? [] : worker.getTeamSync(),
         contextTokens: ctxTokens,
-        // 上下文增长由 Pi 原生同会话压缩平滑接管，shouldConclude 仅响应真实时间预算耗尽
-        shouldConclude: remainingSec <= 15,
+        // 上下文增长由 Pi 原生同会话压缩平滑接管，shouldConclude 仅响应真实时间预算耗尽或控制面显式 abort
+        shouldConclude: remainingSec <= 15 || abortRequested,
         flagsCollected: flagStatus.collected,
         flagCount: flagStatus.total,
         completed: flagStatus.completed,
+        ...(hasExternalWake ? { hasExternalWake: true } : {}),
       };
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));

@@ -305,6 +305,8 @@ export interface PacingAndSyncResponse {
   flagsCollected: number;
   flagCount: number;
   completed: boolean;
+  /** 是否有外部协作事件/未读信箱需要立即唤醒（用于避免后台 bash 等待阻塞队友消息或 AUTO-WAKE） */
+  hasExternalWake?: boolean;
 }
 
 // --- 策略层契约：Preflight / Warm Conclude / Pinwhy 巩固指标 / Reasoner 决策 / StrategyHooks ---
@@ -570,6 +572,10 @@ export interface TeamSessionContext {
       sessionDir?: string;
       forkFromSessionPath?: string;
       resumeSessionPath?: string;
+      /** fork 分叉时继承父会话的 L2 粘性掩码切点与水位，首轮即命中父会话 KV-Cache */
+      inheritMaskFromWorkerId?: string;
+      /** 是否存在待投递的外部协作事件/信箱消息（供后台 bash 等待循环及时让出控制权） */
+      hasExternalWake?: () => boolean;
       collabRole?: "lead" | "member";
       collabMode?: "team" | "clean";
       readOnly?: boolean;

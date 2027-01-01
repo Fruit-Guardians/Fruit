@@ -22,18 +22,9 @@ import {
   type CloseMemberResult, type WaitEventsResponse, type WaitWakeReason,
 } from "./collab_ipc.js";
 import { isFlagGoalComplete } from "./utils.js";
-import {
-  CollabMailbox,
-  formatTeamInboxBlock,
-  type CollabMessageKind,
-  type CollabMessageRecord,
-  type CollabMode,
-} from "./collab_mailbox.js";
+import { CollabMailbox, formatTeamInboxBlock, type CollabMessageKind, type CollabMessageRecord, type CollabMode } from "./collab_mailbox.js";
 import { SharedTaskBoard, type CollabTaskRecord } from "./collab_tasks.js";
-import {
-  countSafeFileLines,
-  exportWorkerTraceArtifact,
-} from "./evidence_index.js";
+import { countSafeFileLines, exportWorkerTraceArtifact } from "./evidence_index.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 
 export {
@@ -255,7 +246,7 @@ export class CollabRuntime {
     member: ManagedTeamMember,
     laneIndex: number,
     maxTurns: number,
-    extra?: { forkFromSessionPath?: string; resumeSessionPath?: string },
+    extra?: { forkFromSessionPath?: string; resumeSessionPath?: string; inheritMaskFromWorkerId?: string },
   ) {
     return {
       role: (member.tier === "sniper" ? "sniper" : "executor") as "executor" | "sniper",
@@ -265,6 +256,7 @@ export class CollabRuntime {
       maxTurns,
       sessionDir: member.sessionDir,
       ...extra,
+      hasExternalWake: () => this.mailbox.hasUnread(member.workerId),
       collabRole: "member" as const,
       collabMode: member.mode,
       ...(member.readOnly ? { readOnly: true } : {}),
@@ -522,10 +514,11 @@ export class CollabRuntime {
     seq: number;
     maxTurns: number;
     forkFromSessionPath?: string;
+    inheritMaskFromWorkerId?: string;
     initialPrompt: string;
     isFork: boolean;
   }): Promise<{ ok: true; member: ManagedTeamMember } | { ok: false; error: string }> {
-    const { member, seq, maxTurns, forkFromSessionPath, initialPrompt, isFork } = params;
+    const { member, seq, maxTurns, forkFromSessionPath, inheritMaskFromWorkerId, initialPrompt, isFork } = params;
     return this.trackLaunch(
       (async (): Promise<{ ok: true; member: ManagedTeamMember } | { ok: false; error: string }> => {
         if (this.shuttingDown || member.closeRequested) {
@@ -541,7 +534,10 @@ export class CollabRuntime {
         try {
           spawnedWorker = await this.opts.spawnWorker(
             member.runtimeWorkerId,
-            this.buildSpawnOpts(member, laneIndex, maxTurns, { forkFromSessionPath }),
+            this.buildSpawnOpts(member, laneIndex, maxTurns, {
+              forkFromSessionPath,
+              ...(inheritMaskFromWorkerId ? { inheritMaskFromWorkerId } : {}),
+            }),
           );
         } catch (err) {
           member.status = "error";
@@ -670,9 +666,11 @@ export class CollabRuntime {
       this.flushPendingWakeQueue();
       return { ok: false, error: snap.error };
     }
+    const parentRuntimeWorkerId =
+      sourceId === "lead" ? (this.leadWorker?.workerId ?? this.leadPrincipal) : this.members.get(sourceId)?.runtimeWorkerId;
     const launched = await this.launchAdmittedMember({
       member, seq, maxTurns: Math.max(8, Math.min(200, Number(spec.max_turns) || 150)),
-      forkFromSessionPath: snap.path, isFork: true,
+      forkFromSessionPath: snap.path, inheritMaskFromWorkerId: parentRuntimeWorkerId, isFork: true,
       initialPrompt: buildForkBranchPrompt({
         workerId: member.workerId, sourceId, mode: "team", workerDir: member.workerDir,
         title, task, boundaries: spec.boundaries, taskId: member.currentTaskId,
