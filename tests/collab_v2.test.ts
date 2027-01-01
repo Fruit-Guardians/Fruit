@@ -2325,13 +2325,19 @@ test("C2-21: Runtime-log bypass closure, '/workers' API route false-positive fix
   }
 });
 
-test("C2-22: Dynamic observation masking watermark scales with worker contextResetTokens instead of premature 200k truncation", async () => {
+test("C2-22: Dynamic observation masking watermark scales with worker contextResetTokens without small-window inversion", async () => {
   assert.equal(resolveObservationMaskWatermark(60_000, 650_000, "deepseek"), 60_000);
   assert.equal(resolveObservationMaskWatermark(0, 650_000, "deepseek"), 0);
   assert.equal(resolveObservationMaskWatermark(undefined, 650_000, "deepseek"), 455_000);
-  assert.equal(resolveObservationMaskWatermark(undefined, 150_000, "other"), 120_000);
-  assert.equal(resolveObservationMaskWatermark(undefined, undefined, "opencode/deepseek-v4.1-flash"), 450_000);
-  assert.equal(resolveObservationMaskWatermark(undefined, undefined, "other-model"), 200_000);
+  assert.equal(resolveObservationMaskWatermark(undefined, 204_472, "qwen4-35b"), 143_130);
+  assert.equal(resolveObservationMaskWatermark(undefined, 150_000, "other"), 105_000);
+  assert.equal(resolveObservationMaskWatermark(undefined, 102_236, "qwen-128k"), 71_565);
+  assert.equal(resolveObservationMaskWatermark(undefined, undefined, "opencode/deepseek-v4.1-flash", {}), 455_000);
+  assert.equal(resolveObservationMaskWatermark(undefined, undefined, "other-model", {}), 143_130);
+  assert.equal(
+    resolveObservationMaskWatermark(undefined, undefined, "other-model", { FRUIT_CONTEXT_WINDOW: "131072" }),
+    71_565,
+  );
 
   // End-to-end proxy verification: 650k worker stays UNMASKED at 210k prompt_tokens and masks once crossing 455k
   const observedToolContents: string[][] = [];

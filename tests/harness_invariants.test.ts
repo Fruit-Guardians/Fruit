@@ -20,8 +20,14 @@ import {
   writeLeadHandoffArtifact,
 } from "../src/kernel/evidence_index.js";
 import { buildTeammateInitialPrompt, CollabRuntime } from "../src/kernel/collab_runtime.js";
-import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { applyObservationMasking, LocalLlmProxy, resolveObservationMaskWatermark } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker, resolveThinkingLevel, writeIsolatedModelsJson } from "../src/kernel/pi_runner.js";
+import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  resolveEffectiveContextResetTokens,
+  resolveEffectiveContextWindow,
+  resolveEffectiveMaxTokens,
+} from "../src/kernel/proxy_helpers.js";
 import { loadProfile } from "../src/runners/cli.js";
 import { hasPeerIsolatedCommandReference } from "../src/kernel/scope_policy.js";
 import {
@@ -1277,11 +1283,15 @@ test("P1-25: Lead observation masking folds historical uid/root slices with [Ref
   assert.match(String(leadMasked.messages[1].content), /^\[masked-observation:.*\[Ref: artifacts\/exec_live_w1\.md:1-40\]\]$/);
   assert.match(String(leadMasked.messages[2].content), /\[FLAG ACCEPTED\]/);
 
-  // Verify 650k default contextResetTokens in profiles.yaml & 1M DeepSeek contextWindow in models.json
+  // Verify 650k default contextResetTokens in profiles.yaml & unified 16384 maxTokens in models.json
+  const prevModel = process.env.DEEPSEEK_MODEL;
   const prevReset = process.env.FRUIT_CONTEXT_RESET_TOKENS;
   const prevWin = process.env.FRUIT_CONTEXT_WINDOW;
+  const prevMax = process.env.FRUIT_MAX_TOKENS;
+  delete process.env.DEEPSEEK_MODEL;
   delete process.env.FRUIT_CONTEXT_RESET_TOKENS;
   delete process.env.FRUIT_CONTEXT_WINDOW;
+  delete process.env.FRUIT_MAX_TOKENS;
   const tmpAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-25-"));
   try {
     assert.equal(loadProfile("balanced").contextResetTokens, 650_000);
@@ -1292,18 +1302,22 @@ test("P1-25: Lead observation masking folds historical uid/root slices with [Ref
 
     writeIsolatedModelsJson(tmpAgentDir, 9999, "opencode/deepseek-v4.1-flash", "w1", "executor");
     const dsCfg = JSON.parse(fs.readFileSync(path.join(tmpAgentDir, "models.json"), "utf-8")) as {
-      providers: { deepseek: { models: Array<{ contextWindow: number }> } };
+      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
     };
     assert.equal(dsCfg.providers.deepseek.models[0].contextWindow, 1_000_000);
+    assert.equal(dsCfg.providers.deepseek.models[0].maxTokens, 16_384);
 
     writeIsolatedModelsJson(tmpAgentDir, 9999, "qwen4-35b", "w2", "executor");
     const qwenCfg = JSON.parse(fs.readFileSync(path.join(tmpAgentDir, "models.json"), "utf-8")) as {
-      providers: { deepseek: { models: Array<{ contextWindow: number }> } };
+      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
     };
     assert.equal(qwenCfg.providers.deepseek.models[0].contextWindow, 262_144);
+    assert.equal(qwenCfg.providers.deepseek.models[0].maxTokens, 16_384);
   } finally {
+    if (prevModel !== undefined) process.env.DEEPSEEK_MODEL = prevModel;
     if (prevReset !== undefined) process.env.FRUIT_CONTEXT_RESET_TOKENS = prevReset;
     if (prevWin !== undefined) process.env.FRUIT_CONTEXT_WINDOW = prevWin;
+    if (prevMax !== undefined) process.env.FRUIT_MAX_TOKENS = prevMax;
     fs.rmSync(tmpAgentDir, { recursive: true, force: true });
   }
 });
@@ -1684,5 +1698,118 @@ test("P1-32: Phase 2 --orchestration deep — clean Pass 2 perspective reset, 65
     assert.equal(events.at(-1)?.data?.accepted_flags, 2);
   } finally {
     fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});
+
+test("P1-32: Unified model token budget & window-scaled contextReset/masking invariants across 1M/262k/200k/128k/64k/32k", () => {
+  // 1. Default maxTokens is model-agnostic (16384 for >=64k windows; 8192 protection only on 32k; explicit override wins)
+  assert.equal(DEFAULT_MAX_OUTPUT_TOKENS, 16_384);
+  assert.equal(resolveEffectiveMaxTokens(1_000_000, {}), 16_384);
+  assert.equal(resolveEffectiveMaxTokens(262_144, {}), 16_384);
+  assert.equal(resolveEffectiveMaxTokens(131_072, {}), 16_384);
+  assert.equal(resolveEffectiveMaxTokens(65_536, {}), 16_384);
+  assert.equal(resolveEffectiveMaxTokens(32_768, {}), 8_192);
+  assert.equal(resolveEffectiveMaxTokens(262_144, { FRUIT_MAX_TOKENS: "32768" }), 32_768);
+  assert.equal(resolveEffectiveMaxTokens(1_000_000, { FRUIT_MAX_TOKENS: "4096" }), 4_096);
+
+  // 2. Context window resolution & upward lift when only FRUIT_CONTEXT_RESET_TOKENS is raised
+  assert.equal(resolveEffectiveContextWindow("deepseek-v4.1-flash", {}), 1_000_000);
+  assert.equal(resolveEffectiveContextWindow("qwen4-35b-a3b-uncensored", {}), 262_144);
+  assert.equal(resolveEffectiveContextWindow("qwen4-35b", { FRUIT_CONTEXT_WINDOW: "131072" }), 131_072);
+  assert.equal(resolveEffectiveContextWindow("qwen4-35b", { FRUIT_CONTEXT_RESET_TOKENS: "300000" }), 360_000);
+
+  // 3. Auto contextResetTokens & observation masking watermark stay strictly ordered across all window sizes
+  const matrix: Array<{
+    label: string;
+    model: string;
+    env: NodeJS.ProcessEnv;
+    wantWindow: number;
+    wantMaxTok: number;
+    wantReset: number;
+    wantMask: number;
+  }> = [
+    { label: "1M DeepSeek", model: "deepseek-v4.1-flash", env: {}, wantWindow: 1_000_000, wantMaxTok: 16_384, wantReset: 650_000, wantMask: 455_000 },
+    { label: "262k Qwen", model: "qwen4-35b-a3b-uncensored", env: {}, wantWindow: 262_144, wantMaxTok: 16_384, wantReset: 204_472, wantMask: 143_130 },
+    { label: "200k Claude", model: "claude-sonnet", env: { FRUIT_CONTEXT_WINDOW: "200000" }, wantWindow: 200_000, wantMaxTok: 16_384, wantReset: 156_000, wantMask: 109_200 },
+    { label: "128k Open", model: "llama-128k", env: { FRUIT_CONTEXT_WINDOW: "131072" }, wantWindow: 131_072, wantMaxTok: 16_384, wantReset: 102_236, wantMask: 71_565 },
+    { label: "64k Local", model: "local-64k", env: { FRUIT_CONTEXT_WINDOW: "65536" }, wantWindow: 65_536, wantMaxTok: 16_384, wantReset: 45_056, wantMask: 31_539 },
+    { label: "32k Small", model: "local-32k", env: { FRUIT_CONTEXT_WINDOW: "32768" }, wantWindow: 32_768, wantMaxTok: 8_192, wantReset: 20_480, wantMask: 14_336 },
+  ];
+
+  for (const tc of matrix) {
+    const win = resolveEffectiveContextWindow(tc.model, tc.env);
+    const maxTok = resolveEffectiveMaxTokens(win, tc.env);
+    const reset = resolveEffectiveContextResetTokens(650_000, tc.model, tc.env);
+    const mask = resolveObservationMaskWatermark(undefined, reset, tc.model, tc.env);
+    assert.equal(win, tc.wantWindow, `${tc.label}: contextWindow`);
+    assert.equal(maxTok, tc.wantMaxTok, `${tc.label}: maxTokens`);
+    assert.equal(reset, tc.wantReset, `${tc.label}: contextResetTokens`);
+    assert.equal(mask, tc.wantMask, `${tc.label}: maskWatermark`);
+    assert.ok(mask < reset, `${tc.label}: watermark must be strictly below contextResetTokens`);
+    assert.ok(reset + maxTok + 4096 <= win, `${tc.label}: reset + maxTokens + Pi headroom must fit contextWindow`);
+  }
+
+  // 4. Explicit FRUIT_CONTEXT_RESET_TOKENS: respected within headroom, clamped if conflicting with smaller explicit window
+  assert.equal(
+    resolveEffectiveContextResetTokens(650_000, "qwen4-35b", {
+      FRUIT_CONTEXT_WINDOW: "131072",
+      FRUIT_CONTEXT_RESET_TOKENS: "110000",
+    }),
+    110_000,
+  );
+  assert.equal(
+    resolveEffectiveContextResetTokens(650_000, "qwen4-35b", {
+      FRUIT_CONTEXT_WINDOW: "131072",
+      FRUIT_CONTEXT_RESET_TOKENS: "200000",
+    }),
+    110_592,
+  );
+  assert.equal(
+    resolveEffectiveContextResetTokens(650_000, "qwen4-35b", {
+      FRUIT_CONTEXT_RESET_TOKENS: "300000",
+    }),
+    300_000,
+  );
+
+  // 5. End-to-end loadProfile + writeIsolatedModelsJson linkage when switching DEEPSEEK_MODEL to a non-DeepSeek model
+  const saved = {
+    DEEPSEEK_MODEL: process.env.DEEPSEEK_MODEL,
+    FRUIT_CONTEXT_WINDOW: process.env.FRUIT_CONTEXT_WINDOW,
+    FRUIT_CONTEXT_RESET_TOKENS: process.env.FRUIT_CONTEXT_RESET_TOKENS,
+    FRUIT_MAX_TOKENS: process.env.FRUIT_MAX_TOKENS,
+  };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-32-"));
+  try {
+    process.env.DEEPSEEK_MODEL = "qwen4-35b-a3b-uncensored";
+    delete process.env.FRUIT_CONTEXT_WINDOW;
+    delete process.env.FRUIT_CONTEXT_RESET_TOKENS;
+    delete process.env.FRUIT_MAX_TOKENS;
+
+    const qwen262 = loadProfile("balanced");
+    assert.equal(qwen262.model, "qwen4-35b-a3b-uncensored");
+    assert.equal(qwen262.contextResetTokens, 204_472);
+
+    writeIsolatedModelsJson(tmpDir, 9999, qwen262.model, "w-qwen", "executor");
+    const qwenModels = JSON.parse(fs.readFileSync(path.join(tmpDir, "models.json"), "utf-8")) as {
+      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
+    };
+    assert.equal(qwenModels.providers.deepseek.models[0].contextWindow, 262_144);
+    assert.equal(qwenModels.providers.deepseek.models[0].maxTokens, 16_384);
+
+    process.env.FRUIT_CONTEXT_WINDOW = "131072";
+    const qwen128 = loadProfile("balanced");
+    assert.equal(qwen128.contextResetTokens, 102_236);
+    writeIsolatedModelsJson(tmpDir, 9999, qwen128.model, "w-qwen-128", "executor");
+    const qwen128Models = JSON.parse(fs.readFileSync(path.join(tmpDir, "models.json"), "utf-8")) as {
+      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
+    };
+    assert.equal(qwen128Models.providers.deepseek.models[0].contextWindow, 131_072);
+    assert.equal(qwen128Models.providers.deepseek.models[0].maxTokens, 16_384);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

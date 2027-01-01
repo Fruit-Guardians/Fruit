@@ -216,7 +216,10 @@ test("buildRunDiagnostics & writeRunSummary surface parameter alerts, effective_
     ];
 
     const effectiveProfile = {
+      effectiveContextWindow: 262_144,
+      effectiveMaxTokens: 16_384,
       contextResetTokens: 200_000,
+      effectiveMaskWatermarkTokens: 140_000,
       singleFlagWebTimeoutSec: 1800,
       stage1StallTurns: 22,
       waveStallTurns: 24,
@@ -254,7 +257,7 @@ test("buildRunDiagnostics & writeRunSummary surface parameter alerts, effective_
 
     const md = fs.readFileSync(summaryPath, "utf-8");
     assert.match(md, /## Harness Diagnostics/);
-    assert.match(md, /Effective Config.*git=`abc1234`/);
+    assert.match(md, /Effective Config.*git=`abc1234`.*ctxWin=262\.1k.*maxTok=16\.4k.*ctxReset=200\.0k.*maskWm=140\.0k/);
     assert.match(md, /8192 tok/);
 
     const liveStatus = JSON.parse(fs.readFileSync(path.join(runDir, "live_status.json"), "utf-8")) as Record<string, unknown>;

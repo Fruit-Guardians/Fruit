@@ -633,7 +633,12 @@ export function formatRunDiagnosticsMarkdown(diag: RunDiagnostics, meta: RunSumm
       eff.orchestration ? `orch=\`${eff.orchestration}\`` : "",
       eff.maxConcurrency ? `slots=${eff.maxConcurrency}` : "",
       eff.maxLiveWorkers ? `maxLive=${eff.maxLiveWorkers}` : "",
+      eff.effectiveContextWindow ? `ctxWin=${formatTokens(Number(eff.effectiveContextWindow))}` : "",
+      eff.effectiveMaxTokens ? `maxTok=${formatTokens(Number(eff.effectiveMaxTokens))}` : "",
       eff.contextResetTokens ? `ctxReset=${formatTokens(Number(eff.contextResetTokens))}` : "",
+      typeof eff.effectiveMaskWatermarkTokens === "number"
+        ? `maskWm=${eff.effectiveMaskWatermarkTokens === 0 ? "off" : formatTokens(eff.effectiveMaskWatermarkTokens)}`
+        : "",
       eff.singleFlagWebTimeoutSec ? `webTimeout=${eff.singleFlagWebTimeoutSec}s` : "",
       eff.stage1StallTurns ? `stall=${eff.stage1StallTurns}/${eff.waveStallTurns ?? "?"}` : "",
       eff.hotForkWorkers ? `K=${eff.hotForkWorkers}/${eff.pass2Workers ?? "?"}` : "",

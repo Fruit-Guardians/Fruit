@@ -15,6 +15,14 @@ import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
 import { LocalLlmProxy } from "../kernel/llm_proxy.js";
 import { OfflineEgressProxy } from "../kernel/offline_guard.js";
 import { resolveCodemodeExtensionPath, resolvePiBinary } from "../kernel/pi_runner.js";
+import {
+  MIN_CONTEXT_RESET_TOKENS,
+  parseExplicitMaskWatermarkEnv,
+  resolveEffectiveContextResetTokens,
+  resolveEffectiveContextWindow,
+  resolveEffectiveMaxTokens,
+  resolveObservationMaskWatermark,
+} from "../kernel/proxy_helpers.js";
 import { appendRunEvent, formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "../kernel/report.js";
 import { DualTrackScheduler } from "../kernel/scheduler.js";
 import { TSecClient } from "../kernel/tsec_client.js";
@@ -167,20 +175,6 @@ export function loadProfile(name: string): ProfileConfig {
   if (!profile) {
     throw new Error(`Unknown profile "${name}". Available: ${Object.keys(parsed.profiles).join(", ")}`);
   }
-  const envResetTokens = Number(process.env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
-  const contextResetTokens =
-    Number.isFinite(envResetTokens) && envResetTokens >= 16000
-      ? Math.floor(envResetTokens)
-      : profile.contextResetTokens;
-
-  const envTotalBudget = Number(process.env.FRUIT_TOTAL_BUDGET_SEC ?? "");
-  const totalBudgetSec =
-    Number.isFinite(envTotalBudget) && envTotalBudget >= 600
-      ? Math.floor(envTotalBudget)
-      : profile.totalBudgetSec;
-  const endgameNoNewSec = Math.min(profile.endgameNoNewSec, Math.floor(totalBudgetSec * 0.15));
-  const endgameGraceSec = Math.min(profile.endgameGraceSec, Math.floor(totalBudgetSec * 0.08));
-
   const resolvedModel = process.env.DEEPSEEK_MODEL || profile.model;
   // 若仅通过 DEEPSEEK_MODEL 切了非默认主模型（如 Qwen）且未显式配置独立 Planner 网关，
   // 则 plannerModel 默认跟随主模型，避免 Hosted 环境向 Qwen 网关误发 deepseek-flash。
@@ -189,6 +183,31 @@ export function loadProfile(name: string): ProfileConfig {
     (process.env.DEEPSEEK_MODEL && !process.env.FRUIT_PLANNER_BASE_URL
       ? process.env.DEEPSEEK_MODEL
       : profile.plannerModel);
+
+  // 上下文重置阈值按主模型生效物理窗口自动收敛，避免 650k 基线落在 262k/128k 小窗外侧导致重置与掩码双失效
+  const contextResetTokens = resolveEffectiveContextResetTokens(
+    profile.contextResetTokens,
+    resolvedModel,
+    process.env,
+  );
+  const rawExplicitReset = Number(process.env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
+  if (
+    Number.isFinite(rawExplicitReset) &&
+    rawExplicitReset >= MIN_CONTEXT_RESET_TOKENS &&
+    Math.floor(rawExplicitReset) > contextResetTokens
+  ) {
+    console.warn(
+      `[Fruit] FRUIT_CONTEXT_RESET_TOKENS=${Math.floor(rawExplicitReset)} exceeds safe headroom for FRUIT_CONTEXT_WINDOW; clamped to ${contextResetTokens}.`,
+    );
+  }
+
+  const envTotalBudget = Number(process.env.FRUIT_TOTAL_BUDGET_SEC ?? "");
+  const totalBudgetSec =
+    Number.isFinite(envTotalBudget) && envTotalBudget >= 600
+      ? Math.floor(envTotalBudget)
+      : profile.totalBudgetSec;
+  const endgameNoNewSec = Math.min(profile.endgameNoNewSec, Math.floor(totalBudgetSec * 0.15));
+  const endgameGraceSec = Math.min(profile.endgameGraceSec, Math.floor(totalBudgetSec * 0.08));
 
   const envLeadTier = (process.env.FRUIT_TEAM_LEAD_TIER ?? "").trim().toLowerCase();
   const teamLeadTier: ProfileConfig["teamLeadTier"] =
@@ -787,8 +806,21 @@ async function main(): Promise<void> {
   const runStartMs = Date.now();
   const runInstanceId = randomUUID();
   const gitSha = readGitShortSha();
-  // 脱敏参数快照：仅记录纯调优数值与配置项，物理隔离任何密钥与敏感 URL
-  const effectiveProfileSnapshot: Record<string, unknown> = { ...profile };
+  // 脱敏参数快照：记录调优数值及实际生效的上下文/输出/掩码预算，物理隔离任何密钥与敏感 URL
+  const effectiveContextWindow = resolveEffectiveContextWindow(profile.model, process.env);
+  const effectiveMaxTokens = resolveEffectiveMaxTokens(effectiveContextWindow, process.env);
+  const effectiveMaskWatermarkTokens = resolveObservationMaskWatermark(
+    parseExplicitMaskWatermarkEnv(process.env),
+    profile.contextResetTokens,
+    profile.model,
+    process.env,
+  );
+  const effectiveProfileSnapshot: Record<string, unknown> = {
+    ...profile,
+    effectiveContextWindow,
+    effectiveMaxTokens,
+    effectiveMaskWatermarkTokens,
+  };
   let latestSummaries: ChallengeRunSummary[] = Array.from(priorSummariesByCode.values());
 
   const mergeAndPersist = (

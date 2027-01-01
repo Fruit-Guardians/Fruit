@@ -10,6 +10,7 @@ import {
   isLeadWorkerId,
   MAX_ERROR_BODY_BYTES,
   MAX_PROXY_RESPONSE_BYTES,
+  parseExplicitMaskWatermarkEnv,
   readBoundedResponseBuffer,
   readRequestBody,
   resolveObservationMaskWatermark,
@@ -184,14 +185,10 @@ export class LocalLlmProxy {
         timeoutMs: options.visionTimeoutMs,
       };
     }
-    const rawEnvWatermark = (process.env.FRUIT_MASK_WATERMARK_TOKENS ?? "").trim();
-    const envWatermark = rawEnvWatermark ? Number(rawEnvWatermark) : Number.NaN;
     this.explicitMaskWatermarkTokens =
       options.observationMaskWatermarkTokens !== undefined
         ? options.observationMaskWatermarkTokens
-        : Number.isFinite(envWatermark) && envWatermark >= 0
-          ? Math.floor(envWatermark)
-          : undefined;
+        : parseExplicitMaskWatermarkEnv(process.env);
     const envHeadersTimeout = Number(process.env.FRUIT_LLM_HEADERS_TIMEOUT_MS ?? "");
     this.upstreamHeadersTimeoutMs =
       options.upstreamHeadersTimeoutMs ??

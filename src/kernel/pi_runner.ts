@@ -12,6 +12,7 @@ import {
   supportsPidNamespace,
 } from "./process_isolation.js";
 import { killPtyServer } from "./pty_tool.js";
+import { resolveEffectiveContextWindow, resolveEffectiveMaxTokens } from "./proxy_helpers.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
 import { stripSensitiveEnv } from "./utils.js";
@@ -182,19 +183,9 @@ export function writeIsolatedModelsJson(
         supportsMidConvoSystemMessages: false,
       };
 
-  const defaultMaxTokens = isDeepSeek ? 16384 : 8192;
-  const envMaxTokens = Number(process.env.FRUIT_MAX_TOKENS ?? "");
-  const maxTokens = Number.isFinite(envMaxTokens) && envMaxTokens >= 1024 ? envMaxTokens : defaultMaxTokens;
-
-  // DeepSeek 默认支持 1M 上下文，其他模型默认 262k；并确保不低于用户配置的 FRUIT_CONTEXT_RESET_TOKENS
-  const envContextWindow = Number(process.env.FRUIT_CONTEXT_WINDOW ?? "");
-  const envResetTokens = Number(process.env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
-  const minWindow = Number.isFinite(envResetTokens) && envResetTokens > 0 ? Math.ceil(envResetTokens * 1.2) : 0;
-  const defaultContextWindow = Math.max(isDeepSeek ? 1_000_000 : 262_144, minWindow);
-  const contextWindow =
-    Number.isFinite(envContextWindow) && envContextWindow >= 32_768
-      ? Math.floor(envContextWindow)
-      : defaultContextWindow;
+  // 上下文窗口与单轮输出上限统一由 proxy_helpers 单一事实源推导，避免按模型名砍半 max_tokens
+  const contextWindow = resolveEffectiveContextWindow(modelId, process.env);
+  const maxTokens = resolveEffectiveMaxTokens(contextWindow, process.env);
 
   const envModelVision = (process.env.FRUIT_MODEL_VISION ?? "").trim().toLowerCase();
   const supportsImageInput = envModelVision === "true" || envModelVision === "1";

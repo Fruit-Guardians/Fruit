@@ -61,9 +61,9 @@
 | `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；DeepSeek 默认 `high`） |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
 | `FRUIT_OFFLINE` | `false`；`true`/`1`（或 `--offline`/`--no-internet`）启用离线评测模式：静态 `scope_policy` + L0 `OfflineEgressProxy` 双层封锁 Worker 公网外连，仅放行私网靶机、当前题显式活跃靶机（`allowedTargets`）与非代理回环 |
-| `FRUIT_MAX_TOKENS` | 单轮输出 token 上限（默认 DeepSeek `16384`，其他 `8192`） |
-| `FRUIT_CONTEXT_WINDOW` | Pi `models.json` 声明的模型上下文窗口（默认 DeepSeek `1000000`，其他 `262144`；自动不低于 `1.2 × FRUIT_CONTEXT_RESET_TOKENS`） |
-| `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（默认 `650000`，下限 `16000`）与粘性观测掩码水位线（默认 `200000`） |
+| `FRUIT_MAX_TOKENS` | 单轮输出 token 上限（所有模型统一默认 `16384`，不再按模型名砍半；仅 32k 极小窗口自动降为 `8192`；显式配置 `>= 1024` 始终优先） |
+| `FRUIT_CONTEXT_WINDOW` | Pi `models.json` 与重置/掩码联动共用的模型物理上下文窗口（DeepSeek 默认 `1000000`，其他模型保守默认 `262144`；仅设 `FRUIT_CONTEXT_RESET_TOKENS` 时自动不低于 `1.2 × FRUIT_CONTEXT_RESET_TOKENS`） |
+| `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 会话重置阈值（下限 `16000`；未显式设置时按 `min(profile.contextResetTokens, floor(contextWindow × 0.78), contextWindow - maxTokens - 4096)` 自动收敛，如 1M→`650k`、262k→`204k`、128k→`102k`、64k→`45k`；同时显式设置两者且超过物理硬余量时自动夹紧并告警）与粘性观测掩码水位线（默认随 `contextResetTokens × 0.7` 纯比例联动，设 `0` 禁用） |
 | `FRUIT_LLM_HEADERS_TIMEOUT_MS` / `FRUIT_LLM_STREAM_IDLE_TIMEOUT_MS` | 首响头超时（默认 `120000ms`）与 Keepalive 感知流静默超时（默认 `90000ms`） |
 | `FRUIT_TOTAL_BUDGET_SEC` / `ALLOW_HINT` | 总限时覆盖（下限 `600s`，按比例缩放收尾安全垫）与终局 Hint 开关（`false` \| `endgame_ev`） |
 | `NO_COLOR` / `CI` / `FRUIT_DEBUG` | 禁用 ANSI、自动退化纯文本日志、开启调试日志 |

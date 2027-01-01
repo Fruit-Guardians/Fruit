@@ -10,6 +10,109 @@ export const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024;
 export const MAX_PROXY_RESPONSE_BYTES = 32 * 1024 * 1024;
 export const MAX_ERROR_BODY_BYTES = 256 * 1024;
 
+/** 通用默认单轮输出上限（16k）：对所有模型一视同仁，避免思考型模型在 8192 半途被掐断 */
+export const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
+/** DeepSeek 系列已知支持 1M 上下文；未知模型默认按保守的 262k 推导（可用 FRUIT_CONTEXT_WINDOW 显式声明） */
+export const DEFAULT_DEEPSEEK_CONTEXT_WINDOW = 1_000_000;
+export const DEFAULT_GENERIC_CONTEXT_WINDOW = 262_144;
+export const MIN_CONTEXT_WINDOW = 32_768;
+export const MIN_MAX_OUTPUT_TOKENS = 1024;
+export const MIN_CONTEXT_RESET_TOKENS = 16_000;
+/** 自动收敛重置阈值占物理窗口的安全比例（留 ~22% 缓冲给突发工具输出与温热 Conclude 总结） */
+export const CONTEXT_RESET_WINDOW_RATIO = 0.78;
+/** 与 Pi 底层 clampMaxTokensToContext(4096) 对齐，确保触发重置前既不撞网关 400 也不被静默压缩 max_tokens */
+export const CONTEXT_RESET_SAFETY_HEADROOM = 4096;
+/** 粘性观测掩码水位相对 contextResetTokens 的统一比例（无固定下限魔数，全窗口单调且永不倒挂） */
+export const OBSERVATION_MASK_RESET_RATIO = 0.7;
+const DEFAULT_FALLBACK_PROFILE_RESET_TOKENS = 650_000;
+
+/**
+ * 解析当前模型生效的物理上下文窗口（单一事实源，供 `pi_runner.ts` 与 `cli.ts` 共用）：
+ * - 显式配置合法的 `FRUIT_CONTEXT_WINDOW`（>= 32768）时无条件采用；
+ * - 否则按保守默认容量（DeepSeek 1M，其他模型 262k）起算；若用户仅显式调大了 `FRUIT_CONTEXT_RESET_TOKENS`，
+ *   同步按 `ceil(reset * 1.2)` 抬升声明窗口，防止 Pi 客户端误以为超窗。
+ */
+export function resolveEffectiveContextWindow(
+  modelId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const envContextWindow = Number(env.FRUIT_CONTEXT_WINDOW ?? "");
+  if (Number.isFinite(envContextWindow) && envContextWindow >= MIN_CONTEXT_WINDOW) {
+    return Math.floor(envContextWindow);
+  }
+  const isDeepSeek = modelId.toLowerCase().includes("deepseek");
+  const baseWindow = isDeepSeek ? DEFAULT_DEEPSEEK_CONTEXT_WINDOW : DEFAULT_GENERIC_CONTEXT_WINDOW;
+  const envResetTokens = Number(env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
+  const minWindow =
+    Number.isFinite(envResetTokens) && envResetTokens > 0 ? Math.ceil(envResetTokens * 1.2) : 0;
+  return Math.max(baseWindow, minWindow);
+}
+
+/**
+ * 解析当前生效的单轮输出上限（`max_tokens`）：
+ * - 显式配置合法的 `FRUIT_MAX_TOKENS`（>= 1024）时严格尊重，不附加额外限制；
+ * - 否则所有模型统一默认 `16384`（不再按模型名砍半）；仅当物理窗口极小（< 64k，如 32k）时，
+ *   按 `floor(contextWindow * 0.25)` 自动保护（32k -> 8192），避免单轮输出占满半个窗口。
+ */
+export function resolveEffectiveMaxTokens(
+  contextWindow?: number,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const envMaxTokens = Number(env.FRUIT_MAX_TOKENS ?? "");
+  if (Number.isFinite(envMaxTokens) && envMaxTokens >= MIN_MAX_OUTPUT_TOKENS) {
+    return Math.floor(envMaxTokens);
+  }
+  if (typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
+    const windowQuarter = Math.floor(contextWindow * 0.25);
+    if (windowQuarter < DEFAULT_MAX_OUTPUT_TOKENS) {
+      return Math.max(MIN_MAX_OUTPUT_TOKENS, windowQuarter);
+    }
+  }
+  return DEFAULT_MAX_OUTPUT_TOKENS;
+}
+
+/**
+ * 解析当前生效的 L3 上下文优雅重置阈值（`contextResetTokens`）：
+ * - 自动推导同时受「物理窗口 × 0.78」与「物理窗口 - maxTokens - 4096 硬余量」双边界约束，
+ *   保证 1M 窗口维持 650k 基线、262k/128k/64k/32k 均自动收敛且重置前不会撞爆窗口或被 Pi 静默削减输出；
+ * - 显式配置 `FRUIT_CONTEXT_RESET_TOKENS` 时尊重用户意图；仅当用户同时显式声明了更小的 `FRUIT_CONTEXT_WINDOW`
+ *   导致重置线反超硬余量上限时，才夹紧到硬余量边界以防重置永远失效。
+ */
+export function resolveEffectiveContextResetTokens(
+  profileResetTokens: number,
+  modelId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const contextWindow = resolveEffectiveContextWindow(modelId, env);
+  const effectiveMaxTokens = resolveEffectiveMaxTokens(contextWindow, env);
+  const headroomCap = Math.max(
+    MIN_CONTEXT_RESET_TOKENS,
+    contextWindow - effectiveMaxTokens - CONTEXT_RESET_SAFETY_HEADROOM,
+  );
+  const envContextWindow = Number(env.FRUIT_CONTEXT_WINDOW ?? "");
+  const hasExplicitWindow = Number.isFinite(envContextWindow) && envContextWindow >= MIN_CONTEXT_WINDOW;
+  const envResetTokens = Number(env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
+  if (Number.isFinite(envResetTokens) && envResetTokens >= MIN_CONTEXT_RESET_TOKENS) {
+    const explicitReset = Math.floor(envResetTokens);
+    return hasExplicitWindow && explicitReset > headroomCap ? headroomCap : explicitReset;
+  }
+  const ratioCap = Math.floor(contextWindow * CONTEXT_RESET_WINDOW_RATIO);
+  const autoCap = Math.max(MIN_CONTEXT_RESET_TOKENS, Math.min(ratioCap, headroomCap));
+  const safeProfileReset =
+    Number.isFinite(profileResetTokens) && profileResetTokens >= MIN_CONTEXT_RESET_TOKENS
+      ? Math.floor(profileResetTokens)
+      : DEFAULT_FALLBACK_PROFILE_RESET_TOKENS;
+  return Math.min(safeProfileReset, autoCap);
+}
+
+/** 统一解析 `FRUIT_MASK_WATERMARK_TOKENS`（支持 `0` 显式禁用掩码） */
+export function parseExplicitMaskWatermarkEnv(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const raw = (env.FRUIT_MASK_WATERMARK_TOKENS ?? "").trim();
+  if (!raw) return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+}
+
 const HIGH_SIGNAL_TOOL_RE =
   /\[FLAG ACCEPTED\]|\[SYSTEM\]|\buid=\d+\(|root:[^:\n]*:0:0:|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----/;
 /** Lead 长会话的历史 read_file 切片已带无损 [Ref: ...] 指针，仅强制豁免已验收与系统级指令，避免含 uid=/root: 的旧切片永久撑爆上下文 */
@@ -155,18 +258,25 @@ export async function readBoundedResponseBuffer(
 /**
  * 计算每个 Worker 生效的粘性观测掩码水位线（Tokens）：
  * - 若显式配置了 `observationMaskWatermarkTokens` 或 `FRUIT_MASK_WATERMARK_TOKENS`，尊重显式值（含 0 禁用）；
- * - 否则按 Worker 真实 `contextResetTokens` 的 70% 动态联动（下限 120k）。
+ * - 否则按 Worker 真实 `contextResetTokens × 0.7` 纯比例联动（无固定下限魔数，小窗口永不倒挂）；
+ * - 未传 `contextResetTokens` 时经同一 `resolveEffectiveContextResetTokens` 推导后乘 0.7，避免按模型名硬编码分叉。
  */
 export function resolveObservationMaskWatermark(
   explicitWatermark: number | undefined,
   contextResetTokens: number | undefined,
   modelName?: string,
+  env: NodeJS.ProcessEnv = process.env,
 ): number {
   if (explicitWatermark !== undefined) return explicitWatermark;
   if (typeof contextResetTokens === "number" && Number.isFinite(contextResetTokens) && contextResetTokens > 0) {
-    return Math.max(120_000, Math.round(contextResetTokens * 0.7));
+    return Math.round(contextResetTokens * OBSERVATION_MASK_RESET_RATIO);
   }
-  return modelName?.toLowerCase().includes("deepseek") ? 450_000 : 200_000;
+  const fallbackReset = resolveEffectiveContextResetTokens(
+    DEFAULT_FALLBACK_PROFILE_RESET_TOKENS,
+    modelName ?? "",
+    env,
+  );
+  return Math.round(fallbackReset * OBSERVATION_MASK_RESET_RATIO);
 }
 
 /**
