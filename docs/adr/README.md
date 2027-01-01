@@ -22,6 +22,7 @@
 | [0014](0014-native-in-session-compaction-over-mid-turn-abort.md) | 以 Pi 原生同会话压缩取代半空中 `CTX-RESET abort` 硬杀 | Accepted | `src/kernel/compaction_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/task_session.ts` |
 | [0015](0015-domain-neutral-prompt-and-progressive-playbooks.md) | 去静态领域猜桶强灌，改为中性底座、按需参考卡片与物理客观工具表 | Accepted | `src/kernel/mission_accounting.ts`, `src/kernel/scope_cross_run.ts`, `src/strategy/pacing.ts`, `src/strategy/preflight/capabilities.ts` |
 | [0016](0016-orthogonal-isolation-without-clean-read-jail.md) | 废除 `clean` 文件系统读监狱，拆分为三层正交隔离边界 | Accepted | `src/kernel/scope_policy.ts`, `src/kernel/collab_mailbox.ts`, `src/pi-extensions/env-and-scope-guard.ts` |
+| [0017](0017-non-destructive-bash-backgrounding.md) | 非破坏性前台转后台 `bash` 执行原语与零轮询结果送达 | Accepted | `src/kernel/bg_jobs.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/pi-extensions/common.ts` |
 
 ---
 

@@ -63,6 +63,7 @@
 | `FRUIT_CONTEXT_WINDOW` | Pi `models.json` 与重置/掩码联动共用的模型物理上下文窗口（DeepSeek 默认 `1000000`，其他模型保守默认 `262144`；仅设 `FRUIT_CONTEXT_RESET_TOKENS` 时自动不低于 `1.2 × FRUIT_CONTEXT_RESET_TOKENS`） |
 | `FRUIT_CONTEXT_RESET_TOKENS` / `FRUIT_MASK_WATERMARK_TOKENS` | 原生同会话压缩目标触发水位（映射至 Pi 隔离 `settings.json` 的 `compaction.reserveTokens` 与 `keepRecentTokens`，不再半空中 `abort()` 硬杀；下限 `16000`；未显式设置时按 `min(profile.contextResetTokens, floor(contextWindow × 0.78), contextWindow - maxTokens - 4096)` 自动收敛，如 1M→`650k`、262k→`204k`、128k→`102k`、64k→`45k`；见 [ADR-0014](../adr/0014-native-in-session-compaction-over-mid-turn-abort.md)）与粘性观测掩码水位线（默认随目标水位 `× 0.7` 纯比例联动，设 `0` 禁用） |
 | `FRUIT_LLM_HEADERS_TIMEOUT_MS` / `FRUIT_LLM_STREAM_IDLE_TIMEOUT_MS` | 首响头超时（默认 `120000ms`）与 Keepalive 感知流静默超时（默认 `90000ms`） |
+| `FRUIT_BASH_FG_TIMEOUT_SEC` / `FRUIT_BASH_BG_TTL_SEC` | `bash` 默认前台等待秒数（默认 `45s`，上限 `180s`；超时自动转后台写入 `bg_jobs/bg_<N>.log` 而非强杀，仅显式 `<30s` 短探活超时强杀）与可选后台作业 TTL（默认 `0` 不限时，绑定 Worker 生命周期；显式设 `>=30` 时启用固定秒数上限；见 [ADR-0017](../adr/0017-non-destructive-bash-backgrounding.md)） |
 | `FRUIT_TOTAL_BUDGET_SEC` / `ALLOW_HINT` | 总限时覆盖（下限 `600s`，按比例缩放收尾安全垫）与终局 Hint 开关（`false` \| `endgame_ev`） |
 | `NO_COLOR` / `CI` / `FRUIT_DEBUG` | 禁用 ANSI、自动退化纯文本日志、开启调试日志 |
 
@@ -90,7 +91,7 @@ runs/<run-id>/
     ├── .pinwhy/events.jsonl   # Pinwhy 事件溯源图谱与共享 DAG 任务板（intent 节点）
     ├── .control/<wid>.json    # 0700 隔离凭据（Layer 1 全面封锁）
     ├── ro/                    # 只读附件（Preflight 下载或 mission --repo 拷贝）
-    ├── workers/<wid>/         # Worker 独占可写目录（含隔离 .pi-agent/models.json）
+    ├── workers/<wid>/         # Worker 独占可写目录（含隔离 .pi-agent/models.json 与按需生成的 bg_jobs/bg_*.log）
     ├── artifacts/             # exec_live_<wid>.md · live_<wid>.md · lead_handoff.md · pinwhy_snapshot.md · <wid>/step_*.log
     ├── trace.jsonl            # 全量 Pi RPC 事件流
     └── llm_proxy.jsonl        # 全量 L0 LLM 遥测（role, pass, model, prompt/cached/comp tokens, finish_reason, guards）

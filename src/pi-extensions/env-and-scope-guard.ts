@@ -2,9 +2,17 @@ import {
   compact,
   createBashToolDefinition,
   isToolCallEventType,
-  type BashSpawnHook,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import {
+  BackgroundJobManager,
+  DEFAULT_BASH_FG_TIMEOUT_SEC,
+  formatBackgroundedToolText,
+  formatBgLimitExceededText,
+  MAX_BASH_FG_TIMEOUT_SEC,
+  SHORT_PROBE_KILL_THRESHOLD_SEC,
+} from "../kernel/bg_jobs.js";
 import {
   CompactionCircuitBreaker,
   mergeCompactionRehydration,
@@ -31,16 +39,27 @@ import {
 } from "./common.js";
 
 /**
- * Pi 1.11.0 透明扩展（执行链第 4 环，最后执行 `tool_result`，参见 `pi_runner.ts` 与 `docs/postmortems/001`）：
+ * Pi 1.11.0 透明扩展（执行链第 5 环，最后执行 `tool_result`，参见 `pi_runner.ts` 与 `docs/postmortems/001`）：
  * 1. 无头确定性生命周期接管：`project_trust -> yes`、接管 Pi 原生同会话压缩（`session_before_compact` 预裁剪防溢出 + 安全领域结构化摘要 + L0 实时态重注 + 反抖动熔断；`session_compact` 同步 L0 清零 L2 掩码水位）、关闭缓存预热；
- * 2. 复写内置 `bash` 工具：通过 `BashSpawnHook` 再次物理剥离敏感环境变量（双重洁净室保险），并收敛默认 45s / 上限 180s 超时防卡死；
- * 3. `tool_call` 反作弊作用域拦截：校验 `bash` 与 `pty` 命令，拦截默认网关、平台 API 与 L0 代理端口，同时放行其他本地高位端口做隧道；
- * 4. `tool_result` 提示词注入隔离：仅包裹不可信的靶机命令输出体，将 L0 追加的可信尾部状态行留在标签外部。
+ * 2. 复写内置 `bash` 工具（ADR-0017）：双重洁净室剥离敏感环境变量，采用非破坏性前台转后台模型（默认前台等 45s、上限 180s 超时自动切后台并流写 `bg_jobs/bg_<N>.log`，仅显式 `<30s` 短探活超时强杀，支持 `background=true` 立即后台启动），并在 `session_shutdown`/`exit` 零孤儿回收；
+ * 3. `tool_call` 反作弊作用域拦截：校验 `bash`、`pty` 与文件工具，执行 Layer 1 内部边界 + Layer 2 并发写隔离 + 进程边界；
+ * 4. `tool_result` 提示词注入隔离与零轮询后台通知：包裹不可信的靶机命令输出体，将 L0 可信尾部状态行与纯元数据 `[BG JOB DONE]` / `[BG JOBS]` 留在边界标签之外。
  */
 export default function envAndScopeGuard(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
   const readPathByCallId = new Map<string, string>();
   const compactionBreaker = new CompactionCircuitBreaker();
+  const bashCwd = cfg?.workerDir ?? process.cwd();
+  const bgManager = !cfg?.readOnly ? new BackgroundJobManager({ workerDir: bashCwd }) : null;
+
+  if (bgManager) {
+    pi.on("session_shutdown", async () => {
+      await bgManager.killAll();
+    });
+    process.once("exit", () => {
+      bgManager.killAllSync();
+    });
+  }
 
   // Lifecycle overrides for deterministic headless execution
   pi.on("project_trust", () => ({ trusted: "yes" as const }));
@@ -144,25 +163,104 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     });
   });
 
-  // Override `bash` tool with clean-room BashSpawnHook (物理剥离密钥 + 离线模式自动注入 L0 出网守卫代理)；
+  // 复写内置 `bash` 工具（ADR-0017）：物理剥离密钥 + 离线代理注入 + 非破坏性前台转后台（绝不因 45s/180s 前台等待杀掉长任务）；
   // 物理只读成员（cfg.readOnly）绝不注册 bash 工具，保证并行只读调研零副作用
-  if (!cfg?.readOnly) {
-    const cleanRoomHook: BashSpawnHook = (ctx) => ({
-      ...ctx,
-      env: buildWorkerCommandEnv(ctx.env, cfg),
+  if (bgManager) {
+    const baseBashTool = createBashToolDefinition(bashCwd);
+    const bashWithBgSchema = Type.Object({
+      command: Type.String({ description: "Shell command to execute" }),
+      timeout: Type.Optional(
+        Type.Number({
+          description: `Foreground wait in seconds (default ${DEFAULT_BASH_FG_TIMEOUT_SEC}s, max ${MAX_BASH_FG_TIMEOUT_SEC}s). Omitted or >= ${SHORT_PROBE_KILL_THRESHOLD_SEC}s auto-continues in background instead of killing; explicit < ${SHORT_PROBE_KILL_THRESHOLD_SEC}s kills on timeout for quick probes.`,
+        }),
+      ),
+      background: Type.Optional(
+        Type.Boolean({
+          description:
+            "Start command directly in the background without blocking (streams full output to bg_jobs/bg_<N>.log and notifies via [BG JOB DONE]).",
+        }),
+      ),
     });
 
-    const cwd = cfg?.workerDir ?? process.cwd();
-    const baseBashTool = createBashToolDefinition(cwd, { spawnHook: cleanRoomHook });
-    // 默认 45s 防止意外卡死；显式请求允许放宽至 180s 以容纳 Crypto(Z3/Sage/LLL) 与重型逆向脚本，仍受上层 Prompt AbortSignal 约束
-    const DEFAULT_BASH_TIMEOUT_SEC = 45;
-    const MAX_BASH_TIMEOUT_SEC = 180;
     pi.registerTool({
-      ...baseBashTool,
-      async execute(toolCallId, params, signal, onUpdate, ctx) {
-        const requested = typeof params.timeout === "number" && params.timeout > 0 ? params.timeout : DEFAULT_BASH_TIMEOUT_SEC;
-        const boundedTimeout = Math.min(requested, MAX_BASH_TIMEOUT_SEC);
-        return baseBashTool.execute(toolCallId, { ...params, timeout: boundedTimeout }, signal, onUpdate, ctx);
+      name: "bash",
+      label: "bash",
+      description: `Execute a bash command in the current working directory. Returns stdout and stderr. Commands exceeding the foreground wait (default ${DEFAULT_BASH_FG_TIMEOUT_SEC}s, max ${MAX_BASH_FG_TIMEOUT_SEC}s; except explicit short probes with timeout < ${SHORT_PROBE_KILL_THRESHOLD_SEC}s) automatically continue in the background instead of being killed, streaming full output to bg_jobs/bg_<N>.log and notifying you via [BG JOB DONE] when finished. Set background=true to start long-running solvers/fuzzers/scans in the background immediately.`,
+      promptSnippet: baseBashTool.promptSnippet,
+      promptGuidelines: baseBashTool.promptGuidelines,
+      parameters: bashWithBgSchema,
+      async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+        const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+        delete baseEnv.PI_SESSION_ID;
+        delete baseEnv.PI_SESSION_FILE;
+        delete baseEnv.PI_PROVIDER;
+        delete baseEnv.PI_MODEL;
+        delete baseEnv.PI_REASONING_LEVEL;
+        if (ctx) {
+          const sid = ctx.sessionManager?.getSessionId?.();
+          if (sid) baseEnv.PI_SESSION_ID = sid;
+          const sfile = ctx.sessionManager?.getSessionFile?.();
+          if (sfile) baseEnv.PI_SESSION_FILE = sfile;
+          if (ctx.model) {
+            baseEnv.PI_PROVIDER = ctx.model.provider;
+            baseEnv.PI_MODEL = ctx.model.id;
+          }
+          if (ctx.thinkingLevel) baseEnv.PI_REASONING_LEVEL = ctx.thinkingLevel;
+        }
+        const cleanEnv = buildWorkerCommandEnv(baseEnv, cfg);
+        const res = await bgManager.runCommand({
+          command: params.command,
+          cwd: ctx?.cwd || bashCwd,
+          env: cleanEnv,
+          timeoutSec: params.timeout,
+          background: params.background,
+          signal,
+        });
+
+        if (res.kind === "backgrounded") {
+          return {
+            content: [{ type: "text", text: formatBackgroundedToolText(res) }],
+            details: {
+              backgrounded: true,
+              explicit: res.explicit,
+              jobId: res.jobId,
+              pid: res.pid,
+              logPath: res.logRelPath,
+            },
+          };
+        }
+
+        if (res.kind === "bg_limit_exceeded") {
+          return {
+            content: [{ type: "text", text: formatBgLimitExceededText(res) }],
+            details: { bgLimitExceeded: true, maxConcurrent: res.maxConcurrent },
+            isError: true,
+          };
+        }
+
+        if (res.kind === "timed_out_killed") {
+          let status = `Command timed out after ${res.timeoutSeconds} seconds`;
+          if (res.shellExit) {
+            status += `. The shell exited with code ${res.shellExit.exitCode} after ${res.shellExit.afterSeconds} seconds, but background processes it started kept writing output until the timeout.`;
+          }
+          throw new Error(res.output ? `${res.output}\n\n${status}` : status);
+        }
+
+        const details = res.fullOutputPath ? { fullOutputPath: res.fullOutputPath } : undefined;
+        if (res.exitCode !== 0) {
+          const text = res.output
+            ? `${res.output}\n\nCommand exited with code ${res.exitCode}`
+            : `Command exited with code ${res.exitCode}`;
+          return {
+            content: [{ type: "text", text }],
+            details,
+            isError: true,
+          };
+        }
+        return {
+          content: [{ type: "text", text: res.output || "(no output)" }],
+          details,
+        };
       },
     });
   }
@@ -355,47 +453,81 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     }
   });
 
+  const collectBgFooterLines = (): string[] => {
+    if (!bgManager) return [];
+    const lines = bgManager.drainCompletedNotices();
+    const active = bgManager.formatActiveSummary();
+    if (active) lines.push(active);
+    return lines;
+  };
+
+  const appendBgFooter = (text: string, bgLines: string[]): string => {
+    if (bgLines.length === 0) return text;
+    const { footer } = splitTrustedL0Footer(text);
+    const sep = footer ? "\n" : "\n\n";
+    return text ? `${text}${sep}${bgLines.join("\n")}` : bgLines.join("\n");
+  };
+
   // 1) 当纯文本主模型调用原生 `read` 查看图片被 Pi 标为 imageUnsupportedByModel 时，透明转发至 L0 独立视觉通道；
-  // 2) 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [EXACT-LOOP BREAKER]）留在边界标签之外。
+  // 2) 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [BG JOB ...] / [EXACT-LOOP BREAKER]）留在边界标签之外；
+  // 3) 任意工具返回时无轮询附带纯元数据 `[BG JOB DONE]` 与运行中 `[BG JOBS]` 单行摘要（绝不夹带不可信命令输出）。
   pi.on("tool_result", async (event) => {
+    const bgLines = collectBgFooterLines();
+
     if (event.toolName === "read" && cfg) {
       const callId = String((event as { toolCallId?: unknown }).toolCallId ?? "");
       const trackedPath = callId ? readPathByCallId.get(callId) : undefined;
       if (callId) readPathByCallId.delete(callId);
       const details = (event.details ?? {}) as { imageUnsupportedByModel?: unknown };
-      if (!details.imageUnsupportedByModel) return;
-      const text = extractTextContent(event.content);
-      const imgPath = trackedPath || /Read image file ([^\n]+?) \[image\//i.exec(text)?.[1]?.trim();
-      if (!imgPath) return;
-
-      const vRes = await callInternal<{
-        ok: boolean;
-        configured?: boolean;
-        model?: string;
-        description?: string;
-        error?: string;
-      }>(cfg, "/internal/vision", "POST", { path: imgPath, cwd: cfg.workerDir }, 60_000);
-      if (!vRes || vRes.configured === false) return;
-
-      const { body, footer } = splitTrustedL0Footer(text);
-      const head = body.trimEnd();
-      const visionBody =
-        vRes.ok && vRes.description
-          ? `<untrusted_tool_output tool="read_vision">\n[Vision (${vRes.model ?? "vision"}) analysis of ${imgPath}]\n${vRes.description}\n</untrusted_tool_output>`
-          : `[Vision (${vRes.model ?? "vision"}) unavailable: ${vRes.error ?? "unknown"}]`;
+      if (details.imageUnsupportedByModel) {
+        const text = extractTextContent(event.content);
+        const imgPath = trackedPath || /Read image file ([^\n]+?) \[image\//i.exec(text)?.[1]?.trim();
+        if (imgPath) {
+          const vRes = await callInternal<{
+            ok: boolean;
+            configured?: boolean;
+            model?: string;
+            description?: string;
+            error?: string;
+          }>(cfg, "/internal/vision", "POST", { path: imgPath, cwd: cfg.workerDir }, 60_000);
+          if (vRes && vRes.configured !== false) {
+            const { body, footer } = splitTrustedL0Footer(text);
+            const head = body.trimEnd();
+            const visionBody =
+              vRes.ok && vRes.description
+                ? `<untrusted_tool_output tool="read_vision">\n[Vision (${vRes.model ?? "vision"}) analysis of ${imgPath}]\n${vRes.description}\n</untrusted_tool_output>`
+                : `[Vision (${vRes.model ?? "vision"}) unavailable: ${vRes.error ?? "unknown"}]`;
+            return {
+              content: replaceTextInContent(
+                event.content,
+                appendBgFooter(`${head}\n\n${visionBody}${footer}`, bgLines),
+              ),
+            };
+          }
+        }
+      }
+      if (bgLines.length === 0) return;
       return {
-        content: replaceTextInContent(event.content, `${head}\n\n${visionBody}${footer}`),
+        content: replaceTextInContent(event.content, appendBgFooter(extractTextContent(event.content), bgLines)),
       };
     }
 
-    if (event.toolName !== "bash" && event.toolName !== "pty") return;
-    const text = extractTextContent(event.content);
-    if (!text) return;
-    if (text.startsWith("<untrusted_tool_output ")) return;
-    const { body, footer } = splitTrustedL0Footer(text);
-    const wrapped = `<untrusted_tool_output tool="${event.toolName}">\n${body}\n</untrusted_tool_output>${footer}`;
+    if (event.toolName === "bash" || event.toolName === "pty") {
+      const text = extractTextContent(event.content);
+      if (!text && bgLines.length === 0) return;
+      let outText = text;
+      if (text && !text.startsWith("<untrusted_tool_output ")) {
+        const { body, footer } = splitTrustedL0Footer(text);
+        outText = `<untrusted_tool_output tool="${event.toolName}">\n${body}\n</untrusted_tool_output>${footer}`;
+      }
+      return {
+        content: replaceTextInContent(event.content, appendBgFooter(outText, bgLines)),
+      };
+    }
+
+    if (bgLines.length === 0) return;
     return {
-      content: replaceTextInContent(event.content, wrapped),
+      content: replaceTextInContent(event.content, appendBgFooter(extractTextContent(event.content), bgLines)),
     };
   });
 }

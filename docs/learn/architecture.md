@@ -69,7 +69,7 @@ flowchart TD
 ## 4. 工具面与消息流转管道（Tool Surface & Message Pipeline）
 
 ### 后训练对齐的极简工具面
-Execution Worker 保留 Pi 原生 7 工具（`read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`），仅叠加：
+Execution Worker 保留 Pi 原生 7 工具（`read`/`write`/`edit`/`bash`/`grep`/`find`/`ls`，其中 `bash` 由 `src/kernel/bg_jobs.ts` 原位增强为**非破坏性前台转后台**模型：默认前台等待 45s / 上限 180s 超时自动无缝转入后台并同步落盘 `bg_jobs/bg_<N>.log`，仅显式 `<30s` 短探活超时强杀，支持 `background=true` 立即后台启动，默认无武断 600s TTL 斩杀线且随会话退出三层零孤儿回收，见 [ADR-0017](../adr/0017-non-destructive-bash-backgrounding.md)），仅叠加：
 - 单一多路复用 `pty`（`start`/`send`/`read`/`list`/`kill`，宽终端 `-x 220 -J` 防折行；`scope="shared"` 隧道跨 Worker 保活，仅在全题 `/close` 时由 `killSharedPtyServer` 回收）；
 - 目标验收工具：`submit_flag`（Benchmark 模式）或 `record_finding`（`mission` 自主评估模式，彻底剥离 Flag 语义）；
 - 顶层专属 `delegate`（Depth=1 同步委派）与可选 Pi 内置 QuickJS `codemode`。
@@ -86,7 +86,7 @@ flowchart LR
     --> E2["2. flag-sniffer / finding-recorder\n最先见未截断原文\n解码提旗/资产 (跳过静态 read)"]
     --> E3["3. output-and-pacing\n顶层长 sleep/停滞轮询守卫\n去 ANSI/CR -> 裁剪归档/HTML骨架\n尾部追加 [Budget] & [TEAM SYNC]"]
     --> E4["4. doom-loop-breaker\n纯物理逐字死循环熔断\n连续 4x 同命令+同输出才介入\n零正则/进展猜测"]
-    --> E5["5. env-and-scope-guard\n执行前拦安全边界 + 进程隔离兜底 + BashSpawnHook\n接管 project_trust / 原生同会话压缩(预裁剪+重注+熔断)\n输出最末包 <untrusted_tool_output>"]
+    --> E5["5. env-and-scope-guard\n执行前拦安全边界 + 进程隔离兜底 + 非破坏性后台 bash\n接管 project_trust / 原生同会话压缩(预裁剪+重注+熔断)\n输出最末包 <untrusted_tool_output> + 可信尾注 [BG JOB DONE]"]
 ```
 
 > 动态预算（`[Budget: XmYs left | Ctx: Ak/Bk | Flags: C/T]`）与经门禁校验的增量团队广播（`[TEAM SYNC]`）**只在第 3 环追加到 `tool_result` 尾部**，确保静态 System Prompt 与历史前缀零字节变化。
