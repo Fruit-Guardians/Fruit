@@ -903,7 +903,8 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     fs.rmSync(emptyDir, { recursive: true, force: true });
   }
 
-  // 3. Synthetic capabilities: non-default python runner for browse.py is surfaced verbatim, domain CLI is scoped
+  // 3. Synthetic capabilities: non-default python runner for browse.py is surfaced verbatim,
+  //    AND genuinely installed cross-domain CLI tools are NOT hidden behind a single guessed domain bucket
   const webBrief = formatDomainToolsForBriefing("web", {
     toolsDir: "/opt/tools",
     pythonVersion: "Python 3.15.0",
@@ -917,8 +918,7 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   }).join(" | ");
   assert.match(webBrief, /oob\.py/);
   assert.match(webBrief, /python3\.14 \/opt\/tools\/browse\.py/);
-  assert.match(webBrief, /cli=ffuf,jq/);
-  assert.equal(webBrief.includes("gdb"), false, "Web briefing MUST NOT waste bytes listing binary-only CLI tools");
+  assert.match(webBrief, /cli=ffuf,jq,gdb,r2/);
 
   // Neutral general domain MUST expose installed tools across domains without hiding binary/forensics tools
   const generalBrief = formatDomainToolsForBriefing("general", {
@@ -948,6 +948,12 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     ...(overrides.container_addr ? { container_addr: overrides.container_addr } : {}),
   });
   assert.equal(inferDomain(makeCh({ name: "CrackMe", description: "[REVERSE] [Static/Attachment-Only]" })), "reverse");
+  assert.equal(
+    inferDomain(makeCh({ name: "GotYou", description: "[REVERSE] Static ELF linked against glibc 2.35" })),
+    "reverse",
+    "Explicit [REVERSE] tag MUST win over incidental body keyword 'glibc'",
+  );
+  assert.equal(inferDomain(makeCh({ name: "StaticGlibc", description: "Linked against glibc 2.39" })), "reverse");
   assert.equal(inferDomain(makeCh({ name: "StaticELF", description: "Analyze this ELF binary" })), "reverse");
   assert.equal(
     inferDomain(makeCh({ name: "LiveELF", description: "Exploit this ELF binary", container_addr: ["10.0.0.5:9999"] })),

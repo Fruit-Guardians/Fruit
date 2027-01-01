@@ -1,7 +1,8 @@
 /**
- * 静态 System Prompt 与领域 SOP 拼装器（严格保护 LLM Prefix Cache）：
+ * 静态 System Prompt 与渐进披露参考卡片拼装器（严格保护 LLM Prefix Cache）：
  * - 全程保持 System Prompt 静态不变（不含任何动态时间戳、Token 计数或靶机状态）；
- * - 按领域按需追加 `skills/<domain>.md` 方法论卡片，并硬性校验单卡体积 `<= 1536` 字节防止提示词膨胀。
+ * - 自主运行时默认保持领域中性底座，不按关键词正则强灌单一领域 SOP（避免误判带偏及跨多域目标盲区），
+ *   改为以静态 1 行索引渐进披露 `skills/*.md` 供 Agent 按需查阅；仅当人工显式传 `injectDomainSop: true` 时主动注入指定卡片。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +13,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SKILLS_DIR = path.resolve(__dirname, "../../skills");
 
 const MAX_SOP_BYTES = 1536;
-// 共享的字节级 Flag 采集规范：单处维护，所有领域 SOP 末尾统一追加，保护前缀缓存且不重复堆提示词
+// 共享的字节级 Flag 采集规范：单处维护，保护前缀缓存且不重复堆提示词
 const FLAG_CAPTURE_HYGIENE =
   "Flag bytes: remote -> base64 -w0; IFS= read -r; printf '%s'; submit raw via submit_flag (no echo/curl).";
 
@@ -37,6 +38,26 @@ Core Operating Rules:
 4. Keep writable files strictly inside your assigned worker directory; treat ../ro/ as read-only shared inputs.
 5. Keep reasoning concise and action-oriented; do not write long speculative essays—test hypotheses immediately with concrete tool calls or parallel teammates.`;
 
+export function resolveSkillsDir(): string {
+  return SKILLS_DIR;
+}
+
+/** 构造静态 1 行渐进披露参考卡片索引（零正则猜桶、全程静态保 KV-Cache） */
+export function buildOnDemandPlaybooksLine(): string {
+  try {
+    if (!fs.existsSync(SKILLS_DIR)) return "";
+    const names = fs
+      .readdirSync(SKILLS_DIR)
+      .filter((f) => f.endsWith(".md"))
+      .sort()
+      .map((f) => f.slice(0, -3));
+    if (names.length === 0) return "";
+    return `Optional domain playbooks (read on demand only if helpful): ${SKILLS_DIR}/{${names.join(",")}}.md`;
+  } catch {
+    return "";
+  }
+}
+
 export function loadDomainSop(
   domain: ChallengeDomain,
   includeFlagHygiene = true,
@@ -58,16 +79,28 @@ export function loadDomainSop(
 const OFFLINE_SYSTEM_RULE =
   "6. OFFLINE SANDBOX MODE: Outbound public internet access (GitHub, NVD, PyPI, search engines, external domains/IPs) is disabled by platform policy; do NOT attempt to fetch external repos, PoCs, or packages — work strictly against private lab targets, local tools, and files in ../ro/.";
 
-export function buildStaticSystemPrompt(domain: ChallengeDomain, opts?: { offline?: boolean }): string {
+export function buildStaticSystemPrompt(
+  domain: ChallengeDomain,
+  opts?: { offline?: boolean; injectDomainSop?: boolean },
+): string {
   const base = opts?.offline ? `${BASE_SYSTEM_PROMPT}\n${OFFLINE_SYSTEM_RULE}` : BASE_SYSTEM_PROMPT;
-  const sop = loadDomainSop(domain);
-  if (!sop.content) return base;
-  return `${base}\n\n---\n\n${sop.content}`;
+  if (opts?.injectDomainSop) {
+    const sop = loadDomainSop(domain, true);
+    if (sop.content) return `${base}\n\n---\n\n${sop.content}`;
+  }
+  const playbooksLine = buildOnDemandPlaybooksLine();
+  return [base, "", ...(playbooksLine ? [playbooksLine] : []), FLAG_CAPTURE_HYGIENE].join("\n");
 }
 
-export function buildTeamLeadSystemPrompt(domain: ChallengeDomain, opts?: { offline?: boolean }): string {
+export function buildTeamLeadSystemPrompt(
+  domain: ChallengeDomain,
+  opts?: { offline?: boolean; injectDomainSop?: boolean },
+): string {
   const base = opts?.offline ? `${TEAM_LEAD_SYSTEM_PROMPT}\n${OFFLINE_SYSTEM_RULE}` : TEAM_LEAD_SYSTEM_PROMPT;
-  const sop = loadDomainSop(domain);
-  if (!sop.content) return base;
-  return `${base}\n\n---\n\n${sop.content}`;
+  if (opts?.injectDomainSop) {
+    const sop = loadDomainSop(domain, true);
+    if (sop.content) return `${base}\n\n---\n\n${sop.content}`;
+  }
+  const playbooksLine = buildOnDemandPlaybooksLine();
+  return [base, "", ...(playbooksLine ? [playbooksLine] : []), FLAG_CAPTURE_HYGIENE].join("\n");
 }

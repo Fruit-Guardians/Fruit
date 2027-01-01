@@ -684,7 +684,6 @@ export async function runPreflight(
       ...(notReadyReason ? { notReadyReason } : {}),
       domain,
       briefing,
-      ...(domain !== "general" ? { sopFile: `skills/${domain}.md` } : {}),
       downloadedFiles,
     };
   } finally {

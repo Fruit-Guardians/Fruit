@@ -165,21 +165,30 @@ export function formatAttemptCompletionLine(opts: {
 }
 
 /**
- * 根据题名、描述与目标拓扑推断攻防领域：
- * - 将纯逆向工程（`reverse`）与二进制漏洞利用（`binary_pwn`）解耦，避免静态逆向题被强灌 ROP/shellcode 利用 SOP；
- * - 对含 `elf`/`binary`/`gdb` 等中性二进制词的题目，按是否存在远程网络目标区分 `binary_pwn` 与 `reverse`；
- * - 无确凿信号时返回中性 `"general"`，避免把 Crypto/Misc/Forensics 误归为 `"web"`。
+ * 根据题名、描述与目标拓扑推断展示/统计领域标签（仅用于 UI、报告与超时档位，不再强灌单一领域 System Prompt 或隐藏本机工具）：
+ * - 显式方括号类别标签（`[REVERSE]`/`[PWN]`/`[CRYPTO]`/`[MISC]`/`[WEB]`）永远优先于正文偶发词（如逆向题提及 `glibc`）；
+ * - 对含 `glibc`/`elf`/`binary`/`gdb` 等中性二进制词的目标，按是否存在远程网络目标区分 `binary_pwn` 与 `reverse`；
+ * - 无确凿信号时返回中性 `"general"`，避免把混合/真实世界/Crypto/Misc 目标误归为单一桶。
  */
 export function inferDomain(ch: Challenge): ChallengeDomain {
   const text = `${ch.name} ${ch.description}`.toLowerCase();
-  if (/\[\s*pwn\s*\]|\b(pwn|bof|rop|glibc|heap|uaf|ret2libc|shellcode|seccomp)\b/.test(text)) {
+  const hasTargets = (ch.container_addr?.length ?? 0) > 0;
+
+  // 1. 显式类别标签永远优先于正文偶发词（防止 `[REVERSE] ... glibc` 被误归为 binary_pwn）
+  if (/\[\s*(?:rev|reverse)\s*\]/.test(text)) return "reverse";
+  if (/\[\s*pwn\s*\]/.test(text)) return "binary_pwn";
+  if (/\[\s*(?:crypto|misc|forensics|steg|osint)\s*\]/.test(text)) return "general";
+  if (/\[\s*web\s*\]/.test(text)) return "web";
+
+  // 2. 正文客观关键词（无远程靶机时绝不把纯 `glibc`/`elf`/`binary`/`gdb` 误判成远程 PWN）
+  if (/\b(pwn|bof|rop|heap|uaf|ret2libc|shellcode|seccomp)\b/.test(text)) {
     return "binary_pwn";
   }
-  if (/\[\s*(?:rev|reverse)\s*\]|\b(rev|reverse|reversing|crackme|keygen|decompile|unpack|pyc|wasm|smali)\b/.test(text)) {
+  if (/\b(rev|reverse|reversing|crackme|keygen|decompile|unpack|pyc|wasm|smali)\b/.test(text)) {
     return "reverse";
   }
-  if (/\b(elf|binary|gdb)\b/.test(text)) {
-    return (ch.container_addr?.length ?? 0) > 0 ? "binary_pwn" : "reverse";
+  if (/\b(glibc|elf|binary|gdb)\b/.test(text)) {
+    return hasTargets ? "binary_pwn" : "reverse";
   }
   if (/\b(java|spring|jar|fastjson|shiro|hessian|tomcat|struts)\b/.test(text)) return "java_audit";
   if (/\b(k8s|kubernetes|docker|container|cloud|iam|pod|rbac|serverless)\b/.test(text)) return "cloud_k8s";
@@ -187,9 +196,8 @@ export function inferDomain(ch: Challenge): ChallengeDomain {
   if (ch.flag_count > 1 || /\b(intranet|pivot|lateral|multi-stage|killchain)\b/.test(text)) {
     return "intranet_pivot";
   }
-  if (/\[(crypto|misc|forensics|steg|osint)\]/i.test(text)) return "general";
   if (
-    /\[\s*web\s*\]|\b(web|http|https|flask|django|php|nodejs|express|nginx|apache|xss|sqli|ssrf|ssti|graphql|portal|spa)\b/.test(text) ||
+    /\b(web|http|https|flask|django|php|nodejs|express|nginx|apache|xss|sqli|ssrf|ssti|graphql|portal|spa)\b/.test(text) ||
     (ch.container_addr ?? []).some((a) => /^https?:\/\//i.test(a.trim()))
   ) {
     return "web";

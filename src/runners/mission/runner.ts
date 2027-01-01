@@ -241,7 +241,8 @@ export async function runSecurityMission(
     endgameGraceSec: 15,
     orchestration: spec.orchestration ?? deps.profile.orchestration,
   };
-  const missionSystemPrompt = buildMissionSystemPrompt(spec.domain);
+  const explicitDomainSop = spec.domain !== "general";
+  const missionSystemPrompt = buildMissionSystemPrompt(spec.domain, { injectDomainSop: explicitDomainSop });
 
   appendRunEvent(deps.runDir, {
     ts: startMs,
@@ -277,7 +278,7 @@ export async function runSecurityMission(
       ...(offlineProxyPort ? { offlineProxyPort } : {}),
       domainOverride: spec.domain,
       systemPromptOverride: missionSystemPrompt,
-      leadSystemPromptOverride: buildMissionTeamLeadSystemPrompt(spec.domain),
+      leadSystemPromptOverride: buildMissionTeamLeadSystemPrompt(spec.domain, { injectDomainSop: explicitDomainSop }),
       preflightOverride: {
         ready: true,
         domain: spec.domain,

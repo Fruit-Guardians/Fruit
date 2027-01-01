@@ -245,9 +245,9 @@ export function probeToolCapabilities(options: { forceRefresh?: boolean; toolsDi
 }
 
 /**
- * 为指定领域格式化极简、100% 诚实的工具通告片段（绝不出现不可用工具）。
- * 当 `hasNetworkTargets === false`（纯静态/附件题）时自动省略纯网络微传感器与网络扫描器，
- * 让 `general` 静态题优先露出取证/密码/逆向工具（`tshark`/`exiftool`/`7z`/`sage` 等）。
+ * 格式化极简、100% 诚实的本机可用工具通告片段（绝不出现不可用工具，也绝不因正则猜桶隐藏本机已装的跨领域工具）：
+ * - 仅按真实物理条件过滤：当 `hasNetworkTargets === false`（纯离线/纯静态本地目标）时省略网络微传感器、纯网络扫描/隧道工具与字典；
+ * - 其余已安装的 CLI 工具全部客观露出（优先把当前展示域常用工具排在前列，同时保留其余领域已装工具，适配真实世界多域复合目标）。
  */
 export function formatDomainToolsForBriefing(
   domain: ChallengeDomain,
@@ -270,14 +270,13 @@ export function formatDomainToolsForBriefing(
   }
 
   const binSet = new Set(caps.availableBins);
-  const rawDomainBins = DOMAIN_CLI_BINS[domain] ?? ALL_PROBED_BINS;
-  const domainBins = rawDomainBins.filter(
-    (b) => binSet.has(b) && (includeNetworkTools || domain !== "general" || !NETWORK_ONLY_CLI_BINS.has(b)),
+  const preferred = DOMAIN_CLI_BINS[domain] ?? [];
+  const orderedAll = Array.from(new Set([...preferred, ...ALL_PROBED_BINS]));
+  const visibleBins = orderedAll.filter(
+    (b) => binSet.has(b) && (includeNetworkTools || !NETWORK_ONLY_CLI_BINS.has(b)),
   );
-  if (domainBins.length > 0) {
-    // 中性 "general" 模式全量展示已安装工具（最多 18 项），绝不因未命中领域猜测而隐藏二进制/取证/网络工具
-    const cap = domain === "general" ? 18 : 12;
-    parts.push(`cli=${domainBins.slice(0, cap).join(",")}`);
+  if (visibleBins.length > 0) {
+    parts.push(`cli=${visibleBins.slice(0, 24).join(",")}`);
   }
 
   if (caps.availablePyLibs.length > 0) {

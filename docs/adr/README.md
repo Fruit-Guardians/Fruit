@@ -20,6 +20,7 @@
 | [0012](0012-platform-agnostic-task-session-and-arena-adapter.md) | 平台无关单任务攻坚内核（`TaskSessionEngine`）与统一适配器契约（`ArenaAdapter`） | Accepted | `src/kernel/arena_adapter.ts`, `src/kernel/task_session.ts`, `src/kernel/scheduler.ts`, `src/runners/mission/runner.ts` |
 | [0013](0013-honest-budget-window-and-semantic-critic-gate.md) | 移除正则里程碑与单旗隐式续命，改为诚实单窗与语义静默门控 Critic | Accepted | `src/kernel/attempt_control.ts`, `src/kernel/task_session.ts`, `src/pi-extensions/flag-sniffer.ts`, `src/strategy/critic.ts`, `src/strategy/team.ts` |
 | [0014](0014-native-in-session-compaction-over-mid-turn-abort.md) | 以 Pi 原生同会话压缩取代半空中 `CTX-RESET abort` 硬杀 | Accepted | `src/kernel/compaction_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/task_session.ts` |
+| [0015](0015-domain-neutral-prompt-and-progressive-playbooks.md) | 去静态领域猜桶强灌，改为中性底座、按需参考卡片与物理客观工具表 | Accepted | `src/kernel/mission_accounting.ts`, `src/kernel/scope_cross_run.ts`, `src/strategy/pacing.ts`, `src/strategy/preflight/capabilities.ts` |
 
 ---
 

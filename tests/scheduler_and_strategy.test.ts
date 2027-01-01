@@ -110,7 +110,7 @@ test("Preflight performs objective readiness, passively materializes declared & 
     assert.ok(fs.existsSync(path.join(store.roDir, "app.js.map")));
     assert.ok(Buffer.byteLength(res.briefing, "utf-8") <= 1800);
     assert.equal(res.domain, "web");
-    assert.equal(res.sopFile, "skills/web.md");
+    assert.equal(res.sopFile, undefined, "Neutral progressive-disclosure mode must not auto-bind a single guessed SOP");
   } finally {
     await new Promise<void>((r) => targetSrv.close(() => r()));
     fs.rmSync(dir, { recursive: true, force: true });

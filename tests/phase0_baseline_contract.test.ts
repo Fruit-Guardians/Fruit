@@ -92,23 +92,31 @@ function resolveRelativeTsTarget(fromFile: string, spec: string): string | null 
   return path.resolve(path.dirname(fromFile), spec.replace(/\.js$/, ".ts"));
 }
 
-test("Phase 0 historical baseline: static System Prompt SHA-256 matches frozen baseline across all 7 specialized domains and neutral general domain", () => {
-  const EXPECTED_PROMPT_HASHES: Record<Exclude<ChallengeDomain, "general">, string> = {
-    web: "819733108576ad30",
-    binary_pwn: "ece0561af68756a5",
-    reverse: "00afee294c905833",
-    java_audit: "f2cad90a32ee8049",
-    intranet_pivot: "193e67991b6c1666",
-    cloud_k8s: "869e0b242b68b480",
-    waf_evasion: "c1a9a7308dea3d48",
-  };
-  for (const [domain, expectedHash] of Object.entries(EXPECTED_PROMPT_HASHES) as Array<[Exclude<ChallengeDomain, "general">, string]>) {
+test("Phase 0 contract: default System Prompt is domain-neutral & identical across domains (progressive disclosure), while explicit injectDomainSop remains deterministic", () => {
+  const domains: ChallengeDomain[] = [
+    "general",
+    "web",
+    "binary_pwn",
+    "reverse",
+    "java_audit",
+    "intranet_pivot",
+    "cloud_k8s",
+    "waf_evasion",
+  ];
+  const neutralHash = sha16(buildStaticSystemPrompt("general"));
+  for (const domain of domains) {
     const prompt = buildStaticSystemPrompt(domain);
-    assert.equal(sha16(prompt), expectedHash, `System prompt drift detected for domain=${domain}`);
+    assert.equal(sha16(prompt), neutralHash, `Default prompt must be domain-neutral and cache-identical for domain=${domain}`);
+    assert.ok(!prompt.includes("\n---\n"), `Default prompt for ${domain} must NOT force-inject a guessed domain SOP`);
+    assert.match(prompt, /Optional domain playbooks \(read on demand only if helpful\):/);
     assert.ok(!/\b20\d{2}-\d{2}-\d{2}T/.test(prompt), `${domain} prompt must not embed ISO timestamps`);
   }
-  const generalPrompt = buildStaticSystemPrompt("general");
-  assert.ok(!generalPrompt.includes("\n---\n"), "Neutral general domain must NOT inject any specialized domain SOP");
+
+  // Explicit operator override (`injectDomainSop: true`) still injects the requested SOP deterministically
+  const explicitWeb = buildStaticSystemPrompt("web", { injectDomainSop: true });
+  assert.ok(explicitWeb.includes("\n---\n"));
+  assert.match(explicitWeb, /Web & API Penetration SOP/);
+  assert.equal(sha16(explicitWeb), sha16(buildStaticSystemPrompt("web", { injectDomainSop: true })));
 });
 
 test("Phase 0 historical baseline: complete recursive Tool JSON Schemas & real runtime assembly order", () => {
