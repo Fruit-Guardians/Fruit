@@ -168,7 +168,7 @@ export function createAttemptBudget(opts: {
   const { profile, domain, isMultiFlag, startMs, benchmarkStartMs } = opts;
   const initialBudgetSec = isMultiFlag
     ? profile.multiFlagInitialTimeoutSec
-    : domain === "binary_pwn" || domain === "java_audit"
+    : domain === "binary_pwn" || domain === "reverse" || domain === "java_audit"
       ? profile.singleFlagBinaryTimeoutSec
       : profile.singleFlagWebTimeoutSec;
   const maxBudgetSec = isMultiFlag ? profile.multiFlagMaxTimeoutSec : initialBudgetSec * 2;

@@ -459,9 +459,10 @@ async function probeTargetEndpoint(
 
 /**
  * 客观初始领域解析（复用 `inferDomain` 单一事实源，消除重复关键词正则）：
- * - 优先依据真实观测到的工件与服务（二进制/JAR/WAF）；
- * - 其次复用 `inferDomain(ch)` 语义基线；无明确信号且存在 HTTP 服务时归为 `"web"`，
- *   明确声明非 Web 题型（如 Crypto/Misc/Forensics）或纯非 HTTP 服务保持中性 `"general"`。
+ * - 先复用 `inferDomain(ch)` 获取显式领域基线；
+ * - 观测到二进制制品（ELF/Mach-O/PE32）时：尊重显式 `binary_pwn` / `reverse`，无显式标注则按是否存在网络目标区分
+ *   （有远程靶机归 `binary_pwn`，纯静态附件归 `reverse`，避免把静态逆向题误归为 PWN）；
+ * - 其余按真实观测（JAR/WAF）与 HTTP 服务回退，明确声明 Crypto/Misc/Forensics 时保持中性 `"general"`。
  */
 export function resolveInitialDomain(params: {
   ch: Challenge;
@@ -469,12 +470,18 @@ export function resolveInitialDomain(params: {
   detectedJava: boolean;
   detectedWaf: boolean;
   hasHttpService: boolean;
+  hasNetworkTargets?: boolean;
 }): ChallengeDomain {
-  const { ch, detectedBinary, detectedJava, detectedWaf, hasHttpService } = params;
-  if (detectedBinary) return "binary_pwn";
+  const { ch, detectedBinary, detectedJava, detectedWaf, hasHttpService, hasNetworkTargets } = params;
+  const base = inferDomain(ch);
+  const hasTargets = hasNetworkTargets ?? (ch.container_addr?.length ?? 0) > 0;
+  if (detectedBinary) {
+    if (base === "binary_pwn") return "binary_pwn";
+    if (base === "reverse") return "reverse";
+    return hasTargets ? "binary_pwn" : "reverse";
+  }
   if (detectedJava) return "java_audit";
   if (detectedWaf) return "waf_evasion";
-  const base = inferDomain(ch);
   if (base !== "general") return base;
   const text = `${ch.name} ${ch.description}`;
   if (hasHttpService && !/\[(crypto|misc|forensics|steg|osint)\]/i.test(text)) {
@@ -604,7 +611,14 @@ export async function runPreflight(
     }
 
     // 5. 客观领域判定与宿主真实工具盘点
-    const domain = resolveInitialDomain({ ch, detectedBinary, detectedJava, detectedWaf, hasHttpService });
+    const domain = resolveInitialDomain({
+      ch,
+      detectedBinary,
+      detectedJava,
+      detectedWaf,
+      hasHttpService,
+      hasNetworkTargets,
+    });
     let localCallbackIp: string | null = null;
     const firstHp = started.container_addr[0] ? parseHostPort(started.container_addr[0]) : null;
     if (firstHp && ready) {
@@ -613,7 +627,7 @@ export async function runPreflight(
     const caps = probeToolCapabilities();
     const envParts = [
       ...(localCallbackIp ? [`callback_ip=${localCallbackIp}`] : []),
-      ...formatDomainToolsForBriefing(domain, caps),
+      ...formatDomainToolsForBriefing(domain, caps, { hasNetworkTargets }),
     ];
 
     const descSnippet = ch.description.length > MAX_BRIEFING_DESC_CHARS

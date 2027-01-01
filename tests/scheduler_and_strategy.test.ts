@@ -165,8 +165,8 @@ test("Crash Fallback Conclude salvages facts from trace.jsonl tail", async () =>
   }
 });
 
-test("Static invariants: 6 SOPs <= 1536B, shell scripts valid, evolve_from_trace & Python micro-sensor toolbox work E2E", async () => {
-  const domains = ["web", "binary_pwn", "java_audit", "intranet_pivot", "cloud_k8s", "waf_evasion"] as const;
+test("Static invariants: 7 SOPs <= 1536B, shell scripts valid, evolve_from_trace & Python micro-sensor toolbox work E2E", async () => {
+  const domains = ["web", "binary_pwn", "reverse", "java_audit", "intranet_pivot", "cloud_k8s", "waf_evasion"] as const;
   for (const d of domains) {
     const sop = loadDomainSop(d);
     assert.ok(sop.content.length > 100);

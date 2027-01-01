@@ -11,6 +11,7 @@ export type ChallengeDomain =
   | "general"
   | "web"
   | "binary_pwn"
+  | "reverse"
   | "java_audit"
   | "intranet_pivot"
   | "cloud_k8s"

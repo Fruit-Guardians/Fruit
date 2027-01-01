@@ -5,7 +5,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { evaluateWaveDecision } from "../src/kernel/attempt_control.js";
-import { computeChallengeProgress } from "../src/kernel/mission_accounting.js";
+import { computeChallengeProgress, inferDomain } from "../src/kernel/mission_accounting.js";
 import { ProgressTracker } from "../src/kernel/progress_snapshot.js";
 import { detectImageMimeType } from "../src/kernel/vision.js";
 import { parseCliArgs } from "../src/runners/cli.js";
@@ -31,6 +31,7 @@ import {
   renderDashboardLines,
   renderProgressBar,
   sanitizeInlineText,
+  shortDomainTag,
   shortWorkerLabel,
   TerminalUI,
 } from "../src/kernel/ui.js";
@@ -46,6 +47,7 @@ import {
   formatDomainToolsForBriefing,
   probeToolCapabilities,
 } from "../src/strategy/preflight/capabilities.js";
+import { resolveInitialDomain } from "../src/strategy/preflight/index.js";
 import { replay as replayGraph } from "../vendor/pinwhy-core/lib/core.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -945,6 +947,98 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   assert.match(generalBrief, /cli=.*gdb/);
   assert.match(generalBrief, /cli=.*tshark/);
   assert.match(generalBrief, /py=requests,sympy,z3/);
+
+  // 4. Reverse domain vs binary_pwn decoupling + static-only network sensor/scanner suppression
+  const makeCh = (overrides: Partial<{ name: string; description: string; container_addr: string[] }>) => ({
+    unique_code: "dom-test",
+    name: overrides.name ?? "Sample",
+    description: overrides.description ?? "",
+    flag_count: 1,
+    correct_flag_count: 0,
+    is_completed: false,
+    ...(overrides.container_addr ? { container_addr: overrides.container_addr } : {}),
+  });
+  assert.equal(inferDomain(makeCh({ name: "CrackMe", description: "[REVERSE] [Static/Attachment-Only]" })), "reverse");
+  assert.equal(inferDomain(makeCh({ name: "StaticELF", description: "Analyze this ELF binary" })), "reverse");
+  assert.equal(
+    inferDomain(makeCh({ name: "LiveELF", description: "Exploit this ELF binary", container_addr: ["10.0.0.5:9999"] })),
+    "binary_pwn",
+  );
+  assert.equal(inferDomain(makeCh({ name: "HeapNote", description: "[PWN] glibc heap challenge" })), "binary_pwn");
+  assert.equal(
+    resolveInitialDomain({
+      ch: makeCh({ name: "DontBeAngry", description: "[REVERSE] [Static/Attachment-Only]" }),
+      detectedBinary: true,
+      detectedJava: false,
+      detectedWaf: false,
+      hasHttpService: false,
+      hasNetworkTargets: false,
+    }),
+    "reverse",
+  );
+  assert.equal(
+    resolveInitialDomain({
+      ch: makeCh({ name: "OpaqueBin", description: "Check the attachment" }),
+      detectedBinary: true,
+      detectedJava: false,
+      detectedWaf: false,
+      hasHttpService: false,
+      hasNetworkTargets: false,
+    }),
+    "reverse",
+  );
+  assert.equal(
+    resolveInitialDomain({
+      ch: makeCh({ name: "OpaqueService", description: "Connect to the service", container_addr: ["10.0.0.5:9999"] }),
+      detectedBinary: true,
+      detectedJava: false,
+      detectedWaf: false,
+      hasHttpService: false,
+      hasNetworkTargets: true,
+    }),
+    "binary_pwn",
+  );
+  assert.equal(shortDomainTag("reverse"), "rev");
+
+  const staticReverseBrief = formatDomainToolsForBriefing(
+    "reverse",
+    {
+      toolsDir: "/opt/tools",
+      pythonVersion: "Python 3.12.0",
+      sensors: {
+        "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
+        "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
+        "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: true, runner: "python3" },
+      },
+      availableBins: ["ffuf", "sqlmap", "rizin", "objdump", "strings", "jadx"],
+      availablePyLibs: ["z3", "sympy", "unicorn"],
+      wordlistDirs: ["/usr/share/seclists"],
+    },
+    { hasNetworkTargets: false },
+  ).join(" | ");
+  assert.equal(staticReverseBrief.includes("oob.py"), false, "Static reverse must omit network micro-sensors");
+  assert.equal(staticReverseBrief.includes("ffuf"), false, "Reverse briefing must omit web scanners");
+  assert.equal(staticReverseBrief.includes("wordlists="), false, "Static reverse must omit web wordlists");
+  assert.match(staticReverseBrief, /cli=rizin,objdump,strings,jadx/);
+
+  const staticGeneralBrief = formatDomainToolsForBriefing(
+    "general",
+    {
+      toolsDir: "/opt/tools",
+      pythonVersion: "Python 3.12.0",
+      sensors: {
+        "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
+        "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
+        "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: false },
+      },
+      availableBins: ["ffuf", "sqlmap", "nmap", "tshark", "exiftool", "7z", "sage"],
+      availablePyLibs: ["Crypto", "z3", "sympy"],
+    },
+    { hasNetworkTargets: false },
+  ).join(" | ");
+  assert.equal(staticGeneralBrief.includes("oob.py"), false, "Static general must omit network sensors");
+  assert.equal(staticGeneralBrief.includes("sqlmap"), false, "Static general must omit network scanners");
+  assert.match(staticGeneralBrief, /cli=tshark,7z,exiftool,sage/);
 });
 
 test("Asset denoising filters anonymous/stale cookies and malformed IPs while tracking monotonic pivot topology and live shared PTYs", async () => {

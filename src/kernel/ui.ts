@@ -258,6 +258,8 @@ export function shortDomainTag(domain?: ChallengeDomain): string {
       return "gen";
     case "binary_pwn":
       return "pwn";
+    case "reverse":
+      return "rev";
     case "java_audit":
       return "java";
     case "intranet_pivot":

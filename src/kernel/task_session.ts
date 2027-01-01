@@ -379,7 +379,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           ...(opts.offlineProxyPort ? { offlineProxyPort: opts.offlineProxyPort } : {}),
           domain: effectiveDomain,
           maxNoProgressTurns:
-            effectiveDomain === "binary_pwn" || effectiveDomain === "java_audit"
+            effectiveDomain === "binary_pwn" || effectiveDomain === "reverse" || effectiveDomain === "java_audit"
               ? opts.profile.maxTurnsBinary
               : opts.profile.maxTurnsWeb,
           isSubagent,

@@ -169,10 +169,23 @@ export function formatAttemptCompletionLine(opts: {
   return `${extras.join("  ·  ")}${tagSuffix}`;
 }
 
-/** 根据题名与描述的明确信号推断攻防领域；无确凿信号时返回中性 "general"，避免把 Crypto/Misc/Forensics 误归为 "web" */
+/**
+ * 根据题名、描述与目标拓扑推断攻防领域：
+ * - 将纯逆向工程（`reverse`）与二进制漏洞利用（`binary_pwn`）解耦，避免静态逆向题被强灌 ROP/shellcode 利用 SOP；
+ * - 对含 `elf`/`binary`/`gdb` 等中性二进制词的题目，按是否存在远程网络目标区分 `binary_pwn` 与 `reverse`；
+ * - 无确凿信号时返回中性 `"general"`，避免把 Crypto/Misc/Forensics 误归为 `"web"`。
+ */
 export function inferDomain(ch: Challenge): ChallengeDomain {
   const text = `${ch.name} ${ch.description}`.toLowerCase();
-  if (/\b(pwn|elf|binary|bof|rop|glibc|heap|gdb|rev|reverse)\b/.test(text)) return "binary_pwn";
+  if (/\[\s*pwn\s*\]|\b(pwn|bof|rop|glibc|heap|uaf|ret2libc|shellcode|seccomp)\b/.test(text)) {
+    return "binary_pwn";
+  }
+  if (/\[\s*(?:rev|reverse)\s*\]|\b(rev|reverse|reversing|crackme|keygen|decompile|unpack|pyc|wasm|smali)\b/.test(text)) {
+    return "reverse";
+  }
+  if (/\b(elf|binary|gdb)\b/.test(text)) {
+    return (ch.container_addr?.length ?? 0) > 0 ? "binary_pwn" : "reverse";
+  }
   if (/\b(java|spring|jar|fastjson|shiro|hessian|tomcat|struts)\b/.test(text)) return "java_audit";
   if (/\b(k8s|kubernetes|docker|container|cloud|iam|pod|rbac|serverless)\b/.test(text)) return "cloud_k8s";
   if (/\b(waf|modsecurity|coraza|naxsi|evasion)\b/.test(text)) return "waf_evasion";

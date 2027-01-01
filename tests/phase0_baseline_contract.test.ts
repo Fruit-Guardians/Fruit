@@ -92,10 +92,11 @@ function resolveRelativeTsTarget(fromFile: string, spec: string): string | null 
   return path.resolve(path.dirname(fromFile), spec.replace(/\.js$/, ".ts"));
 }
 
-test("Phase 0 historical baseline: static System Prompt SHA-256 matches frozen baseline across all 6 specialized domains and neutral general domain", () => {
+test("Phase 0 historical baseline: static System Prompt SHA-256 matches frozen baseline across all 7 specialized domains and neutral general domain", () => {
   const EXPECTED_PROMPT_HASHES: Record<Exclude<ChallengeDomain, "general">, string> = {
     web: "819733108576ad30",
     binary_pwn: "ece0561af68756a5",
+    reverse: "00afee294c905833",
     java_audit: "f2cad90a32ee8049",
     intranet_pivot: "193e67991b6c1666",
     cloud_k8s: "869e0b242b68b480",

@@ -42,11 +42,26 @@ const SPECIALIZED_CLI_BINS: Record<Exclude<ChallengeDomain, "general">, string[]
   web: ["ffuf", "httpx", "sqlmap", "nuclei", "jq", "openssl"],
   waf_evasion: ["ffuf", "httpx", "sqlmap", "jq", "openssl"],
   binary_pwn: ["gdb", "lldb", "objdump", "readelf", "rizin", "r2", "strings", "binwalk", "patchelf", "frida"],
+  reverse: ["rizin", "r2", "objdump", "readelf", "strings", "gdb", "lldb", "binwalk", "frida", "jadx", "javap"],
   java_audit: ["java", "javap", "jadx", "jar", "unzip", "jq"],
   intranet_pivot: ["nmap", "chisel", "gost", "socat", "proxychains4", "sshpass", "nc"],
   cloud_k8s: ["kubectl", "aws", "docker", "jq", "openssl"],
 };
 const GENERAL_EXTRA_BINS = ["tshark", "ffmpeg", "7z", "exiftool", "flatter", "sage"];
+// 纯离线/无网络目标场景下无需暴露的网络扫描与隧道工具，避免挤压静态分析/取证工具槽位并产生无关噪声
+const NETWORK_ONLY_CLI_BINS = new Set([
+  "ffuf",
+  "httpx",
+  "sqlmap",
+  "nuclei",
+  "nmap",
+  "chisel",
+  "gost",
+  "socat",
+  "proxychains4",
+  "sshpass",
+  "nc",
+]);
 const ALL_PROBED_BINS = Array.from(
   new Set([...Object.values(SPECIALIZED_CLI_BINS).flat(), ...GENERAL_EXTRA_BINS]),
 );
@@ -231,25 +246,34 @@ export function probeToolCapabilities(options: { forceRefresh?: boolean; toolsDi
 
 /**
  * 为指定领域格式化极简、100% 诚实的工具通告片段（绝不出现不可用工具）。
+ * 当 `hasNetworkTargets === false`（纯静态/附件题）时自动省略纯网络微传感器与网络扫描器，
+ * 让 `general` 静态题优先露出取证/密码/逆向工具（`tshark`/`exiftool`/`7z`/`sage` 等）。
  */
 export function formatDomainToolsForBriefing(
   domain: ChallengeDomain,
   caps: ToolCapabilities,
+  opts?: { hasNetworkTargets?: boolean },
 ): string[] {
   const parts: string[] = [];
+  const includeNetworkTools = opts?.hasNetworkTargets ?? true;
 
-  const readySensors: string[] = [];
-  for (const s of Object.values(caps.sensors)) {
-    if (!s.available) continue;
-    const runnerNote = s.runner && s.runner !== "python3" ? `${s.runner} ${s.path}` : s.name;
-    readySensors.push(runnerNote);
-  }
-  if (readySensors.length > 0) {
-    parts.push(`sensors(${caps.toolsDir})=${readySensors.join(",")}`);
+  if (includeNetworkTools) {
+    const readySensors: string[] = [];
+    for (const s of Object.values(caps.sensors)) {
+      if (!s.available) continue;
+      const runnerNote = s.runner && s.runner !== "python3" ? `${s.runner} ${s.path}` : s.name;
+      readySensors.push(runnerNote);
+    }
+    if (readySensors.length > 0) {
+      parts.push(`sensors(${caps.toolsDir})=${readySensors.join(",")}`);
+    }
   }
 
   const binSet = new Set(caps.availableBins);
-  const domainBins = (DOMAIN_CLI_BINS[domain] ?? ALL_PROBED_BINS).filter((b) => binSet.has(b));
+  const rawDomainBins = DOMAIN_CLI_BINS[domain] ?? ALL_PROBED_BINS;
+  const domainBins = rawDomainBins.filter(
+    (b) => binSet.has(b) && (includeNetworkTools || domain !== "general" || !NETWORK_ONLY_CLI_BINS.has(b)),
+  );
   if (domainBins.length > 0) {
     // 中性 "general" 模式全量展示已安装工具（最多 18 项），绝不因未命中领域猜测而隐藏二进制/取证/网络工具
     const cap = domain === "general" ? 18 : 12;
@@ -260,7 +284,7 @@ export function formatDomainToolsForBriefing(
     parts.push(`py=${caps.availablePyLibs.slice(0, 16).join(",")}`);
   }
 
-  if (caps.wordlistDirs && caps.wordlistDirs.length > 0) {
+  if (includeNetworkTools && caps.wordlistDirs && caps.wordlistDirs.length > 0) {
     parts.push(`wordlists=${caps.wordlistDirs.slice(0, 3).join(",")}`);
   }
 

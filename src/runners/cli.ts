@@ -104,7 +104,7 @@ Mission Options (for \`mission\` command):
   --target <u1,u2,...>      Authorized target URL(s) or host:port (explicit scope)
   --repo <path>             Local codebase directory/file to mount read-only into ro/
   --goal <text>             Security assessment objective (required)
-  --domain <name>           web | binary_pwn | java_audit | intranet_pivot | cloud_k8s | waf_evasion
+  --domain <name>           web | binary_pwn | reverse | java_audit | intranet_pivot | cloud_k8s | waf_evasion
   --orchestration <mode>    Orchestration mode: team (default, Collab V2) | deep | waves
   --allow-host <h1,h2,...>  Additional explicitly authorized hostnames
   --deny-host <h1,h2,...>   Explicitly denied hostnames (Deny Overrides)
@@ -484,6 +484,7 @@ const VALID_DOMAINS = new Set<ChallengeDomain>([
   "general",
   "web",
   "binary_pwn",
+  "reverse",
   "java_audit",
   "intranet_pivot",
   "cloud_k8s",
