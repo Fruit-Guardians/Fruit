@@ -237,11 +237,13 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     try {
       const handoffPath = path.join(store.artifactsDir, "lead_handoff.md");
       if (fs.existsSync(handoffPath)) {
-        // 剥离 Pass 1 不可读文件路径指针（CleanContext 禁止读取历史 Pass 文件），并改写旧 Epoch IP 防跨轮次污染
+        // 剥离 Pass 1 不可读文件路径指针（CleanContext 禁止读取历史 Pass 文件，兼容 `(ref: ...)` 与 `· ref: \`artifacts/...\`` 两种格式），并改写旧 Epoch IP 防跨轮次污染
         const rawHandoff = canonicalizePriorEpochText(
           fs
             .readFileSync(handoffPath, "utf-8")
             .replace(/\s*\(ref:[^)]*\)/gi, "")
+            .replace(/\s*·\s*ref:\s*`[^`]*`/gi, "")
+            .replace(/\s*\bref:\s*`[^`]*`/gi, "")
             .trim()
             .slice(0, 4200),
           assets,

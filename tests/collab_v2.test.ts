@@ -3484,7 +3484,11 @@ test("v7 Epoch IP Canonicalizer rewrites stale Pass 1 IPs across Pass 2 facts, d
     });
     fs.writeFileSync(
       path.join(store.artifactsDir, "lead_handoff.md"),
-      "- w1: probed http://10.0.182.98:8080/api and 10.0.182.99:9000 (ref: report:artifacts/r1.md)\n",
+      [
+        "- w1: probed http://10.0.182.98:8080/api and 10.0.182.99:9000 (ref: report:artifacts/r1.md)",
+        "- `w2` [sniper/error, 12t] **Analyze binary** — timed out · ref: `artifacts/exec_team_s1-p1-w2.md (382L)`",
+        "",
+      ].join("\n"),
     );
 
     // Epoch 2 restarts with NEW target_0 IP and only 1 target (target_1 vanished)
@@ -3518,6 +3522,8 @@ test("v7 Epoch IP Canonicalizer rewrites stale Pass 1 IPs across Pass 2 facts, d
     assert.ok(p2.prompt.includes("10.0.182.123:8080/debug"), "Critic brief URL must be canonicalized to Epoch 2 IP");
     assert.ok(p2.prompt.includes("[EXPIRED_PRIOR_EPOCH_HOST]"));
     assert.ok(p2.prompt.includes("127.0.0.1:4444"), "Loopback addresses must remain intact");
+    assert.ok(!p2.prompt.includes("artifacts/r1.md"), "Pass 1 (ref: ...) pointer must be stripped from Pass 2 clean-reset prompt");
+    assert.ok(!p2.prompt.includes("exec_team_s1-p1-w2.md"), "Pass 1 `· ref: \\`artifacts/exec_team_*\\`` pointer must be stripped from Pass 2 clean-reset prompt");
     assert.match(p2.prompt, /EXHAUSTED IN PASS 1 — Reference Only, Do NOT Clone as Primary Plan/);
     assert.match(p2.prompt, /Optional Independent Critic Brief \(Advisory — Lead Retains Full Autonomy\)/);
   } finally {
@@ -3525,20 +3531,26 @@ test("v7 Epoch IP Canonicalizer rewrites stale Pass 1 IPs across Pass 2 facts, d
   }
 });
 
-test("v7 Sparse Critic: parsing, <=1200 char soft card, read-only tool loop, Fail-Open, Trigger A (Pass 2) & Trigger B (async stagnation)", async () => {
-  // 1. Pure parser & formatter checks
+test("v7 Sparse Critic: parsing, <=2400 char soft card, line-boundary truncation, read-only tool loop, Fail-Open, Trigger A & B", async () => {
+  // 1. Pure parser & formatter checks (incl. realistic >1200-char card preserving full first_check command)
   assert.equal(parseCriticReport("not json at all"), null);
   const parsed = parseCriticReport(
-    '```json\n{"hidden_assumptions":["Assumed auth cookie is only entry"],"exhausted_paths":["POST /login brute"],"orthogonal_hypotheses":[{"hypothesis":"Check backup config in ro/","first_check":"grep -rn SECRET ro/"},{"hypothesis":"Inspect GraphQL introspection","first_check":"curl -s /graphql"}],"dispatch_hint":"Consider team_spawn(mode=\'clean\') for fresh eyes"}\n```',
+    '```json\n{"hidden_assumptions":["Assumed auth cookie is only entry while static ro/ config also binds an internal admin route with a separate HMAC secret"],"exhausted_paths":["POST /login brute force against rate-limited endpoint","SQLi on username parameter with standard boolean/time payloads","JWT none-alg and HS256/RS256 confusion attempts"],"orthogonal_hypotheses":[{"hypothesis":"Check backup config in ro/ and compare against active environment variables before trying further auth bypasses","first_check":"grep -rn SECRET ro/ && python3 -c \\"import hashlib; print(hashlib.sha256(open(\'ro/app.py\',\'rb\').read()).hexdigest())\\""},{"hypothesis":"Inspect GraphQL introspection and internal debug endpoint using local binary oracle","first_check":"(./ld-linux-x86-64.so.2 --library-path . ./chopper) <<< $\'1\\n3\\nabc\\n\' 2>&1 | grep -i bladeLenRatio"}],"dispatch_hint":"Consider team_spawn(mode=\'clean\') for fresh eyes"}\n```',
   );
   assert.ok(parsed);
   const card = formatCriticBriefMarkdown(parsed!);
-  assert.ok(card.length <= 1200);
+  assert.ok(card.length <= 2400);
   assert.match(card, /soft guidance — Lead retains full autonomy/i);
   assert.match(card, /Hidden assumptions to question/);
   assert.match(card, /Orthogonal untested angles/);
+  assert.ok(card.includes("grep -i bladeLenRatio"), "Realistic >1200 char brief must preserve complete first_check command intact");
+  assert.ok(card.includes("Optional dispatch hint"), "Dispatch hint must survive without mid-brief truncation");
+  // Verify tight custom maxChars prefers clean newline-boundary truncation instead of chopping mid-command
+  const tightCard = formatCriticBriefMarkdown(parsed!, 520);
+  assert.ok(tightCard.length <= 520);
+  assert.ok(tightCard.endsWith("\n...") || tightCard.endsWith("..."));
   const syncLine = formatCriticTeamSyncNotice(card, "artifacts/critic_brief_p1_stagnation.md");
-  assert.ok(syncLine.length <= 1200);
+  assert.ok(syncLine.length <= 2400);
   assert.ok(syncLine.startsWith("[TEAM SYNC] [CRITIC ADVISORY"));
 
   // 2. Live HTTP test of runSparseCritic (with 1 read_file tool round + JSON synthesis + Fail-Open on 500)

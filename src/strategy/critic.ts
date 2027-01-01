@@ -18,7 +18,8 @@ import { executeJudgeReadOnlyTool, JUDGE_READONLY_TOOLS, type JudgeToolCall } fr
 
 const MAX_CRITIC_TOOL_ROUNDS = 3;
 export const DEFAULT_CRITIC_TIMEOUT_MS = 45_000;
-export const MAX_CRITIC_BRIEF_CHARS = 1200;
+/** 建议卡软引导总长上限（实测 1200 字会频繁腰斩第 3 段 first_check 命令；2400 字足以完整保留 2 条正交方向与可执行首步命令） */
+export const MAX_CRITIC_BRIEF_CHARS = 2400;
 
 export interface CriticHypothesis {
   hypothesis: string;
@@ -85,29 +86,29 @@ export function parseCriticReport(raw: string): CriticReport | null {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
 
     const hidden_assumptions = Array.isArray(obj.hidden_assumptions)
-      ? obj.hidden_assumptions.map((x) => clampStr(x, 180)).filter(Boolean).slice(0, 2)
+      ? obj.hidden_assumptions.map((x) => clampStr(x, 280)).filter(Boolean).slice(0, 2)
       : [];
     const exhausted_paths = Array.isArray(obj.exhausted_paths)
-      ? obj.exhausted_paths.map((x) => clampStr(x, 180)).filter(Boolean).slice(0, 3)
+      ? obj.exhausted_paths.map((x) => clampStr(x, 260)).filter(Boolean).slice(0, 3)
       : [];
     const orthogonal_hypotheses: CriticHypothesis[] = Array.isArray(obj.orthogonal_hypotheses)
       ? obj.orthogonal_hypotheses
           .map((item) => {
             if (typeof item === "string") {
-              const h = clampStr(item, 200);
+              const h = clampStr(item, 280);
               return h ? { hypothesis: h, first_check: "" } : null;
             }
             if (!item || typeof item !== "object") return null;
             const rec = item as Record<string, unknown>;
-            const hypothesis = clampStr(rec.hypothesis ?? rec.angle ?? rec.title, 200);
-            const first_check = clampStr(rec.first_check ?? rec.check ?? rec.step, 180);
+            const hypothesis = clampStr(rec.hypothesis ?? rec.angle ?? rec.title, 280);
+            const first_check = clampStr(rec.first_check ?? rec.check ?? rec.step, 320);
             if (!hypothesis) return null;
             return { hypothesis, first_check };
           })
           .filter((x): x is CriticHypothesis => x !== null)
           .slice(0, 2)
       : [];
-    const dispatch_hint = clampStr(obj.dispatch_hint, 180);
+    const dispatch_hint = clampStr(obj.dispatch_hint, 240);
 
     if (
       hidden_assumptions.length === 0 &&
@@ -123,7 +124,21 @@ export function parseCriticReport(raw: string): CriticReport | null {
   }
 }
 
-/** 将结构化 Critic 报告渲染为严格 <= maxChars（默认 1200 字）的软引导 Markdown 建议卡 */
+/** 优先在换行边界截断文本，避免把可执行命令或反引号代码块腰斩在半截；单行超长时退化为字符截断 */
+function truncateAtLineBoundary(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const suffix = "\n...";
+  const cutBudget = Math.max(0, maxChars - suffix.length);
+  const head = text.slice(0, cutBudget);
+  const lastNl = head.lastIndexOf("\n");
+  // 若换行截断能保留至少 60% 预算且至少保留 2 行，优先整行截断以保护命令完整性
+  if (lastNl >= Math.floor(cutBudget * 0.6) && head.slice(0, lastNl).includes("\n")) {
+    return `${head.slice(0, lastNl).trimEnd()}${suffix}`;
+  }
+  return `${text.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+/** 将结构化 Critic 报告渲染为严格 <= maxChars（默认 2400 字）的软引导 Markdown 建议卡 */
 export function formatCriticBriefMarkdown(
   report: CriticReport,
   maxChars = MAX_CRITIC_BRIEF_CHARS,
@@ -148,9 +163,7 @@ export function formatCriticBriefMarkdown(
   if (report.dispatch_hint) {
     lines.push(`- **Optional dispatch hint**: ${report.dispatch_hint}`);
   }
-  const rendered = lines.join("\n").trim();
-  if (rendered.length <= maxChars) return rendered;
-  return `${rendered.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+  return truncateAtLineBoundary(lines.join("\n").trim(), maxChars);
 }
 
 /** 将 Critic 简报格式化为 Lead 专属单条 `[TEAM SYNC]` 动态尾部通知（零 Prefix Cache 破坏，严格控长） */
@@ -162,10 +175,7 @@ export function formatCriticTeamSyncNotice(
   const refSuffix = artifactRelPath ? `\n(Archived at ${artifactRelPath})` : "";
   const header = "[TEAM SYNC] [CRITIC ADVISORY — optional second opinion; Lead retains full autonomy]\n";
   const bodyBudget = Math.max(120, maxChars - header.length - refSuffix.length);
-  const body =
-    briefMarkdown.length <= bodyBudget
-      ? briefMarkdown
-      : `${briefMarkdown.slice(0, Math.max(0, bodyBudget - 3)).trimEnd()}...`;
+  const body = truncateAtLineBoundary(briefMarkdown, bodyBudget);
   return `${header}${body}${refSuffix}`;
 }
 
@@ -267,6 +277,11 @@ function buildCriticUserPrompt(
     "",
     fileIndex,
     "",
+    ...(input.trigger === "pass2_handoff"
+      ? [
+          "Note: Pass 2 Lead runs in clean-reset mode (Pass 1 workers/ and artifacts/exec_team_* are physically isolated); base all first_check commands on ro/, current active targets, or fresh commands.",
+        ]
+      : []),
     "Optionally inspect up to 3 relevant files (e.g. ro/* or recent execution traces) if helpful, then output ONLY the compact JSON brief.",
   );
   return sections.join("\n");
