@@ -10,7 +10,6 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { isCleanIsolatedPath } from "./collab_mailbox.js";
 import { readBoundedResponseBuffer } from "./proxy_helpers.js";
 import { isHarnessInternalPath } from "./scope_policy.js";
 import type { LlmUsageRecord } from "./types.js";
@@ -28,7 +27,6 @@ export interface VisionAnalyzeInput {
   challengeDir: string;
   baseDir?: string;
   prompt?: string;
-  isolatePeerWorkers?: boolean;
   signal?: AbortSignal;
 }
 
@@ -80,15 +78,13 @@ export function detectImageMimeType(buf: Buffer, _filePath?: string): string | n
 }
 
 /**
- * 校验并规范化待检图片路径：必须经 `realpathSync` 落在 `challengeDir` 内且非内部控制/遥测文件；
- * clean 隔离模式下同时封锁兄弟 Worker 目录与 `.pinwhy/`。
+ * 校验并规范化待检图片路径：必须经 `realpathSync` 落在 `challengeDir` 内且非 Layer 1 内部控制/账本/遥测文件。
  */
 export function resolveSafeVisionImagePath(
   rawPath: string,
   challengeDir: string,
   baseDir?: string,
   maxBytes = DEFAULT_MAX_IMAGE_BYTES,
-  isolatePeerWorkers = false,
 ): { ok: true; realPath: string; size: number } | { ok: false; error: string } {
   const trimmed = (rawPath || "").trim();
   if (!trimmed) return { ok: false, error: "empty_image_path" };
@@ -106,9 +102,6 @@ export function resolveSafeVisionImagePath(
     const rel = path.relative(chReal, realPath);
     if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       return { ok: false, error: "image_path_outside_challenge_dir" };
-    }
-    if (isolatePeerWorkers && isCleanIsolatedPath(chReal, rel)) {
-      return { ok: false, error: "forbidden_peer_isolated_path" };
     }
     const st = fs.statSync(realPath);
     if (!st.isFile()) return { ok: false, error: "not_a_regular_file" };
@@ -189,7 +182,6 @@ export async function analyzeImageWithVisionChannel(
     input.challengeDir,
     input.baseDir,
     maxBytes,
-    Boolean(input.isolatePeerWorkers),
   );
   if (!resolved.ok) {
     return {

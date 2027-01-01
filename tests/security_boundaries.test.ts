@@ -27,13 +27,13 @@ import {
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
-  hasPeerIsolatedCommandReference,
   isControlDirectoryPath,
   isCrossRunIsolatedPath,
   isForbiddenTarget,
   isHostHomeEscapedPath,
   isInternalOrPrivateHost,
   isKernelWriteProtectedPath,
+  isPeerWorkerWritePath,
 } from "../src/kernel/scope_policy.js";
 import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import { analyzeShellSleepCommand, SleepPollingTracker } from "../src/pi-extensions/output-and-pacing.js";
@@ -576,7 +576,10 @@ test("Wave 1 Security Hardening: canonical host/IPv6 bypasses, dangling symlinks
     }
     assert.equal(hasCrossRunIsolationViolation("cat /proc/self/environ", chDir, w1Dir, runDir), true);
     assert.equal(hasCrossRunIsolationViolation("cd ../.. && ls ../run-b", chDir, w1Dir, runDir), true);
-    assert.equal(hasPeerIsolatedCommandReference("cd .. && cat w2/secret.txt", "w1"), true);
+    assert.equal(checkCommandScope("cat ../../.pinwhy/events.jsonl", ctx).forbidden, true);
+    assert.equal(checkCommandScope("cat ../../mailbox.jsonl", ctx).forbidden, true);
+    assert.equal(isPeerWorkerWritePath("../w2/exploit.py", chDir, w1Dir), true);
+    assert.equal(isPeerWorkerWritePath("own_exploit.py", chDir, w1Dir), false);
 
     // 3. OfflineEgressProxy: invalid IPv6 port returns 400 (no crash), IPv4-mapped loopback LLM port blocked (403), extraForbidden enforced
     const blockedHosts: string[] = [];

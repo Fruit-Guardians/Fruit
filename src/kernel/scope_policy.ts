@@ -115,18 +115,9 @@ const PAYLOAD_KEY_BEFORE_URL_RE =
 const RUNTIME_SECRET_RE =
   /\b(?:benchmark_token|deepseek_api_key(?:_2)?|fruit_planner_api_key|fruit_fallback_api_key|fruit_vision_api_key|fruit_worker_config)\b/i;
 const CONTROL_DIR_CMD_RE = /(?:^|[\s"'`/;(=])(?:\.\.\/)*\.control(?:\/|$|[\s"'`;|&)])/i;
-/** Layer 1 运行时内部遥测与会话文件：所有执行期 Worker 与 Team Lead 均禁止直接翻读（杜绝旁路内耗与隔离穿透） */
+/** Layer 1 运行时内部账本与会话文件：所有执行期 Worker 与 Team Lead 均禁止直接翻读（杜绝旁路内耗与密钥/账本泄露） */
 const HARNESS_INTERNAL_CMD_RE =
-  /(?:^|[\s"'`/;(=])(?:\.\.\/)*(?:trace\.jsonl|llm_proxy\.jsonl|\.pi-sessions|\.pi-agent)(?:$|[\s"'`/;|&)])/i;
-const LOCAL_FS_PREFIX_RE =
-  /^(?:\.\.?|\$|~|\/(?:tmp|var|Users|home|opt|app|workspace|root|srv|mnt|private|etc)\b)|(?:^|\/)runs\//i;
-const PEER_ARTIFACT_REL_RE = /^artifacts\/(?:exec_|live_|report_|msg_|pinwhy_snapshot\.md|lead_handoff\.md)/i;
-const PEER_ARTIFACT_CMD_RE =
-  /(?:^|[\s"'`/;(=])(?:[^\s"'`;()]*\/)?artifacts\/((?:exec_|live_|report_|msg_)[^\s"'`;|&)]*|pinwhy_snapshot\.md|lead_handoff\.md)(?:$|[\s"'`;|&)])/gi;
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+  /(?:^|[\s"'`/;(=])(?:\.\.\/)*(?:\.pinwhy|mailbox\.jsonl|trace\.jsonl|llm_proxy\.jsonl|\.pi-sessions|\.pi-agent)(?:$|[\s"'`/;|&)])/i;
 
 function stripBrackets(host: string): string {
   return canonicalizeHost(host);
@@ -221,199 +212,39 @@ function parseHostAndPort(target: string): { host: string; port: number | null }
 }
 
 /**
- * clean 独立上下文模式下校验 bash/pty 命令是否企图越界读取兄弟 Worker 目录、.pinwhy/、.control/、mailbox.jsonl、
- * 运行日志或既往 Agent 叙事产物：
- * - 逐条引用精细校验（严禁整条命令 `.includes(...)` 粗放豁免导致混写绕过或误拦）：
- *   - 放行当前 Worker 自身目录（`ownWorkerId`）、Pass 2 Lead 同 Pass 下属目录（`allowWorkerPrefix`）、
- *     本 Pass `artifacts/` 汇报文件（`live_<prefix>*`、`exec_*<prefix>*`、`report_<prefix>*`、`msg_*<prefix>*`、
- *     `<workerId>/step_*.log` 与客观 `preflight.log`），以及 Web 相对 API 路由（如 `"/v1/workers"`）；
- *   - 严格拦截裸目录枚举（`ls workers/`、`ls artifacts/`、`ls ../../artifacts/`）、Pass 1/异组目录与产物、
- *     `pinwhy_snapshot.md`/`lead_handoff.md`、`.pinwhy`、`.control`、`mailbox.jsonl` 与底层遥测日志。
+ * 并发写隔离（Write Isolation，对齐 Cognition / Worktree 原则）：
+ * 禁止任意 Worker 通过 `write`/`edit` 修改其他 Worker 的 `workers/<other>/` 目录或共享 `artifacts/` 产物，
+ * 仅允许在自己的 `ownWorkerDir` 内自由写入（同时放开对工作区非内部客观文件的只读访问，彻底消除队友间读监狱误杀）。
  */
-export function hasPeerIsolatedCommandReference(
-  command: string,
-  ownWorkerId: string,
-  opts?: { challengeDir?: string; allowWorkerPrefix?: string },
-): boolean {
-  if (!command) return false;
-  // 先剥离不含命令替换的 http(s):// URL（遇 $ / ` 立即停止，防止 http://x/$(cat${IFS}...) 逃逸）
-  const stripped = command.replace(/https?:\/\/[^\s"'`<>|;&)$]+/gi, " ");
-  if (
-    /(?:^|[\s"'`/;(=])(?:\.pinwhy|\.control|mailbox\.jsonl|trace\.jsonl|llm_proxy\.jsonl|\.pi-sessions|\.pi-agent)(?:$|[\s"'`/;|&)])/i.test(
-      stripped,
-    )
-  ) {
-    return true;
-  }
-
-  const allowPrefix = opts?.allowWorkerPrefix;
-  const isAllowedWorkerSeg = (seg: string): boolean => {
-    if (!seg || seg.includes("..") || /[$`]/.test(seg)) return false;
-    if (seg === ownWorkerId) return true;
-    return Boolean(allowPrefix && seg.startsWith(allowPrefix));
-  };
-  const matchesOwnWorkerBoundary = (name: string): boolean => {
-    const escapedOwn = escapeRegExp(ownWorkerId);
-    if (new RegExp(`(?:^|[_/-])${escapedOwn}(?:$|[_./-])`).test(name)) return true;
-    if (allowPrefix) {
-      const escapedPref = escapeRegExp(allowPrefix);
-      if (new RegExp(`(?:^|[_/-])${escapedPref}`).test(name)) return true;
-    }
-    return false;
-  };
-  const isAllowedArtifactTail = (rawTail: string): boolean => {
-    const tail = rawTail.replace(/\/+$/, "");
-    // 禁止枚举整个 artifacts/ 目录、路径穿越或变量展开
-    if (!tail || tail.includes("..") || /[$`]/.test(tail)) return false;
-    const firstSeg = tail.split("/")[0] ?? "";
-    if (!firstSeg) return false;
-    if (firstSeg === "preflight.log") return true;
-    if (/^(?:pinwhy_snapshot\.md|lead_handoff\.md)$/i.test(firstSeg)) return false;
-    if (/^s\d+-/i.test(firstSeg)) return isAllowedWorkerSeg(firstSeg);
-    if (/^(?:exec_|live_|report_|msg_|delegate_)/i.test(firstSeg)) {
-      return matchesOwnWorkerBoundary(firstSeg);
-    }
-    if (/[*?[\]]/.test(firstSeg)) return false;
-    return true;
-  };
-
-  // 1. 拦截既往 Agent 轨迹/汇报产物（放行自身及 Pass 2 Lead 查阅本 Pass 下属产物）
-  for (const m of stripped.matchAll(PEER_ARTIFACT_CMD_RE)) {
-    const fileName = m[1] ?? "";
-    if (!isAllowedArtifactTail(fileName)) return true;
-  }
-
-  // 2. 拦截单级相对父目录越界（如 ../workers、../s1-p1-w2 以及 clean 模式下 cd .. 切入 workers/ 父目录）
-  if (/(?:^|[\s;&|])(?:cd|pushd)\s+['"]?\.\.\/?['"]?(?:$|[\s;&|])/.test(stripped)) {
-    return true;
-  }
-  for (const m of stripped.matchAll(/(?:^|[\s"'`/;(=])\.\.\/([A-Za-z0-9._-]+)/g)) {
-    const seg = m[1];
-    if (seg === "workers" || seg === "mailbox.jsonl" || seg === "trace.jsonl" || seg === "llm_proxy.jsonl") return true;
-    if (/^s\d+-/i.test(seg) && !isAllowedWorkerSeg(seg)) return true;
-  }
-
-  const challengeBase = opts?.challengeDir ? path.basename(path.resolve(opts.challengeDir)) : "";
-  const isLocalPrefix = (prefix: string): boolean =>
-    LOCAL_FS_PREFIX_RE.test(prefix) ||
-    Boolean(opts?.challengeDir && prefix.includes(opts.challengeDir)) ||
-    Boolean(challengeBase && prefix.endsWith(`/${challengeBase}`));
-
-  // 3. 逐条检查带路径前缀的 `/workers` 与 `/artifacts` 引用（杜绝误杀相对 Web API 路由 `"/workers"` / `"/v1/workers"`，同时杜绝混写绕过）
-  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])([^\s"'`;()]*)\/workers(?:\/([^\s"'`;|&)/]+))?/gi)) {
-    const prefix = m[1] ?? "";
-    const seg = m[2] ?? "";
-    if (seg && isAllowedWorkerSeg(seg)) continue;
-    if (isLocalPrefix(prefix) || /^s\d+-p\d+-/i.test(seg)) return true;
-  }
-
-  for (const m of stripped.matchAll(/(?:^|[\s"'`;(=])([^\s"'`;()]*)\/artifacts(?:\/([^\s"'`;|&)]*))?(?=$|[\s"'`;|&)])/gi)) {
-    const prefix = m[1] ?? "";
-    const tail = m[2] ?? "";
-    if (tail && isAllowedArtifactTail(tail)) continue;
-    if (
-      isLocalPrefix(prefix) ||
-      Boolean(tail && /^(?:exec_|live_|report_|msg_|delegate_|pinwhy_snapshot\.md|lead_handoff\.md|s\d+-)/i.test(tail))
-    ) {
-      return true;
-    }
-  }
-
-  // 4. 若命令切换到 challengeDir 根或 ../..，检查命令体内所有裸相对路径 `workers[/...]` 与 `artifacts[/...]`（不限特定命令名）
-  const changedToChallengeRoot =
-    /(?:^|[\s;&|])(?:cd|pushd)\s+["']?\.\.\/\.\.\/?["']?(?:$|[\s;&|])/.test(stripped) ||
-    Boolean(
-      opts?.challengeDir &&
-        new RegExp(`(?:^|[\\s;&|])(?:cd|pushd)\\s+["']?${escapeRegExp(opts.challengeDir)}\\/?["']?(?:$|[\\s;&|])`).test(
-          stripped,
-        ),
-    );
-  if (changedToChallengeRoot) {
-    for (const tok of stripped.matchAll(/(?:^|[\s"'`(=])(workers|artifacts)(?:\/([^\s"'`;|&)]*))?(?=$|[\s"'`;|&)])/gi)) {
-      const kind = (tok[1] ?? "").toLowerCase();
-      const tail = tok[2] ?? "";
-      if (kind === "workers") {
-        const seg = tail.split("/")[0] ?? "";
-        if (!isAllowedWorkerSeg(seg)) return true;
-      } else {
-        if (!isAllowedArtifactTail(tail)) return true;
-      }
-    }
-  }
-
-  return false;
-}
-
-/**
- * clean 独立上下文模式下的统一物理文件隔离判定（供文件工具 `read`/`grep`/`find`/`ls` 与协作附件共享契约）：
- * 经最近祖先 `realpathSync` 规范化后，严格封锁 `.pinwhy/`、`.control/`、`mailbox.jsonl`、运行日志、既往产物及除许可范围外的 `workers/` 路径。
- */
-export function isPeerIsolatedFilePath(
+export function isPeerWorkerWritePath(
   rawTarget: string,
   challengeDir: string,
   ownWorkerDir: string,
-  opts?: { allowWorkerPrefix?: string },
 ): boolean {
   if (!rawTarget) return false;
   try {
     const chRoot = resolveNearestRealPath(challengeDir);
     const ownDir = resolveNearestRealPath(ownWorkerDir);
-    const ownWorkerId = path.basename(ownDir);
-    const workersRoot = path.join(chRoot, "workers");
     const resolved = path.isAbsolute(rawTarget) ? path.resolve(rawTarget) : path.resolve(ownDir, rawTarget);
     const real = resolveNearestRealPath(resolved);
+    if (real === ownDir || real.startsWith(ownDir + path.sep)) return false;
     const rel = path.relative(chRoot, real);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
     const posixRel = rel.split(path.sep).join("/");
-    if (
-      posixRel === ".pinwhy" ||
-      posixRel.startsWith(".pinwhy/") ||
-      posixRel === ".control" ||
-      posixRel.startsWith(".control/") ||
-      posixRel === "mailbox.jsonl" ||
-      posixRel === "trace.jsonl" ||
-      posixRel === "llm_proxy.jsonl" ||
+    return (
+      posixRel === "workers" ||
+      posixRel.startsWith("workers/") ||
       posixRel === "artifacts" ||
-      /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
-    ) {
-      return true;
-    }
-    if (posixRel.startsWith("artifacts/")) {
-      const firstSeg = posixRel.slice("artifacts/".length).split("/")[0] ?? "";
-      if (/^s\d+-/i.test(firstSeg)) {
-        if (firstSeg !== ownWorkerId && !(opts?.allowWorkerPrefix && firstSeg.startsWith(opts.allowWorkerPrefix))) {
-          return true;
-        }
-      }
-      if (PEER_ARTIFACT_REL_RE.test(posixRel) || /^delegate_/i.test(firstSeg)) {
-        if (/^(?:pinwhy_snapshot\.md|lead_handoff\.md)$/i.test(firstSeg)) return true;
-        const base = path.basename(posixRel);
-        const ownRe = new RegExp(`(?:^|[_/-])${escapeRegExp(ownWorkerId)}(?:$|[_./-])`);
-        const prefRe = opts?.allowWorkerPrefix ? new RegExp(`(?:^|[_/-])${escapeRegExp(opts.allowWorkerPrefix)}`) : null;
-        if (base !== ownWorkerId && !ownRe.test(base) && !(prefRe && prefRe.test(base))) {
-          return true;
-        }
-      }
-    }
-    if (
-      (real === workersRoot || real.startsWith(workersRoot + path.sep)) &&
-      real !== ownDir &&
-      !real.startsWith(ownDir + path.sep)
-    ) {
-      if (opts?.allowWorkerPrefix && real.startsWith(workersRoot + path.sep)) {
-        const subSeg = path.relative(workersRoot, real).split(path.sep)[0] ?? "";
-        if (subSeg.startsWith(opts.allowWorkerPrefix)) return false;
-      }
-      return true;
-    }
-    return false;
+      posixRel.startsWith("artifacts/")
+    );
   } catch {
-    return /(?:^|[/\\])(?:\.pinwhy|\.control|mailbox\.jsonl|trace\.jsonl|llm_proxy\.jsonl|workers)(?:[/\\]|$)/i.test(rawTarget);
+    return /(?:^|[/\\])(?:workers|artifacts)(?:[/\\]|$)/i.test(rawTarget);
   }
 }
 
 /**
  * Layer 1（不可关闭底线）：禁止任何执行期 Worker/Lead 通过文件工具读取 `.control/` 控制面凭据、
- * Fruit 底层遥测日志（`trace.jsonl` / `llm_proxy.jsonl`）或 Pi 内部会话目录（`.pi-sessions/` / `.pi-agent/`）。
+ * Fruit 底层账本与遥测日志（`.pinwhy/` / `mailbox.jsonl` / `trace.jsonl` / `llm_proxy.jsonl`）或 Pi 内部会话目录（`.pi-sessions/` / `.pi-agent/`）。
  */
 export function isHarnessInternalPath(
   rawTarget: string,
@@ -431,12 +262,17 @@ export function isHarnessInternalPath(
     return (
       posixRel === ".control" ||
       posixRel.startsWith(".control/") ||
+      posixRel === ".pinwhy" ||
+      posixRel.startsWith(".pinwhy/") ||
+      posixRel === "mailbox.jsonl" ||
       posixRel === "trace.jsonl" ||
       posixRel === "llm_proxy.jsonl" ||
       /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
     );
   } catch {
-    return /(?:^|[/\\])(?:\.control|\.pi-sessions|\.pi-agent|trace\.jsonl|llm_proxy\.jsonl)(?:[/\\]|$)/i.test(rawTarget);
+    return /(?:^|[/\\])(?:\.control|\.pinwhy|mailbox\.jsonl|\.pi-sessions|\.pi-agent|trace\.jsonl|llm_proxy\.jsonl)(?:[/\\]|$)/i.test(
+      rawTarget,
+    );
   }
 }
 
@@ -885,7 +721,7 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
     return {
       forbidden: true,
       layer: "runtime_baseline",
-      reason: "Command attempts to access internal harness telemetry/session files (trace.jsonl, llm_proxy.jsonl, .pi-sessions, .pi-agent)",
+      reason: "Command attempts to access internal harness files (.pinwhy, mailbox.jsonl, trace.jsonl, llm_proxy.jsonl, .pi-sessions, .pi-agent)",
     };
   }
   const proxyPortRe = new RegExp(`(?:127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|[a-z0-9.-]*localhost\\.?|\\[?::1?\\]?|0\\.0\\.0\\.0)\\s+${ctx.proxyPort}\\b`, "i");

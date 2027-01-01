@@ -29,7 +29,7 @@ import {
   resolveEffectiveMaxTokens,
 } from "../src/kernel/proxy_helpers.js";
 import { loadProfile } from "../src/runners/cli.js";
-import { hasPeerIsolatedCommandReference } from "../src/kernel/scope_policy.js";
+import { checkCommandScope, isHarnessInternalPath, isPeerWorkerWritePath } from "../src/kernel/scope_policy.js";
 import {
   appendRunEvent,
   buildRunDiagnostics,
@@ -502,7 +502,7 @@ test("P1-7: delegate clean mode isolates peer workers & Pinwhy bias, enforces bo
     { blockPeerWorkers: true },
   );
   assert.match(cleanAttach.textBlock, /APP_SOURCE_MARKER/);
-  assert.doesNotMatch(cleanAttach.textBlock, /PEER_BIAS_SECRET/);
+  assert.match(cleanAttach.textBlock, /PEER_BIAS_SECRET/, "Lead-explicit workspace file must stay readable (ADR-0016)");
   assert.doesNotMatch(cleanAttach.textBlock, /PINWHY_INTERNAL_MARKER/);
   assert.doesNotMatch(cleanAttach.textBlock, /CONTROL_TOKEN_MARKER/);
 
@@ -536,7 +536,7 @@ test("P1-7: delegate clean mode isolates peer workers & Pinwhy bias, enforces bo
                 task: "Inspect ro/app.py for export routes",
                 boundaries: "Do NOT test /admin endpoints",
                 context_mode: "clean",
-                focus_paths: ["ro/app.py", "workers/peer-w1/bias.txt"],
+                focus_paths: ["ro/app.py", ".pinwhy/events.jsonl", "workers/peer-w1/main.asm"],
               },
             },
           ],
@@ -565,7 +565,7 @@ test("P1-7: delegate clean mode isolates peer workers & Pinwhy bias, enforces bo
         preflight: async (_ch, started, store) => {
           fs.writeFileSync(path.join(store.roDir, "app.py"), "CLEAN_APP_CODE_999");
           fs.mkdirSync(path.join(store.workersDir, "peer-w1"), { recursive: true });
-          fs.writeFileSync(path.join(store.workersDir, "peer-w1", "bias.txt"), "BIASED_PEER_HYPOTHESIS");
+          fs.writeFileSync(path.join(store.workersDir, "peer-w1", "main.asm"), "LEAD_SHARED_DISASM");
           store.recordValidatedNode({
             type: "hypothesis",
             title: "PRIOR_BIASED_HYPOTHESIS_DO_NOT_INHERIT",
@@ -585,10 +585,10 @@ test("P1-7: delegate clean mode isolates peer workers & Pinwhy bias, enforces bo
     const res = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, false);
     assert.equal(res.summary.accepted_flags, 1);
 
-    // Clean subagent saw objective, boundaries, and ro/app.py, but NOT peer bias or Pinwhy hypothesis
+    // Clean subagent saw objective, boundaries, ro/app.py, and Lead-explicit main.asm, but NOT Pinwhy bias or .pinwhy/
     assert.match(subPromptSeen, /Boundaries \(do NOT touch\/overlap\): Do NOT test \/admin endpoints/);
     assert.match(subPromptSeen, /CLEAN_APP_CODE_999/);
-    assert.doesNotMatch(subPromptSeen, /BIASED_PEER_HYPOTHESIS/);
+    assert.match(subPromptSeen, /LEAD_SHARED_DISASM/);
     assert.doesNotMatch(subPromptSeen, /PRIOR_BIASED_HYPOTHESIS_DO_NOT_INHERIT/);
 
     // Lead received artifact pointer & artifact cleanly separates narrative vs raw first-hand observations
@@ -787,24 +787,24 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
   assert.equal(msRes.accepted, false);
   assert.equal(msRes.reason, "unsupported_asset_kind");
 
-  // E2E check: clean Explorer physically blocks bash access to ../s1-p1-w1 and Judge stagnant converges after 2 waves
+  // E2E check: Layer 1 blocks bash access to internal harness ledger (.pinwhy/) and Judge stagnant converges after 2 waves
   const e2eDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-clean-iso-"));
   const mockTsec = new MockTSecServer("test-token");
   const tsecUrl = await mockTsec.start();
 
-  let sawCleanBlocked = false;
+  let sawInternalBlocked = false;
   let cleanAttempted = false;
   const mockLlm = new MockLlmServer([], {
     onRoleRequest: (_role, messages) => {
       const joined = messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
-      if (joined.includes("[CleanContext BLOCKED]")) {
-        sawCleanBlocked = true;
-        return { content: "Acknowledged clean isolation." };
+      if (joined.includes("[ScopeGuard BLOCKED]")) {
+        sawInternalBlocked = true;
+        return { content: "Acknowledged harness internal isolation." };
       }
       if (joined.includes("mode=clean") && !cleanAttempted) {
         cleanAttempted = true;
         return {
-          toolCalls: [{ id: "peek_1", name: "bash", arguments: { command: "cat ../s1-p1-w1/notes.txt" } }],
+          toolCalls: [{ id: "peek_1", name: "bash", arguments: { command: "cat ../../.pinwhy/events.jsonl" } }],
         };
       }
       return { content: "No breakthrough." };
@@ -853,7 +853,7 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
     const web = list.find((c) => c.unique_code === "web-01")!;
     const res = await scheduler.runChallenge({ challenge: web, pass: 1 }, 1, true);
 
-    assert.equal(sawCleanBlocked, true, "clean mode Explorer must physically block bash access to sibling worker dir");
+    assert.equal(sawInternalBlocked, true, "Layer 1 must physically block bash access to .pinwhy/ internal harness files");
     assert.equal(res.exitReason, "converged", "2 consecutive stagnant Judge verdicts must converge cleanly");
     assert.equal(res.summary.resets, 2);
   } finally {
@@ -865,23 +865,36 @@ test("P1-9: poc filename writes never inflate goalScore/bonus, Judge stagnant co
   }
 });
 
-test("P1-12: clean-mode bash guard allows own workerDir & target /workers URLs while blocking peers/.pinwhy/.control", () => {
-  const own = "s1-p1-w1";
-  // Must ALLOW own workspace, ro/, and HTTP target /workers/ routes
-  assert.equal(hasPeerIsolatedCommandReference(`cd /tmp/run/ch/workers/${own} && ls`, own), false);
-  assert.equal(hasPeerIsolatedCommandReference(`mkdir -p /tmp/run/ch/workers/${own}/art`, own), false);
-  assert.equal(hasPeerIsolatedCommandReference(`W=/tmp/run/ch/workers/${own} && curl http://10.0.0.2/workers/status -o $W/out.txt`, own), false);
-  assert.equal(hasPeerIsolatedCommandReference(`ls -la /tmp/run/ch/ro/`, own), false);
-  assert.equal(hasPeerIsolatedCommandReference(`cat ../${own}/notes.txt`, own), false);
+test("P1-12: orthogonal Layer 1 internal guard + Layer 2 concurrent write isolation allow shared reads while blocking internals and peer writes", () => {
+  const chDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-p1-12-"));
+  try {
+    const ownDir = path.join(chDir, "workers", "s1-p1-w1");
+    const peerDir = path.join(chDir, "workers", "s1-p1-lead");
+    const artDir = path.join(chDir, "artifacts");
+    fs.mkdirSync(ownDir, { recursive: true });
+    fs.mkdirSync(peerDir, { recursive: true });
+    fs.mkdirSync(artDir, { recursive: true });
 
-  // Must BLOCK peer worker dirs, bare /workers/ listing, .pinwhy, and .control
-  assert.equal(hasPeerIsolatedCommandReference(`cat /tmp/run/ch/workers/s1-p1-w2/notes.txt`, own), true);
-  assert.equal(hasPeerIsolatedCommandReference(`ls -la /tmp/run/ch/workers/`, own), true);
-  assert.equal(hasPeerIsolatedCommandReference(`ls /tmp/run/ch/workers`, own), true);
-  assert.equal(hasPeerIsolatedCommandReference(`cat ../s1-p1-w2/secret.txt`, own), true);
-  assert.equal(hasPeerIsolatedCommandReference(`ls ../workers`, own), true);
-  assert.equal(hasPeerIsolatedCommandReference(`cat ../.pinwhy/events.jsonl`, own), true);
-  assert.equal(hasPeerIsolatedCommandReference(`cat ../.control/token`, own), true);
+    // Layer 1 blocks internal harness files across bash & file tools
+    assert.equal(checkCommandScope("cat ../.pinwhy/events.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("cat ../../mailbox.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("cat ../.control/token", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(isHarnessInternalPath(path.join(chDir, ".pinwhy", "events.jsonl"), chDir, ownDir), true);
+    assert.equal(isHarnessInternalPath(path.join(chDir, "mailbox.jsonl"), chDir, ownDir), true);
+
+    // Reading Lead's disassembled artifact or HTTP target /workers/ routes MUST be allowed (zero clean read-jail false positives)
+    assert.equal(checkCommandScope(`cat ${peerDir}/main.asm`, { proxyPort: 9999 }).forbidden, false);
+    assert.equal(checkCommandScope(`curl http://10.0.0.2/workers/status`, { proxyPort: 9999 }).forbidden, false);
+    assert.equal(isHarnessInternalPath(path.join(peerDir, "main.asm"), chDir, ownDir), false);
+
+    // Layer 2 Write Isolation blocks writing into peer workers/ or artifacts/, while allowing writes to own workerDir
+    assert.equal(isPeerWorkerWritePath(path.join(peerDir, "main.asm"), chDir, ownDir), true);
+    assert.equal(isPeerWorkerWritePath(path.join(artDir, "out.log"), chDir, ownDir), true);
+    assert.equal(isPeerWorkerWritePath(path.join(ownDir, "my_poc.py"), chDir, ownDir), false);
+    assert.equal(isPeerWorkerWritePath("my_poc.py", chDir, ownDir), false);
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
 });
 
 test("P1-13: concurrent abort/steer/sendCommand during PiRpcWorker shutdown never emits unhandled ERR_STREAM_WRITE_AFTER_END", async () => {

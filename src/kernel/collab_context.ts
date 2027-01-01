@@ -7,7 +7,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  isCleanIsolatedPath,
   isHarnessInternalRef,
   type CollabMessageRecord,
   type CollabMode,
@@ -408,7 +407,6 @@ export function buildTeammateInitialPrompt(opts: {
     const excerpts: string[] = [];
     for (const rel of spec.focus_files.slice(0, 6)) {
       if (isHarnessInternalRef(challengeDir, rel)) continue;
-      if (isClean && isCleanIsolatedPath(challengeDir, rel)) continue;
       const content = judgeReadFileRef(challengeDir, rel, 100);
       if (!content.startsWith("Error:")) excerpts.push(content);
     }

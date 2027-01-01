@@ -5,7 +5,7 @@
  * - 逐条投递与二阶段在途租约（R2-3）：使用 `deliveredSeqs` + `inFlightSeqs` 协同管理，
  *   `urgent` steer 发起前先 `claimInFlight` 避免并发 `inbox` 重复消费，成功 `commitInFlight`、失败 `releaseInFlight`；
  * - 预算分页消费（R2-2）：`drainUnreadBudgeted` 仅确认本页实际装得下的消息，溢出消息保留未读不丢失；
- * - `isCleanIsolatedPath`：经 `path.resolve + realpathSync` 规范化封锁 `workers/`、`.pinwhy/`、`.control/` 与 `mailbox.jsonl`。
+ * - `isHarnessInternalRef`：经 `resolveNearestRealPath` 规范化封锁 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/` 与 `.pi-agent/`。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -69,10 +69,11 @@ const MAX_CONSECUTIVE_MSG_ONLY = 3;
 const MAX_OUTBOUND_PER_MEMBER = 24;
 const MAX_MESSAGE_CHARS = 3_200;
 
-const CLEAN_ISOLATED_ARTIFACT_RE =
-  /^artifacts\/(?:exec_|live_|report_|msg_|delegate_|pinwhy_snapshot\.md|lead_handoff\.md)/i;
-
-/** Layer 1 内部遥测/凭据/会话路径（任何模式下均严禁经附件或聚焦文件注入 Prompt） */
+/**
+ * Layer 1 内部账本/凭据/会话路径（所有模式均严禁经附件或聚焦文件注入 Prompt）：
+ * 涵盖 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/` 与 `.pi-agent/`，
+ * 同时放行工作区内的普通客观产物（如 `ro/` 或 Lead 反编译的 `workers/<lead>/main.asm`），消除队友读监狱误杀。
+ */
 export function isHarnessInternalRef(challengeDir: string, rawRef: string): boolean {
   const trimmed = rawRef.trim();
   if (!trimmed) return true;
@@ -87,37 +88,13 @@ export function isHarnessInternalRef(challengeDir: string, rawRef: string): bool
   return (
     posixRel === ".control" ||
     posixRel.startsWith(".control/") ||
+    posixRel === ".pinwhy" ||
+    posixRel.startsWith(".pinwhy/") ||
+    posixRel === "mailbox.jsonl" ||
     posixRel === "trace.jsonl" ||
     posixRel === "llm_proxy.jsonl" ||
     /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
   );
-}
-
-/**
- * 规范化洁净室路径隔离守卫（Fail-Closed）：
- * 在剥离 `:start-end` 行号切片并经 `resolveNearestRealPath`（含悬空软链解析）规范化后，
- * 拦截所有落在 `challengeDir` 之外，或指向 `workers/`、`.pinwhy/`、`.control/`、`mailbox.jsonl`、
- * 运行日志（`trace.jsonl` / `llm_proxy.jsonl` / `.pi-sessions/`）及既有 Agent 叙事产物的路径引用。
- */
-export function isCleanIsolatedPath(challengeDir: string, rawRef: string): boolean {
-  if (isHarnessInternalRef(challengeDir, rawRef)) return true;
-  const filePart = rawRef.trim().replace(/:\d+(?:-\d+)?$/, "").trim();
-  const realRoot = resolveNearestRealPath(challengeDir);
-  const candidateAbs = path.isAbsolute(filePart) ? filePart : path.resolve(realRoot, filePart);
-  const canonicalTarget = resolveNearestRealPath(candidateAbs);
-  const rel = path.relative(realRoot, canonicalTarget);
-  const posixRel = rel.split(path.sep).join("/");
-  if (
-    posixRel === "workers" ||
-    posixRel.startsWith("workers/") ||
-    posixRel === ".pinwhy" ||
-    posixRel.startsWith(".pinwhy/") ||
-    posixRel === "mailbox.jsonl" ||
-    CLEAN_ISOLATED_ARTIFACT_RE.test(posixRel)
-  ) {
-    return true;
-  }
-  return false;
 }
 
 /** 启动时流式扫描既有 `mailbox.jsonl` 最大 seq，保证同一 Challenge 跨 Pass 续跑时消息序号全局单调不冲突（R2-1） */
@@ -515,9 +492,6 @@ export function formatTeamInboxBlock(
       for (const ref of m.attachments) {
         if (included >= 3) break;
         if (isHarnessInternalRef(challengeDir, ref)) {
-          continue;
-        }
-        if (opts?.blockPeerWorkers && isCleanIsolatedPath(challengeDir, ref)) {
           continue;
         }
         const excerpt = judgeReadFileRef(challengeDir, ref, 60);

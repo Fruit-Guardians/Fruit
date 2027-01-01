@@ -9,7 +9,7 @@ import { replay as replayPinwhy } from "../vendor/pinwhy-core/lib/core.js";
 import {
   CollabMailbox,
   formatTeamInboxBlock,
-  isCleanIsolatedPath,
+  isHarnessInternalRef,
   SharedTaskBoard,
 } from "../src/kernel/collab_mailbox.js";
 import { createWorkerIpcCallbacks } from "../src/kernel/challenge_ipc.js";
@@ -33,9 +33,8 @@ import {
 import { DualTrackScheduler } from "../src/kernel/scheduler.js";
 import {
   checkCommandScope,
-  hasPeerIsolatedCommandReference,
   isHarnessInternalPath,
-  isPeerIsolatedFilePath,
+  isPeerWorkerWritePath,
 } from "../src/kernel/scope_policy.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import { canonicalizePriorEpochText } from "../src/kernel/snapshot_renderer.js";
@@ -101,17 +100,18 @@ test("C2-1: CollabMailbox enforces team P2P vs clean isolation, chat-storm rate 
       assert.deepEqual(bcast.recipients.sort(), ["w1", "w2"], "Broadcast must exclude clean-mode w3");
     }
 
-    // 3. Inbox formatting strips .control/ and blocks peer workers/ in clean mode
+    // 3. Inbox formatting strips Layer 1 internal files (.control/, mailbox.jsonl, .pinwhy/) while allowing explicit Lead-shared workspace files
     const w2Unread = mb.drainUnread("w2");
     assert.equal(w2Unread.length, 2);
     const w2Block = formatTeamInboxBlock(w2Unread, chDir, { blockPeerWorkers: false });
     assert.match(w2Block, /SECRET_ROUTE/);
     assert.doesNotMatch(w2Block, /TOP_SECRET/);
 
-    assert.equal(mb.postMessage({ from: "lead", to: "w3", kind: "directive", content: "check ro", attachments: ["workers/w1/notes.txt", "ro/app.py:1-2"] }).ok, true);
+    assert.equal(mb.postMessage({ from: "lead", to: "w3", kind: "directive", content: "check ro", attachments: ["workers/w1/notes.txt", "mailbox.jsonl", "ro/app.py:1-2"] }).ok, true);
     const w3Block = formatTeamInboxBlock(mb.drainUnread("w3"), chDir, { blockPeerWorkers: true });
-    assert.doesNotMatch(w3Block, /peer-private-note/);
+    assert.match(w3Block, /peer-private-note/);
     assert.match(w3Block, /SECRET_ROUTE/);
+    assert.doesNotMatch(w3Block, /Team sync update/);
 
     // 4. Chat-storm guard trips on 4th consecutive non-work outbound message, resets on concrete tool work, and exempts idle_report
     mb.recordConcreteWork("w1");
@@ -1123,12 +1123,12 @@ test("C2-10: Review P1-5, P1-6 & P2-9 — Pure Pinwhy SSOT task board rebuilds c
   }
 });
 
-test("C2-11: Review P1-7 — team_fork rejects mode='clean' AND canonical path guard blocks ../ traversal, symlinks, and mailbox.jsonl", async () => {
+test("C2-11: Review P1-7 — team_fork rejects mode='clean', Layer 1 blocks harness internals/symlinks, while clean teammates can read Lead-shared workspace artifacts", async () => {
   const chDir = makeTempDir("fruit-c2-p1-7-");
   const ch: Challenge = {
     unique_code: "clean-01",
     name: "Clean Isolation",
-    description: "Verify clean fork rejection and canonical path guard",
+    description: "Verify clean fork rejection and Layer 1 canonical path guard",
     flag_count: 1,
     correct_flag_count: 0,
     is_completed: false,
@@ -1137,32 +1137,32 @@ test("C2-11: Review P1-7 — team_fork rejects mode='clean' AND canonical path g
 
   try {
     fs.mkdirSync(path.join(chDir, "ro", "sub"), { recursive: true });
-    fs.mkdirSync(path.join(chDir, "workers", "w1"), { recursive: true });
+    fs.mkdirSync(path.join(chDir, "workers", "s1-p1-lead"), { recursive: true });
     fs.writeFileSync(path.join(chDir, "ro", "safe.txt"), "SAFE_CONTENT\n", "utf-8");
-    fs.writeFileSync(path.join(chDir, "workers", "w1", "secret_peer.txt"), "PEER_CONTAMINATION\n", "utf-8");
+    fs.writeFileSync(path.join(chDir, "workers", "s1-p1-lead", "main.asm"), "DISASM_CONTENT\n", "utf-8");
     fs.writeFileSync(path.join(chDir, "mailbox.jsonl"), '{"from":"w1","content":"TEAM_SECRET"}\n', "utf-8");
-    fs.symlinkSync(path.join(chDir, "workers", "w1", "secret_peer.txt"), path.join(chDir, "ro", "link_to_peer.txt"));
+    fs.symlinkSync(path.join(chDir, "mailbox.jsonl"), path.join(chDir, "ro", "link_to_mailbox.txt"));
 
-    // 1. Canonical path guard blocks direct, ../ normalized, symlink, .pinwhy, .control, and mailbox.jsonl while allowing safe ro/safe.txt
-    assert.equal(isCleanIsolatedPath(chDir, "ro/safe.txt:1-2"), false);
-    assert.equal(isCleanIsolatedPath(chDir, "ro/../workers/w1/secret_peer.txt:1-2"), true);
-    assert.equal(isCleanIsolatedPath(chDir, "ro/sub/../../.pinwhy/events.jsonl"), true);
-    assert.equal(isCleanIsolatedPath(chDir, "ro/link_to_peer.txt"), true);
-    assert.equal(isCleanIsolatedPath(chDir, "mailbox.jsonl"), true);
+    // 1. Layer 1 canonical path guard blocks .pinwhy, .control, mailbox.jsonl, and symlink escapes, while allowing ro/ and Lead-shared artifacts
+    assert.equal(isHarnessInternalRef(chDir, "ro/safe.txt:1-2"), false);
+    assert.equal(isHarnessInternalRef(chDir, "workers/s1-p1-lead/main.asm:1-2"), false);
+    assert.equal(isHarnessInternalRef(chDir, "ro/sub/../../.pinwhy/events.jsonl"), true);
+    assert.equal(isHarnessInternalRef(chDir, "ro/link_to_mailbox.txt"), true);
+    assert.equal(isHarnessInternalRef(chDir, "mailbox.jsonl"), true);
 
-    // 2. Both formatTeamInboxBlock and buildTeammateInitialPrompt filter traversal & symlink escapes in clean mode
+    // 2. Both formatTeamInboxBlock and buildTeammateInitialPrompt block internal ledger leaks while allowing explicit Lead-shared disassembly
     const mb = new CollabMailbox(chDir);
     mb.registerMember({ memberId: "w_clean", title: "Clean", mode: "clean" });
     mb.postMessage({
       from: "lead",
       to: "w_clean",
       kind: "directive",
-      content: "Check safe file",
-      attachments: ["ro/../workers/w1/secret_peer.txt", "ro/link_to_peer.txt", "mailbox.jsonl", "ro/safe.txt:1-2"],
+      content: "Check safe file and disassembly",
+      attachments: ["workers/s1-p1-lead/main.asm:1-2", "ro/link_to_mailbox.txt", "mailbox.jsonl", "ro/safe.txt:1-2"],
     });
     const block = formatTeamInboxBlock(mb.drainUnread("w_clean"), chDir, { blockPeerWorkers: true });
     assert.match(block, /SAFE_CONTENT/);
-    assert.doesNotMatch(block, /PEER_CONTAMINATION/);
+    assert.match(block, /DISASM_CONTENT/);
     assert.doesNotMatch(block, /TEAM_SECRET/);
 
     const prompt = buildTeammateInitialPrompt({
@@ -1176,7 +1176,7 @@ test("C2-11: Review P1-7 — team_fork rejects mode='clean' AND canonical path g
         title: "Clean Audit",
         task: "Inspect independently",
         mode: "clean",
-        focus_files: ["ro/../workers/w1/secret_peer.txt", "ro/link_to_peer.txt", "ro/safe.txt"],
+        focus_files: ["workers/s1-p1-lead/main.asm", "ro/link_to_mailbox.txt", "ro/safe.txt"],
       },
       mode: "clean",
       tier: "fast",
@@ -1184,7 +1184,8 @@ test("C2-11: Review P1-7 — team_fork rejects mode='clean' AND canonical path g
       tasks: [],
     });
     assert.match(prompt, /SAFE_CONTENT/);
-    assert.doesNotMatch(prompt, /PEER_CONTAMINATION/);
+    assert.match(prompt, /DISASM_CONTENT/);
+    assert.doesNotMatch(prompt, /TEAM_SECRET/);
 
     // 3. team_fork MUST reject mode="clean" at L0
     const runtime = new CollabRuntime({
@@ -1890,7 +1891,8 @@ test("C2-17: Review R2-6 & R2-8 — DAG rejects unknown blocked_by & protects pr
     const claimedByOwner = board.claimNextClaimable("w1", "s1-p1-w1");
     assert.equal(claimedByOwner?.id, t2.id);
 
-    // R2-8: Clean isolation covers mailbox.jsonl, .pinwhy/, .control/, and peer workers/ across file tools AND bash commands
+    // R2-8: Unified Layer 1 blocks mailbox.jsonl, .pinwhy/, .control/ across file tools & bash (including symlinks),
+    // while Layer 2 write isolation blocks writing to peer workers/ without blocking shared read-only inspection
     const ownDir = path.join(chDir, "workers", "s1-p1-w_clean");
     const peerDir = path.join(chDir, "workers", "s1-p1-w1");
     fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
@@ -1901,17 +1903,20 @@ test("C2-17: Review R2-6 & R2-8 — DAG rejects unknown blocked_by & protects pr
     fs.writeFileSync(path.join(ownDir, "mine.txt"), "mine\n", "utf-8");
     fs.symlinkSync(path.join(chDir, "mailbox.jsonl"), path.join(chDir, "ro", "mail_link.txt"));
 
-    assert.equal(isPeerIsolatedFilePath("../../mailbox.jsonl", chDir, ownDir), true);
-    assert.equal(isPeerIsolatedFilePath(path.join(chDir, "mailbox.jsonl"), chDir, ownDir), true);
-    assert.equal(isPeerIsolatedFilePath(path.join(chDir, "ro", "mail_link.txt"), chDir, ownDir), true);
-    assert.equal(isPeerIsolatedFilePath("../s1-p1-w1/notes.txt", chDir, ownDir), true);
-    assert.equal(isPeerIsolatedFilePath("../../.pinwhy/events.jsonl", chDir, ownDir), true);
-    assert.equal(isPeerIsolatedFilePath("mine.txt", chDir, ownDir), false);
-    assert.equal(isPeerIsolatedFilePath(path.join(chDir, "ro", "safe.txt"), chDir, ownDir), false);
+    assert.equal(isHarnessInternalPath("../../mailbox.jsonl", chDir, ownDir), true);
+    assert.equal(isHarnessInternalPath(path.join(chDir, "mailbox.jsonl"), chDir, ownDir), true);
+    assert.equal(isHarnessInternalPath(path.join(chDir, "ro", "mail_link.txt"), chDir, ownDir), true);
+    assert.equal(isHarnessInternalPath("../../.pinwhy/events.jsonl", chDir, ownDir), true);
+    assert.equal(isHarnessInternalPath("../s1-p1-w1/main.asm", chDir, ownDir), false);
+    assert.equal(isHarnessInternalPath("mine.txt", chDir, ownDir), false);
+    assert.equal(isHarnessInternalPath(path.join(chDir, "ro", "safe.txt"), chDir, ownDir), false);
 
-    assert.equal(hasPeerIsolatedCommandReference("cat ../../mailbox.jsonl", "s1-p1-w_clean"), true);
-    assert.equal(hasPeerIsolatedCommandReference("grep w1 mailbox.jsonl", "s1-p1-w_clean"), true);
-    assert.equal(hasPeerIsolatedCommandReference("cat ro/safe.txt", "s1-p1-w_clean"), false);
+    assert.equal(isPeerWorkerWritePath("../s1-p1-w1/notes.txt", chDir, ownDir), true);
+    assert.equal(isPeerWorkerWritePath("mine.txt", chDir, ownDir), false);
+
+    assert.equal(checkCommandScope("cat ../../mailbox.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("grep w1 mailbox.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("cat ro/safe.txt", { proxyPort: 9999 }).forbidden, false);
   } finally {
     fs.rmSync(chDir, { recursive: true, force: true });
   }
@@ -2180,138 +2185,33 @@ test("C2-21: Runtime-log bypass closure, '/workers' API route false-positive fix
     fs.writeFileSync(path.join(p1LeadDir, ".pi-sessions", "s.jsonl"), "{}\n");
     fs.writeFileSync(path.join(p2W1Dir, "out.txt"), "pass2_out\n");
 
-    // 1. Layer 1 blocks trace.jsonl, llm_proxy.jsonl, .pi-sessions/ for ALL workers/leads, while allowing target URLs
+    // 1. Layer 1 blocks .pinwhy/, mailbox.jsonl, trace.jsonl, llm_proxy.jsonl, .pi-sessions/ for ALL workers/leads, while allowing target URLs
     assert.equal(isHarnessInternalPath(path.join(chDir, "trace.jsonl"), chDir, p2W1Dir), true);
     assert.equal(isHarnessInternalPath("../../llm_proxy.jsonl", chDir, p2W1Dir), true);
+    assert.equal(isHarnessInternalPath(path.join(chDir, ".pinwhy", "events.jsonl"), chDir, p2W1Dir), true);
+    assert.equal(isHarnessInternalPath(path.join(chDir, "mailbox.jsonl"), chDir, p2W1Dir), true);
     assert.equal(isHarnessInternalPath(path.join(p1LeadDir, ".pi-sessions", "s.jsonl"), chDir, p2W1Dir), true);
     assert.equal(isHarnessInternalPath(path.join(roDir, "app.py"), chDir, p2W1Dir), false);
+    assert.equal(isHarnessInternalPath(path.join(p1LeadDir, "admin.html"), chDir, p2LeadDir), false);
     assert.equal(checkCommandScope("grep foo ../../trace.jsonl", { proxyPort: 9999 }).forbidden, true);
     assert.equal(checkCommandScope("cat llm_proxy.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("cat ../../.pinwhy/events.jsonl", { proxyPort: 9999 }).forbidden, true);
+    assert.equal(checkCommandScope("cat ../../mailbox.jsonl", { proxyPort: 9999 }).forbidden, true);
     assert.equal(checkCommandScope("ls .pi-sessions/", { proxyPort: 9999 }).forbidden, true);
     assert.equal(checkCommandScope("curl http://10.0.0.5/trace.jsonl", { proxyPort: 9999 }).forbidden, false);
 
-    // 2. Exact bctf2026-23 false-positive regression: relative API paths "/workers", "/v1/workers", "/api/v1/workers" MUST pass
+    // 2. Relative web API paths AND reading Lead's disassembled/exploit files MUST pass without clean read-jail false positives
     const apiScanCmd = `cd ${p2LeadDir}; python3 - <<'EOF'\npaths=["/workers","/v1/workers","/api/v1/workers"]\nprint(paths)\nEOF`;
-    assert.equal(
-      hasPeerIsolatedCommandReference(apiScanCmd, "s1-p2-lead", { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" }),
-      false,
-      "Relative web API paths like '/workers' and '/v1/workers' must NOT trigger clean_isolation_block",
-    );
+    assert.equal(checkCommandScope(apiScanCmd, { proxyPort: 9999 }).forbidden, false);
+    assert.equal(checkCommandScope(`cat ${p1LeadDir}/admin.html`, { proxyPort: 9999 }).forbidden, false);
 
-    // 3. Pass 2 Lead (allowWorkerPrefix="s1-p2-") blocks Pass 1 workers & Pass 1 artifacts, but ALLOWS its own Pass 2 teammates!
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(p2W1Dir, "out.txt"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
-      false,
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(artDir, "report_s1-p2-w1_1.md"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
-      false,
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(p1LeadDir, "admin.html"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
-      true,
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(artDir, "live_s1-p1-w1.md"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
-      true,
-    );
-    assert.equal(
-      hasPeerIsolatedCommandReference(`cat ${artDir}/live_s1-p1-w1.md`, "s1-p2-lead", { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" }),
-      true,
-    );
-    assert.equal(
-      hasPeerIsolatedCommandReference(`C=${chDir}; grep foo $C/workers`, "s1-p2-lead", { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" }),
-      true,
-    );
+    // 3. Layer 2 Write Isolation prevents concurrent overwrites into peer workers/ or artifacts/, while allowing writes to own workerDir
+    assert.equal(isPeerWorkerWritePath(path.join(p2W1Dir, "out.txt"), chDir, p2LeadDir), true);
+    assert.equal(isPeerWorkerWritePath(path.join(p1LeadDir, "admin.html"), chDir, p2LeadDir), true);
+    assert.equal(isPeerWorkerWritePath(path.join(artDir, "report_s1-p2-w1_1.md"), chDir, p2CleanDir), true);
+    assert.equal(isPeerWorkerWritePath(path.join(p2CleanDir, "mine.py"), chDir, p2CleanDir), false);
 
-    // 3b. Pass 2 Lead regression: allow reading own/same-pass relative paths & artifacts after cd to challengeDir,
-    // while strictly blocking bare directory listing (ls artifacts/ / ls workers/) and mixed-clause bypasses!
-    assert.equal(
-      hasPeerIsolatedCommandReference(
-        `cd ${chDir} && ls -la ro/ workers/s1-p2-lead/ 2>/dev/null; cat assets.json`,
-        "s1-p2-lead",
-        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
-      ),
-      false,
-      "Pass 2 Lead cd to challengeDir + ls own relative workers/s1-p2-lead/ MUST be allowed",
-    );
-    assert.equal(
-      hasPeerIsolatedCommandReference(
-        `cd ${chDir} && tail -40 artifacts/live_s1-p2-w1.md 2>/dev/null; tail -30 artifacts/exec_team_s1-p2-w2.md 2>/dev/null`,
-        "s1-p2-lead",
-        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
-      ),
-      false,
-      "Pass 2 Lead reading same-pass artifacts/live_s1-p2-* & exec_team_s1-p2-* MUST be allowed",
-    );
-    assert.equal(
-      hasPeerIsolatedCommandReference(
-        `tail -40 ../../artifacts/live_s1-p2-w1.md`,
-        "s1-p2-lead",
-        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
-      ),
-      false,
-      "Pass 2 Lead reading relative ../../artifacts/live_s1-p2-* MUST be allowed",
-    );
-    assert.equal(
-      hasPeerIsolatedCommandReference(
-        `cd ${chDir} && sed -n '1,20p' artifacts/msg_18_s1-p2-w2.md; ls artifacts/ | head`,
-        "s1-p2-lead",
-        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
-      ),
-      true,
-      "Mixed command appending bare `ls artifacts/` MUST stay blocked",
-    );
-    assert.equal(
-      hasPeerIsolatedCommandReference(
-        `cd ${p2LeadDir} && ls ../../artifacts/`,
-        "s1-p2-lead",
-        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
-      ),
-      true,
-      "Bypass attempt mixing own /workers/s1-p2-lead with `ls ../../artifacts/` MUST stay blocked",
-    );
-    assert.equal(
-      hasPeerIsolatedCommandReference(
-        `ls ${chDir}/workers/s1-p2-w1/out.txt; ls ${chDir}/workers/`,
-        "s1-p2-lead",
-        { challengeDir: chDir, allowWorkerPrefix: "s1-p2-" },
-      ),
-      true,
-      "Mixed command appending bare `ls <chDir>/workers/` MUST stay blocked",
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(artDir, chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
-      true,
-      "Listing bare artifacts directory via file tools MUST be blocked in Pass 2 clean reset",
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(artDir, "s1-p2-w1", "step_0001_bash.log"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
-      false,
-      "Pass 2 Lead reading same-pass worker step artifact MUST be allowed",
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(artDir, "s1-p1-w1", "step_0001_bash.log"), chDir, p2LeadDir, { allowWorkerPrefix: "s1-p2-" }),
-      true,
-      "Pass 2 Lead reading Pass 1 worker step artifact MUST be blocked",
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(artDir, "s1-p2-w2", "step_0001_bash.log"), chDir, p2CleanDir),
-      false,
-      "Clean worker (s1-p2-w2) reading its OWN archived step output MUST be allowed",
-    );
-    assert.equal(
-      isPeerIsolatedFilePath(path.join(artDir, "s1-p2-w1", "step_0001_bash.log"), chDir, p2CleanDir),
-      true,
-      "Clean worker (s1-p2-w2) reading sibling s1-p2-w1 archived step output MUST be blocked",
-    );
-
-    // 4. Clean teammate (no allowWorkerPrefix) stays strictly quarantined even from same-pass peers & artifacts
-    assert.equal(isPeerIsolatedFilePath(path.join(p2W1Dir, "out.txt"), chDir, p2CleanDir), true);
-    assert.equal(isPeerIsolatedFilePath(path.join(artDir, "report_s1-p2-w1_1.md"), chDir, p2CleanDir), true);
-    assert.equal(isPeerIsolatedFilePath(path.join(roDir, "app.py"), chDir, p2CleanDir), false);
-
-    // 5. buildChallengeFileIndex with excludeInternalLogs & cleanResetPass hides internal logs and Pass 1 files
+    // 4. buildChallengeFileIndex with excludeInternalLogs & cleanResetPass hides internal logs and Pass 1 files from initial prompt
     const p2Index = buildChallengeFileIndex(chDir, { excludeInternalLogs: true, cleanResetPass: 2 });
     assert.match(p2Index, /ro\/app\.py/);
     assert.match(p2Index, /workers\/s1-p2-w1\/out\.txt/);

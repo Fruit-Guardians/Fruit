@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isCleanIsolatedPath, isHarnessInternalRef } from "./collab_mailbox.js";
+import { isHarnessInternalRef } from "./collab_mailbox.js";
 import { scanJsonlFile } from "./jsonl_stream.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import type { ChallengeStateStore } from "./state_store.js";
@@ -69,11 +69,8 @@ export function readSafeFocusAttachments(
     }
     if (candidate !== rootResolved && !candidate.startsWith(rootResolved + path.sep)) continue;
     const relPath = path.relative(rootResolved, candidate);
-    // 始终禁止通过 focus_paths 窥探内部控制凭据与底层遥测；clean 模式下额外物理隔离兄弟 workers/、.pinwhy/、mailbox.jsonl 与同僚产物
+    // Layer 1 始终禁止通过 focus_paths 窥探内部控制凭据、底层账本与遥测日志
     if (isHarnessInternalRef(rootResolved, relPath)) continue;
-    if (opts.blockPeerWorkers && isCleanIsolatedPath(rootResolved, relPath)) {
-      continue;
-    }
     try {
       const st = fs.statSync(candidate);
       if (!st.isFile()) continue;

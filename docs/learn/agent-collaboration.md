@@ -119,7 +119,7 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
 | 模式 | 团队花名册可见 | 允许 `send_message` 目标 | 接收队友消息 | 共享任务板 | 磁盘隔离 | 适用场景 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`team`**（协作队友） | 是 | `"lead"` / 任意 `team` 队友 ID / `"all"` | 是 | 读写（查看/更新/认领 `claimable`） | 正常共享只读 `ro/` 与 `artifacts/` | 多模块联调、源码分析↔动态验证双向配合、分支接力 |
-| **`clean`**（洁净室） | 否 | **仅限 `"lead"`**（L0 物理拦截其他目标） | 否（物理屏蔽队友群聊与广播） | 否 | 物理隔离兄弟 `workers/*`、`.pinwhy/`、`mailbox.jsonl`、运行日志与既往叙事产物 | 独立视角复核、反确认偏误、避免先验污染 |
+| **`clean`**（洁净室） | 否 | **仅限 `"lead"`**（L0 物理拦截其他目标） | 否（物理屏蔽队友群聊与广播） | 否 | 空白上下文起步、不灌 `.pinwhy/` 假说；遵守统一 Layer 1 内部文件禁读与 Layer 2 仅写自身 `workerDir`，可只读查阅 Lead 交办的客观文件（[ADR-0016](../adr/0016-orthogonal-isolation-without-clean-read-jail.md)） | 独立视角复核、反确认偏误、避免先验与群聊污染 |
 | **`read_only: true`**（能力修饰符，可叠加 `clean`/`team`） | 同底层模式 | 同底层模式 | 同底层模式 | 仅 `team` 可用 | 物理裁剪为只读工具面（`read/grep/find/ls + send_message`），不注册 `bash/write/edit/pty/codemode`，且 `env-and-scope-guard.ts` 二次硬拦截写/执行调用 | 多路并行源码/配置/日志审计、零副作用深度只读调研，输出 4 锚点报告供 Lead 增量先验后信（Verify-Before-Trust） |
 
 ### 5.2 持久化消息契约（`challengeDir/mailbox.jsonl`）

@@ -57,7 +57,7 @@
 2. **三层安全边界（Fail-Closed / Deny Overrides）**
    - **Layer 1（不可关闭的运行时安全底线，`scope_policy.ts`）**：任何模式下均不可关闭——强制拦截 L0 本地代理端口、控制面密钥变量、`.control/` 目录读取（含符号链接穿越）、云元数据端点与本机代理 Fake-IP；同时放行其他 `127.0.0.1:<高位端口>` 用于本地隧道/调试。
    - **Layer 2（环境约束，默认保守全开）**：拦截 Docker 默认网关（`.1`/`.254`）、宿主机管理端口（`2375`/`2376`/`6443`/`10250`）与评测平台 API（`/api/v1/ranges`、`.tsecbench.gw`）。
-   - **Layer 3（显式授权与禁止名单）**：`extraForbidden` 永远优先于 `allowedHosts`（Deny Overrides）；`advisor` 与文件查阅型判断 Agent（`evidence_index.ts`）严格限制在 `challengeDir` 内且封锁 `.control/`；`clean` 模式 Worker 额外物理隔离兄弟 `workers/<other>` 与 `.pinwhy/`。
+   - **Layer 3（显式授权与禁止名单 + 并发写隔离）**：`extraForbidden` 永远优先于 `allowedHosts`（Deny Overrides）；`advisor` 与文件查阅型判断 Agent（`evidence_index.ts`）严格限制在 `challengeDir` 内且封锁 Layer 1 内部文件（`.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/`）；所有 Worker 统一遵守并发写隔离（`isPeerWorkerWritePath` 仅可写自身 `workerDir`），`clean` 模式通过空白上下文与单线信箱实现认知去锚定，不设队友间文件系统读监狱（见 `ADR-0016`）。
 3. **证据门槛与终态权威分离（Evidence Gate & Acceptance Authority）**
    - 没有真实证据支撑的 `fact` 或 `dead` 写入必须由 `verifier_gate.ts` 降级或拦截（包括 Reasoner 关停假设必须统一走 `ChallengeStateStore.retireHypothesis()`，严禁绕过门禁裸调 `patchNode`）。
    - **外部验收唯一权威与自主进展裁决**：模型声明（如 `Reasoner action="done"`）永远不能覆盖平台外部验收结果，未拿齐 Flag 时不得跳过 Pass 2 兜底；波次进展由判断 Agent（`reasoner.ts`）基于客观文件索引自主调用只读工具核验并输出 `progress_verdict`（取代机械 `goalScore` / `poc` 文件名加分），同时保留 `knowledgeScore` 与 `goalScore` 解耦不变量。

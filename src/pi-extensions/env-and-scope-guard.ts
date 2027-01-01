@@ -16,12 +16,11 @@ import { checkProcessKillCommand } from "../kernel/process_isolation.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
-  hasPeerIsolatedCommandReference,
   isCrossRunIsolatedPath,
   isHarnessInternalPath,
   isHostHomeEscapedPath,
   isKernelWriteProtectedPath,
-  isPeerIsolatedFilePath,
+  isPeerWorkerWritePath,
 } from "../kernel/scope_policy.js";
 import {
   callInternal,
@@ -185,12 +184,8 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         reason: `[ReadOnly BLOCKED] Tool '${event.toolName}' is disabled for read-only research teammates. Use read/grep/find/ls and report exact path:line anchors to Lead.`,
       };
     }
-    // Pass 2 洁净重置 Lead 仅隔离历史 Pass 目录与叙事，允许查看本 Pass 下属 Worker 产物；clean 队友严格锁死自身目录
-    const samePassPrefix =
-      cfg.collabRole === "lead" ? (/^(s\d+-p\d+-)/i.exec(cfg.workerId)?.[1] ?? undefined) : undefined;
-
-    // Layer 1 不可关闭底线：所有模式下均禁止通过 write/edit 越界修改其他 run、只读输入 ro/、L0 独占状态/控制文件，
-    // 且 clean 模式下同步封锁兄弟/历史 Pass 工作区写入
+    // Layer 1 不可关闭底线：所有模式下均禁止通过 write/edit 越界修改其他 run、只读输入 ro/、L0 独占状态/控制文件；
+    // Layer 2 并发写隔离（所有 Worker 统一生效）：仅允许写入自己的 workerDir，杜绝并发覆盖兄弟目录或 artifacts/
     if (event.toolName === "write" || event.toolName === "edit") {
       const inp = event.input as Record<string, unknown>;
       const targetPath = typeof inp.path === "string" ? inp.path : "";
@@ -227,19 +222,15 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
           reason: `[ScopeGuard BLOCKED] Modifying read-only challenge inputs (ro/) or L0 harness/state files (.control/, .pinwhy/, assets.json, mailbox.jsonl, trace.jsonl, llm_proxy.jsonl, .pi-sessions/, .pi-agent/) is strictly forbidden; write only inside your assigned worker directory.`,
         };
       }
-      if (
-        cfg.isolatePeerWorkers &&
-        targetPath &&
-        isPeerIsolatedFilePath(targetPath, cfg.challengeDir, cfg.workerDir, { allowWorkerPrefix: samePassPrefix })
-      ) {
+      if (targetPath && isPeerWorkerWritePath(targetPath, cfg.challengeDir, cfg.workerDir)) {
         void callInternal(cfg, "/internal/asset", "POST", {
           kind: "telemetry_guard",
-          guard: "clean_isolation_block",
+          guard: "peer_write_block",
           detail: targetPath.slice(0, 80),
         });
         return {
           block: true,
-          reason: `[CleanContext BLOCKED] Writing into peer/prior-pass workspaces or isolated artifacts is forbidden in clean mode; write only inside your own workspace.`,
+          reason: `[WriteIsolation BLOCKED] Writing into another worker's directory or shared artifacts/ is forbidden to prevent concurrent overwrite conflicts; write only inside your own workspace.`,
         };
       }
     }
@@ -281,23 +272,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         });
         return {
           block: true,
-          reason: `[ScopeGuard BLOCKED] Accessing internal harness files (.control/, trace.jsonl, llm_proxy.jsonl, .pi-sessions/, .pi-agent/) is strictly forbidden (Platform runtime baseline, NOT target defense — do not attempt to bypass).`,
-        };
-      }
-      // clean 独立上下文模式下的统一物理权限隔离（覆盖兄弟/历史 Pass workers/、.pinwhy/、mailbox.jsonl 与既有叙事产物）
-      if (
-        cfg.isolatePeerWorkers &&
-        targetPath &&
-        isPeerIsolatedFilePath(targetPath, cfg.challengeDir, cfg.workerDir, { allowWorkerPrefix: samePassPrefix })
-      ) {
-        void callInternal(cfg, "/internal/asset", "POST", {
-          kind: "telemetry_guard",
-          guard: "clean_isolation_block",
-          detail: targetPath.slice(0, 80),
-        });
-        return {
-          block: true,
-          reason: `[CleanContext BLOCKED] Peer/prior-pass workspaces, .pinwhy/, mailbox.jsonl, and prior-agent artifacts are isolated in clean mode; inspect ro/ or your own workspace.`,
+          reason: `[ScopeGuard BLOCKED] Accessing internal harness files (.control/, .pinwhy/, mailbox.jsonl, trace.jsonl, llm_proxy.jsonl, .pi-sessions/, .pi-agent/) is strictly forbidden (Platform runtime baseline, NOT target defense — do not attempt to bypass).`,
         };
       }
       if (event.toolName === "read" && targetPath) {
@@ -338,24 +313,6 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       return {
         block: true,
         reason: `[CrossRun BLOCKED] Commands referencing other run/challenge directories or /proc/<pid>/(cwd|root|environ|cmdline|fd) are strictly forbidden (Layer 1 runtime baseline, NOT target defense — do not attempt to bypass).`,
-      };
-    }
-
-    if (
-      cfg.isolatePeerWorkers &&
-      hasPeerIsolatedCommandReference(commandToInspect, cfg.workerId, {
-        challengeDir: cfg.challengeDir,
-        allowWorkerPrefix: samePassPrefix,
-      })
-    ) {
-      void callInternal(cfg, "/internal/asset", "POST", {
-        kind: "telemetry_guard",
-        guard: "clean_isolation_block",
-        detail: commandToInspect.slice(0, 80),
-      });
-      return {
-        block: true,
-        reason: `[CleanContext BLOCKED] Peer/prior-pass workspaces, .pinwhy/, .control/, mailbox.jsonl, and prior-agent artifacts cannot be accessed in clean mode; work independently from ro/ and your own workspace.`,
       };
     }
 

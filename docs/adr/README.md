@@ -21,6 +21,7 @@
 | [0013](0013-honest-budget-window-and-semantic-critic-gate.md) | 移除正则里程碑与单旗隐式续命，改为诚实单窗与语义静默门控 Critic | Accepted | `src/kernel/attempt_control.ts`, `src/kernel/task_session.ts`, `src/pi-extensions/flag-sniffer.ts`, `src/strategy/critic.ts`, `src/strategy/team.ts` |
 | [0014](0014-native-in-session-compaction-over-mid-turn-abort.md) | 以 Pi 原生同会话压缩取代半空中 `CTX-RESET abort` 硬杀 | Accepted | `src/kernel/compaction_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/task_session.ts` |
 | [0015](0015-domain-neutral-prompt-and-progressive-playbooks.md) | 去静态领域猜桶强灌，改为中性底座、按需参考卡片与物理客观工具表 | Accepted | `src/kernel/mission_accounting.ts`, `src/kernel/scope_cross_run.ts`, `src/strategy/pacing.ts`, `src/strategy/preflight/capabilities.ts` |
+| [0016](0016-orthogonal-isolation-without-clean-read-jail.md) | 废除 `clean` 文件系统读监狱，拆分为三层正交隔离边界 | Accepted | `src/kernel/scope_policy.ts`, `src/kernel/collab_mailbox.ts`, `src/pi-extensions/env-and-scope-guard.ts` |
 
 ---
 
