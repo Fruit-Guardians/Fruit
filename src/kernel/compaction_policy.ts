@@ -33,7 +33,7 @@ export const DEFAULT_MAX_COMPACTIONS_PER_SESSION = 8;
  */
 export const SECURITY_COMPACTION_INSTRUCTIONS = [
   "This is an autonomous security engineering / penetration testing / code audit session.",
-  "Keep the entire checkpoint summary concise and bullet-dense (<= 1,500 words / <= 6,000 chars). NEVER re-copy the full challenge description, repository origin/credits, host CLI/Python package inventory, or skill methodology text (those remain persisted outside the conversation).",
+  "Keep the entire checkpoint summary concise and bullet-dense (<= 1,500 words / <= 6,000 chars). NEVER re-copy the full challenge description, repository origin/credits, full host CLI/Python package inventory, or skill methodology text (only keep exact non-default interpreter paths or specialized tools actively needed for next steps).",
   "Preserve EXACT technical anchors verbatim: file paths with line ranges (`path:start-end`), URLs/endpoints, ports, verified credentials/cookies/tokens, binary offsets/gadgets, crypto parameters, PoC commands, reusable script paths, and archived artifact pointers (`artifacts/...`).",
   "Under Blocked / Key Decisions, preserve explicitly ruled-out dead ends WITH the exact condition/scope tested so they are NEVER blindly retried.",
   "Keep strict temporal separation between what is ALREADY VERIFIED/DONE versus what is IN PROGRESS versus the SINGLE NEXT CONCRETE ACTION—never re-list completed steps as pending.",

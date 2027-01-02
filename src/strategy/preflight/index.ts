@@ -32,7 +32,8 @@ const PREFLIGHT_TIMEOUT_MS = 25_000;
 const ROOT_HTTP_PROBE_TIMEOUT_MS = 4_000;
 const SCRIPT_MAP_PROBE_TIMEOUT_MS = 3_000;
 const MAX_SCRIPT_MAP_PROBE_BYTES = 2 * 1024 * 1024;
-const MAX_BRIEFING_BYTES = 1800;
+// 为多域实测工具表 + 中文题面 + ro/ 解包笔记预留充足空间，避免 Environment: 行挤掉尾部附件清单
+const MAX_BRIEFING_BYTES = 2400;
 const MAX_BRIEFING_DESC_CHARS = 600;
 
 const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar|jar|war|apk|ipa|wasm|elf|bin|py|pkl|js\.map)$/i;

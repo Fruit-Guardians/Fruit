@@ -24,7 +24,8 @@ import flagSniffer, {
   isStructurallyValidFlag,
   rankFlagCandidates,
 } from "../src/pi-extensions/flag-sniffer.js";
-import outputAndPacing, { shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
+import { splitTrustedL0Footer } from "../src/pi-extensions/common.js";
+import outputAndPacing, { buildEnvHintForToolError, shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
@@ -1142,4 +1143,53 @@ test("pi-extensions pipeline preserves image blocks, keeps FLAG/EXACT-LOOP foote
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("buildEnvHintForToolError surfaces alt Python runners and installed CLI equivalents only on real errors, and [ENV HINT] stays in trusted L0 footer", () => {
+  const resolver = {
+    findPythonRunnerForModule: (mod: string) =>
+      mod === "ddddocr" ? "python3.14" : mod === "badsecrets" ? "/home/user/.local/share/fruit-tools/venv/bin/python3" : null,
+    isBinExecutable: (bin: string) => bin === "objdump" || bin === "r2" || bin === "ffuf",
+  };
+
+  // 1. Silent on normal output or non-shell tools
+  assert.equal(buildEnvHintForToolError("bash", "HTTP/1.1 200 OK", resolver), null);
+  assert.equal(
+    buildEnvHintForToolError("read", "ModuleNotFoundError: No module named 'ddddocr'", resolver),
+    null,
+  );
+
+  // 2. ModuleNotFoundError -> exact alt Python runner hint
+  const modHint = buildEnvHintForToolError(
+    "bash",
+    "Traceback (most recent call last):\n  File \"<string>\", line 1\nModuleNotFoundError: No module named 'ddddocr.core'",
+    resolver,
+  );
+  assert.match(modHint ?? "", /^\[ENV HINT\] Python module 'ddddocr' is installed under python3\.14/);
+
+  // 3. Unknown module stays silent (zero false hints)
+  assert.equal(
+    buildEnvHintForToolError("bash", "ModuleNotFoundError: No module named 'nonexistent_pkg_xyz'", resolver),
+    null,
+  );
+
+  // 4. Missing CLI -> only genuinely installed equivalent(s)
+  const cliHint = buildEnvHintForToolError(
+    "bash",
+    "bash: line 1: readelf: command not found",
+    resolver,
+  );
+  assert.equal(cliHint, "[ENV HINT] 'readelf' is unavailable on this host; installed alternative(s): objdump, r2");
+
+  const fuzzHint = buildEnvHintForToolError(
+    "pty",
+    "/bin/sh: 1: gobuster: not found",
+    resolver,
+  );
+  assert.equal(fuzzHint, "[ENV HINT] 'gobuster' is unavailable on this host; installed alternative(s): ffuf");
+
+  // 5. splitTrustedL0Footer treats [ENV HINT] as a trusted L0 control footer (outside untrusted tool body)
+  const split = splitTrustedL0Footer(`error body\n\n${modHint}`);
+  assert.equal(split.body, "error body");
+  assert.match(split.footer, /\[ENV HINT\]/);
 });

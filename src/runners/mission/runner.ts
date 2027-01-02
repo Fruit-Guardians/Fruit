@@ -19,6 +19,7 @@ import { runTaskSession } from "../../kernel/task_session.js";
 import type { Challenge, ProfileConfig, StrategyHooks } from "../../kernel/types.js";
 import type { LogLevel } from "../../kernel/ui.js";
 import { buildMissionSystemPrompt, buildMissionTeamLeadSystemPrompt } from "../../strategy/mission_prompt.js";
+import { formatDomainToolsForBriefing, probeToolCapabilities } from "../../strategy/preflight/capabilities.js";
 import { persistMissionArtifacts } from "./report.js";
 import type {
   FindingConfidence,
@@ -235,11 +236,16 @@ export async function runSecurityMission(
     offlineProxyPort = await offlineGuard.start();
   }
 
+  const caps = probeToolCapabilities();
+  const envParts = formatDomainToolsForBriefing(spec.domain, caps, {
+    hasNetworkTargets: spec.targets.length > 0,
+  });
   const briefing = [
     `Mission Goal: ${spec.goal}`,
     `Authorized Targets: ${spec.targets.length > 0 ? spec.targets.join(", ") : "(local repository audit only)"}`,
     `Explicit Allowed Hosts: ${spec.allowedHosts.length > 0 ? spec.allowedHosts.join(", ") : "(none — offline repo audit)"}`,
     ...(spec.deniedHosts.length > 0 ? [`Explicitly Denied Hosts (Deny Overrides): ${spec.deniedHosts.join(", ")}`] : []),
+    ...(envParts.length > 0 ? [`Environment: ${envParts.join(" | ")}`] : []),
     ...(stagedRepoRel ? [`Read-Only Staged Codebase: ${stagedRepoRel} (inside ${store.roDir})`] : []),
     "Use record_finding(...) whenever you confirm a real vulnerability with first-hand evidence.",
   ].join("\n");

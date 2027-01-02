@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { PacingAndSyncResponse } from "../kernel/types.js";
@@ -365,10 +367,171 @@ export class SleepPollingTracker {
   }
 }
 
+const MODULE_NOT_FOUND_RE = /ModuleNotFoundError:\s*No module named ['"]([A-Za-z_][A-Za-z0-9_.]*)['"]/;
+const CMD_NOT_FOUND_RE =
+  /(?:^|\n)(?:(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|a)?sh:\s*(?:line\s+\d+:\s*|\d+:\s*)?)?([A-Za-z0-9_.+-]+):\s*(?:command not found|not found)\b/i;
+
+/** 常见跨平台/同类等价 CLI 兜底表（仅当目标命令确实缺失且备选命令真实存在于 PATH 时触发提示） */
+const CLI_EQUIVALENTS: Record<string, string[]> = {
+  readelf: ["greadelf", "llvm-readelf", "objdump", "r2", "rizin"],
+  rizin: ["r2"],
+  r2: ["rizin"],
+  radare2: ["rizin", "r2"],
+  ldd: ["otool", "objdump"],
+  gdb: ["lldb"],
+  lldb: ["gdb"],
+  tshark: ["tcpdump"],
+  python: ["python3"],
+  md5sum: ["md5", "openssl"],
+  sha256sum: ["shasum", "openssl"],
+  unrar: ["7z"],
+  unar: ["7z"],
+  ncat: ["nc", "socat"],
+  netcat: ["nc", "socat"],
+  gobuster: ["ffuf"],
+  feroxbuster: ["ffuf"],
+  dirsearch: ["ffuf"],
+  wfuzz: ["ffuf"],
+};
+
+export interface EnvHintResolver {
+  findPythonRunnerForModule: (modName: string) => string | null;
+  isBinExecutable: (binName: string) => boolean;
+}
+
+function defaultFindExecutable(bin: string): string | null {
+  if (path.isAbsolute(bin)) {
+    try {
+      fs.accessSync(bin, fs.constants.X_OK);
+      return bin;
+    } catch {
+      return null;
+    }
+  }
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    const cand = path.join(dir, bin);
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      return cand;
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+function createDefaultEnvHintResolver(): EnvHintResolver {
+  const modCache = new Map<string, string | null>();
+  const binCache = new Map<string, boolean>();
+  let cachedRunners: string[] | null = null;
+
+  const getPythonRunners = (): string[] => {
+    if (cachedRunners) return cachedRunners;
+    const home = os.homedir();
+    const fruitVenvPy = home ? path.join(home, ".local", "share", "fruit-tools", "venv", "bin", "python3") : "";
+    const raw = [
+      ...(fruitVenvPy ? [fruitVenvPy] : []),
+      "python3.14",
+      "python3.13",
+      "python3.12",
+      "python3.11",
+      "python3",
+    ];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const cand of raw) {
+      const resolved = defaultFindExecutable(cand);
+      if (!resolved) continue;
+      let real = resolved;
+      try {
+        real = fs.realpathSync(resolved);
+      } catch {
+        // keep resolved
+      }
+      if (seen.has(real)) continue;
+      seen.add(real);
+      out.push(cand);
+    }
+    cachedRunners = out;
+    return out;
+  };
+
+  return {
+    findPythonRunnerForModule(modName: string): string | null {
+      if (modCache.has(modName)) return modCache.get(modName) ?? null;
+      for (const py of getPythonRunners()) {
+        try {
+          const out = execFileSync(
+            py,
+            ["-c", "import importlib.util,sys; print('1' if importlib.util.find_spec(sys.argv[1]) else '0')", modName],
+            { encoding: "utf-8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"] },
+          ).trim();
+          if (out === "1") {
+            modCache.set(modName, py);
+            return py;
+          }
+        } catch {
+          // continue checking remaining Python runners
+        }
+      }
+      modCache.set(modName, null);
+      return null;
+    },
+    isBinExecutable(binName: string): boolean {
+      if (binCache.has(binName)) return binCache.get(binName) === true;
+      const ok = defaultFindExecutable(binName) !== null;
+      binCache.set(binName, ok);
+      return ok;
+    },
+  };
+}
+
+/**
+ * 撞墙瞬间精准递刀（零平时开销、零 KV-Cache 破坏）：
+ * - 仅当 `bash`/`pty` 输出真实出现 `ModuleNotFoundError` 或 `command not found` 时惰性触发；
+ * - 若缺失 Python 模块实际安装在本机其他解释器（如 `python3.14` 或免 sudo `fruit-tools/venv`）中，
+ *   或缺失 CLI 在本机装有明确同类等价工具，立即返回 1 行 `[ENV HINT]` 追加至可信尾部，避免模型长程遗忘或误判没装。
+ */
+export function buildEnvHintForToolError(
+  toolName: string,
+  rawBody: string,
+  resolver: EnvHintResolver,
+): string | null {
+  if (toolName !== "bash" && toolName !== "pty") return null;
+  if (!rawBody.includes("No module named") && !rawBody.includes("not found")) return null;
+
+  const modMatch = MODULE_NOT_FOUND_RE.exec(rawBody);
+  if (modMatch?.[1]) {
+    const topMod = modMatch[1].split(".")[0];
+    if (topMod && /^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(topMod)) {
+      const runner = resolver.findPythonRunnerForModule(topMod);
+      if (runner) {
+        return `[ENV HINT] Python module '${topMod}' is installed under ${runner} — retry using: ${runner} ...`;
+      }
+    }
+  }
+
+  const cmdMatch = CMD_NOT_FOUND_RE.exec(rawBody);
+  if (cmdMatch?.[1]) {
+    const missingBin = path.basename(cmdMatch[1]);
+    const candidates = CLI_EQUIVALENTS[missingBin];
+    if (candidates) {
+      const installed = candidates.filter((alt) => alt !== missingBin && resolver.isBinExecutable(alt));
+      if (installed.length > 0) {
+        return `[ENV HINT] '${missingBin}' is unavailable on this host; installed alternative(s): ${installed.join(", ")}`;
+      }
+    }
+  }
+
+  return null;
+}
+
 export default function outputAndPacing(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
   let stepCounter = cfg ? resolveNextArtifactStepOffset(path.join(cfg.artifactsDir, cfg.workerId)) : 0;
   const sleepTracker = new SleepPollingTracker();
+  const envHintResolver = createDefaultEnvHintResolver();
   let pendingPacingHint: string | null = null;
 
   pi.on("tool_call", async (event) => {
@@ -451,6 +614,10 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
     if (pendingPacingHint) {
       footerLines.push(pendingPacingHint);
       pendingPacingHint = null;
+    }
+    const envHint = buildEnvHintForToolError(event.toolName, rawBody, envHintResolver);
+    if (envHint) {
+      footerLines.push(envHint);
     }
     if (upstreamFooter) {
       footerLines.push(upstreamFooter.replace(/^\n+/, ""));
