@@ -41,7 +41,7 @@
 
 ## 工具清单单一事实源（`config/tools.yaml`）
 
-Fruit 全部可探测 CLI、Python 库、唯一保留的无头浏览器助手 `tools/browse.py`、跨平台字典目录与 `doctor` 的 Tier 1 能力缺口规则统一在 [config/tools.yaml](../../config/tools.yaml) 中维护：
+Fruit 全部可探测 CLI、Python 库、唯一保留的无头浏览器助手 `src/tools/browse.py`、跨平台字典目录与 `doctor` 的 Tier 1 能力缺口规则统一在 [config/tools.yaml](../../config/tools.yaml) 中维护：
 - **分级准入**：`tier: 1` 为模型离线无法手搓的引擎/离线权重/框架知识库/协议栈，`tier: 2` 为每类只留 1 个的高频标准 CLI/库；每条均记录 `why` 与 `hosted` 边界（`why` 绝不灌入 LLM Prompt）。
 - **三处联动**：`src/strategy/preflight/capabilities.ts`（运行时探测、Verified-or-Hidden 冲突过滤、多 Python 差集与 Tier 1 优先排序）、`scripts/setup_tools.sh`（跨平台零 `sudo`、零 `/opt` 安装到 `~/.local`）与 `tests/state_and_graph.test.ts`（`hosted: true` 条目与 `docker/Dockerfile.hosted` 静态防漂移校验）全部直接消费此文件。
 

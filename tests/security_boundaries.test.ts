@@ -685,21 +685,21 @@ test("Hardening regression: host $HOME read/write isolation, client-IP spoof hea
     fs.mkdirSync(wDir, { recursive: true });
     fs.mkdirSync(siblingCh, { recursive: true });
 
-    // 1. Host $HOME isolation blocks reading/writing host user dirs while allowing challengeDir, tools/ (read-only), and /tmp
+    // 1. Host $HOME isolation blocks reading/writing host user dirs while allowing challengeDir, src/tools/ (read-only), and /tmp
     const home = os.homedir();
     const hostSecretPath = path.join(home, ".ssh", "id_rsa");
     const hostTemplatesPath = path.join(home, "nuclei-templates", "sample.yaml");
-    const toolsReadPath = path.resolve("tools", "browse.py");
-    const skillsReadPath = path.resolve("skills", "web.md");
+    const toolsReadPath = path.resolve("src", "tools", "browse.py");
+    const skillsReadPath = path.resolve("src", "skills", "web.md");
     assert.equal(isHostHomeEscapedPath(hostSecretPath, chDir, wDir, { allowToolsDir: true }), true);
     assert.equal(isHostHomeEscapedPath(hostTemplatesPath, chDir, wDir, { allowToolsDir: true }), true);
     assert.equal(isHostHomeEscapedPath("~/.claude/skills/foo.md", chDir, wDir, { allowToolsDir: true }), true);
     assert.equal(isHostHomeEscapedPath(path.join(chDir, "ro", "app.py"), chDir, wDir, { allowToolsDir: true }), false);
     assert.equal(isHostHomeEscapedPath("/tmp/scratch.py", chDir, wDir, { allowToolsDir: true }), false);
     assert.equal(isHostHomeEscapedPath(toolsReadPath, chDir, wDir, { allowToolsDir: true }), false);
-    assert.equal(isHostHomeEscapedPath(toolsReadPath, chDir, wDir, { allowToolsDir: false }), true, "Workers must NEVER write into Fruit tools/");
-    assert.equal(isHostHomeEscapedPath(skillsReadPath, chDir, wDir, { allowToolsDir: true }), false, "Read-only tools may inspect Fruit on-demand skills/");
-    assert.equal(isHostHomeEscapedPath(skillsReadPath, chDir, wDir, { allowToolsDir: false }), true, "Workers must NEVER write into Fruit skills/");
+    assert.equal(isHostHomeEscapedPath(toolsReadPath, chDir, wDir, { allowToolsDir: false }), true, "Workers must NEVER write into Fruit src/tools/");
+    assert.equal(isHostHomeEscapedPath(skillsReadPath, chDir, wDir, { allowToolsDir: true }), false, "Read-only tools may inspect Fruit on-demand src/skills/");
+    assert.equal(isHostHomeEscapedPath(skillsReadPath, chDir, wDir, { allowToolsDir: false }), true, "Workers must NEVER write into Fruit src/skills/");
 
     // Symlink inside workerDir pointing to host $HOME must also be blocked
     const homeLink = path.join(wDir, "escape-home");

@@ -43,8 +43,8 @@ export interface OsSandboxSpec {
 }
 
 const FRUIT_REPO_ROOT = resolveNearestRealPath(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.."));
-const FRUIT_TOOLS_DIR = resolveNearestRealPath(path.join(FRUIT_REPO_ROOT, "tools"));
-const FRUIT_SKILLS_DIR = resolveNearestRealPath(path.join(FRUIT_REPO_ROOT, "skills"));
+const FRUIT_TOOLS_DIR = resolveNearestRealPath(path.join(FRUIT_REPO_ROOT, "src/tools"));
+const FRUIT_SKILLS_DIR = resolveNearestRealPath(path.join(FRUIT_REPO_ROOT, "src/skills"));
 
 /** `$HOME` 下允许按只读挂载的已知安全工具链顶层子目录白名单（严禁挂载 `.ssh`/`.aws`/`.gnupg`/`.kube`/`.config`） */
 const SAFE_HOME_TOOL_SUBDIRS = new Set([

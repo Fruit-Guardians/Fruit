@@ -31,7 +31,7 @@ bash scripts/package_hosted.sh fruit-hosted:v0.3.0
 
 ## 镜像内自动化行为（`docker/Dockerfile.hosted` + `docker/entrypoint.sh`）
 
-- `.dockerignore` 排除 `studio/`、`runs/`、`node_modules/`、`dist/`、`.env*`、`*.tar.gz`、`*.ovpn` 与 `.git/`；`Dockerfile.hosted` 仅显式 `COPY` 运行必需的 `src/`、`vendor/pinwhy-core/`、`skills/`、`config/`、`tools/` 与 `docker/entrypoint.sh`（不打入 `tests/` 与 `docs/`）。
+- `.dockerignore` 排除 `studio/`、`runs/`、`node_modules/`、`dist/`、`.env*`、`*.tar.gz`、`*.ovpn` 与 `.git/`；`Dockerfile.hosted` 仅显式 `COPY` 运行必需的 `src/`（内含 `src/skills/`）、`vendor/pinwhy-core/`、`config/`、`src/tools/` → `/opt/tools` 与 `docker/entrypoint.sh`（不打入 `tests/` 与 `docs/`）。
 - 构建阶段先 `npm ci --include=dev` 编译 TypeScript，再 `npm prune --omit=dev` 剥离开发依赖。
 - 运行时 `TSECBENCH_HOSTED=true` 会自动：
   1. 在 `entrypoint.sh` 追加 `NO_PROXY=.tsecbench.gw,127.0.0.1,localhost` 与 `FRUIT_PLAYWRIGHT_NO_SANDBOX=true`；

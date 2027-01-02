@@ -198,7 +198,7 @@ test("LM-2: SharedTaskBoard terminal done/abandoned syncs verified evidence to P
   assert.doesNotMatch(block, /Unanchored abandoned branch/);
 });
 
-test("LM-3: P0 bash/pty guard blocks $HOME and runs-parent ancestor traversal while preserving awk ~ and tools/skills access", () => {
+test("LM-3: P0 bash/pty guard blocks $HOME and runs-parent ancestor traversal while preserving awk ~ and src/tools/skills access", () => {
   const tmp = makeTempDir("fruit-sec-ancestor-");
   const runsRoot = path.join(tmp, "runs");
   const runDir = path.join(runsRoot, "run-ab");
@@ -218,7 +218,7 @@ test("LM-3: P0 bash/pty guard blocks $HOME and runs-parent ancestor traversal wh
   assert.equal(hasCrossRunIsolationViolation("awk '$1 ~ /foo/ {print $2}' data.txt", chDir, wDir, runDir), false);
   assert.equal(hasCrossRunIsolationViolation("find /tmp -maxdepth 1 -name 'probe*'", chDir, wDir, runDir), false);
   assert.equal(hasCrossRunIsolationViolation(`cd ${chDir} && ls -la ro/`, chDir, wDir, runDir), false);
-  assert.equal(hasCrossRunIsolationViolation(`cat ${path.resolve("skills/reverse.md")}`, chDir, wDir, runDir), false);
+  assert.equal(hasCrossRunIsolationViolation(`cat ${path.resolve("src/skills/reverse.md")}`, chDir, wDir, runDir), false);
 });
 
 test("LM-4: Live Pinwhy projects into Compaction (deduping redundant scope), team-mode spawn, and Rewind — and is STRICTLY omitted from clean-mode spawn", () => {

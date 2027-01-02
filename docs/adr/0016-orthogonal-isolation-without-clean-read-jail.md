@@ -19,7 +19,7 @@
 
 1. **Layer 1 · 统一内核与安全洁净室（读 + 写 + bash，所有 Worker 永不可关）**：
    - 将 `.pinwhy/` 与 `mailbox.jsonl` 正式并入统一的 `isHarnessInternalPath`、`isHarnessInternalRef` 与 `HARNESS_INTERNAL_CMD_RE`；
-   - 无论 `team` 还是 `clean` 模式，均物理禁止直读或篡改 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/`、`.pi-agent/`，以及跨 run、宿主机 `$HOME`（除只读 `tools/`、`skills/`）与写保护 `ro/`、`assets.json`。
+   - 无论 `team` 还是 `clean` 模式，均物理禁止直读或篡改 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/`、`.pi-agent/`，以及跨 run、宿主机 `$HOME`（除只读 `src/tools/`、`src/skills/`）与写保护 `ro/`、`assets.json`。
 2. **Layer 2 · 统一并发写隔离（`isPeerWorkerWritePath`，对齐 Cognition / Worktree）**：
    - 对**所有 Worker** 统一禁止 `write`/`edit` 落入其他 Worker 的 `workers/<other>/` 或 `artifacts/` 目录，仅允许在自己的 `workerDir` 内自由写入（`read_only=true` 队友继续物理剥离写工具），彻底杜绝并发覆盖冲突。
 3. **Layer 3 · `mode="clean"` 回归纯粹的认知与通信隔离（对齐 Claude Code / Anthropic Research）**：

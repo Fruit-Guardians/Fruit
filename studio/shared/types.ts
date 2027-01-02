@@ -1,6 +1,6 @@
 /**
  * Fruit Studio 跨前后端共享的数据契约（防御性只读协议）。
- * 严格面向磁盘落盘文件（runs/*、skills/*.md、config/profiles.yaml），
+ * 严格面向磁盘落盘文件（runs/*、src/skills/*.md、config/profiles.yaml），
  * 不依赖也不引用 Fruit 内核源码，确保内核独立升级时面板零侵入、向前兼容。
  */
 

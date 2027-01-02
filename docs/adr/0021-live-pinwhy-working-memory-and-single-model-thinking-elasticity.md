@@ -42,7 +42,7 @@
    - **冷辅助调用有界且按协议关闭思考（`model_profile.ts` + `compaction_policy.ts` + `conclude.ts`）**：
      - `SECURITY_COMPACTION_INSTRUCTIONS` 通用约束摘要篇幅（`<= 1,500` 词 / `<= 6,000` 字符，禁止复抄题面与环境清单）；代理层对 `x-fruit-compaction: 1` 封顶 `8192` tokens 且跳过 `adaptive_tokens` 自动放宽，并在非 DashScope 端点将 Pi 显式发出的 `enable_thinking: false` 镜像到 `chat_template_kwargs.enable_thinking = false`；
      - `warmConclude` 超时/异常时显式 `abort()` 在途 RPC 流防幽灵请求空跑；冷 `fallbackConclude` 使用 `buildColdSummaryRequestParams(modelId, 4096)` 按协议关思考并限长；
-   - **Layer 1 `bash`/`pty` 祖先目录封锁（`scope_cross_run.ts`）**：同步封锁指向 `$HOME`（当前挑战、`tools/`、`skills/` 之外）以及 `runs/` 直接父目录的命令路径，杜绝 `find /home/<user>` / `find $HOME` / `ls ~` 越界扫描。
+   - **Layer 1 `bash`/`pty` 祖先目录封锁（`scope_cross_run.ts`）**：同步封锁指向 `$HOME`（当前挑战、`src/tools/`、`src/skills/` 之外）以及 `runs/` 直接父目录的命令路径，杜绝 `find /home/<user>` / `find $HOME` / `ls ~` 越界扫描。
 
 3. **长程双轮稀疏停滞 Critic（`src/strategy/team.ts`）**
    - Trigger B 异步停滞 Critic 上限由 1 轮提升至最多 **2 轮/Pass**；第 2 轮须等待前序完成且再经历完整轮次（`criticMinTurns`）与时间冷却窗（`criticMinElapsedMs`）且剩余时间充足（`> criticMinRemainingMs`），并天然消费活 Pinwhy 中已沉淀的前序死路与事实；语义判定 `on_track` 仍保持完全静默。

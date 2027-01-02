@@ -13,7 +13,13 @@ import { fileURLToPath } from "node:url";
 import type { ChallengeDomain } from "../kernel/core/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SKILLS_DIR = path.resolve(__dirname, "../../skills");
+// skills 已迁入 src/skills：兼容 tsx 直跑 (src/strategy -> src/skills) 与 tsc 产物 (dist/strategy -> app/src/skills)
+const SKILLS_DIR =
+  [
+    path.resolve(__dirname, "../skills"),
+    path.resolve(__dirname, "../../skills"),
+    path.resolve(__dirname, "../../src/skills"),
+  ].find((p) => fs.existsSync(p)) ?? path.resolve(__dirname, "../skills");
 
 const MAX_SOP_BYTES = 1536;
 // 共享的字节级 Flag 采集规范：单处维护并内嵌于 <operating_principles>，保护前缀缓存且避免游离在 </skills> 之后

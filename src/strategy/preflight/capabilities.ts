@@ -192,7 +192,7 @@ function resolvePythonCandidates(): string[] {
 
 function resolveToolsDir(): string {
   if (fs.existsSync("/opt/tools/browse.py")) return "/opt/tools";
-  return path.join(REPO_ROOT, "tools");
+  return path.join(REPO_ROOT, "src/tools");
 }
 
 function probePythonVersion(pyRunner = "python3"): string | null {

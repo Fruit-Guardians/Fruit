@@ -11,8 +11,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MAX_SYMLINK_HOPS = 40;
-const FRUIT_TOOLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../tools");
-const FRUIT_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../skills");
+const FRUIT_TOOLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../src/tools");
+const FRUIT_SKILLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../src/skills");
 
 /**
  * 将目标路径沿最近存在祖先（含悬空软链！）做真实路径规范化：
@@ -137,7 +137,7 @@ function expandHomePrefix(token: string): string {
 /**
  * 判定文件工具访问路径是否越界逃逸至宿主机用户目录（`$HOME`）内且不在当前挑战目录内：
  * - 允许访问当前 `challengeDir` 内的全部合法路径（仍由 `.control/`、`clean` 与 `cross_run` 守卫把关）；
- * - 仅在只读文件工具（`allowToolsDir: true`）下放行 Fruit 自带只读微传感器目录 `tools/` 与按需参考卡片目录 `skills/`；
+ * - 仅在只读文件工具（`allowToolsDir: true`）下放行 Fruit 自带只读微传感器目录 `src/tools/` 与按需参考卡片目录 `src/skills/`；
  * - 放行 `$HOME` 之外的常规系统/临时路径（如 `/tmp`、`/usr/share`、`/opt`）；
  * - 严防 Worker 通过 `read`/`grep`/`find`/`ls`/`write`/`edit` 翻读或篡改宿主机个人配置、模板库或源码（如 `~/.ssh`、`~/.claude`、`~/Desktop`、`~/nuclei-templates`）。
  */
@@ -326,7 +326,7 @@ export function hasCrossRunIsolationViolation(
     const real = resolveNearestRealPath(resolved);
     if (CROSS_RUN_PROC_RE.test(real)) return !allowRemoteProcPayload;
     if (isPathInsideRoot(real, challengeRoot)) return false;
-    // 放行 Fruit 自带只读 tools/ 与 skills/，与文件工具边界保持单一事实源
+    // 放行 Fruit 自带只读 src/tools/ 与 src/skills/，与文件工具边界保持单一事实源
     if (isPathInsideRoot(real, realToolsDir) || isPathInsideRoot(real, realSkillsDir)) return false;
     if (
       (currentRunDir !== challengeRoot && isPathInsideRoot(real, currentRunDir)) ||

@@ -1069,9 +1069,12 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   }
 
   for (const helper of manifest.helpers) {
-    assert.ok(fs.existsSync(path.resolve("tools", helper.name)), `Helper ${helper.name} must exist in tools/`);
+    assert.ok(fs.existsSync(path.resolve("src/tools", helper.name)), `Helper ${helper.name} must exist in src/tools/`);
     if (helper.hosted) {
-      assert.ok(dockerfileText.includes("COPY --chown=fruit:fruit tools /opt/tools"), "Dockerfile.hosted must copy tools/");
+      assert.ok(
+        dockerfileText.includes("COPY --chown=fruit:fruit src/tools /opt/tools"),
+        "Dockerfile.hosted must copy src/tools to /opt/tools",
+      );
     }
   }
 
