@@ -110,7 +110,14 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
 
       while (!isShuttingDown && !ctx.hasPendingMessages() && bgManager.getActiveCount() > 0) {
         if (cfg) {
-          const pacing = await callInternal<PacingAndSyncResponse>(cfg, "/internal/pacing-and-sync?peek=1", "GET", undefined, 3_000);
+          const activeBg = bgManager.getActiveCount();
+          const pacing = await callInternal<PacingAndSyncResponse>(
+            cfg,
+            `/internal/pacing-and-sync?peek=1&bg_active=${activeBg}`,
+            "GET",
+            undefined,
+            3_000,
+          );
           if (!pacing || pacing.completed || pacing.shouldConclude || pacing.hasExternalWake) {
             return;
           }

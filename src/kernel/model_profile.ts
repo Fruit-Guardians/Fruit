@@ -223,6 +223,80 @@ export function resolveThinkingLevel(
 }
 
 /**
+ * 首字节前跨家族 Fallback 切换请求体适配：
+ * 当主模型（如 deepseek / qwen）切入不同协议族的备用模型（如 gpt-5 / non-thinking）时，
+ * 清理原模型专属的思考参数字段（如 `thinking`、`enable_thinking`、`chat_template_kwargs`），
+ * 防止备用上游因不认识原模型私有思考字段直接返回 HTTP 400。
+ */
+export function adaptChatPayloadForModel(
+  parsed: Record<string, unknown>,
+  targetModelId: string,
+  sourceModelId?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, unknown> {
+  const target = resolveModelReasoningProfile(targetModelId, env);
+  const source = sourceModelId ? resolveModelReasoningProfile(sourceModelId, env) : undefined;
+  const sameFamily =
+    source !== undefined &&
+    source.reasoning === target.reasoning &&
+    source.compat.thinkingFormat === target.compat.thinkingFormat;
+  if (sameFamily) return parsed;
+
+  const hadThinking =
+    parsed.thinking !== undefined ||
+    parsed.enable_thinking !== undefined ||
+    parsed.reasoning_effort !== undefined ||
+    parsed.reasoning !== undefined ||
+    parsed.chat_template_kwargs !== undefined ||
+    parsed.chat_template_args !== undefined;
+
+  delete parsed.thinking;
+  delete parsed.enable_thinking;
+  delete parsed.reasoning_effort;
+  delete parsed.reasoning;
+  delete parsed.chat_template_kwargs;
+  delete parsed.chat_template_args;
+
+  if (!target.reasoning || !hadThinking) return parsed;
+
+  const level = resolveThinkingLevel(targetModelId, undefined, undefined, env) ?? "high";
+  if (level === "off") return parsed;
+
+  switch (target.compat.thinkingFormat) {
+    case "deepseek":
+      parsed.thinking = { type: "enabled" };
+      break;
+    case "qwen":
+      parsed.enable_thinking = true;
+      parsed.reasoning_effort = level;
+      break;
+    case "qwen-chat-template":
+      parsed.chat_template_kwargs = { enable_thinking: true, preserve_thinking: true };
+      break;
+    case "zai":
+      parsed.thinking = { type: "enabled", clear_thinking: false };
+      parsed.reasoning_effort = level;
+      break;
+    case "openrouter":
+      parsed.reasoning = { effort: level };
+      break;
+    case "together":
+      parsed.reasoning = { enabled: true };
+      parsed.reasoning_effort = level;
+      break;
+    case "string-thinking":
+      parsed.thinking = level;
+      break;
+    default:
+      if (target.compat.supportsReasoningEffort) {
+        parsed.reasoning_effort = level;
+      }
+      break;
+  }
+  return parsed;
+}
+
+/**
  * 为单个 Worker 生成隔离的 `models.json` 与 `settings.json`：
  * - `baseUrl` 强指向 L0 本地 127.0.0.1 代理，`apiKey` 仅为会话绑定令牌或占位符 `local-proxy`；
  * - 按 `resolveModelReasoningProfile` 为所有推理模型族正确声明 `reasoning` 与 `compat`（不再硬编码 `isDeepSeek`）；

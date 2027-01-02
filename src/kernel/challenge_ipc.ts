@@ -261,7 +261,6 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
       );
       if (res.accepted && res.added !== false) {
         ctx.onGraphChanged?.();
-        ctx.extendMultiFlagDeadline();
       }
       return res;
     }

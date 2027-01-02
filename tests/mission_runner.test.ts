@@ -10,6 +10,7 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -22,7 +23,7 @@ import {
   runSecurityMission,
   stageReadOnlyRepo,
 } from "../src/runners/mission/runner.js";
-import { buildMissionSystemPrompt } from "../src/strategy/mission_prompt.js";
+import { buildMissionSystemPrompt, buildMissionTeamLeadSystemPrompt } from "../src/strategy/mission_prompt.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer } from "./mock-arena/server.js";
 
@@ -375,4 +376,158 @@ test("extractExplicitTargetsFromText extracts clean http(s) URLs and rejects cre
     "请测试 https://app.example.com/login，以及 http://127.0.0.1:8080/api/v1；忽略 https://user:secret@bad.example.com/",
   );
   assert.deepEqual(urls, ["https://app.example.com/login", "http://127.0.0.1:8080/api/v1"]);
+});
+
+test("Mission P0 regression: record_finding upgrades prior suspected/downgraded lead to verified finding, passive sensors capture gateway, and offline prompt uses ../../ro/", async () => {
+  const offlineBase = buildMissionSystemPrompt("general", { offline: true });
+  const offlineLead = buildMissionTeamLeadSystemPrompt("general", { offline: true });
+  assert.match(offlineBase, /OFFLINE SANDBOX MODE/);
+  assert.match(offlineLead, /OFFLINE SANDBOX MODE/);
+  assert.match(offlineBase, /\.\.\/\.\.\/ro\//);
+  assert.equal(offlineBase.includes(" ../ro/"), false);
+
+  const tmp = makeTempDir("fruit-mission-upgrade-");
+  const repoDir = path.join(tmp, "repo");
+  const runDir = path.join(tmp, "run");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "app.py"), "def admin(): pass\n", "utf-8");
+
+  const targetSrv = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ admin: true, secret: "PROOF_TOKEN_12345", route: "default via 172.28.0.1" }));
+  });
+  await new Promise<void>((r) => targetSrv.listen(0, "127.0.0.1", () => r()));
+  const targetPort = (targetSrv.address() as { port: number }).port;
+
+  let turn = 0;
+  let sawUpgradedReceipt = false;
+  let sawDuplicateReceipt = false;
+  const mockLlm = new MockLlmServer([], {
+    onRoleRequest: (_role, messages) => {
+      const lastTool = [...messages].reverse().find((m) => m.role === "tool");
+      const lastToolText =
+        typeof lastTool?.content === "string" ? lastTool.content : JSON.stringify(lastTool?.content ?? "");
+      turn += 1;
+      if (turn === 1) {
+        return {
+          toolCalls: [
+            {
+              id: "f_1",
+              name: "record_finding",
+              arguments: {
+                title: "Unauthenticated Admin API",
+                severity: "high",
+                confidence: "suspected",
+                target: `http://127.0.0.1:${targetPort}/admin`,
+                summary: "Suspected unauthenticated admin endpoint.",
+                reproduction: "Pending curl verification.",
+                evidence_artifact: "guess",
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 2) {
+        return {
+          toolCalls: [
+            {
+              id: "b_1",
+              name: "bash",
+              arguments: {
+                command: `curl -i -s http://127.0.0.1:${targetPort}/admin`,
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 3) {
+        return {
+          toolCalls: [
+            {
+              id: "f_2",
+              name: "record_finding",
+              arguments: {
+                title: "Unauthenticated Admin API",
+                severity: "critical",
+                confidence: "reproduced",
+                target: `http://127.0.0.1:${targetPort}/admin`,
+                summary: "Endpoint returns admin secrets without authentication.",
+                reproduction: `curl -i http://127.0.0.1:${targetPort}/admin`,
+                evidence_artifact: "HTTP/1.1 200 OK {\"admin\":true,\"secret\":\"PROOF_TOKEN_12345\"}",
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 4) {
+        if (lastToolText.includes("[FINDING UPGRADED")) sawUpgradedReceipt = true;
+        return {
+          toolCalls: [
+            {
+              id: "f_3",
+              name: "record_finding",
+              arguments: {
+                title: "Unauthenticated Admin API",
+                severity: "critical",
+                confidence: "reproduced",
+                target: `http://127.0.0.1:${targetPort}/admin`,
+                summary: "Duplicate call.",
+                reproduction: `curl -i http://127.0.0.1:${targetPort}/admin`,
+                evidence_artifact: "HTTP/1.1 200 OK {\"admin\":true,\"secret\":\"PROOF_TOKEN_12345\"}",
+              },
+            },
+          ],
+        };
+      }
+      if (lastToolText.includes("[FINDING ALREADY RECORDED")) sawDuplicateReceipt = true;
+      return { content: "Mission verification complete." };
+    },
+  });
+
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k-test"], hosted: false });
+  await proxy.start();
+  try {
+    const res = await runSecurityMission(
+      {
+        missionId: "audit-upgrade-01",
+        goal: "Verify finding upgrade and passive sensors",
+        domain: "general",
+        targets: [`http://127.0.0.1:${targetPort}`],
+        allowedHosts: ["127.0.0.1"],
+        deniedHosts: [],
+        repoPath: repoDir,
+        budgetSec: 90,
+        maxWaves: 0,
+        maxWaveWorkers: 1,
+        orchestration: "deep",
+        profileName: "debug",
+      },
+      {
+        proxy,
+        profile: makeTestProfile({ enableCodemode: false, orchestration: "deep" }),
+        runDir,
+        runId: "mission-upgrade",
+        log: () => undefined,
+      },
+    );
+
+    assert.equal(sawUpgradedReceipt, true, "Second record_finding with real proof must return [FINDING UPGRADED]");
+    assert.equal(sawDuplicateReceipt, true, "Third duplicate record_finding must return [FINDING ALREADY RECORDED]");
+    assert.equal(res.assessmentOutcome, "completed_with_findings");
+    assert.equal(res.verifiedFindings.length, 1, "Upgraded finding must be promoted into verifiedFindings");
+    assert.equal(res.unverifiedLeads.length, 0, "Promoted finding must be removed from unverifiedLeads");
+    assert.equal(res.verifiedFindings[0].confidence, "reproduced");
+    assert.equal(res.verifiedFindings[0].severity, "critical");
+
+    const assets = JSON.parse(fs.readFileSync(path.join(res.missionDir, "assets.json"), "utf-8")) as {
+      forbidden_hosts: string[];
+    };
+    assert.ok(assets.forbidden_hosts.includes("172.28.0.1"), "Mission passive sensor must auto-ban observed default route gateway");
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
+    await new Promise<void>((r) => targetSrv.close(() => r()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

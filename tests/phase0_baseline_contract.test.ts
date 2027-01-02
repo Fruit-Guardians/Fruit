@@ -109,6 +109,8 @@ test("Phase 0 contract: default System Prompt is domain-neutral & identical acro
     assert.equal(sha16(prompt), neutralHash, `Default prompt must be domain-neutral and cache-identical for domain=${domain}`);
     assert.ok(!prompt.includes("\n---\n"), `Default prompt for ${domain} must NOT force-inject a guessed domain SOP`);
     assert.match(prompt, /Optional domain playbooks \(read on demand only if helpful\):/);
+    assert.match(prompt, /\.\.\/\.\.\/ro\//, "System prompt must use exact ../../ro/ relative path from workers/<wid>/");
+    assert.equal(prompt.includes(" ../ro/"), false, "System prompt must not emit broken ../ro/ path");
     assert.ok(!/\b20\d{2}-\d{2}-\d{2}T/.test(prompt), `${domain} prompt must not embed ISO timestamps`);
   }
 
@@ -178,7 +180,7 @@ test("Phase 0 historical baseline: complete recursive Tool JSON Schemas & real r
       [
         ["pty", "068adf7c844d336d"],
         ["submit_flag", "3dfabe2efc7214bf"],
-        ["delegate", "127e0bb8ce0a8bc6"],
+        ["delegate", "41da737db5af551a"],
       ],
     );
   } finally {

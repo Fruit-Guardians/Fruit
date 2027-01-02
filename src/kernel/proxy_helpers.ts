@@ -464,6 +464,8 @@ export interface RegisteredWorkerContext {
   isAbortRequested?: () => boolean;
   /** 是否有待消费的外部协作事件或未读信箱（供后台 bash 等待循环及时让出控制权） */
   hasExternalWake?: () => boolean;
+  /** 队友在后台 bash 等待期间经 `?peek=1&bg_active=N` 上报的保活心跳，防止 Lead 误判 `worker_stall` */
+  onBackgroundHeartbeat?: (activeBgJobs: number) => void;
   onFlag: (
     flag: string,
     source: string,

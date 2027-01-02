@@ -39,12 +39,13 @@ export interface FocusAttachments {
  * 安全读取聚焦附件（文本与图片）：
  * 通过 fs.realpathSync 解析真实路径并严格校验落在 challengeDir 内部，
  * 防止符号链接逃逸或 `../` 路径穿越读取宿主机敏感文件；
- * 当 `blockPeerWorkers: true`（clean 独立上下文模式）时，物理禁止读取其他 Worker 的私人目录（`workers/*`）与控制目录（`.control/`、`.pinwhy/`），防止隐式偏见穿透。
+ * 统一依赖 Layer 1 `isHarnessInternalRef` 封锁控制目录与遥测日志（`.control/`、`.pinwhy/`、`mailbox.jsonl` 等），
+ * 同时允许显式挂载工作区内客观只读文件（如 `ro/` 或 Lead 反编译产物，见 ADR-0016）。
  */
 export function readSafeFocusAttachments(
   challengeDir: string,
   focusPaths: string[] | undefined,
-  opts: { blockPeerWorkers?: boolean } = {},
+  _opts: { blockPeerWorkers?: boolean } = {},
 ): FocusAttachments {
   if (!focusPaths?.length) return { textBlock: "", images: [] };
   let rootResolved: string;

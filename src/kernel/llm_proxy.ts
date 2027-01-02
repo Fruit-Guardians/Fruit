@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { adaptChatPayloadForModel } from "./model_profile.js";
 import {
   applyObservationMasking,
   buildProxyFailureRecord,
@@ -268,6 +269,24 @@ export class LocalLlmProxy {
     return this.sniperModels.length;
   }
 
+  /**
+   * 确定性解析某角色 + 槽位实际将路由到的目标模型 ID（单一事实源，供 `task_session.ts` 派生 Worker 与本代理转发共用）：
+   * 避免 Sniper / 异构 Lead 在 Pi 端按 `profile.model` 错配 `models.json` 思考协议与压缩窗口。
+   */
+  resolveModelForRole(
+    role: LlmUsageRecord["role"],
+    fallbackModelId: string,
+    laneIndex = 0,
+  ): string {
+    const safeLane = Math.max(0, Math.floor(laneIndex || 0));
+    if (role === "advisor" && this.advisorModel) return this.advisorModel;
+    if (role === "sniper" && this.sniperModels.length > 0) {
+      return this.sniperModels[safeLane % this.sniperModels.length];
+    }
+    if (role === "reasoner" && this.plannerModel) return this.plannerModel;
+    return fallbackModelId;
+  }
+
   getTotalUsage(): { prompt: number; cached: number; completion: number; requests: number } {
     return { ...this.totalUsage };
   }
@@ -342,7 +361,12 @@ export class LocalLlmProxy {
 
     const internalPath = urlPath.split("?")[0];
     if (internalPath === "/internal/pacing-and-sync" && req.method === "GET") {
-      const isPeek = urlPath.includes("peek=1");
+      const qs = urlPath.includes("?") ? new URLSearchParams(urlPath.slice(urlPath.indexOf("?") + 1)) : null;
+      const isPeek = qs?.get("peek") === "1";
+      const bgActiveCount = Number(qs?.get("bg_active") ?? "0");
+      if (isPeek && Number.isFinite(bgActiveCount) && bgActiveCount > 0) {
+        worker.onBackgroundHeartbeat?.(Math.floor(bgActiveCount));
+      }
       const liveDeadlineMs = worker.getDeadlineMs ? worker.getDeadlineMs() : worker.deadlineMs;
       const remainingSec = Math.max(0, Math.floor((liveDeadlineMs - Date.now()) / 1000));
       const mins = Math.floor(remainingSec / 60);
@@ -659,6 +683,7 @@ export class LocalLlmProxy {
       if (target.isFallback && target.overrideModel && req.headers["content-type"]?.includes("application/json")) {
         try {
           const parsedFb = JSON.parse(bodyToSend.toString("utf-8")) as Record<string, unknown>;
+          adaptChatPayloadForModel(parsedFb, target.overrideModel, modelName);
           parsedFb.model = target.overrideModel;
           effectiveModel = target.overrideModel;
           targetBody = Buffer.from(JSON.stringify(parsedFb));

@@ -195,7 +195,20 @@ export async function runSecurityMission(
 
   const verifiedFindings: RecordedFinding[] = [];
   const unverifiedLeads: RecordedFinding[] = [];
-  const recordedKeys = new Set<string>();
+  const recordedByKey = new Map<string, { item: RecordedFinding; inVerified: boolean }>();
+  const CONFIDENCE_RANK: Record<FindingConfidence, number> = {
+    suspected: 0,
+    "static-confirmed": 1,
+    confirmed: 2,
+    reproduced: 3,
+  };
+  const SEVERITY_RANK: Record<FindingSeverity, number> = {
+    info: 0,
+    low: 1,
+    medium: 2,
+    high: 3,
+    critical: 4,
+  };
 
   const envConstraints = spec.environmentConstraints ?? {
     blockPlatformApis: true,
@@ -242,7 +255,11 @@ export async function runSecurityMission(
     orchestration: spec.orchestration ?? deps.profile.orchestration,
   };
   const explicitDomainSop = spec.domain !== "general";
-  const missionSystemPrompt = buildMissionSystemPrompt(spec.domain, { injectDomainSop: explicitDomainSop });
+  const isOfflineMission = Boolean(envConstraints.blockPublicInternet);
+  const missionSystemPrompt = buildMissionSystemPrompt(spec.domain, {
+    injectDomainSop: explicitDomainSop,
+    offline: isOfflineMission,
+  });
 
   appendRunEvent(deps.runDir, {
     ts: startMs,
@@ -278,7 +295,10 @@ export async function runSecurityMission(
       ...(offlineProxyPort ? { offlineProxyPort } : {}),
       domainOverride: spec.domain,
       systemPromptOverride: missionSystemPrompt,
-      leadSystemPromptOverride: buildMissionTeamLeadSystemPrompt(spec.domain, { injectDomainSop: explicitDomainSop }),
+      leadSystemPromptOverride: buildMissionTeamLeadSystemPrompt(spec.domain, {
+        injectDomainSop: explicitDomainSop,
+        offline: isOfflineMission,
+      }),
       preflightOverride: {
         ready: true,
         domain: spec.domain,
@@ -307,9 +327,7 @@ export async function runSecurityMission(
         const title = payload.title.trim();
         const target = String(payload.target ?? "").trim();
         const dedupKey = `${title.toLowerCase()}::${target.toLowerCase()}`;
-        if (recordedKeys.has(dedupKey)) {
-          return { handled: true, result: { accepted: true } };
-        }
+        const existing = recordedByKey.get(dedupKey);
         const severity = String(payload.severity ?? "medium") as FindingSeverity;
         const confidence = String(payload.confidence ?? "suspected") as FindingConfidence;
         const summary = String(payload.summary ?? "").trim();
@@ -325,7 +343,9 @@ export async function runSecurityMission(
           .join("\n\n");
 
         const statusForGate =
-          confidence === "reproduced" || confidence === "confirmed" ? "confirmed" : "open";
+          confidence === "reproduced" || confidence === "confirmed" || confidence === "static-confirmed"
+            ? "confirmed"
+            : "open";
         const res = targetStore.recordValidatedNode({
           type: "finding",
           title,
@@ -333,15 +353,72 @@ export async function runSecurityMission(
           status: statusForGate,
           confidence,
           evidence_artifact: evidenceArtifact,
+          ...(existing ? { to: existing.item.id, relation: "derived-from" } : {}),
           author: workerId,
         });
         const nodeId = res.node.id;
-        recordedKeys.add(dedupKey);
+        const effectiveConfidence: FindingConfidence = res.downgraded ? "suspected" : confidence;
+        const isNowVerified = !res.downgraded && effectiveConfidence !== "suspected";
+
+        if (existing) {
+          const prevRank = CONFIDENCE_RANK[existing.item.confidence] ?? 0;
+          const nextRank = CONFIDENCE_RANK[effectiveConfidence] ?? 0;
+          const prevSevRank = SEVERITY_RANK[existing.item.severity] ?? 0;
+          const nextSevRank = SEVERITY_RANK[severity] ?? 0;
+          const promotesToVerified = !existing.inVerified && isNowVerified;
+          const upgradesVerified =
+            existing.inVerified && isNowVerified && (nextRank > prevRank || nextSevRank > prevSevRank);
+
+          if (!promotesToVerified && !upgradesVerified) {
+            return {
+              handled: true,
+              result: {
+                accepted: true,
+                id: existing.item.id,
+                downgraded: existing.item.downgraded,
+                duplicate: true,
+              },
+            };
+          }
+
+          // 幂等升级：若先前是 suspected 或降级线索，将其从 unverifiedLeads 晋升至 verifiedFindings，严禁静默吞掉真漏洞
+          if (promotesToVerified) {
+            const leadIdx = unverifiedLeads.indexOf(existing.item);
+            if (leadIdx !== -1) unverifiedLeads.splice(leadIdx, 1);
+            existing.inVerified = true;
+            verifiedFindings.push(existing.item);
+          }
+          existing.item.id = nodeId;
+          existing.item.severity = nextSevRank >= prevSevRank ? severity : existing.item.severity;
+          existing.item.confidence = effectiveConfidence;
+          if (summary) existing.item.summary = summary;
+          if (reproduction) existing.item.reproduction = reproduction;
+          if (evidenceArtifact) existing.item.evidence_artifact = evidenceArtifact;
+          existing.item.downgraded = false;
+          existing.item.downgradedReason = undefined;
+          existing.item.source = workerId;
+          existing.item.ts = Date.now();
+
+          emitLog(
+            "DONE",
+            spec.missionId,
+            `[FINDING UPGRADED ${nodeId}] [${existing.item.severity.toUpperCase()} / ${effectiveConfidence}] ${title} @ ${target}`,
+          );
+          return {
+            handled: true,
+            result: { accepted: true, id: nodeId, downgraded: false, upgraded: true },
+            poolEvent: {
+              kind: "finding_recorded",
+              summary: `[${existing.item.severity.toUpperCase()}] ${title} @ ${target}`,
+            },
+          };
+        }
+
         const item: RecordedFinding = {
           id: nodeId,
           title,
           severity,
-          confidence: res.downgraded ? "suspected" : confidence,
+          confidence: effectiveConfidence,
           target,
           summary,
           reproduction,
@@ -351,7 +428,8 @@ export async function runSecurityMission(
           source: workerId,
           ts: Date.now(),
         };
-        if (res.downgraded || confidence === "suspected") {
+        recordedByKey.set(dedupKey, { item, inVerified: isNowVerified });
+        if (!isNowVerified) {
           unverifiedLeads.push(item);
           return {
             handled: true,

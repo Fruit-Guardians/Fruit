@@ -31,6 +31,7 @@ import {
 } from "./lifecycle.js";
 import { computeFailureTags, inferDomain } from "./mission_accounting.js";
 import { PiRpcWorker } from "./pi_runner.js";
+import { resolveEffectiveContextResetTokens } from "./proxy_helpers.js";
 import { listSharedPtySessions } from "./pty_tool.js";
 import { appendRunEvent, type RunEventKind } from "./report.js";
 import {
@@ -323,6 +324,17 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           new Set([...store.getAssets().forbidden_hosts, ...(opts.extraForbiddenHosts ?? []), ...siblingIps]),
         );
 
+        const workerRole = workerOpts?.role ?? "executor";
+        const effectiveModelId =
+          typeof opts.proxy.resolveModelForRole === "function"
+            ? opts.proxy.resolveModelForRole(workerRole, opts.profile.model, workerOpts?.laneIndex ?? 0)
+            : opts.profile.model;
+        const effectiveContextResetTokens = resolveEffectiveContextResetTokens(
+          opts.profile.contextResetTokens,
+          effectiveModelId,
+          process.env,
+        );
+
         const worker = new PiRpcWorker({
           workerId,
           challengeCode: ch.unique_code,
@@ -332,8 +344,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           roDir: store.roDir,
           artifactsDir: store.artifactsDir,
           proxyPort: opts.proxy.getPort(),
-          modelId: opts.profile.model,
-          role: workerOpts?.role ?? "executor",
+          modelId: effectiveModelId,
+          role: workerRole,
           laneIndex: workerOpts?.laneIndex,
           enableCodemode: Boolean(opts.profile.enableCodemode),
           mode,
@@ -357,7 +369,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           collabMode: workerOpts?.collabMode,
           ...(workerOpts?.readOnly ? { readOnly: true } : {}),
           maxTurns: workerOpts?.maxTurns,
-          contextResetTokens: opts.profile.contextResetTokens,
+          contextResetTokens: effectiveContextResetTokens,
           piBinary: opts.piBinary,
           onEvent: !isSubagent
             ? (rec) => {
@@ -480,10 +492,11 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           pass,
           deadlineMs: budget.getDeadlineMs(),
           getDeadlineMs: () => budget.getDeadlineMs(),
-          contextResetTokens: opts.profile.contextResetTokens,
+          contextResetTokens: effectiveContextResetTokens,
           ...(workerOpts?.inheritMaskFromWorkerId ? { inheritMaskFromWorkerId: workerOpts.inheritMaskFromWorkerId } : {}),
           isAbortRequested: () => worker.wasAbortRequested(),
           ...(workerOpts?.hasExternalWake ? { hasExternalWake: workerOpts.hasExternalWake } : {}),
+          ...(workerOpts?.onBackgroundHeartbeat ? { onBackgroundHeartbeat: workerOpts.onBackgroundHeartbeat } : {}),
           onFlag,
           onAsset: async (payload) => {
             if (opts.onCustomAsset) {

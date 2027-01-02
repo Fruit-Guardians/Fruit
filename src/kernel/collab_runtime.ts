@@ -257,6 +257,10 @@ export class CollabRuntime {
       sessionDir: member.sessionDir,
       ...extra,
       hasExternalWake: () => this.mailbox.hasUnread(member.workerId),
+      onBackgroundHeartbeat: (activeBgJobs: number) => {
+        member.lastAction = `waiting on bg_jobs (${activeBgJobs} running)`;
+        this.touchMember(member);
+      },
       collabRole: "member" as const,
       collabMode: member.mode,
       ...(member.readOnly ? { readOnly: true } : {}),

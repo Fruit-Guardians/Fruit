@@ -110,6 +110,7 @@ export interface CollabRuntimeOptions {
       resumeSessionPath?: string;
       inheritMaskFromWorkerId?: string;
       hasExternalWake?: () => boolean;
+      onBackgroundHeartbeat?: (activeBgJobs: number) => void;
       collabRole: "member";
       collabMode: CollabMode;
       readOnly?: boolean;
@@ -478,8 +479,8 @@ export function buildTeammateInitialPrompt(opts: {
     lines.push(
       "",
       "## Clean-Room Independent Protocol",
-      "- You are running in CLEAN mode: peer worker directories, peer chatter, and .pinwhy/ hypotheses are isolated to prevent confirmation bias.",
-      "- Investigate from first principles and raw observations. You may message ONLY `lead` via `send_message(to='lead', ...)`.",
+      "- You are running in CLEAN mode for cognitive de-anchoring: your session starts with blank context, no peer chatter, and no unverified .pinwhy/ hypotheses.",
+      "- Investigate from first principles and raw observations. You may message ONLY `lead` via `send_message(to='lead', ...)`. Non-internal workspace files (such as `../../ro/` or Lead-shared scripts/disassembly) remain read-only accessible; write strictly inside your own workspace directory.",
       ...(isReadOnly
         ? [
             "- You are physically restricted to READ-ONLY tools (`read/grep/find/ls` + `send_message`): perform zero-side-effect static/log/config analysis, never guess unread code, and deliver exact `path:start-end` anchors so Lead can verify and act immediately.",

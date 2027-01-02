@@ -33,7 +33,7 @@ const TaskItemSchema = Type.Object({
     Type.Array(
       Type.String({
         description:
-          "Optional file paths inside ro/ or artifacts/ to inject into this subagent's initial context (images supported for advisor). In clean mode, peer workers/ dirs are blocked.",
+          "Optional file paths inside the challenge workspace (e.g. ro/, artifacts/, or scripts/disassembly) to inject into this subagent's initial context (images supported for advisor). Internal harness files (.control/, .pinwhy/, logs) are always blocked.",
       }),
     ),
   ),

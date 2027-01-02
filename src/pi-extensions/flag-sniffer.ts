@@ -1,6 +1,14 @@
 import { isToolCallEventType, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { appendTextToContent, callInternal, extractTextContent, loadWorkerConfig } from "./common.js";
+import {
+  extractHttpObservations,
+  isOffScopePublicEndpointHost,
+  PassiveSensorTracker,
+  type PassiveHttpObservation,
+} from "./passive-sensors.js";
+
+export { extractHttpObservations, isOffScopePublicEndpointHost, type PassiveHttpObservation };
 
 // 统一 Flag 前缀文法（单一事实源，供明文扫描与前置转义清理共享）：
 // - 支持复合 CTF 赛事前缀（cratectf{...}、dasctf{...}、CTF2{...}、bctf2026{...}）与标准前缀（flag/tsec/pace/xbow）；
@@ -52,22 +60,6 @@ const EXPLICIT_REJECTION_WARN_STEP = 5;
 const MAX_TRACKED_SET_ENTRIES = 512;
 const MAX_HANDLED_CALL_IDS = 128;
 
-// 仅被动嗅探默认路由网关以自动加入反作弊禁区；不再对终端输出做无差别私网 IP 或脆弱正则里程碑抓取
-const DEFAULT_ROUTE_GW_RE =
-  /\bdefault\s+via\s+((?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}))\b/g;
-
-const HTTP_ANY_STATUS_RE = /HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i;
-const URL_IN_CMD_RE = /https?:\/\/[^\s"'<>`\\]+/gi;
-
-export interface PassiveHttpObservation {
-  host?: string;
-  method: string;
-  path: string;
-  status?: number;
-  bodyLen: number;
-  vulnClass?: string;
-}
-
 function addBounded(set: Set<string>, value: string, maxEntries: number): void {
   if (set.has(value)) return;
   if (set.size >= maxEntries) {
@@ -75,72 +67,6 @@ function addBounded(set: Set<string>, value: string, maxEntries: number): void {
     if (oldest !== undefined) set.delete(oldest);
   }
   set.add(value);
-}
-
-/** 判定 URL 主机名是否属于非目标外部公网域名（保留 IP、单标签内网服务名、私网后缀与显式授权目标） */
-export function isOffScopePublicEndpointHost(hostname: string, allowedTargetHosts?: string[]): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!h || !h.includes(".")) return false;
-  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(":")) return false;
-  if (/\.(?:local|internal|lan|corp|test|home|arpa|svc|cluster)$/i.test(h)) return false;
-  if (allowedTargetHosts?.some((t) => t.toLowerCase() === h)) return false;
-  return true;
-}
-
-function inferVulnClass(command: string, method: string): string | undefined {
-  const c = command.toLowerCase();
-  if (/(?:union\s+select|or\s+1=1|sleep\(|benchmark\(|sqlmap|'--|%27)/i.test(c)) return "sqli";
-  if (/(?:<script|onerror=|onload=|javascript:|alert\(|<svg)/i.test(c)) return "xss";
-  if (/(?:\{\{.*\}\}|\$\{.*\}|<%.*%>|__class__|__mro__)/i.test(c)) return "ssti";
-  if (/(?:\.\.\/|%2e%2e|\/etc\/passwd|php:\/\/filter)/i.test(c)) return "lfi";
-  if (/(?:169\.254\.169\.254|gopher:\/\/|file:\/\/|dict:\/\/|http:\/\/127\.0\.0\.1)/i.test(c)) return "ssrf";
-  if (/(?:;\s*(?:id|whoami|cat|ls)|\$\((?:id|cat|ls)|`(?:id|cat|ls)`|\|\s*(?:id|cat))/i.test(c)) return "cmdi";
-  if (/(?:alg["']?\s*[:=]\s*["']?none|jwt|bearer\s+eyj)/i.test(c)) return "jwt";
-  if (method === "OPTIONS" || method === "PUT" || method === "DELETE" || method === "PATCH" || method === "HEAD") {
-    return "verb_tamper";
-  }
-  if (/(?:login|auth|signin|register|token|session|password)/i.test(c)) return "auth";
-  return undefined;
-}
-
-/**
- * 从 bash 命令与响应文本中被动提取 HTTP 端点与尝试台账（零 Worker 记账成本），
- * 供 L0 汇总成攻击面与已测向量清单，避免后续波次重复无效试探。
- */
-export function extractHttpObservations(
-  command: string,
-  output: string,
-  allowedTargetHosts?: string[],
-): PassiveHttpObservation[] {
-  if (!command) return [];
-  const urls = Array.from(command.matchAll(URL_IN_CMD_RE)).map((m) => m[0]);
-  if (urls.length === 0) return [];
-
-  const explicitMethod = /(?:-X|--request)\s+([A-Z]+)/i.exec(command)?.[1]?.toUpperCase();
-  const hasData = /\s(?:-d|--data|--data-raw|--data-binary|--data-urlencode|-F|--form)\b/.test(command);
-  const method = explicitMethod || (hasData ? "POST" : "GET");
-  const statusMatch = HTTP_ANY_STATUS_RE.exec(output);
-  const status = statusMatch ? Number(statusMatch[1]) : undefined;
-  const vulnClass = inferVulnClass(command, method);
-  const bodyLen = Buffer.byteLength(output, "utf-8");
-
-  const seen = new Set<string>();
-  const out: PassiveHttpObservation[] = [];
-  for (const rawUrl of urls.slice(0, 4)) {
-    try {
-      const u = new URL(rawUrl.replace(/[),;]+$/, ""));
-      if (u.hostname === "127.0.0.1" || u.hostname === "localhost") continue;
-      if (isOffScopePublicEndpointHost(u.hostname, allowedTargetHosts)) continue;
-      const p = (u.pathname || "/") + (u.search ? `?${Array.from(u.searchParams.keys()).slice(0, 6).join("&")}` : "");
-      const key = `${method}:${p}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({ host: u.hostname, method, path: p.slice(0, 140), status, bodyLen, vulnClass });
-    } catch {
-      // Ignore malformed URLs
-    }
-  }
-  return out;
 }
 
 const decodeCaches = {
@@ -318,12 +244,9 @@ export default function flagSniffer(pi: ExtensionAPI): void {
   const selfWrittenFlags = new Set<string>();
   const submittedFlags = new Set<string>();
   const handledCallIds = new Set<string>();
-  const reportedIps = new Set<string>();
-  const reportedHttpObs = new Set<string>();
-  const bashCommandsByCallId = new Map<string, string>();
+  const sensors = new PassiveSensorTracker();
   const inputFlagsByCallId = new Map<string, Set<string>>();
   const rejectedFlags = new Set<string>();
-  let lastBashCommand = "";
   let consecutiveRejections = 0;
   let explicitRejections = 0;
   let challengeCompleted = false;
@@ -454,24 +377,14 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     }
     if (isToolCallEventType("bash", event)) {
       const cmd = String(event.input.command ?? "");
-      lastBashCommand = cmd;
+      sensors.recordBashCall(cmd, callId || undefined);
       // 仅当 bash 命令含文件写入/重定向时把命令正文里的字面量 Flag 记入 selfWrittenFlags，避免误伤普通探测输出
       if (BASH_FILE_WRITE_RE.test(cmd)) {
         for (const f of inputFlags) addBounded(selfWrittenFlags, f, MAX_TRACKED_SET_ENTRIES);
       }
-      if (callId) {
-        bashCommandsByCallId.set(callId, cmd);
-        if (bashCommandsByCallId.size > 64) {
-          const oldest = bashCommandsByCallId.keys().next().value;
-          if (oldest) bashCommandsByCallId.delete(oldest);
-        }
-      }
     } else if (isToolCallEventType("write", event)) {
       for (const f of inputFlags) addBounded(selfWrittenFlags, f, MAX_TRACKED_SET_ENTRIES);
-      const p = String(event.input.path ?? "");
-      if (/(?:exploit|poc|pwn|solve).*\.(?:py|sh|js|ts|c|go)$/i.test(p)) {
-        void callInternal(cfg, "/internal/asset", "POST", { kind: "poc", path: p });
-      }
+      sensors.recordWritePath(cfg, String(event.input.path ?? ""));
     } else if (isToolCallEventType("edit", event)) {
       for (const f of inputFlags) addBounded(selfWrittenFlags, f, MAX_TRACKED_SET_ENTRIES);
     }
@@ -488,52 +401,12 @@ export default function flagSniffer(pi: ExtensionAPI): void {
     if (toolCallId) inputFlagsByCallId.delete(toolCallId);
     const isOwnInput = (f: string): boolean => Boolean(inputFlags?.has(f)) || selfWrittenFlags.has(f);
 
-    // 仅将明确观测到的默认路由网关上报给 L0 纳入 forbidden_hosts
-    for (const m of text.matchAll(DEFAULT_ROUTE_GW_RE)) {
-      const gwIp = m[1];
-      if (gwIp && !reportedIps.has(gwIp)) {
-        reportedIps.add(gwIp);
-        void callInternal(cfg, "/internal/asset", "POST", {
-          kind: "internal_host",
-          ip: gwIp,
-          source: `default via ${gwIp}`,
-        });
-      }
-    }
+    // 复用通用被动传感器：默认路由网关自动拉黑 + 动态命令 HTTP 攻击面台账（跳过静态 read/grep）
+    await sensors.observeOutput(cfg, toolName, text, toolCallId);
 
-    // 被动 HTTP 观测仅针对动态命令执行输出（bash/pty），跳过静态 read/grep；
     // 不再基于裸输出正则推断“里程碑”，进展评估完全交由 Agent 自主判断与稀疏 Critic 语义核验。
     if (toolName !== "bash" && toolName !== "pty") {
       return null;
-    }
-
-    const matchedCmd =
-      toolName === "bash"
-        ? (toolCallId && bashCommandsByCallId.has(toolCallId)
-            ? bashCommandsByCallId.get(toolCallId)!
-            : lastBashCommand)
-        : "";
-    if (toolCallId) bashCommandsByCallId.delete(toolCallId);
-
-    if (toolName === "bash" && matchedCmd && reportedHttpObs.size < 40) {
-      const allowedTargetHosts = (cfg.allowedTargets ?? [])
-        .map((t) => t.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0])
-        .filter(Boolean);
-      for (const obs of extractHttpObservations(matchedCmd, text, allowedTargetHosts)) {
-        const obsKey = `${obs.method}:${obs.path}:${obs.vulnClass ?? ""}:${obs.status ?? ""}`;
-        if (reportedHttpObs.has(obsKey)) continue;
-        reportedHttpObs.add(obsKey);
-        void callInternal(cfg, "/internal/asset", "POST", {
-          kind: "http_obs",
-          host: obs.host,
-          method: obs.method,
-          path: obs.path,
-          status: obs.status,
-          bodyLen: obs.bodyLen,
-          vulnClass: obs.vulnClass,
-          source: `sniffer:${toolName}`,
-        });
-      }
     }
 
     const candidates = extractFlagsFromText(text, cfg.flagPattern).filter(

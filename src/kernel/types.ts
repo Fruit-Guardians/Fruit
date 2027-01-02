@@ -576,6 +576,8 @@ export interface TeamSessionContext {
       inheritMaskFromWorkerId?: string;
       /** 是否存在待投递的外部协作事件/信箱消息（供后台 bash 等待循环及时让出控制权） */
       hasExternalWake?: () => boolean;
+      /** 后台 bash 作业静默等待期保活心跳，防 Lead 误判 `worker_stall` */
+      onBackgroundHeartbeat?: (activeBgJobs: number) => void;
       collabRole?: "lead" | "member";
       collabMode?: "team" | "clean";
       readOnly?: boolean;

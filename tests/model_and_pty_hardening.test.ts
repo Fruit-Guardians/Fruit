@@ -12,6 +12,7 @@ import path from "node:path";
 import test from "node:test";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import {
+  adaptChatPayloadForModel,
   resolveModelReasoningProfile,
   resolveThinkingLevel,
   writeIsolatedModelsJson,
@@ -250,6 +251,153 @@ test("pty_tool: supports control_key (C-c, C-d), no_enter literal send, and reje
     );
   } finally {
     killPtyServer(challengeCode, workerId);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("LocalLlmProxy: resolveModelForRole aligns heterogeneous Sniper models, adapts cross-family failover payloads, and handles bg_active peek heartbeats without side effects", async () => {
+  // 1. adaptChatPayloadForModel strips/translates thinking params across families
+  const dsToOpenAi = adaptChatPayloadForModel(
+    { model: "deepseek-flash", thinking: { type: "enabled" }, messages: [] },
+    "gpt-5.4-codex",
+    "deepseek-flash",
+    {},
+  );
+  assert.equal(dsToOpenAi.thinking, undefined);
+  assert.equal(dsToOpenAi.reasoning_effort, "high");
+
+  const dsToNonReasoning = adaptChatPayloadForModel(
+    { model: "deepseek-flash", thinking: { type: "enabled" }, messages: [] },
+    "gpt-4o",
+    "deepseek-flash",
+    {},
+  );
+  assert.equal(dsToNonReasoning.thinking, undefined);
+  assert.equal(dsToNonReasoning.reasoning_effort, undefined);
+
+  const dsToQwen4 = adaptChatPayloadForModel(
+    { model: "deepseek-flash", thinking: { type: "enabled" }, messages: [] },
+    "qwen4-35b",
+    "deepseek-flash",
+    {},
+  );
+  assert.equal(dsToQwen4.thinking, undefined);
+  assert.equal(dsToQwen4.enable_thinking, true);
+  assert.equal(dsToQwen4.reasoning_effort, "high");
+
+  // 2. End-to-end failover strips DeepSeek thinking field before hitting non-thinking fallback upstream
+  const fallbackBodies: Array<Record<string, unknown>> = [];
+  const primarySrv = http.createServer((_req, res) => {
+    res.writeHead(503, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "primary overloaded" }));
+  });
+  const fallbackSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      fallbackBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf-8")) as Record<string, unknown>);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "fb-1",
+          object: "chat.completion",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "fallback ok" } }],
+          usage: { prompt_tokens: 100, completion_tokens: 10 },
+        }),
+      );
+    });
+  });
+  await Promise.all([
+    new Promise<void>((r) => primarySrv.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => fallbackSrv.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const primaryPort = (primarySrv.address() as { port: number }).port;
+  const fallbackPort = (fallbackSrv.address() as { port: number }).port;
+
+  const tmp = makeTempDir("fruit-sniper-fb-");
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${primaryPort}/v1`,
+    apiKeys: ["k-primary"],
+    sniperModels: ["gpt-5.4-codex", "qwen4-35b"],
+    plannerModel: "deepseek-v4-pro",
+    fallbackBaseUrl: `http://127.0.0.1:${fallbackPort}/v1`,
+    fallbackApiKey: "k-fallback",
+    fallbackModel: "gpt-4o",
+    retryBackoffMs: [],
+    requireV1Auth: true,
+  });
+  await proxy.start();
+  try {
+    assert.equal(proxy.resolveModelForRole("executor", "deepseek-flash", 0), "deepseek-flash");
+    assert.equal(proxy.resolveModelForRole("sniper", "deepseek-flash", 0), "gpt-5.4-codex");
+    assert.equal(proxy.resolveModelForRole("sniper", "deepseek-flash", 1), "qwen4-35b");
+    assert.equal(proxy.resolveModelForRole("reasoner", "deepseek-flash", 0), "deepseek-v4-pro");
+
+    let bgHeartbeatCount = 0;
+    let lastBgActive = 0;
+    let teamSyncReads = 0;
+    let budgetSuffixReads = 0;
+    proxy.registerWorker({
+      workerId: "w1",
+      workerToken: "tok-hb",
+      challengeCode: "hb-01",
+      challengeDir: tmp,
+      proxyLogPath: path.join(tmp, "llm_proxy.jsonl"),
+      deadlineMs: Date.now() + 120_000,
+      contextResetTokens: 200_000,
+      onBackgroundHeartbeat: (n) => {
+        bgHeartbeatCount += 1;
+        lastBgActive = n;
+      },
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => {
+        teamSyncReads += 1;
+        return ["[TEAM SYNC] should not be drained on peek"];
+      },
+      getBudgetSuffix: () => {
+        budgetSuffixReads += 1;
+        return "Team: 1 active";
+      },
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+
+    // Peek heartbeat refreshes bg heartbeat without draining team sync or triggering Lead tick
+    const peekRes = await fetch(`http://127.0.0.1:${proxy.getPort()}/internal/pacing-and-sync?peek=1&bg_active=2`, {
+      headers: { "x-fruit-worker-token": "tok-hb" },
+    });
+    assert.equal(peekRes.status, 200);
+    assert.equal(bgHeartbeatCount, 1);
+    assert.equal(lastBgActive, 2);
+    assert.equal(teamSyncReads, 0);
+    assert.equal(budgetSuffixReads, 0);
+
+    // Cross-family failover strips DeepSeek `thinking` field before calling gpt-4o fallback
+    const chatRes = await fetch(`http://127.0.0.1:${proxy.getPort()}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer tok-hb",
+        "x-fruit-worker-id": "w1",
+        "x-fruit-role": "executor",
+      },
+      body: JSON.stringify({
+        model: "deepseek-flash",
+        stream: false,
+        thinking: { type: "enabled" },
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    assert.equal(fallbackBodies.length, 1);
+    assert.equal(fallbackBodies[0].model, "gpt-4o");
+    assert.equal(fallbackBodies[0].thinking, undefined);
+  } finally {
+    await proxy.stop();
+    await Promise.all([
+      new Promise<void>((r) => primarySrv.close(() => r())),
+      new Promise<void>((r) => fallbackSrv.close(() => r())),
+    ]);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

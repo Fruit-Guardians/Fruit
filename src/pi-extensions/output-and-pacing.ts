@@ -384,14 +384,14 @@ export class SleepPollingTracker {
         blocked: true,
         detail: `busy_wait_loop(sleep=${info.totalSleepSec}s)`,
         reason:
-          "[PacingGuard BLOCKED] Long shell busy-wait loop with sleep is forbidden (wastes slot budget). Check actual process/target state once, run a bounded script, or pursue an orthogonal angle instead of looping on sleep.",
+          "[PacingGuard BLOCKED] Long shell busy-wait loop with sleep is forbidden (wastes slot budget). Run long jobs with bash(background=true) or let foreground bash auto-background — you will receive an automatic [BG JOB DONE] / [BG JOB WAKEUP] notification when it finishes without polling.",
       };
     }
     if (info.totalSleepSec >= 25) {
       return {
         blocked: true,
         detail: `long_sleep(${info.totalSleepSec}s)`,
-        reason: `[PacingGuard BLOCKED] Single bash command sleeps for ${info.totalSleepSec}s (>=25s cap). Use short waits (<25s) or inspect logs/state actively instead of burning slot time on long sleep.`,
+        reason: `[PacingGuard BLOCKED] Single bash command sleeps for ${info.totalSleepSec}s (>=25s cap). Do NOT sleep to wait for a background task — either work on another step or finish your turn and [BG JOB WAKEUP] will resume you automatically when it finishes.`,
       };
     }
 
@@ -418,7 +418,7 @@ export class SleepPollingTracker {
       return {
         blocked: true,
         detail: `consecutive_sleep_poll(${consecutiveCount}x,${consecutiveSum}s)`,
-        reason: `[PacingGuard BLOCKED] Repeated unproductive sleep polling detected (${consecutiveCount} consecutive bash sleeps totaling ${consecutiveSum}s without code/state changes). Stop waiting on the same log/process; diagnose why it has not triggered or switch approaches.`,
+        reason: `[PacingGuard BLOCKED] Repeated unproductive sleep polling detected (${consecutiveCount} consecutive bash sleeps totaling ${consecutiveSum}s without code/state changes). Stop polling with sleep; read bg_jobs/bg_*.log once, work on another angle, or finish your turn to wait silently for [BG JOB WAKEUP].`,
       };
     }
 
