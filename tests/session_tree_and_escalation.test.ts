@@ -4,16 +4,16 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import test from "node:test";
-import { CollabRuntime, prepareCleanForkSnapshot } from "../src/kernel/collab_runtime.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { CollabRuntime, prepareCleanForkSnapshot } from "../src/kernel/collab/collab_runtime.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
 import {
   applyInPlaceDeescalationOnTurnEnd,
   applyInPlaceEscalation,
   InPlaceEscalationController,
   resolveNextThinkingLevel,
-} from "../src/kernel/model_escalation.js";
-import { PiRpcWorker, resolveWorkerRuntimeSpec } from "../src/kernel/pi_runner.js";
-import { executePtyAction, killPtyServer, tmuxSocketName } from "../src/kernel/pty_tool.js";
+} from "../src/kernel/llm/model_escalation.js";
+import { PiRpcWorker, resolveWorkerRuntimeSpec } from "../src/kernel/runtime/pi_runner.js";
+import { executePtyAction, killPtyServer, tmuxSocketName } from "../src/kernel/runtime/pty_tool.js";
 import {
   captureWorkerBaselineCheckpoint,
   diffWorkspaceFiles,
@@ -22,9 +22,9 @@ import {
   SessionCheckpointTracker,
   sliceSessionJsonlToCheckpoint,
   snapshotWorkspaceFiles,
-} from "../src/kernel/session_tree.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import type { Challenge } from "../src/kernel/types.js";
+} from "../src/kernel/runtime/session_tree.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import type { Challenge } from "../src/kernel/core/types.js";
 import { buildTeamLeadSystemPrompt } from "../src/strategy/pacing.js";
 import { makeTempDir } from "./helpers.js";
 

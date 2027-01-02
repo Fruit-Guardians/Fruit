@@ -13,18 +13,18 @@ import {
   formatBgWakeupMessage,
   MAX_BASH_FG_TIMEOUT_SEC,
   SHORT_PROBE_KILL_THRESHOLD_SEC,
-} from "../kernel/bg_jobs.js";
-import type { PacingAndSyncResponse } from "../kernel/types.js";
+} from "../kernel/runtime/bg_jobs.js";
+import type { PacingAndSyncResponse } from "../kernel/core/types.js";
 import {
   CompactionCircuitBreaker,
   mergeCompactionRehydration,
   pruneMessagesForCompaction,
   SECURITY_COMPACTION_INSTRUCTIONS,
-} from "../kernel/compaction_policy.js";
-import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/offline_guard.js";
-import { createCommandSandboxWrapper } from "../kernel/os_sandbox.js";
-import { checkProcessKillCommand } from "../kernel/process_isolation.js";
-import { setProcessOomScoreAdj } from "../kernel/resource_limits.js";
+} from "../kernel/runtime/compaction_policy.js";
+import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/security/offline_guard.js";
+import { createCommandSandboxWrapper } from "../kernel/security/os_sandbox.js";
+import { checkProcessKillCommand } from "../kernel/security/process_isolation.js";
+import { setProcessOomScoreAdj } from "../kernel/security/resource_limits.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
@@ -33,7 +33,7 @@ import {
   isHostHomeEscapedPath,
   isKernelWriteProtectedPath,
   isPeerWorkerWritePath,
-} from "../kernel/scope_policy.js";
+} from "../kernel/security/scope_policy.js";
 import {
   callInternal,
   extractTextContent,

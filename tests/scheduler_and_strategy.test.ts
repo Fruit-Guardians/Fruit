@@ -8,13 +8,13 @@ import path from "node:path";
 import test from "node:test";
 import tls from "node:tls";
 import { generateEvolutionBrief } from "../scripts/evolve_from_trace.js";
-import { classifySlotError } from "../src/kernel/attempt_control.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { DualTrackScheduler } from "../src/kernel/scheduler.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import { TSecClient } from "../src/kernel/tsec_client.js";
-import type { Challenge } from "../src/kernel/types.js";
-import { KernelWatchdog } from "../src/kernel/watchdog.js";
+import { classifySlotError } from "../src/kernel/runtime/attempt_control.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { DualTrackScheduler } from "../src/kernel/runtime/scheduler.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import { TSecClient } from "../src/arenas/tsecbench.js";
+import type { Challenge } from "../src/kernel/core/types.js";
+import { KernelWatchdog } from "../src/kernel/runtime/watchdog.js";
 import {
   createDefaultStrategyHooks,
   loadDomainSop,
@@ -26,7 +26,7 @@ import {
   safeExtractArchive,
   safeExtractArchiveDetailed,
 } from "../src/strategy/preflight/index.js";
-import { replay } from "../vendor/pinwhy-core/lib/core.js";
+import { replay } from "../src/vendor/pinwhy-core/lib/core.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 
@@ -196,15 +196,15 @@ test("Static invariants: real-world skills <= 1536B with frontmatter & zero CTF 
     assert.ok(sop.content.length > 100);
     assert.ok(Buffer.byteLength(sop.content, "utf-8") <= 1536, `SOP ${d} exceeds 1536 bytes`);
   }
-  const skillsDir = path.resolve("skills");
+  const skillsDir = path.resolve("src/skills");
   const skillFiles = fs.readdirSync(skillsDir).filter((f) => f.endsWith(".md")).sort();
   assert.ok(skillFiles.includes("code_audit.md"), "Real-world code_audit skill must exist");
   assert.ok(skillFiles.includes("crypto_protocol.md"), "Real-world crypto_protocol skill must exist");
   for (const f of skillFiles) {
     const raw = fs.readFileSync(path.join(skillsDir, f), "utf-8");
-    assert.ok(Buffer.byteLength(raw, "utf-8") <= 1536, `skills/${f} exceeds 1536 bytes`);
-    assert.match(raw, /^---\r?\nname:\s+[a-z0-9-]+\r?\ndescription:\s+.+\r?\n---/, `skills/${f} must have Agent Skills YAML frontmatter`);
-    assert.doesNotMatch(raw, /\bsubmit_flag\b|\bflag_count\b|TSecBench|\/api\/v1\/ranges|(?<![./])\.\.\/ro\//, `skills/${f} must stay real-world neutral without CTF terms or broken ../ro/ paths`);
+    assert.ok(Buffer.byteLength(raw, "utf-8") <= 1536, `src/skills/${f} exceeds 1536 bytes`);
+    assert.match(raw, /^---\r?\nname:\s+[a-z0-9-]+\r?\ndescription:\s+.+\r?\n---/, `src/skills/${f} must have Agent Skills YAML frontmatter`);
+    assert.doesNotMatch(raw, /\bsubmit_flag\b|\bflag_count\b|TSecBench|\/api\/v1\/ranges|(?<![./])\.\.\/ro\//, `src/skills/${f} must stay real-world neutral without CTF terms or broken ../ro/ paths`);
   }
 
   execFileSync("bash", ["-n", path.resolve("docker/entrypoint.sh")]);
@@ -218,7 +218,7 @@ test("Static invariants: real-world skills <= 1536B with frontmatter & zero CTF 
   assert.match(setupCheckOut, /phpggc/);
 
   const repoRoot = process.cwd();
-  const tools = ["browse.py"].map((f) => path.join(repoRoot, "tools", f));
+  const tools = ["browse.py"].map((f) => path.join(repoRoot, "src/tools", f));
   execFileSync("python3", ["-m", "py_compile", ...tools], { encoding: "utf-8", timeout: 10_000 });
 
   const dir = makeTempDir("fruit-static-tools-");
@@ -1191,7 +1191,7 @@ test("Environment bootstrap enforces readiness gate, neutral general domain, Chi
     const staticRes = await runPreflight(chStatic, { unique_code: chStatic.unique_code, container_addr: [] }, storeStatic);
     assert.equal(staticRes.ready, true);
     assert.equal(staticRes.domain, "general");
-    assert.equal(staticRes.sopFile, undefined, "Neutral general domain must not bind skills/web.md");
+    assert.equal(staticRes.sopFile, undefined, "Neutral general domain must not bind src/skills/web.md");
 
     // 2. Assigned network target that is closed/unreachable MUST report ready=false
     const probeSock = net.createServer();

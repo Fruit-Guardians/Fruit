@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2027-01-02
-- **代码锚点**：`src/kernel/state_store.ts`、`src/kernel/evidence_index.ts`、`src/strategy/conclude.ts`、`src/strategy/team.ts`、`src/strategy/deep.ts`
+- **代码锚点**：`src/kernel/state/state_store.ts`、`src/kernel/state/evidence_index.ts`、`src/strategy/conclude.ts`、`src/strategy/team.ts`、`src/strategy/deep.ts`
 - **验证测试**：`tests/progress_monitoring.test.ts`、`tests/harness_invariants.test.ts`、`tests/collab_v2.test.ts`
 
 ## 背景（Context）

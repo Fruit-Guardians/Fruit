@@ -3,9 +3,9 @@
  * - 面向授权渗透测试、白盒代码审计与漏洞验证，零 TSecBench / Flag 耦合；
  * - 采用与 Benchmark 底座同构的语义分区（`<role>` / `<operating_principles>` / `<collaboration>` / `<boundaries>` / `<skills>`），
  *   内置实证优先、最小化目标影响（非破坏性验证）、受阻果断切换思路及 `bash(background=true)` 托管后台任务规范；
- * - 复用 `skills/*.md` 静态渐进披露目录，强制先实证复现再调用 `record_finding`，明确区分「未发现漏洞」与「执行失败」。
+ * - 复用 `src/skills/*.md` 静态渐进披露目录，强制先实证复现再调用 `record_finding`，明确区分「未发现漏洞」与「执行失败」。
  */
-import type { ChallengeDomain } from "../kernel/types.js";
+import type { ChallengeDomain } from "../kernel/core/types.js";
 import { buildOnDemandPlaybooksLine, loadDomainSop, withOfflineBoundary } from "./pacing.js";
 
 const MISSION_OFFLINE_RULE =

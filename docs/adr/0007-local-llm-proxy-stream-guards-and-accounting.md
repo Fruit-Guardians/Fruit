@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-27
-- **代码锚点**：`src/kernel/llm_proxy.ts`、`src/kernel/sse_bridge.ts`、`src/kernel/stream_guards.ts`、`src/kernel/mission_accounting.ts`、`src/kernel/diagnostics.ts`
+- **代码锚点**：`src/kernel/llm/llm_proxy.ts`、`src/kernel/llm/sse_bridge.ts`、`src/kernel/llm/stream_guards.ts`、`src/kernel/accounting/mission_accounting.ts`、`src/kernel/observability/diagnostics.ts`
 - **验证测试**：`tests/proxy_and_client.test.ts`、`tests/stream_guards.test.ts`、`tests/diagnostics_telemetry.test.ts`、`tests/harness_invariants.test.ts`（`P1-1`、`P1-17`）
 
 ## 背景（Context）

@@ -17,15 +17,15 @@ import {
   pruneMessagesForCompaction,
   REHYDRATION_SECTION_MARKER,
   resolvePiCompactionSettings,
-} from "../src/kernel/compaction_policy.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { PiRpcWorker, writeIsolatedModelsJson } from "../src/kernel/pi_runner.js";
+} from "../src/kernel/runtime/compaction_policy.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { PiRpcWorker, writeIsolatedModelsJson } from "../src/kernel/runtime/pi_runner.js";
 import {
   resolveEffectiveContextResetTokens,
   resolveEffectiveContextWindow,
   resolveEffectiveMaxTokens,
-} from "../src/kernel/proxy_helpers.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
+} from "../src/kernel/llm/proxy_helpers.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer } from "./mock-arena/server.js";
 

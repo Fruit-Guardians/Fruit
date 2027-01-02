@@ -3,11 +3,11 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { checkProcessKillCommand } from "../src/kernel/process_isolation.js";
-import { hasCrossRunIsolationViolation } from "../src/kernel/scope_policy.js";
-import { transformNonStreamingCompletion } from "../src/kernel/sse_bridge.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { checkProcessKillCommand } from "../src/kernel/security/process_isolation.js";
+import { hasCrossRunIsolationViolation } from "../src/kernel/security/scope_policy.js";
+import { transformNonStreamingCompletion } from "../src/kernel/llm/sse_bridge.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
 import {
   extractDeclaredToolSchemas,
   extractLeakedToolCalls,
@@ -17,7 +17,7 @@ import {
   parseRelaxedJson,
   RunawayToolInputGuard,
   stitchSplitReasoningToolCall,
-} from "../src/kernel/stream_guards.js";
+} from "../src/kernel/llm/stream_guards.js";
 import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
 import { extractFlagsFromText, isStructurallyValidFlag } from "../src/pi-extensions/flag-sniffer.js";
 import { makeTempDir } from "./helpers.js";

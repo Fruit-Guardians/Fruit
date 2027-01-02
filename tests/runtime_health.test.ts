@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildRunDiagnostics, reconstructSummariesFromRunDir, writeRunSummary } from "../src/kernel/report.js";
+import { buildRunDiagnostics, reconstructSummariesFromRunDir, writeRunSummary } from "../src/kernel/observability/report.js";
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "report-health-"));

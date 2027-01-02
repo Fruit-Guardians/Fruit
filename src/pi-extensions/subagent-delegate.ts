@@ -1,6 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { DelegateRequest, DelegateResponse } from "../kernel/types.js";
+import type { DelegateRequest, DelegateResponse } from "../kernel/core/types.js";
 import { callInternal, loadWorkerConfig } from "./common.js";
 
 const RoleSchema = Type.Union([

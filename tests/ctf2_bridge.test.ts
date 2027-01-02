@@ -1,6 +1,6 @@
 /**
  * CTF²（DASCTF Agent 竞技场）独立协议适配层回归测试：
- * 验证 `scripts/ctf2_bridge.ts` 在零修改 Fruit `src/` 内核的前提下，与真实 `TSecClient` 完整对齐：
+ * 验证 `scripts/bridges/ctf2_bridge.ts` 在零修改 Fruit `src/` 内核的前提下，与真实 `TSecClient` 完整对齐：
  * - 鉴权隔离（桥接令牌 vs 真实 `CTF2_AGENT_TOKEN`）；
  * - 题目拉取与详情补齐（含静态附件题 `has_container=false` + 多 Flag 套件 `sub_flags` + 跳过选择题）；
  * - 容器启动轮询 `access_ready`、遇 `agent_environment_limit` 自动回收、`TSecClient.closeWithRetry` 归属核验闭环；
@@ -13,8 +13,8 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import test from "node:test";
-import { Ctf2Bridge, normalizeCtf2AccessAddrs, rankAndFilterStubs } from "../scripts/ctf2_bridge.js";
-import { TSecClient } from "../src/kernel/tsec_client.js";
+import { Ctf2Bridge, normalizeCtf2AccessAddrs, rankAndFilterStubs } from "../scripts/bridges/ctf2_bridge.js";
+import { TSecClient } from "../src/arenas/tsecbench.js";
 import { makeTempDir } from "./helpers.js";
 
 test("normalizeCtf2AccessAddrs normalizes web_url, http/https, tcp, tls/ssl, and nc/ncat --ssl formats", () => {

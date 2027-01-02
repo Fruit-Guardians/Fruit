@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（演进修订 [ADR-0003](0003-prefix-cache-first-and-four-tier-compression.md) 的 L3 策略；保留 L1/L2 粘性台阶掩码与静态前缀不变量）
 - **日期**：2027-01-01
-- **代码锚点**：`src/kernel/compaction_policy.ts`、`src/kernel/pi_runner.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/kernel/llm_proxy.ts`、`src/kernel/task_session.ts`、`src/strategy/team.ts`、`src/kernel/diagnostics.ts`
+- **代码锚点**：`src/kernel/runtime/compaction_policy.ts`、`src/kernel/runtime/pi_runner.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/kernel/llm/llm_proxy.ts`、`src/kernel/runtime/task_session.ts`、`src/strategy/team.ts`、`src/kernel/observability/diagnostics.ts`
 - **验证测试**：`tests/context_compaction.test.ts`（含真实 Pi 1.11.0 RPC E2E）
 
 ## 背景（Context）

@@ -1888,11 +1888,11 @@ export function buildGlobalAssets(runsDir: string, runId?: string): GlobalAssets
 }
 
 /**
- * 只读读取 Fruit 仓库中的 `skills/*.md` 攻防方法论与 `config/profiles.yaml` 档位配置。
+ * 只读读取 Fruit 仓库中的 `src/skills/*.md` 攻防方法论与 `config/profiles.yaml` 档位配置。
  */
 export function readSystemConfig(runsDir: string): SystemConfigData {
   const fruitRoot = path.resolve(runsDir, "..");
-  const skillsDir = path.join(fruitRoot, "skills");
+  const skillsDir = path.join(fruitRoot, "src", "skills");
   const profilesPath = path.join(fruitRoot, "config", "profiles.yaml");
   const skills: SkillCardItem[] = [];
 

@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（部分取代 [ADR-0011](0011-deterministic-progress-snapshot-and-budget-renewal.md) 中第 1、2、4 节；保留 ADR-0011 第 3 节 Team Pass 2 有差别继承）
 - **日期**：2027-01-01
-- **代码锚点**：`src/kernel/attempt_control.ts`、`src/kernel/task_session.ts`、`src/kernel/dead_end_revival.ts`、`src/pi-extensions/flag-sniffer.ts`、`src/strategy/critic.ts`、`src/strategy/team.ts`
+- **代码锚点**：`src/kernel/runtime/attempt_control.ts`、`src/kernel/runtime/task_session.ts`、`src/kernel/state/dead_end_revival.ts`、`src/pi-extensions/flag-sniffer.ts`、`src/strategy/critic.ts`、`src/strategy/team.ts`
 - **验证测试**：`tests/progress_monitoring.test.ts`、`tests/collab_v2.test.ts`、`tests/harness_invariants.test.ts`
 
 ## 背景（Context）

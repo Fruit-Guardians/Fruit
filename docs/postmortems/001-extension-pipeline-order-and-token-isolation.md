@@ -1,6 +1,6 @@
 # PM-001：Pi 扩展管道顺序吞掉 Flag/Header，且 Worker Token 落在工作目录
 
-- **涉及模块**：[pi_runner.ts](../../src/kernel/pi_runner.ts)、[env-and-scope-guard.ts](../../src/pi-extensions/env-and-scope-guard.ts)、[output-and-pacing.ts](../../src/pi-extensions/output-and-pacing.ts)、[flag-sniffer.ts](../../src/pi-extensions/flag-sniffer.ts)
+- **涉及模块**：[pi_runner.ts](../../src/kernel/runtime/pi_runner.ts)、[env-and-scope-guard.ts](../../src/pi-extensions/env-and-scope-guard.ts)、[output-and-pacing.ts](../../src/pi-extensions/output-and-pacing.ts)、[flag-sniffer.ts](../../src/pi-extensions/flag-sniffer.ts)
 - **回归测试**：[runtime_and_extensions.test.ts](../../tests/runtime_and_extensions.test.ts)
 
 ## 现象

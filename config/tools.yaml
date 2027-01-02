@@ -77,6 +77,12 @@ cli:
     portable: true
     requires_cli: [php]
     why: "PHP 多框架反序列化 POP 链知识库，模型离线无法手搓"
+  - name: ysoserial.net
+    tier: 1
+    domains: [web, reverse]
+    hosted: true
+    requires_cli: [mono]
+    why: ".NET 反序列化 Payload 生成器（ViewState/BinaryFormatter/ToolPane；Linux mono 下需 --minify --ust 走纯 JSON 模板）"
   - name: badsecrets
     tier: 1
     domains: [web, waf_evasion]
@@ -124,9 +130,9 @@ cli:
   - name: mono
     tier: 1
     domains: [web, reverse]
-    hosted: false
-    hosted_note: "mono-complete 体积 ~400MB+，Hosted 精简基线暂不内置"
-    why: "传统 .NET Framework 可执行文件兼容运行时"
+    hosted: true
+    dockerfile_marker: mono-complete
+    why: "传统 .NET Framework 可执行文件兼容运行时（ysoserial.net 依赖）"
   - name: jq
     tier: 2
     domains: [web, waf_evasion, java_audit, cloud_k8s]

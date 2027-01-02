@@ -6,8 +6,8 @@
  *   以及 L0 可信尾部边界切分（单一事实源，供 `output-and-pacing` / `doom-loop-breaker` / `env-and-scope-guard` 共用）。
  */
 import type { ToolResultEventResult } from "@earendil-works/pi-coding-agent";
-import type { WorkerConfigFile } from "../kernel/types.js";
-export { loadWorkerConfig } from "../kernel/worker_config.js";
+import type { WorkerConfigFile } from "../kernel/core/types.js";
+export { loadWorkerConfig } from "../kernel/runtime/worker_config.js";
 
 const DEFAULT_INTERNAL_TIMEOUT_MS = 10_000;
 

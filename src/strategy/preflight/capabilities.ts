@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
-import type { ChallengeDomain } from "../../kernel/types.js";
+import type { ChallengeDomain } from "../../kernel/core/types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -192,7 +192,7 @@ function resolvePythonCandidates(): string[] {
 
 function resolveToolsDir(): string {
   if (fs.existsSync("/opt/tools/browse.py")) return "/opt/tools";
-  return path.join(REPO_ROOT, "tools");
+  return path.join(REPO_ROOT, "src/tools");
 }
 
 function probePythonVersion(pyRunner = "python3"): string | null {
