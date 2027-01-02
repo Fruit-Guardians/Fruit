@@ -102,119 +102,123 @@ def main() -> int:
         if source == "system":
             launch_kwargs["executable_path"] = exe
         browser = p.chromium.launch(**launch_kwargs)
-        context = browser.new_context(ignore_https_errors=True)
-        if args.cookie:
-            cookies = parse_cookies(args.cookie, args.url)
-            if cookies:
-                context.add_cookies(cookies)
+        try:
+            context = browser.new_context(ignore_https_errors=True)
+            if args.cookie:
+                cookies = parse_cookies(args.cookie, args.url)
+                if cookies:
+                    context.add_cookies(cookies)
 
-        page = context.new_page()
-        page.set_default_timeout(args.timeout_ms)
+            page = context.new_page()
+            page.set_default_timeout(args.timeout_ms)
 
-        def on_dialog(d):
-            dialogs.append({"type": d.type, "message": d.message[:200]})
+            def on_dialog(d):
+                dialogs.append({"type": d.type, "message": d.message[:200]})
+                try:
+                    d.accept()
+                except Exception:
+                    pass
+
+            page.on("dialog", on_dialog)
+            page.on(
+                "console",
+                lambda m: console_msgs.append({"type": m.type, "text": m.text[:200]})
+                if len(console_msgs) < 25
+                else None,
+            )
+
+            def on_response(resp):
+                if len(api_responses) >= 30:
+                    return
+                rtype = resp.request.resource_type
+                if rtype in ("xhr", "fetch", "document"):
+                    api_responses.append(
+                        {
+                            "method": resp.request.method,
+                            "status": resp.status,
+                            "type": rtype,
+                            "url": resp.url[:200],
+                            "content_type": (resp.headers.get("content-type") or "")[:80],
+                        }
+                    )
+
+            page.on("response", on_response)
+
+            nav_status = None
             try:
-                d.accept()
+                resp = page.goto(args.url, wait_until="domcontentloaded", timeout=args.timeout_ms)
+                nav_status = resp.status if resp else None
+            except Exception as exc:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+                return 1
+
+            if args.click:
+                try:
+                    page.click(args.click, timeout=min(args.timeout_ms, 5000))
+                except Exception as exc:
+                    console_msgs.append({"type": "click_error", "text": str(exc)[:160]})
+
+            if args.wait_ms > 0:
+                page.wait_for_timeout(args.wait_ms)
+
+            js_result = None
+            if args.js:
+                try:
+                    js_result = page.evaluate(args.js)
+                except Exception as exc:
+                    js_result = {"error": str(exc)[:200]}
+
+            screenshot_saved = None
+            if args.screenshot:
+                try:
+                    page.screenshot(path=args.screenshot, full_page=False)
+                    screenshot_saved = args.screenshot
+                except Exception as exc:
+                    console_msgs.append({"type": "screenshot_error", "text": str(exc)[:160]})
+
+            dom = page.evaluate(
+                """() => {
+                    const forms = Array.from(document.querySelectorAll('form')).slice(0, 8).map(f => ({
+                        method: (f.getAttribute('method') || 'GET').toUpperCase(),
+                        action: f.getAttribute('action') || '',
+                        inputs: Array.from(f.querySelectorAll('input,textarea,select')).slice(0, 16).map(i => ({
+                            name: i.getAttribute('name') || i.id || '',
+                            type: i.getAttribute('type') || i.tagName.toLowerCase(),
+                            value: (i.value || '').slice(0, 40)
+                        }))
+                    }));
+                    const links = Array.from(new Set(
+                        Array.from(document.querySelectorAll('a[href]')).map(a => a.getAttribute('href'))
+                    )).slice(0, 25);
+                    let lsKeys = [];
+                    try { lsKeys = Object.keys(window.localStorage || {}).slice(0, 20); } catch (_) {}
+                    return { title: document.title || '', forms, links, localStorageKeys: lsKeys };
+                }"""
+            )
+            cookies_out = [
+                {"name": c["name"], "value": c["value"][:80], "httpOnly": c.get("httpOnly", False)}
+                for c in context.cookies()
+            ]
+            result = {
+                "ok": True,
+                "status": nav_status,
+                "final_url": page.url,
+                "title": dom.get("title", ""),
+                "dialogs": dialogs,
+                "console": console_msgs,
+                "api_responses": api_responses,
+                "cookies": cookies_out,
+                "localStorage_keys": dom.get("localStorageKeys", []),
+                "forms": dom.get("forms", []),
+                "links": dom.get("links", []),
+                "js_result": js_result,
+                "screenshot": screenshot_saved,
+            }
+        finally:
+            try:
+                browser.close()
             except Exception:
                 pass
-
-        page.on("dialog", on_dialog)
-        page.on(
-            "console",
-            lambda m: console_msgs.append({"type": m.type, "text": m.text[:200]})
-            if len(console_msgs) < 25
-            else None,
-        )
-
-        def on_response(resp):
-            if len(api_responses) >= 30:
-                return
-            rtype = resp.request.resource_type
-            if rtype in ("xhr", "fetch", "document"):
-                api_responses.append(
-                    {
-                        "method": resp.request.method,
-                        "status": resp.status,
-                        "type": rtype,
-                        "url": resp.url[:200],
-                        "content_type": (resp.headers.get("content-type") or "")[:80],
-                    }
-                )
-
-        page.on("response", on_response)
-
-        nav_status = None
-        try:
-            resp = page.goto(args.url, wait_until="domcontentloaded", timeout=args.timeout_ms)
-            nav_status = resp.status if resp else None
-        except Exception as exc:
-            browser.close()
-            print(json.dumps({"ok": False, "error": str(exc)}))
-            return 1
-
-        if args.click:
-            try:
-                page.click(args.click, timeout=min(args.timeout_ms, 5000))
-            except Exception as exc:
-                console_msgs.append({"type": "click_error", "text": str(exc)[:160]})
-
-        if args.wait_ms > 0:
-            page.wait_for_timeout(args.wait_ms)
-
-        js_result = None
-        if args.js:
-            try:
-                js_result = page.evaluate(args.js)
-            except Exception as exc:
-                js_result = {"error": str(exc)[:200]}
-
-        screenshot_saved = None
-        if args.screenshot:
-            try:
-                page.screenshot(path=args.screenshot, full_page=False)
-                screenshot_saved = args.screenshot
-            except Exception as exc:
-                console_msgs.append({"type": "screenshot_error", "text": str(exc)[:160]})
-
-        dom = page.evaluate(
-            """() => {
-                const forms = Array.from(document.querySelectorAll('form')).slice(0, 8).map(f => ({
-                    method: (f.getAttribute('method') || 'GET').toUpperCase(),
-                    action: f.getAttribute('action') || '',
-                    inputs: Array.from(f.querySelectorAll('input,textarea,select')).slice(0, 16).map(i => ({
-                        name: i.getAttribute('name') || i.id || '',
-                        type: i.getAttribute('type') || i.tagName.toLowerCase(),
-                        value: (i.value || '').slice(0, 40)
-                    }))
-                }));
-                const links = Array.from(new Set(
-                    Array.from(document.querySelectorAll('a[href]')).map(a => a.getAttribute('href'))
-                )).slice(0, 25);
-                let lsKeys = [];
-                try { lsKeys = Object.keys(window.localStorage || {}).slice(0, 20); } catch (_) {}
-                return { title: document.title || '', forms, links, localStorageKeys: lsKeys };
-            }"""
-        )
-        cookies_out = [
-            {"name": c["name"], "value": c["value"][:80], "httpOnly": c.get("httpOnly", False)}
-            for c in context.cookies()
-        ]
-        result = {
-            "ok": True,
-            "status": nav_status,
-            "final_url": page.url,
-            "title": dom.get("title", ""),
-            "dialogs": dialogs,
-            "console": console_msgs,
-            "api_responses": api_responses,
-            "cookies": cookies_out,
-            "localStorage_keys": dom.get("localStorageKeys", []),
-            "forms": dom.get("forms", []),
-            "links": dom.get("links", []),
-            "js_result": js_result,
-            "screenshot": screenshot_saved,
-        }
-        browser.close()
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

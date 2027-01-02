@@ -13,7 +13,7 @@ RUN printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\nAcquire::https:
 
 # 1a. 核心基础 + Web/内网/Python 运行时（独立成层，重跑可复用缓存）
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl wget git unzip tar xz-utils jq ripgrep file \
+    ca-certificates openssl curl wget git unzip tar xz-utils jq ripgrep file \
     tmux socat openssh-client sshpass proxychains4 nmap netcat-openbsd sqlmap tesseract-ocr \
     iproute2 dnsutils sqlite3 redis-tools default-mysql-client postgresql-client \
     smbclient ldap-utils binwalk exiftool zbar-tools \
@@ -67,6 +67,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && python3 -m pip install --no-cache-dir --break-system-packages --retries 5 --timeout 60 \
     numpy scipy web3 \
     && rm -rf /root/.cache
+
+# 3c. 补齐 config/tools.yaml 中声明的 Tier 1 跨架构离线知识库/识别/仿真引擎（增量小且远在 3GB 红线内）
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    php-cli \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://github.com/ambionics/phpggc/archive/refs/heads/master.tar.gz -o /tmp/phpggc.tar.gz \
+    && mkdir -p /opt/phpggc \
+    && tar -xzf /tmp/phpggc.tar.gz -C /opt/phpggc --strip-components=1 \
+    && chmod +x /opt/phpggc/phpggc \
+    && ln -sf /opt/phpggc/phpggc /usr/local/bin/phpggc \
+    && python3 -m pip install --no-cache-dir --break-system-packages --retries 5 --timeout 60 \
+    badsecrets ddddocr unicorn scapy rarfile websocket-client \
+    && rm -rf /tmp/* /root/.cache
 
 # 4. Non-root user for Hosted sandbox compliance
 RUN useradd -m -u 10001 -s /bin/bash fruit \

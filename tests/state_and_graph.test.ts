@@ -47,7 +47,10 @@ import { ingestConcludeReport, parseConcludeJson, runWarmConclude } from "../src
 import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import {
   formatDomainToolsForBriefing,
+  loadToolManifest,
   probeToolCapabilities,
+  summarizeMissingTier1Capabilities,
+  verifyCliBinIdentity,
 } from "../src/strategy/preflight/capabilities.js";
 import { resolveInitialDomain } from "../src/strategy/preflight/index.js";
 import { replay as replayGraph } from "../vendor/pinwhy-core/lib/core.js";
@@ -973,12 +976,10 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   );
   assert.equal(isForbiddenTarget("http://10.0.177.74:8080/", { proxyPort: 9000 }).forbidden, false);
 
-  // 2. Empty toolsDir MUST report all micro-sensors unavailable without throwing
+  // 2. Empty toolsDir MUST report browse.py unavailable without throwing
   const emptyDir = makeTempDir("fruit-empty-tools-");
   try {
     const emptyCaps = probeToolCapabilities({ toolsDir: emptyDir });
-    assert.equal(emptyCaps.sensors["oob.py"].available, false);
-    assert.equal(emptyCaps.sensors["httpdiff.py"].available, false);
     assert.equal(emptyCaps.sensors["browse.py"].available, false);
 
     // Unavailable browse.py MUST NEVER be advertised in briefing
@@ -988,30 +989,89 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     fs.rmSync(emptyDir, { recursive: true, force: true });
   }
 
-  // 3. Synthetic capabilities: non-default python runner for browse.py is surfaced verbatim,
-  //    AND genuinely installed cross-domain CLI tools are NOT hidden behind a single guessed domain bucket
+  // 2b. Verified-or-Hidden identity checks reject colliding tools (Foundry chisel, Python httpx CLI)
+  assert.equal(verifyCliBinIdentity("chisel", "Fast, utilitarian, and verbose Solidity REPL").ok, false);
+  assert.equal(verifyCliBinIdentity("chisel", "Usage: chisel [command] client server").ok, true);
+  assert.equal(verifyCliBinIdentity("httpx", "HTTPX A next generation HTTP client. Usage: httpx <URL>").ok, false);
+  assert.equal(verifyCliBinIdentity("httpx", "httpx is a fast and multi-purpose HTTP toolkit").ok, true);
+
+  // 2c. config/tools.yaml Single Source of Truth schema & Dockerfile.hosted anti-drift verification
+  const manifest = loadToolManifest();
+  assert.equal(manifest.version, 1);
+  assert.ok(manifest.cli.length >= 20, "Tool manifest must declare core multi-domain CLI tools");
+  assert.ok(manifest.python.length >= 15, "Tool manifest must declare core Python libraries");
+  const validDomains = new Set(["general", "web", "waf_evasion", "binary_pwn", "reverse", "java_audit", "intranet_pivot", "cloud_k8s"]);
+  const dockerfileText = fs.readFileSync(path.resolve("docker/Dockerfile.hosted"), "utf-8");
+
+  const seenCli = new Set<string>();
+  for (const entry of manifest.cli) {
+    assert.equal(seenCli.has(entry.name), false, `Duplicate CLI entry in config/tools.yaml: ${entry.name}`);
+    seenCli.add(entry.name);
+    assert.ok(entry.tier === 1 || entry.tier === 2, `CLI ${entry.name} must declare tier 1 or 2`);
+    assert.ok(entry.why.trim().length > 0, `CLI ${entry.name} must document admission rationale (why)`);
+    assert.ok(entry.domains.length > 0, `CLI ${entry.name} must declare at least one domain`);
+    for (const d of entry.domains) {
+      assert.ok(validDomains.has(d), `CLI ${entry.name} has unknown domain ${d}`);
+    }
+    if (entry.hosted) {
+      const marker = entry.dockerfile_marker ?? entry.name;
+      assert.ok(
+        dockerfileText.includes(marker),
+        `Hosted CLI '${entry.name}' (marker '${marker}') missing from docker/Dockerfile.hosted`,
+      );
+    } else {
+      assert.ok((entry.hosted_note ?? "").trim().length > 0, `Non-hosted CLI ${entry.name} must explain hosted_note`);
+    }
+  }
+
+  const seenPy = new Set<string>();
+  for (const entry of manifest.python) {
+    assert.equal(seenPy.has(entry.import), false, `Duplicate Python import in config/tools.yaml: ${entry.import}`);
+    seenPy.add(entry.import);
+    assert.ok(entry.tier === 1 || entry.tier === 2, `Python lib ${entry.import} must declare tier 1 or 2`);
+    assert.ok(entry.pip.trim().length > 0 && entry.why.trim().length > 0, `Python lib ${entry.import} needs pip & why`);
+    if (entry.hosted) {
+      const marker = entry.dockerfile_marker ?? entry.pip;
+      assert.ok(
+        dockerfileText.includes(marker),
+        `Hosted Python lib '${entry.import}' (marker '${marker}') missing from docker/Dockerfile.hosted`,
+      );
+    } else {
+      assert.ok((entry.hosted_note ?? "").trim().length > 0, `Non-hosted Python lib ${entry.import} must explain hosted_note`);
+    }
+  }
+
+  for (const helper of manifest.helpers) {
+    assert.ok(fs.existsSync(path.resolve("tools", helper.name)), `Helper ${helper.name} must exist in tools/`);
+    if (helper.hosted) {
+      assert.ok(dockerfileText.includes("COPY --chown=fruit:fruit tools /opt/tools"), "Dockerfile.hosted must copy tools/");
+    }
+  }
+
+  // 3. Synthetic capabilities: non-default python runner for browse.py & altPythonLibs are surfaced verbatim,
+  //    domain-matched Tier 1 tools rank before Tier 2, AND cross-domain CLI tools are NOT hidden behind one guessed bucket
   const webBrief = formatDomainToolsForBriefing("web", {
     toolsDir: "/opt/tools",
     pythonVersion: "Python 3.15.0",
     sensors: {
-      "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
-      "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
       "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: true, runner: "python3.14" },
     },
-    availableBins: ["ffuf", "gdb", "r2", "jq"],
-    availablePyLibs: ["requests", "jwt"],
+    availableBins: ["ffuf", "phpggc", "badsecrets", "gdb", "r2", "jq"],
+    availablePyLibs: ["requests", "jwt", "z3"],
+    altPythonLibs: [
+      { runner: "python3.14", libs: ["bs4", "ddddocr", "playwright"] },
+    ],
   }).join(" | ");
-  assert.match(webBrief, /oob\.py/);
-  assert.match(webBrief, /python3\.14 \/opt\/tools\/browse\.py/);
-  assert.match(webBrief, /cli=ffuf,jq,gdb,r2/);
+  assert.match(webBrief, /browser=python3\.14 \/opt\/tools\/browse\.py/);
+  assert.match(webBrief, /cli=phpggc,badsecrets,ffuf,jq,gdb,r2/);
+  assert.match(webBrief, /py=z3,requests,jwt/);
+  assert.match(webBrief, /py3\.14=ddddocr,playwright,bs4/);
 
   // Neutral general domain MUST expose installed tools across domains without hiding binary/forensics tools
   const generalBrief = formatDomainToolsForBriefing("general", {
     toolsDir: "/opt/tools",
     pythonVersion: "Python 3.15.0",
     sensors: {
-      "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
-      "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
       "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: false, detail: "missing" },
     },
     availableBins: ["ffuf", "gdb", "r2", "jq", "tshark"],
@@ -1020,7 +1080,18 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   assert.match(generalBrief, /cli=.*ffuf/);
   assert.match(generalBrief, /cli=.*gdb/);
   assert.match(generalBrief, /cli=.*tshark/);
-  assert.match(generalBrief, /py=requests,sympy,z3/);
+  assert.match(generalBrief, /py=z3,sympy,requests/);
+
+  // Tier 1 gap summary respects altPythonLibs (must not falsely report ddddocr/z3 missing when present in alt runner)
+  const tier1Gaps = summarizeMissingTier1Capabilities({
+    toolsDir: "/opt/tools",
+    pythonVersion: "Python 3.15.0",
+    sensors: { "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: true, runner: "python3.14" } },
+    availableBins: ["php", "phpggc", "r2", "jadx"],
+    availablePyLibs: ["requests"],
+    altPythonLibs: [{ runner: "python3.14", libs: ["ddddocr", "z3", "badsecrets"] }],
+  });
+  assert.deepEqual(tier1Gaps, []);
 
   // 4. Reverse domain vs binary_pwn decoupling + static-only network sensor/scanner suppression
   const makeCh = (overrides: Partial<{ name: string; description: string; container_addr: string[] }>) => ({
@@ -1086,20 +1157,19 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
       toolsDir: "/opt/tools",
       pythonVersion: "Python 3.12.0",
       sensors: {
-        "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
-        "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
         "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: true, runner: "python3" },
       },
       availableBins: ["ffuf", "sqlmap", "rizin", "objdump", "strings", "jadx"],
-      availablePyLibs: ["z3", "sympy", "unicorn"],
+      availablePyLibs: ["z3", "sympy", "unicorn", "playwright"],
       wordlistDirs: ["/usr/share/seclists"],
     },
     { hasNetworkTargets: false },
   ).join(" | ");
-  assert.equal(staticReverseBrief.includes("oob.py"), false, "Static reverse must omit network micro-sensors");
+  assert.equal(staticReverseBrief.includes("browse.py"), false, "Static reverse must omit headless browser");
+  assert.equal(staticReverseBrief.includes("playwright"), false, "Static reverse must omit network-only Python libs");
   assert.equal(staticReverseBrief.includes("ffuf"), false, "Reverse briefing must omit web scanners");
   assert.equal(staticReverseBrief.includes("wordlists="), false, "Static reverse must omit web wordlists");
-  assert.match(staticReverseBrief, /cli=rizin,objdump,strings,jadx/);
+  assert.match(staticReverseBrief, /cli=rizin,objdump,jadx,strings/);
 
   const staticGeneralBrief = formatDomainToolsForBriefing(
     "general",
@@ -1107,8 +1177,6 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
       toolsDir: "/opt/tools",
       pythonVersion: "Python 3.12.0",
       sensors: {
-        "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
-        "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
         "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: false },
       },
       availableBins: ["ffuf", "sqlmap", "nmap", "tshark", "exiftool", "7z", "sage"],
@@ -1116,9 +1184,9 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     },
     { hasNetworkTargets: false },
   ).join(" | ");
-  assert.equal(staticGeneralBrief.includes("oob.py"), false, "Static general must omit network sensors");
+  assert.equal(staticGeneralBrief.includes("browse.py"), false, "Static general must omit headless browser");
   assert.equal(staticGeneralBrief.includes("sqlmap"), false, "Static general must omit network scanners");
-  assert.match(staticGeneralBrief, /cli=tshark,7z,exiftool,sage/);
+  assert.match(staticGeneralBrief, /cli=tshark,exiftool,sage,7z/);
 });
 
 test("Asset denoising filters anonymous/stale cookies and malformed IPs while tracking monotonic pivot topology and live shared PTYs", async () => {

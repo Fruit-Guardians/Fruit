@@ -189,7 +189,7 @@ test("Crash Fallback Conclude salvages facts from trace.jsonl tail", async () =>
   }
 });
 
-test("Static invariants: real-world skills <= 1536B with frontmatter & zero CTF coupling, shell scripts valid, evolve_from_trace & Python micro-sensor toolbox work E2E", async () => {
+test("Static invariants: real-world skills <= 1536B with frontmatter & zero CTF coupling, shell scripts valid, evolve_from_trace & Python helper tool work E2E", async () => {
   const domains = ["web", "binary_pwn", "reverse", "java_audit", "intranet_pivot", "cloud_k8s", "waf_evasion"] as const;
   for (const d of domains) {
     const sop = loadDomainSop(d);
@@ -209,13 +209,19 @@ test("Static invariants: real-world skills <= 1536B with frontmatter & zero CTF 
 
   execFileSync("bash", ["-n", path.resolve("docker/entrypoint.sh")]);
   execFileSync("bash", ["-n", path.resolve("scripts/package_hosted.sh")]);
+  execFileSync("bash", ["-n", path.resolve("scripts/setup_tools.sh")]);
+  const setupCheckOut = execFileSync("bash", [path.resolve("scripts/setup_tools.sh"), "--check"], {
+    encoding: "utf-8",
+    timeout: 10_000,
+  });
+  assert.match(setupCheckOut, /config\/tools\.yaml/);
+  assert.match(setupCheckOut, /phpggc/);
 
   const repoRoot = process.cwd();
-  const tools = ["browse.py", "oob.py", "httpdiff.py"].map((f) => path.join(repoRoot, "tools", f));
+  const tools = ["browse.py"].map((f) => path.join(repoRoot, "tools", f));
   execFileSync("python3", ["-m", "py_compile", ...tools], { encoding: "utf-8", timeout: 10_000 });
 
   const dir = makeTempDir("fruit-static-tools-");
-  let oobPid = 0;
   try {
     const chDir = path.join(dir, "run", "web-01");
     fs.mkdirSync(chDir, { recursive: true });
@@ -224,76 +230,7 @@ test("Static invariants: real-world skills <= 1536B with frontmatter & zero CTF 
     fs.writeFileSync(path.join(chDir, "assets.json"), JSON.stringify({ flag_count: 1, flags: [] }));
     const brief = fs.readFileSync(generateEvolutionBrief(path.join(dir, "run")), "utf-8");
     assert.match(brief, /KV-Cache Hit Rate\*\*: 85%/);
-
-    const outFile = path.join(dir, "oob.jsonl");
-    const info = JSON.parse(
-      execFileSync(
-        "python3",
-        [path.join(repoRoot, "tools", "oob.py"), "start", "--host", "127.0.0.1", "--port", "0", "--out", outFile],
-        { encoding: "utf-8", timeout: 10_000 },
-      ),
-    ) as { port: number; pid: number };
-    oobPid = info.pid;
-    const hitRes = await fetch(`http://127.0.0.1:${info.port}/cb/test123?k=v`);
-    assert.equal(hitRes.status, 200);
-    const polled = JSON.parse(
-      execFileSync("python3", [path.join(repoRoot, "tools", "oob.py"), "poll", "--out", outFile], {
-        encoding: "utf-8",
-        timeout: 10_000,
-      }),
-    ) as { count: number; hits: Array<{ path: string; method: string }> };
-    assert.equal(polled.count, 1);
-    assert.equal(polled.hits[0].path, "/cb/test123?k=v");
-
-    // Verify oob.py --redirect mode logs incoming hit AND responds with 302 Location
-    const redirOut = path.join(dir, "oob_redir.jsonl");
-    const redirInfo = JSON.parse(
-      execFileSync(
-        "python3",
-        [
-          path.join(repoRoot, "tools", "oob.py"),
-          "start",
-          "--host",
-          "127.0.0.1",
-          "--port",
-          "0",
-          "--out",
-          redirOut,
-          "--redirect",
-          "http://127.0.0.1:9999/internal",
-        ],
-        { encoding: "utf-8", timeout: 10_000 },
-      ),
-    ) as { port: number; pid: number };
-    try {
-      const rRes = await fetch(`http://127.0.0.1:${redirInfo.port}/hop`, { redirect: "manual" });
-      assert.equal(rRes.status, 302);
-      assert.equal(rRes.headers.get("location"), "http://127.0.0.1:9999/internal");
-    } finally {
-      execFileSync("python3", [path.join(repoRoot, "tools", "oob.py"), "stop", "--pid", String(redirInfo.pid)], {
-        timeout: 5000,
-      });
-    }
-
-    const fa = path.join(dir, "a.txt");
-    const fb = path.join(dir, "b.txt");
-    fs.writeFileSync(fa, "line1\nstatus=normal\nline3\n");
-    fs.writeFileSync(fb, "line1\nstatus=admin_unlocked\nline3\n");
-    const diffOut = execFileSync(
-      "python3",
-      [path.join(repoRoot, "tools", "httpdiff.py"), "--file-a", fa, "--file-b", fb],
-      { encoding: "utf-8", timeout: 10_000 },
-    );
-    assert.match(diffOut, /-status=normal/);
-    assert.match(diffOut, /\+status=admin_unlocked/);
   } finally {
-    if (oobPid > 0) {
-      try {
-        execFileSync("python3", [path.join(repoRoot, "tools", "oob.py"), "stop", "--pid", String(oobPid)], { timeout: 5000 });
-      } catch {
-        // Ignore
-      }
-    }
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

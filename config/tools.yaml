@@ -1,0 +1,650 @@
+# Fruit 工具清单（单一事实源 / Single Source of Truth）
+#
+# 准入铁律（Small & Sharp，见 AGENTS.md）：
+#   - Tier 1：模型在离线环境下无法用 ~30 行脚本等价手搓的硬壁垒
+#             （编译型分析/调试/仿真引擎、离线推理权重、多框架知识库、底层协议栈）；
+#   - Tier 2：高频提速标准 CLI/库（每类能力仅保留 1 个最标准件，严禁塞入单题偏门脚本制造选择噪音）。
+#
+# 消费方：
+#   1. src/strategy/preflight/capabilities.ts — 运行时探测、同名冲突校验、Preflight 客观简报与 `npm run doctor`
+#   2. scripts/setup_tools.sh                 — 跨平台（macOS/Linux/WSL2）零 sudo、零 /opt 便携 Tier 1 安装与体检
+#   3. tests/state_and_graph.test.ts          — 静态合法性与 Dockerfile.hosted 漂移校验
+#
+# 边界红线：
+#   - 不拿本文件自动生成 Dockerfile.hosted（镜像分层缓存与 <=3GB 体积控制手工维护更稳）；
+#   - `why` / `hosted_note` 等说明仅面向人类与体检，绝不灌入 LLM Prompt。
+
+version: 1
+
+# 仅保留确有 60+ 行跨平台样板价值的极薄封装脚本（拒绝为 10~20 行标准库逻辑造私有 CLI）
+helpers:
+  - name: browse.py
+    tier: 1
+    network_only: true
+    hosted: true
+    why: "封装 Playwright 无头启动参数、dialog/console/XHR 采集与系统 Chrome 自动回退"
+
+# 跨平台字典目录探测路径（零 /opt 硬编码，同时兼容系统路径、Homebrew 与零 sudo `$HOME` 用户目录）
+wordlist_dirs:
+  - /usr/share/wordlists
+  - /usr/share/seclists
+  - /opt/wordlists
+  - /opt/homebrew/share/seclists
+  - /usr/local/share/seclists
+  - ~/.local/share/seclists
+  - ~/.local/share/wordlists
+  - ~/tools/SecLists
+  - ~/tools/wordlists
+
+cli:
+  # --- Web / API / 应用层 ---
+  - name: ffuf
+    tier: 2
+    domains: [web, waf_evasion]
+    network_only: true
+    hosted: true
+    why: "高速 HTTP 路径/参数/虚拟主机模糊测试标准 CLI（同类唯一）"
+  - name: httpx
+    tier: 2
+    domains: [web, waf_evasion]
+    network_only: true
+    hosted: true
+    collision_check: httpx
+    why: "ProjectDiscovery 批量 HTTP 服务探测与指纹识别"
+  - name: sqlmap
+    tier: 2
+    domains: [web, waf_evasion]
+    network_only: true
+    hosted: true
+    why: "多数据库 SQL 注入自动化检测与提取标准引擎"
+  - name: nuclei
+    tier: 2
+    domains: [web, waf_evasion]
+    network_only: true
+    hosted: false
+    hosted_note: "完整模板库体积较大，Hosted <=3GB 镜像默认不内置，宿主机已装时自动露出"
+    why: "模板化已知漏洞与配置缺陷快速扫描"
+  - name: php
+    tier: 1
+    domains: [web, waf_evasion]
+    hosted: true
+    dockerfile_marker: php-cli
+    why: "PHP CLI 运行时（源码动态验证与 phpggc 依赖）"
+  - name: phpggc
+    tier: 1
+    domains: [web, waf_evasion]
+    hosted: true
+    portable: true
+    requires_cli: [php]
+    why: "PHP 多框架反序列化 POP 链知识库，模型离线无法手搓"
+  - name: badsecrets
+    tier: 1
+    domains: [web, waf_evasion]
+    hosted: true
+    portable: true
+    why: "多框架（ASP.NET/Flask/Django/JWT 等）已知弱密钥与默认凭据库"
+  - name: tesseract
+    tier: 1
+    domains: [web]
+    hosted: true
+    dockerfile_marker: tesseract-ocr
+    why: "通用离线文本/截图 OCR 引擎"
+  - name: zbarimg
+    tier: 1
+    domains: [web]
+    hosted: true
+    dockerfile_marker: zbar-tools
+    why: "离线二维码/条形码解码 CLI"
+  - name: git-dumper
+    tier: 2
+    domains: [web]
+    network_only: true
+    hosted: true
+    why: "暴露 .git 目录的自动化完整还原"
+  - name: grpcurl
+    tier: 2
+    domains: [web]
+    network_only: true
+    hosted: false
+    hosted_note: "可选本地增强工具，用于现代 gRPC 服务反射与调用"
+    why: "gRPC 接口探测与交互标准 CLI"
+  - name: websocat
+    tier: 2
+    domains: [web]
+    network_only: true
+    hosted: false
+    hosted_note: "Hosted 内由 Python websocket-client 覆盖，本地已装时自动露出"
+    why: "WebSocket 命令行交互客户端"
+  - name: dotnet
+    tier: 1
+    domains: [web, reverse]
+    hosted: false
+    hosted_note: ".NET SDK 体积较大，超出 Hosted 3GB 精简基线，宿主机已装时自动露出"
+    why: ".NET 程序集分析与运行时"
+  - name: mono
+    tier: 1
+    domains: [web, reverse]
+    hosted: false
+    hosted_note: "mono-complete 体积 ~400MB+，Hosted 精简基线暂不内置"
+    why: "传统 .NET Framework 可执行文件兼容运行时"
+  - name: jq
+    tier: 2
+    domains: [web, waf_evasion, java_audit, cloud_k8s]
+    hosted: true
+    why: "结构化 JSON 快速过滤与抽取标准 CLI"
+  - name: openssl
+    tier: 2
+    domains: [web, waf_evasion, cloud_k8s]
+    hosted: true
+    why: "TLS/SNI 交互、证书解析与标准密码学运算"
+
+  # --- 二进制 / Pwn / 逆向工程 ---
+  - name: gdb
+    tier: 1
+    domains: [binary_pwn, reverse]
+    hosted: true
+    why: "ELF 动态调试与内存/寄存器检查标准引擎（Hosted 预装 GEF）"
+  - name: lldb
+    tier: 1
+    domains: [binary_pwn, reverse]
+    hosted: false
+    hosted_note: "macOS 原生调试器，Linux Hosted 使用 gdb"
+    why: "macOS / LLVM 原生二进制调试器"
+  - name: rizin
+    tier: 1
+    domains: [reverse, binary_pwn]
+    hosted: true
+    why: "轻量级无头反汇编与二进制结构分析框架"
+  - name: r2
+    tier: 1
+    domains: [reverse, binary_pwn]
+    hosted: false
+    hosted_note: "本地已装 radare2 时的等价替代（Hosted 预装 rizin）"
+    why: "Radare2 反汇编与逆向 CLI"
+  - name: objdump
+    tier: 1
+    domains: [binary_pwn, reverse]
+    hosted: true
+    dockerfile_marker: binutils
+    why: "标准反汇编与节表检查工具"
+  - name: readelf
+    tier: 1
+    domains: [binary_pwn, reverse]
+    hosted: true
+    dockerfile_marker: binutils
+    why: "ELF 头/重定位/符号/动态段精确解析"
+  - name: strings
+    tier: 2
+    domains: [binary_pwn, reverse]
+    hosted: true
+    dockerfile_marker: binutils
+    why: "二进制可读字符串快速提取"
+  - name: checksec
+    tier: 2
+    domains: [binary_pwn, reverse]
+    hosted: true
+    dockerfile_marker: pwntools
+    why: "一键识别 RELRO/Canary/NX/PIE 二进制防护属性"
+  - name: ROPgadget
+    tier: 1
+    domains: [binary_pwn]
+    hosted: true
+    dockerfile_marker: ROPGadget
+    why: "大型二进制指令片段（Gadget）离线检索"
+  - name: binwalk
+    tier: 1
+    domains: [binary_pwn, reverse]
+    hosted: true
+    why: "固件/嵌套容器文件签名识别与解包"
+  - name: patchelf
+    tier: 2
+    domains: [binary_pwn]
+    hosted: true
+    why: "修改 ELF 解释器与 rpath 适配指定 glibc 调试"
+  - name: strace
+    tier: 2
+    domains: [binary_pwn, reverse]
+    hosted: true
+    why: "Linux 系统调用级行为追踪"
+  - name: ltrace
+    tier: 2
+    domains: [binary_pwn, reverse]
+    hosted: true
+    why: "动态库函数调用追踪"
+  - name: frida
+    tier: 1
+    domains: [binary_pwn, reverse]
+    hosted: false
+    hosted_note: "可选本地动态插桩引擎"
+    why: "跨平台运行时动态 Hook 与内存插桩"
+
+  # --- Java / Android / 源码审计 ---
+  - name: java
+    tier: 1
+    domains: [java_audit]
+    hosted: true
+    dockerfile_marker: openjdk
+    why: "JVM 运行时（jadx 及字节码动态验证依赖）"
+  - name: jadx
+    tier: 1
+    domains: [java_audit, reverse]
+    hosted: true
+    why: "APK/DEX/JAR 离线反编译引擎，模型无法手搓"
+  - name: javap
+    tier: 1
+    domains: [java_audit, reverse]
+    hosted: false
+    hosted_note: "Hosted 采用精简 JRE（由 jadx 覆盖反编译），本地装有 JDK 时自动露出"
+    why: "JVM 字节码反汇编检查"
+  - name: jar
+    tier: 2
+    domains: [java_audit]
+    hosted: false
+    hosted_note: "Hosted 由 unzip/zip 处理 JAR 包，本地装有 JDK 时自动露出"
+    why: "JAR/WAR 归档检查与重打包"
+  - name: semgrep
+    tier: 1
+    domains: [java_audit, web]
+    hosted: false
+    hosted_note: "多语言静态规则扫描器体积较大，宿主机已装时自动露出"
+    why: "真实代码库多语言 AST 级快速安全审计"
+  - name: unzip
+    tier: 2
+    domains: [java_audit]
+    hosted: true
+    why: "ZIP/JAR/WAR/APK 无损解包"
+
+  # --- 内网横向 / AD / 隧道 / 数据库客户端 ---
+  - name: nmap
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    why: "端口发现与服务版本指纹识别标准工具"
+  - name: chisel
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    collision_check: chisel
+    why: "HTTP 承载的跨网段 TCP/SOCKS 反向隧道"
+  - name: gost
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    why: "多协议多级代理链与端口转发"
+  - name: socat
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    why: "通用双向字节流中继与 TLS/Unix Socket 桥接"
+  - name: proxychains4
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    why: "透明接管任意 CLI 工具流量经 SOCKS 代理穿透内网"
+  - name: sshpass
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    why: "非交互式 SSH 凭据验证与跳板连接"
+  - name: nc
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    dockerfile_marker: netcat-openbsd
+    why: "原始 TCP/UDP 探测与监听"
+  - name: smbclient
+    tier: 1
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    why: "SMB 共享枚举与文件交互"
+  - name: ldapsearch
+    tier: 1
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    dockerfile_marker: ldap-utils
+    why: "LDAP / Active Directory 目录查询"
+  - name: nxc
+    tier: 1
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: false
+    hosted_note: "NetExec 内网/AD 套件依赖较重，Hosted 由 impacket 覆盖核心协议，本地已装时自动露出"
+    why: "SMB/WinRM/LDAP/MSSQL 批量凭据校验与内网枚举"
+  - name: psql
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    dockerfile_marker: postgresql-client
+    why: "PostgreSQL 官方命令行客户端"
+  - name: mysql
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    dockerfile_marker: default-mysql-client
+    why: "MySQL/MariaDB 命令行客户端"
+  - name: redis-cli
+    tier: 2
+    domains: [intranet_pivot]
+    network_only: true
+    hosted: true
+    dockerfile_marker: redis-tools
+    why: "Redis 协议直接交互客户端"
+
+  # --- 云原生 / K8s ---
+  - name: kubectl
+    tier: 2
+    domains: [cloud_k8s]
+    hosted: true
+    why: "Kubernetes API 集群枚举与资源诊断标准 CLI"
+  - name: helm
+    tier: 2
+    domains: [cloud_k8s]
+    hosted: false
+    hosted_note: "可选云原生工具，本地已装时自动露出"
+    why: "Helm Chart 模板与集群发布审计"
+  - name: aws
+    tier: 2
+    domains: [cloud_k8s]
+    hosted: false
+    hosted_note: "Hosted 内由 Python boto3 覆盖全部 AWS API，避免 awscli v2 ~200MB 膨胀"
+    why: "AWS 官方 CLI"
+  - name: docker
+    tier: 2
+    domains: [cloud_k8s]
+    hosted: false
+    hosted_note: "Hosted 严禁 DinD，仅在本地授权环境探测"
+    why: "容器运行时与镜像层检查"
+  - name: trivy
+    tier: 2
+    domains: [cloud_k8s]
+    hosted: false
+    hosted_note: "可选本地容器/IaC/依赖漏洞扫描器"
+    why: "镜像、文件系统与 IaC 配置审计"
+
+  # --- 取证 / 密码学 / 通用分析 ---
+  - name: tshark
+    tier: 1
+    domains: [general]
+    hosted: false
+    hosted_note: "Hosted 内由 Python scapy 覆盖 PCAP 解析，本地已装 Wireshark/tshark 时自动露出"
+    why: "Wireshark 命令行全协议抓包深度解析引擎"
+  - name: ffmpeg
+    tier: 1
+    domains: [general]
+    hosted: false
+    hosted_note: "音视频编解码体积较大，宿主机已装时自动露出"
+    why: "音视频流拆帧、频谱与隐写取证"
+  - name: 7z
+    tier: 2
+    domains: [general]
+    hosted: false
+    hosted_note: "可选本地多格式压缩包/磁盘镜像解包"
+    why: "7z/ISO/NTFS/加密归档解包"
+  - name: exiftool
+    tier: 1
+    domains: [general]
+    hosted: true
+    why: "图像/文档/多媒体元数据全量提取"
+  - name: sqlite3
+    tier: 2
+    domains: [general, web]
+    hosted: true
+    why: "本地 SQLite 数据库快速只读查询"
+  - name: john
+    tier: 1
+    domains: [general, intranet_pivot]
+    hosted: false
+    hosted_note: "可选本地离线口令/密钥哈希审计工具"
+    why: "多格式离线哈希破解与格式转换"
+  - name: hashcat
+    tier: 1
+    domains: [general, intranet_pivot]
+    hosted: false
+    hosted_note: "依赖本地 GPU/OpenCL 硬件，仅宿主机探测"
+    why: "硬件加速离线哈希破解"
+  - name: flatter
+    tier: 1
+    domains: [general]
+    hosted: false
+    hosted_note: "需编译安装，宿主机已装时自动露出"
+    why: "高维格基约简高速求解器"
+  - name: sage
+    tier: 1
+    domains: [general]
+    hosted: false
+    hosted_note: "SageMath 体积 ~2GB，超出 Hosted 3GB 限制，本地已装时自动露出"
+    why: "代数几何/有限域/椭圆曲线与格密码全栈数学引擎"
+
+python:
+  # --- Tier 1：模型离线无法手搓的引擎 / 权重 / 知识库 / 协议栈 ---
+  - import: ddddocr
+    pip: ddddocr
+    tier: 1
+    hosted: true
+    portable: true
+    why: "离线验证码 OCR ONNX 推理权重，模型无法用传统脚本替代"
+  - import: badsecrets
+    pip: badsecrets
+    tier: 1
+    hosted: true
+    portable: true
+    why: "多框架已知弱密钥与默认签名密钥离线识别库"
+  - import: playwright
+    pip: playwright
+    tier: 1
+    network_only: true
+    hosted: true
+    portable: true
+    why: "无头 Chromium DOM/JS/XHR 渲染与交互引擎"
+  - import: z3
+    pip: z3-solver
+    tier: 1
+    hosted: true
+    portable: true
+    why: "SMT 约束求解引擎（逆向/符号推理/密码约束核心武器）"
+  - import: Crypto
+    pip: pycryptodome
+    tier: 1
+    hosted: true
+    portable: true
+    why: "对称/非对称/分组密码标准实现与底层操作"
+  - import: cryptography
+    pip: cryptography
+    tier: 1
+    hosted: true
+    portable: true
+    why: "X.509/JWK/ECDSA/AEAD 现代密码学与证书库"
+  - import: pwn
+    pip: pwntools
+    tier: 1
+    hosted: true
+    why: "ELF/ROP/FmtStr/交互式二进制调试与利用开发框架"
+  - import: unicorn
+    pip: unicorn
+    tier: 1
+    hosted: true
+    portable: true
+    why: "多架构 CPU 指令级离线仿真引擎（12 题 180 次实测调用）"
+  - import: capstone
+    pip: capstone
+    tier: 1
+    hosted: true
+    dockerfile_marker: pwntools
+    why: "多架构轻量反汇编引擎（16 题 221 次实测调用）"
+  - import: elftools
+    pip: pyelftools
+    tier: 1
+    hosted: true
+    dockerfile_marker: pwntools
+    why: "纯 Python ELF/DWARF 深度解析（14 题 146 次实测调用）"
+  - import: keystone
+    pip: keystone-engine
+    tier: 1
+    hosted: false
+    hosted_note: "部分架构需本地编译，宿主机已装时自动露出"
+    why: "多架构汇编器引擎"
+  - import: scapy
+    pip: scapy
+    tier: 1
+    hosted: true
+    portable: true
+    why: "PCAP 解析与任意 L2-L7 协议报文构造（6 题实测调用）"
+  - import: impacket
+    pip: impacket
+    tier: 1
+    hosted: true
+    why: "SMB/Kerberos/NTLM/MSRPC 内网协议栈"
+  - import: sympy
+    pip: sympy
+    tier: 1
+    hosted: true
+    why: "符号代数、多项式方程与数论计算"
+  - import: gmpy2
+    pip: gmpy2
+    tier: 1
+    hosted: true
+    why: "GMP 高速大整数与模逆/开方运算"
+  - import: fpylll
+    pip: fpylll
+    tier: 1
+    hosted: false
+    hosted_note: "依赖原生 libfplll C++ 库，宿主机已装时自动露出"
+    why: "LLL/BKZ 格密码约简求解引擎"
+  - import: pytesseract
+    pip: pytesseract
+    tier: 1
+    hosted: true
+    why: "Tesseract OCR 的 Python 调用封装"
+  - import: cv2
+    pip: opencv-python-headless
+    tier: 1
+    hosted: false
+    hosted_note: "轮子体积较大，Hosted 由 PIL+numpy+scipy 覆盖基础图像处理，本地已装时自动露出"
+    why: "图像预处理、轮廓分割与视觉取证"
+  - import: pyzbar
+    pip: pyzbar
+    tier: 1
+    hosted: false
+    hosted_note: "Hosted 由 zbarimg CLI 覆盖，本地已装时自动露出"
+    why: "Python 二维码/条形码识别"
+  - import: web3
+    pip: web3
+    tier: 1
+    hosted: true
+    why: "EVM/智能合约 ABI 编解码与链上 RPC 交互"
+  - import: boto3
+    pip: boto3
+    tier: 1
+    hosted: true
+    why: "AWS 全套云服务 SDK（替代重型 awscli）"
+
+  # --- Tier 2：高频标准网络/解析/科学计算库 ---
+  - import: requests
+    pip: requests
+    tier: 2
+    hosted: true
+    portable: true
+    why: "同步 HTTP/会话脚本标准库"
+  - import: aiohttp
+    pip: aiohttp
+    tier: 2
+    hosted: true
+    why: "异步高并发 HTTP/WebSocket 客户端"
+  - import: httpx
+    pip: httpx
+    tier: 2
+    hosted: true
+    why: "支持 HTTP/2 与异步的现代 HTTP 客户端"
+  - import: websocket
+    pip: websocket-client
+    tier: 2
+    hosted: true
+    portable: true
+    why: "轻量同步 WebSocket 客户端"
+  - import: bs4
+    pip: beautifulsoup4
+    tier: 2
+    hosted: true
+    portable: true
+    why: "HTML/XML DOM 解析"
+  - import: jwt
+    pip: pyjwt
+    tier: 2
+    hosted: true
+    portable: true
+    why: "JWT 编解码与签名验证"
+  - import: PIL
+    pip: pillow
+    tier: 2
+    hosted: true
+    why: "图像读写、像素操作与隐写取证（39 题 1072 次实测调用）"
+  - import: numpy
+    pip: numpy
+    tier: 2
+    hosted: true
+    why: "数值矩阵运算与信号/图像处理（31 题 985 次实测调用）"
+  - import: scipy
+    pip: scipy
+    tier: 2
+    hosted: true
+    why: "科学计算、线性代数与信号分析（14 题实测调用）"
+  - import: lxml
+    pip: lxml
+    tier: 2
+    hosted: true
+    why: "高速 XML/XPath 解析"
+  - import: yaml
+    pip: pyyaml
+    tier: 2
+    hosted: true
+    why: "YAML 配置解析与序列化"
+  - import: rarfile
+    pip: rarfile
+    tier: 2
+    hosted: true
+    portable: true
+    why: "RAR 归档头检查与解压调用（6 题实测缺失）"
+
+# `npm run doctor` Tier 1 核心能力缺口体检（每项按 OR 满足，避免同类替代工具误报缺口）
+tier1_checks:
+  - category: "Headless Browser"
+    any_helper: [browse.py]
+    any_py: [playwright]
+    missing_label: "playwright + chromium"
+    hint: "bash scripts/setup_tools.sh --install"
+  - category: "Offline Captcha OCR"
+    any_py: [ddddocr]
+    missing_label: "ddddocr"
+    hint: "bash scripts/setup_tools.sh --install"
+  - category: "Multi-Framework Weak-Key DB"
+    any_cli: [badsecrets]
+    any_py: [badsecrets]
+    missing_label: "badsecrets"
+    hint: "bash scripts/setup_tools.sh --install"
+  - category: "PHP Gadget Library"
+    any_cli: [phpggc]
+    missing_label: "phpggc (requires php)"
+    hint: "bash scripts/setup_tools.sh --install"
+  - category: "SMT Solver"
+    any_py: [z3]
+    missing_label: "z3-solver"
+    hint: "bash scripts/setup_tools.sh --install"
+  - category: "CPU Emulator / Disassembler"
+    any_cli: [rizin, r2]
+    missing_label: "rizin / r2"
+    hint: "install rizin or radare2 via brew/apt"
+  - category: "Java/Android Decompiler"
+    any_cli: [jadx]
+    missing_label: "jadx"
+    hint: "install jadx via brew/release"

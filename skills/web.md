@@ -12,3 +12,5 @@ description: Web & API security assessment mindset — attack-surface prioritiza
    - Distinguish real backend behavior from generic errors using controlled A/B request diffs, headless browser DOM/XHR inspection for client-heavy apps, and out-of-band callbacks for blind SSRF/injection.
 4. **Verify With Minimal Reproducible PoCs**:
    - Never extrapolate from a single 500 or 403—confirm impact with a clean repeatable script showing concrete differential evidence, reusing connections under bounded concurrency.
+5. **Preserve Target Liveness (Non-Destructive First)**:
+   - Never alter live credentials/roles/schemas, overwrite running code/configs, or invoke blocking commands that wedge the target; prefer read-only extraction and bounded-timeout checks, and verify liveness immediately if the target stops responding.

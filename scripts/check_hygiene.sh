@@ -26,7 +26,7 @@ for f in docker/entrypoint.sh scripts/*.sh .githooks/*; do
   bash -n "$f"
 done
 
-echo "[hygiene] 4/4 Compiling Python micro-sensor tools..."
+echo "[hygiene] 4/4 Compiling Python helper tools..."
 python3 -m py_compile tools/*.py
 
 echo "[hygiene] All checks passed."

@@ -530,7 +530,7 @@ function isPidAlive(pid: number): boolean {
 }
 
 /**
- * 确定性回收 Worker 退出后残留的脱管后台进程（如 `nohup python solver.py &`、`oob.py &`）：
+ * 确定性回收 Worker 退出后残留的脱管后台进程（如 `nohup python solver.py &`、`python3 -m http.server &`）：
  * 先发 `SIGTERM` 优雅退让（默认 350ms），仍存活者一律 `SIGKILL`，杜绝跨题内存与 CPU 泄漏。
  */
 export async function reapWorkerOrphanProcesses(opts: {

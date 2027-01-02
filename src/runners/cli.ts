@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import YAML from "yaml";
 import { createDefaultStrategyHooks } from "../strategy/index.js";
-import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
+import { probeToolCapabilities, summarizeMissingTier1Capabilities } from "../strategy/preflight/capabilities.js";
 import { LocalLlmProxy } from "../kernel/llm_proxy.js";
 import { OfflineEgressProxy } from "../kernel/offline_guard.js";
 import { probeOsSandbox } from "../kernel/os_sandbox.js";
@@ -305,7 +305,7 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
     fail(`Pi CLI not runnable at "${piBin}"`);
   }
 
-  // 3. tmux & Python micro-sensor toolbox
+  // 3. tmux & verified security toolbox (Verified-or-Hidden)
   try {
     const tmuxVer = execFileSync("tmux", ["-V"], { encoding: "utf-8", timeout: 5_000 }).trim();
     ok(`PTY backend: ${tmuxVer}`);
@@ -314,20 +314,33 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
   }
   const caps = probeToolCapabilities({ forceRefresh: true });
   if (!caps.pythonVersion) {
-    warn("python3 not found in PATH (micro-sensor tools unavailable)");
+    warn("python3 not found in PATH (Python libraries and browse.py unavailable)");
   } else {
-    const sensorBadges = Object.values(caps.sensors).map((s) =>
-      s.available
-        ? `${s.name} ✔${s.detail ? ` (${s.detail})` : ""}`
-        : `${s.name} ✖ (${s.detail ?? "unavailable"})`,
-    );
-    const readyCount = Object.values(caps.sensors).filter((s) => s.available).length;
-    const msg = `Micro-sensor toolbox (${readyCount}/3 ready, ${caps.pythonVersion}): ${sensorBadges.join(" · ")}`;
-    if (readyCount === 3) ok(msg);
-    else warn(msg);
+    const browse = caps.sensors["browse.py"];
+    const browseMsg = browse.available
+      ? `Headless browser: browse.py ✔ (${browse.detail ?? browse.runner ?? "ready"}) · ${caps.pythonVersion}`
+      : `Headless browser: browse.py ✖ (${browse.detail ?? "unavailable"}) · ${caps.pythonVersion}`;
+    if (browse.available) ok(browseMsg);
+    else warn(browseMsg);
+    const altPySummary = (caps.altPythonLibs ?? [])
+      .map((a) => `${a.runner}=[${a.libs.join(", ")}]`)
+      .join(" · ");
     ok(
-      `Verified domain tools: cli=[${caps.availableBins.join(", ") || "none"}] · py=[${caps.availablePyLibs.join(", ") || "none"}]`,
+      `Verified tools: cli=[${caps.availableBins.join(", ") || "none"}] · py=[${caps.availablePyLibs.join(", ") || "none"}]${altPySummary ? ` · alt: ${altPySummary}` : ""}`,
     );
+    if (caps.rejectedBins && caps.rejectedBins.length > 0) {
+      warn(
+        `Hidden colliding/unready CLI(s): ${caps.rejectedBins.map((r) => `${r.name} (${r.reason})`).join(" · ")}`,
+      );
+    }
+    const tier1Gaps = summarizeMissingTier1Capabilities(caps);
+    if (tier1Gaps.length > 0) {
+      warn(
+        `Missing Tier 1 capabilities (${tier1Gaps.length}): ${tier1Gaps.map((g) => `${g.category}: ${g.missing}`).join(" · ")} (run: bash scripts/setup_tools.sh --install)`,
+      );
+    } else {
+      ok("Tier 1 core capabilities: all present");
+    }
   }
 
   // 3b. OS 沙箱与隔离等级显式体检（绝不静默降级）

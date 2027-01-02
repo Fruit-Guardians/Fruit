@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2027-01-02
-- **代码锚点**：`src/kernel/mission_accounting.ts`、`src/kernel/scope_cross_run.ts`、`src/strategy/pacing.ts`、`src/strategy/mission_prompt.ts`、`src/strategy/preflight/capabilities.ts`、`src/strategy/preflight/index.ts`、`src/runners/mission/runner.ts`
+- **代码锚点**：`config/tools.yaml`、`src/kernel/mission_accounting.ts`、`src/kernel/scope_cross_run.ts`、`src/strategy/pacing.ts`、`src/strategy/mission_prompt.ts`、`src/strategy/preflight/capabilities.ts`、`src/strategy/preflight/index.ts`、`src/runners/mission/runner.ts`
 - **验证测试**：`tests/phase0_baseline_contract.test.ts`、`tests/state_and_graph.test.ts`、`tests/security_boundaries.test.ts`、`tests/scheduler_and_strategy.test.ts`
 
 ## 背景（Context）
@@ -22,8 +22,9 @@
    - 在静态 System Prompt 末尾附带静态 `<skills>` 渐进披露索引（由各 `skills/*.md` 顶部 YAML frontmatter 自动生成每卡 1 行场景引导与真实路径），并在 `scope_cross_run.ts` 的只读白名单中放行 `skills/` 读取（同时继续严禁写入）；
    - 仅当人类操作者显式指定领域（如 `mission --domain <non-general>` 传入 `injectDomainSop: true`）时，才主动注入对应 SOP 卡片；
    - 额外收益：同一运行内跨不同题型/目标的 System Prompt 前缀完全一致，进一步提升跨任务 Prefix Cache 复用潜力。
-2. **工具通告严格按物理现实而非正则猜桶（`capabilities.ts`）**：
-   - `formatDomainToolsForBriefing` 展示本机全部真实已安装的 CLI 工具（按当前标签把相关工具排在前列，绝不藏掉其他领域已装工具），仅按真实物理条件过滤（如 `hasNetworkTargets === false` 时才省略纯网络扫描器、网络微传感器与字典）。
+2. **工具通告严格按物理现实而非正则猜桶（`config/tools.yaml` + `capabilities.ts`）**：
+   - 以 `config/tools.yaml` 为唯一工具清单事实源（区分 Tier 1 硬壁垒与 Tier 2 高频标准件，联动 `capabilities.ts`、`scripts/setup_tools.sh` 与 `Dockerfile.hosted` 漂移单测）；`formatDomainToolsForBriefing` 按当前域与 Tier 1 优先露出本机全部真实已安装的 CLI/Python 工具（上限 36 CLI / 24 Python），仅按真实物理条件过滤（如 `hasNetworkTargets === false` 时才省略无头浏览器、`network_only` 工具与字典）；
+   - 遵循 **Verified-or-Hidden**：删除低效且增加认知摩擦的私有封装 `httpdiff.py`/`oob.py`，仅保留 `browse.py` 并实测 `--check`；对易同名冲突二进制（Foundry `chisel`、Python `httpx` CLI、缺 `php` 的 `phpggc`）执行轻量身份校验，冲突即隐藏；同步探测默认 `python3`、免 sudo `~/.local/share/fruit-tools/venv` 与 `python3.14`~`python3.11` 并精确标出各解释器额外库，消除跨平台与多 Python 盲区。
 3. **`inferDomain()` 降级为纯统计/展示标签并修正优先级（`mission_accounting.ts`）**：
    - 显式方括号类别标签（`[REVERSE]`/`[PWN]`/`[CRYPTO]`/`[MISC]`/`[WEB]`）永远优先于正文偶发词（如 `glibc`）；
    - 无远程网络目标且无显式 `[PWN]` 时，绝不把 `glibc`/`elf`/`binary`/`gdb` 误判为 `binary_pwn`。
