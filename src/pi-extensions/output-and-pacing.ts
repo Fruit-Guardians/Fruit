@@ -10,15 +10,16 @@ import {
   splitTrustedL0Footer,
 } from "./common.js";
 
-/** L1 工具输出整形阈值：适配长上下文推理窗口，保留中等体量源码/日志完整信息，同时对超大输出做无损归档与整形 */
-export const OUTPUT_MAX_BYTES = 16_384;
-export const OUTPUT_MAX_LINES = 300;
-const HEAD_LINES = 80;
-const TAIL_LINES = 140;
-const LONG_LINE_SLICE_CHARS = 6_000;
+/** L1 工具输出整形阈值：适配长上下文推理窗口，保留原文完整线索，避免 HTML 改写吞掉漏洞回显 */
+export const OUTPUT_MAX_BYTES = 32_768;
+export const OUTPUT_MAX_LINES = 600;
+const HEAD_LINES = 200;
+const TAIL_LINES = 320;
+const LONG_LINE_SLICE_CHARS = 12_000;
 
-/** L0 控制面工具自带分页/长度预算，严禁对其执行 HTML 骨架化或 300 行截断（防止破坏 `team_wait` 24k 分页报告 JSON） */
-const CONTROL_PLANE_TOOLS = new Set([
+/** 控制面工具与 Pi 原生 `read`（自带 50KB/2000 行分页上限）严禁二次截断，避免挖空源码中间段或破坏分页 JSON */
+const PASSTHROUGH_TOOLS = new Set([
+  "read",
   "team_wait",
   "team_spawn",
   "team_fork",
@@ -33,40 +34,6 @@ const CONTROL_PLANE_TOOLS = new Set([
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
-const HTML_SHAPABLE_TOOLS = new Set(["bash", "pty"]);
-const INLINE_JS_SIGNAL_RE =
-  /(?:fetch\s*\(|XMLHttpRequest|api\/|token|auth|eval\s*\(|innerHTML|document\.cookie|location\.|window\.)/i;
-
-/**
- * 精准判定 bash/pty 响应是否真的是 HTML 文档（仅用于决定是否启用 HTML 语义骨架化）：
- * - 绝不对 `read`/`grep`/`find`/`ls` 等文件检索工具触发，避免源码/配置文件中出现 `<html>`/`<form>` 被剥掉尖括号与行号；
- * - 若带 HTTP 响应头，优先尊重 `Content-Type`（非 html 响应如 JSON/JS/纯文本直接跳过）；
- * - 否则仅当正文开头 1KB 内确实出现文档级 HTML 声明（`<!doctype html` / `<html` / `<head...<body`）且非 JSON/grep 输出时才判定为 HTML。
- */
-function isLikelyHtmlDocument(text: string): boolean {
-  let body = text;
-  if (/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i.test(text.trimStart())) {
-    const splitMatch = /\r?\n\r?\n/.exec(text);
-    if (splitMatch && splitMatch.index > 0) {
-      const headers = text.slice(0, splitMatch.index);
-      const ctMatch = /^content-type\s*:\s*([^\r\n]+)/im.exec(headers);
-      if (ctMatch) {
-        const ct = ctMatch[1].toLowerCase();
-        if (!ct.includes("html") && !ct.includes("xhtml")) return false;
-        body = text.slice(splitMatch.index + splitMatch[0].length);
-        return /(?:<!doctype\s+html|<html\b|<body\b|<form\b|<head\b)/i.test(body.slice(0, 2048));
-      }
-      body = text.slice(splitMatch.index + splitMatch[0].length);
-    }
-  }
-  const head = body.trimStart().slice(0, 1024);
-  if (!head) return false;
-  // 排除 JSON 与 `path:line:` grep 结果，防止嵌套 HTML 字符串被误骨架化
-  if (head.startsWith("{") || head.startsWith("[")) return false;
-  if (/^[^\s:<>]{1,180}:\d+[:|-]/.test(head)) return false;
-  return /^(?:<!--[\s\S]{0,200}-->\s*)*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i.test(head) ||
-    /<head\b[\s\S]{0,512}<body\b/i.test(head);
-}
 
 function normalizeTerminalOutput(raw: string): string {
   const noAnsi = raw.replace(ANSI_RE, "");
@@ -80,136 +47,21 @@ function normalizeTerminalOutput(raw: string): string {
     .join("\n");
 }
 
-function summarizeAttr(tag: string, attr: string): string | null {
-  const re = new RegExp(`\\b${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
-  const m = re.exec(tag);
-  return m ? (m[1] ?? m[2] ?? m[3] ?? "").trim() : null;
-}
-
-function extractHtmlSemanticSkeleton(text: string, archivedPath: string | null): string {
-  const out: string[] = [];
-
-  // Preserve leading HTTP status/header block if present
-  let html = text;
-  if (/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i.test(text.trimStart())) {
-    const splitMatch = /\r?\n\r?\n/.exec(text);
-    if (splitMatch && splitMatch.index > 0) {
-      const headers = text.slice(0, splitMatch.index).trim().slice(0, 1200);
-      out.push("## HTTP Headers", headers);
-      html = text.slice(splitMatch.index + splitMatch[0].length);
-    }
-  }
-
-  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.replace(/\s+/g, " ").trim();
-  if (title) out.push(`Title: ${title.slice(0, 120)}`);
-
-  // HTML comments (high CTF/AppSec signal)
-  const comments: string[] = [];
-  for (const m of html.matchAll(/<!--([\s\S]*?)-->/g)) {
-    const c = m[1].replace(/\s+/g, " ").trim();
-    if (c && !c.startsWith("[if ")) {
-      comments.push(c.slice(0, 160));
-      if (comments.length >= 6) break;
-    }
-  }
-  if (comments.length) {
-    out.push("## HTML Comments", ...comments.map((c) => `- <!-- ${c} -->`));
-  }
-
-  // Forms & inputs
-  const formLines: string[] = [];
-  for (const fm of html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi)) {
-    const attrs = fm[1] ?? "";
-    const body = fm[2] ?? "";
-    const method = (summarizeAttr(attrs, "method") || "GET").toUpperCase();
-    const action = summarizeAttr(attrs, "action") || "(self)";
-    const fields: string[] = [];
-    for (const inp of body.matchAll(/<(?:input|textarea|select)\b([^>]*)>/gi)) {
-      const ia = inp[1] ?? "";
-      const name = summarizeAttr(ia, "name") || summarizeAttr(ia, "id") || "";
-      const type = summarizeAttr(ia, "type") || "";
-      const val = summarizeAttr(ia, "value");
-      if (!name && !type) continue;
-      const valPart = val !== null && val.length <= 40 ? `="${val}"` : "";
-      fields.push(`${name || "(unnamed)"}${type ? `:${type}` : ""}${valPart}`);
-      if (fields.length >= 16) break;
-    }
-    formLines.push(`- [${method}] ${action} fields=[${fields.join(", ")}]`);
-    if (formLines.length >= 8) break;
-  }
-  if (formLines.length) {
-    out.push("## Forms", ...formLines);
-  }
-
-  // Script sources & high-signal inline JS lines
-  const scriptSrcs = new Set<string>();
-  const inlineJsSignals: string[] = [];
-  for (const sm of html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
-    const attrs = sm[1] ?? "";
-    const src = summarizeAttr(attrs, "src");
-    if (src) {
-      scriptSrcs.add(src);
-    } else if (sm[2]) {
-      for (const line of sm[2].split("\n")) {
-        const trimmed = line.trim();
-        if (trimmed && INLINE_JS_SIGNAL_RE.test(trimmed)) {
-          inlineJsSignals.push(trimmed.slice(0, 160));
-          if (inlineJsSignals.length >= 12) break;
-        }
-      }
-    }
-  }
-  if (scriptSrcs.size > 0) {
-    out.push("## Scripts", ...Array.from(scriptSrcs).slice(0, 15).map((s) => `- ${s}`));
-  }
-  if (inlineJsSignals.length > 0) {
-    out.push("## Inline JS Signals", ...inlineJsSignals.map((l) => `- ${l}`));
-  }
-
-  // Anchor hrefs
-  const hrefs = new Set<string>();
-  for (const am of html.matchAll(/<a\b[^>]*\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
-    const h = (am[1] ?? am[2] ?? "").trim();
-    if (h && !h.startsWith("#") && !h.startsWith("mailto:")) {
-      hrefs.add(h.slice(0, 120));
-      if (hrefs.size >= 20) break;
-    }
-  }
-  if (hrefs.size > 0) {
-    out.push(`## Links (${hrefs.size})`, Array.from(hrefs).join(" | "));
-  }
-
-  // Tag-stripped visible text
-  const stripped = html
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
-    .replace(/<!--[\s\S]*?-->/g, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 1000);
-  if (stripped) {
-    out.push("## Visible Text", stripped);
-  }
-
-  out.push(
-    `[output-governor shaped HTML -> semantic skeleton; full output archived at ${archivedPath ?? "(not archived)"} — use grep/read to inspect]`,
-  );
-  return out.join("\n");
-}
-
 /**
  * 确定性工具输出整形器（Output Governor）：
- * - 对 bash/pty 输出剥离 ANSI 转义序列并折叠 `\r` 进度条刷屏；
- * - 超过 16KB 或 300 行时：若为 HTML 则提取高信号语义骨架（HTTP 头/标题/注释/表单/脚本/链接/正文）；
- *   非 HTML 则采用「头 80 行 + 尾 140 行」截断（超长单行文本按字符头尾切片防翻倍），并附带完整归档文件路径供按需 `grep/read`。
+ * - 对 `read` 与控制面工具直接原样透传（Pi 原生 `read` 已自带分页上限，绝不做双层截断挖空源码）；
+ * - 对 `bash`/`pty` 输出剥离 ANSI 转义序列并折叠 `\r` 进度条刷屏；
+ * - 超过 32KB 或 600 行时一律保持原文头尾切片（绝不擅自改写 HTML 吞掉反射点、报错栈或内联 JS），并附带完整归档路径供按需检索。
  */
 export function shapeToolOutput(
   toolName: string,
   rawText: string,
   archivedPath: string | null,
 ): { text: string; shaped: boolean } {
+  if (PASSTHROUGH_TOOLS.has(toolName)) {
+    return { text: rawText, shaped: false };
+  }
+
   const cleaned =
     toolName === "bash" || toolName === "pty" ? normalizeTerminalOutput(rawText) : rawText;
 
@@ -219,11 +71,7 @@ export function shapeToolOutput(
     return { text: cleaned, shaped: cleaned !== rawText };
   }
 
-  if (HTML_SHAPABLE_TOOLS.has(toolName) && isLikelyHtmlDocument(cleaned)) {
-    return { text: extractHtmlSemanticSkeleton(cleaned, archivedPath), shaped: true };
-  }
-
-  // 当总行数不足 HEAD+TAIL 但字节数超限时（如压缩 JS / 单行大 JSON），改用字符头尾切片避免内容重复翻倍
+  // 当总行数不足 HEAD+TAIL 但字节数超限时（如压缩 JS / 单行大 JSON / 大段单行 HTML），按字符头尾切片避免内容重复翻倍
   if (lines.length <= HEAD_LINES + TAIL_LINES) {
     const headStr = cleaned.slice(0, LONG_LINE_SLICE_CHARS);
     const tailStr = cleaned.slice(-LONG_LINE_SLICE_CHARS);
@@ -349,11 +197,15 @@ function parseSleepDurationSec(raw: string): number {
 
 export interface SleepCommandAnalysis {
   totalSleepSec: number;
+  /** 单条命令中出现的最大单次顶层 `sleep` 秒数 */
+  maxSingleSleepSec: number;
   busyWaitLoop: boolean;
+  /** 整条顶层命令是否除了 `sleep <dur>`（及可选 `timeout` 包装）之外没有任何实质业务命令 */
+  pureSleepOnly: boolean;
   skeleton: string;
 }
 
-/** 分析顶层 shell 命令的 sleep 总时长、忙等循环与去数值归一化骨架 */
+/** 分析顶层 shell 命令的 sleep 总时长、最大单次 sleep、是否纯空睡、忙等循环与去数值归一化骨架 */
 export function analyzeShellSleepCommand(command: string): SleepCommandAnalysis {
   const top = stripNonTopLevelShellText(command);
   let totalSleepSec = 0;
@@ -365,7 +217,6 @@ export function analyzeShellSleepCommand(command: string): SleepCommandAnalysis 
   }
 
   let busyWaitLoop = false;
-  // 仅当 sleep 确实位于 while/until ... do ... (done) 循环体内部时才判定为忙等循环，绝不误伤循环 done 之后的无关短 sleep
   const loopRe = /\b(?:while|until)\b[\s\S]*?\bdo\b((?:(?!\bdone\b)[\s\S])*?)(?:\bdone\b|$)/gi;
   for (const lm of top.matchAll(loopRe)) {
     const loopBody = lm[1] ?? "";
@@ -388,12 +239,24 @@ export function analyzeShellSleepCommand(command: string): SleepCommandAnalysis 
     if (iters * stepSleep >= 25) busyWaitLoop = true;
   }
 
+  // 判定是否为“纯空睡命令”（所有非空子句均只是 sleep，不含 curl/python/kill/循环/写文件等业务动作）
+  const clauses = top
+    .split(/(?:&&|\|\||[;\n])/)
+    .map((c) => c.trim())
+    .filter((c) => c.length > 0 && !c.startsWith("#"));
+  const pureSleepOnly =
+    totalSleepSec > 0 &&
+    clauses.length > 0 &&
+    clauses.every((c) =>
+      /^(?:(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|a)?sh\s+-[a-zA-Z]*c\s+)?(?:timeout\s+\S+\s+)?sleep\s+\d+(?:\.\d+)?[smhd]?$/i.test(c),
+    );
+
   const skeleton = top
     .replace(/\bsleep\s+\d+(?:\.\d+)?[smhd]?/gi, "sleep N")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 200);
-  return { totalSleepSec, busyWaitLoop, skeleton };
+  return { totalSleepSec, maxSingleSleepSec, busyWaitLoop, pureSleepOnly, skeleton };
 }
 
 const PRODUCTIVE_RESET_TOOLS = new Set([
@@ -407,10 +270,12 @@ const PRODUCTIVE_RESET_TOOLS = new Set([
 ]);
 
 /**
- * 极简克制的两层确定性 sleep/轮询守卫（Issue #6）：
- * - 第一层：拦单条顶层 `sleep >= 25s` 或 `while/until/seq` 忙等循环（保留短 `sleep 1..15s` 与脚本内 `time.sleep`）；
- * - 第二层：近 5 轮滑窗拦「连续 >=3 轮 `sleep >= 5s` 累计 `>= 30s`」或「同归一化骨架 `>= 4` 次累计 `>= 20s`」，
- *   遇任何有效推进工具或收旗通知立刻清零，绝不误杀正常探索。
+ * 实测校准版 sleep/轮询守卫：
+ * - 放行合理短等待（`sleep 1..44s && ...` 如 XSS bot 30s 触发、限流冷却）与短步进 `while`/`for` 看门狗循环，绝不误杀合法攻防；
+ * - 硬拦截两类已实证严重耗时的轮询反模式：
+ *   1) 单次顶层 `sleep >= 45s`（无论是否拼接 `; echo done` / `; wc -c`——`bg_jobs` 45s 已自动切后台，前台单次长睡永远无必要）；
+ *   2) 连续 >=3 轮 `sleep >= 15s` 累计 >=60s（捕获 `sleep 50 -> 42 -> 30` 轮询）或连续 >=5 轮 `sleep >= 5s` 累计 >=60s；
+ * - 3–4 轮中等短睡轮询（>=30s）或 4 次同骨架（>=20s）仅发非阻塞 `[PACING HINT]`。
  */
 export class SleepPollingTracker {
   private readonly history: Array<{ sleepSec: number; skeleton: string }> = [];
@@ -419,21 +284,13 @@ export class SleepPollingTracker {
     this.history.length = 0;
   }
 
-  evaluateBash(command: string): { blocked: boolean; reason?: string; detail?: string } {
+  evaluateBash(command: string): { blocked: boolean; reason?: string; hint?: string; detail?: string } {
     const info = analyzeShellSleepCommand(command);
-    if (info.busyWaitLoop) {
+    if (info.maxSingleSleepSec >= 45) {
       return {
         blocked: true,
-        detail: `busy_wait_loop(sleep=${info.totalSleepSec}s)`,
-        reason:
-          "[PacingGuard BLOCKED] Long shell busy-wait loop with sleep is forbidden (wastes slot budget). Run long jobs with bash(background=true) or let foreground bash auto-background — you will receive an automatic [BG JOB DONE] / [BG JOB WAKEUP] notification when it finishes without polling.",
-      };
-    }
-    if (info.totalSleepSec >= 25) {
-      return {
-        blocked: true,
-        detail: `long_sleep(${info.totalSleepSec}s)`,
-        reason: `[PacingGuard BLOCKED] Single bash command sleeps for ${info.totalSleepSec}s (>=25s cap). Do NOT sleep to wait for a background task — either work on another step or finish your turn and [BG JOB WAKEUP] will resume you automatically when it finishes.`,
+        detail: `long_single_sleep(${info.maxSingleSleepSec}s)`,
+        reason: `[PacingGuard BLOCKED] Single foreground sleep of ${info.maxSingleSleepSec}s (>=45s cap) wastes slot budget. Run long tasks with bash(background=true) or let foreground bash auto-background — finish your turn and [BG JOB WAKEUP] will resume you automatically without sleeping.`,
       };
     }
 
@@ -443,9 +300,26 @@ export class SleepPollingTracker {
     }
 
     this.history.push({ sleepSec: info.totalSleepSec, skeleton: info.skeleton });
-    if (this.history.length > 5) this.history.shift();
+    if (this.history.length > 6) this.history.shift();
 
-    // 规则 2a：连续 >=3 轮均含顶层 sleep >= 5s 且累计 >= 30s（捕获 sleep 12 -> 11 -> 10 绕过精确哈希）
+    let longPollCount = 0;
+    let longPollSum = 0;
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      if (this.history[i].sleepSec >= 15) {
+        longPollCount += 1;
+        longPollSum += this.history[i].sleepSec;
+      } else {
+        break;
+      }
+    }
+    if (longPollCount >= 3 && longPollSum >= 60) {
+      return {
+        blocked: true,
+        detail: `consecutive_long_sleep_poll(${longPollCount}x,${longPollSum}s)`,
+        reason: `[PacingGuard BLOCKED] Repeated long sleep polling (${longPollCount} consecutive sleeps >=15s totaling ${longPollSum}s without progress). Read bg_jobs/bg_*.log once or finish your turn to wait silently for [BG JOB WAKEUP].`,
+      };
+    }
+
     let consecutiveCount = 0;
     let consecutiveSum = 0;
     for (let i = this.history.length - 1; i >= 0; i--) {
@@ -456,15 +330,21 @@ export class SleepPollingTracker {
         break;
       }
     }
-    if (consecutiveCount >= 3 && consecutiveSum >= 30) {
+    if (consecutiveCount >= 5 && consecutiveSum >= 60) {
       return {
         blocked: true,
         detail: `consecutive_sleep_poll(${consecutiveCount}x,${consecutiveSum}s)`,
-        reason: `[PacingGuard BLOCKED] Repeated unproductive sleep polling detected (${consecutiveCount} consecutive bash sleeps totaling ${consecutiveSum}s without code/state changes). Stop polling with sleep; read bg_jobs/bg_*.log once, work on another angle, or finish your turn to wait silently for [BG JOB WAKEUP].`,
+        reason: `[PacingGuard BLOCKED] Repeated unproductive sleep polling (${consecutiveCount} consecutive bash sleeps totaling ${consecutiveSum}s without progress). Finish your turn to wait silently for [BG JOB WAKEUP], or pivot directly.`,
+      };
+    }
+    if (consecutiveCount >= 3 && consecutiveSum >= 30) {
+      return {
+        blocked: false,
+        detail: `sleep_poll_hint(${consecutiveCount}x,${consecutiveSum}s)`,
+        hint: `[PACING HINT] ${consecutiveCount} consecutive bash sleeps (${consecutiveSum}s). Prefer bash(background=true) or finish your turn to receive [BG JOB WAKEUP] automatically instead of polling with sleep.`,
       };
     }
 
-    // 规则 2b：近 5 轮中 >=4 次共享同一去数值归一化骨架且累计 sleep >= 20s
     let sameSkeletonCount = 0;
     let sameSkeletonSum = 0;
     for (const h of this.history) {
@@ -475,9 +355,9 @@ export class SleepPollingTracker {
     }
     if (sameSkeletonCount >= 4 && sameSkeletonSum >= 20) {
       return {
-        blocked: true,
-        detail: `repeat_sleep_skeleton(${sameSkeletonCount}x,${sameSkeletonSum}s)`,
-        reason: `[PacingGuard BLOCKED] Repeated identical sleep-polling pattern (${sameSkeletonCount}x in last 5 turns, ${sameSkeletonSum}s total). Break the polling loop and change tactics or check root cause directly.`,
+        blocked: false,
+        detail: `repeat_sleep_skeleton_hint(${sameSkeletonCount}x,${sameSkeletonSum}s)`,
+        hint: `[PACING HINT] Repeated identical sleep-polling pattern (${sameSkeletonCount}x, ${sameSkeletonSum}s). Consider inspecting logs once or letting [BG JOB WAKEUP] notify you.`,
       };
     }
 
@@ -489,6 +369,7 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
   let stepCounter = cfg ? resolveNextArtifactStepOffset(path.join(cfg.artifactsDir, cfg.workerId)) : 0;
   const sleepTracker = new SleepPollingTracker();
+  let pendingPacingHint: string | null = null;
 
   pi.on("tool_call", async (event) => {
     if (!cfg) return;
@@ -498,7 +379,6 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
     }
     if (event.toolName !== "bash") return;
     const inp = event.input as Record<string, unknown>;
-    // 显式托管到后台的 bash(background=true) 不阻塞主槽位，直接豁免前台 sleep 轮询守卫（防止自相矛盾拦截）
     if (inp.background === true) return;
     const command = typeof inp.command === "string" ? inp.command : "";
     if (!command) return;
@@ -511,6 +391,9 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
       });
       return { block: true, reason: check.reason };
     }
+    if (check.hint) {
+      pendingPacingHint = check.hint;
+    }
   });
 
   pi.on("tool_result", async (event) => {
@@ -518,12 +401,12 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
 
     const rawText = extractTextContent(event.content);
     if (rawText.includes("[FLAG ACCEPTED]")) sleepTracker.reset();
-    // 先剥离上游可信 L0 通知（如 flag-sniffer 追加的 [FLAG ACCEPTED]），防止大 HTML 骨架化或截断把它吃掉
+    // 先剥离上游可信 L0 通知（如 flag-sniffer 追加的 [FLAG ACCEPTED]），防止大输出截断把它吃掉
     const { body: rawBody, footer: upstreamFooter } = splitTrustedL0Footer(rawText);
-    const isControlPlaneTool = CONTROL_PLANE_TOOLS.has(event.toolName);
+    const isPassthroughTool = PASSTHROUGH_TOOLS.has(event.toolName);
 
     let shapedBody = rawBody;
-    if (!isControlPlaneTool) {
+    if (!isPassthroughTool) {
       stepCounter += 1;
 
       const workerArtifactsDir = path.join(cfg.artifactsDir, cfg.workerId);
@@ -564,6 +447,10 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
       for (const line of pacing.teamSyncLines) {
         footerLines.push(line);
       }
+    }
+    if (pendingPacingHint) {
+      footerLines.push(pendingPacingHint);
+      pendingPacingHint = null;
     }
     if (upstreamFooter) {
       footerLines.push(upstreamFooter.replace(/^\n+/, ""));

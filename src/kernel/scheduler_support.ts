@@ -112,8 +112,10 @@ export interface SpawnWorkerOpts {
   getExtraTeamSync?: () => string[];
   /** 可选：为同会话压缩重注当前活跃团队池与共享任务板快照（仅 Lead 传入） */
   getCompactionTeamContext?: () => string;
-  /** 可选：接收 L0 绑定的受控原地升档触发器（供 Lead 在稀疏 Critic 判停滞时触发有界升档，不暴露给 Worker 模型） */
-  onBindEscalation?: (trigger: (reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>) => void;
+  /** 可选：接收 L0 绑定的受控原地升档触发器（供 Lead 在停滞体检需要第二视角时触发，不暴露给模型） */
+  onBindEscalation?: (
+    trigger: (reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>,
+  ) => void;
 }
 
 export interface TaskSessionSharedRegistries {

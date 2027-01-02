@@ -304,33 +304,69 @@ export function hasCrossRunIsolationViolation(
     return true;
   }
 
+  const realHome = (() => {
+    const h = os.homedir();
+    if (!h) return undefined;
+    const resolved = resolveNearestRealPath(h);
+    return resolved && resolved !== path.parse(resolved).root ? resolved : undefined;
+  })();
+  const realToolsDir = resolveNearestRealPath(FRUIT_TOOLS_DIR);
+  const realSkillsDir = resolveNearestRealPath(FRUIT_SKILLS_DIR);
+  // 若 allRunsRoot 存在（如 `/app/runs` 或 `~/Fruit/runs`），封锁对其直接父目录（仓库/应用根）的整树扫描，但绝不误拦 `/` 或 `/tmp`
+  const runsParent = (() => {
+    if (!allRunsRoot) return undefined;
+    const p = path.dirname(allRunsRoot);
+    const fsRoot = path.parse(p).root;
+    const sysTmps = new Set([fsRoot, "/tmp", "/private/tmp", "/var/tmp", resolveNearestRealPath(os.tmpdir())]);
+    return sysTmps.has(p) ? undefined : p;
+  })();
+
   const checkCandidate = (resolved: string): boolean => {
     if (CROSS_RUN_PROC_RE.test(resolved)) return !allowRemoteProcPayload;
     const real = resolveNearestRealPath(resolved);
     if (CROSS_RUN_PROC_RE.test(real)) return !allowRemoteProcPayload;
     if (isPathInsideRoot(real, challengeRoot)) return false;
-    return (
+    // 放行 Fruit 自带只读 tools/ 与 skills/，与文件工具边界保持单一事实源
+    if (isPathInsideRoot(real, realToolsDir) || isPathInsideRoot(real, realSkillsDir)) return false;
+    if (
       (currentRunDir !== challengeRoot && isPathInsideRoot(real, currentRunDir)) ||
       Boolean(allRunsRoot && isPathInsideRoot(real, allRunsRoot))
-    );
+    ) {
+      return true;
+    }
+    // P0 安全边界：封锁 bash/pty 扫描 runs/ 直接祖先目录或宿主机 $HOME 内任意非当前挑战路径（如 `find /home/bx ...`、`ls ~`）
+    if (runsParent && real === runsParent) return true;
+    if (realHome && isPathInsideRoot(real, realHome)) return true;
+    return false;
   };
 
-  // 1. 全文（含 heredoc）绝对路径与家目录路径零容忍检查：阻断 `python3 - <<'EOF'\nopen('/app/runs/other/x')\nEOF`
-  for (const m of stripped.matchAll(/(?:^|[\s"'`=:(,])((?:~|\$HOME|\$\{HOME\})?\/[^\s"'`;|&<>(){},]*)/g)) {
+  // 1a. 全文（含 heredoc）绝对路径零容忍检查：阻断脚本内硬编码宿主机绝对路径（如 `/app/runs/other/x`、`/home/user/...`）
+  for (const m of stripped.matchAll(/(?:^|[\s"'`=:(,])(\/[^\s"'`;|&<>(){},]*)/g)) {
     const token = m[1];
     if (!token) continue;
-    if (token.startsWith("~") || token.startsWith("$")) {
-      const expanded = expandHomePrefix(token);
-      // 仅对无法展开的 `$VAR/runs/...` 执行字面拦截；可展开的 `~/` 与 `$HOME/` 统一交给 checkCandidate 精确判定，避免误拦当前题目录
-      if (expanded === token && /\/runs(?:\/|$)/.test(token) && !token.includes(challengeRoot)) return true;
-      if (checkCandidate(path.resolve(expanded))) return true;
-      continue;
-    }
     if (checkCandidate(path.resolve(token))) return true;
   }
 
-  // 2. 仅在剥离 heredoc 正文后的真实 shell 子句上推进模拟 cwd 并检查相对 `../` / 裸 `..`
+  // 2. 仅在剥离 heredoc 正文后的真实 shell 子句上检查家目录符号（`~`/`$HOME`）、推进模拟 cwd 并检查相对 `../` / 裸 `..`：
+  // 绝不把发往远端靶机的 RCE/CMDi 脚本正文（如 `requests.post(..., data={"cmd": "cat ~/.ssh/id_rsa"})`）误杀为本地读宿主机
   const shellOnly = stripHeredocBodies(stripped);
+  const shellForHomeScan = shellOnly.replace(
+    /(?:^|\s)(?:-H|--header|-d|--data(?:-(?:raw|urlencode|binary|ascii))?|-F|--form)\s+(?:'[^']*'|"[^"$`]*"|[^\s"'$`]+)/gi,
+    " ",
+  );
+  for (const m of shellForHomeScan.matchAll(
+    /(?:^|[\s"'`=:(,])((?:~|\$HOME|\$\{HOME\})\/[^\s"'`;|&<>(){},]*|\$HOME(?=$|[\s"'`;|&<>(){},])|\$\{HOME\}(?=$|[\s"'`;|&<>(){},]))/g,
+  )) {
+    const token = m[1];
+    if (!token) continue;
+    const expanded = expandHomePrefix(token);
+    if (expanded === token && /\/runs(?:\/|$)/.test(token) && !token.includes(challengeRoot)) return true;
+    if (checkCandidate(path.resolve(expanded))) return true;
+  }
+  // 单独识别常见本地文件系统命令后紧跟的裸 `~` 参数（如 `find ~ -name ...`、`ls ~`、`cd ~`），避开 `awk '$1 ~ /pat/'` 与 heredoc 正文
+  if (/(?:^|[\s;|&`(])(?:cd|pushd|ls|find|grep|rg|cat|head|tail|du|tree|tar|cp|mv|rm|stat|realpath|readlink)\b[^\n;|&`]*\s~(?=$|[\s"'`;|&<>(){},])/i.test(shellForHomeScan)) {
+    if (realHome && checkCandidate(realHome)) return true;
+  }
   let simCwd = resolveNearestRealPath(workerDir);
   const clauses = shellOnly.split(/(?:&&|\|\||[;\n|])/);
   for (const clause of clauses) {
@@ -364,4 +400,52 @@ export function hasCrossRunIsolationViolation(
   }
 
   return false;
+}
+
+/**
+ * Layer 1 内部账本/凭据/会话路径（所有模式均严禁经附件、聚焦文件或活记忆注入 Prompt）：
+ * 涵盖 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/` 与 `.pi-agent/`，
+ * 同时放行工作区内的普通客观产物（如 `ro/` 或 Lead 反编译的 `workers/<lead>/main.asm`），消除队友读监狱误杀。
+ */
+export function isHarnessInternalRef(challengeDir: string, rawRef: string, baseDir?: string): boolean {
+  const trimmed = rawRef.trim();
+  if (!trimmed) return true;
+  const filePart = trimmed.replace(/:\d+(?:-\d+)?$/, "").trim();
+  if (!filePart) return true;
+  const realRoot = resolveNearestRealPath(challengeDir);
+  // 与 `resolveSafeChallengePath` 严格采用相同解析顺序，优先命中真实存在的候选路径，杜绝符号链接错位绕过
+  const candidates: string[] = [];
+  if (path.isAbsolute(filePart)) {
+    candidates.push(filePart);
+  } else {
+    if (baseDir) candidates.push(path.resolve(baseDir, filePart));
+    candidates.push(path.resolve(realRoot, filePart));
+    if (filePart.startsWith("../../") && filePart.length > 6) {
+      candidates.push(path.resolve(realRoot, filePart.slice(6)));
+    }
+  }
+  let chosen = candidates[0];
+  for (const c of candidates) {
+    try {
+      fs.lstatSync(c);
+      chosen = c;
+      break;
+    } catch {
+      // Try next candidate
+    }
+  }
+  const canonicalTarget = resolveNearestRealPath(chosen);
+  const rel = path.relative(realRoot, canonicalTarget);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return true;
+  const posixRel = rel.split(path.sep).join("/");
+  return (
+    posixRel === ".control" ||
+    posixRel.startsWith(".control/") ||
+    posixRel === ".pinwhy" ||
+    posixRel.startsWith(".pinwhy/") ||
+    posixRel === "mailbox.jsonl" ||
+    posixRel === "trace.jsonl" ||
+    posixRel === "llm_proxy.jsonl" ||
+    /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
+  );
 }

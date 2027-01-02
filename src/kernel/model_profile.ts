@@ -358,6 +358,105 @@ export function sanitizeCrossFamilyHistoryForModel(
 }
 
 /**
+ * 冷总结请求（`fallbackConclude` 等 `c=0` 无缓存单次 JSON 抽取）的通用低/无思考与有界输出参数构造：
+ * - 不写死单模型特判，严格依据 `resolveModelReasoningProfile` 生成对应协议字段；
+ * - 显式限制输出上限（默认 `4096`），杜绝推理模型在冷提取时开高思考耗时 120s 超时。
+ */
+export function buildColdSummaryRequestParams(
+  modelId: string,
+  maxOutputTokens = 4096,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, unknown> {
+  const prof = resolveModelReasoningProfile(modelId, env);
+  const maxField = prof.compat.maxTokensField ?? "max_tokens";
+  const params: Record<string, unknown> = { [maxField]: maxOutputTokens };
+  if (!prof.reasoning) return params;
+  switch (prof.compat.thinkingFormat) {
+    case "deepseek":
+    case "zai":
+      params.thinking = { type: "disabled" };
+      break;
+    case "qwen":
+      params.enable_thinking = false;
+      break;
+    case "qwen-chat-template":
+      params.chat_template_kwargs = { enable_thinking: false };
+      break;
+    case "openrouter":
+      params.reasoning = { effort: "none" };
+      break;
+    case "together":
+      params.reasoning = { enabled: false };
+      break;
+    case "string-thinking":
+      params.thinking = "off";
+      break;
+    default:
+      // OpenAI o1/o3/gpt-5 / Anthropic / Gemini 兼容端点普遍接受 `low`（而 `none` 在 o3/o4 上可能报 400）
+      if (prof.compat.supportsReasoningEffort) {
+        params.reasoning_effort = "low";
+      }
+      break;
+  }
+  return params;
+}
+
+const COMPACTION_MAX_OUTPUT_TOKENS = 8_192;
+const DASHSCOPE_CLOUD_HOST_RE = /(?:^|\.)(?:dashscope(?:-intl)?\.aliyuncs\.com|qwencloudapi\.com)$/i;
+
+function isDashScopeCloudBaseUrl(baseUrl: string): boolean {
+  try {
+    return DASHSCOPE_CLOUD_HOST_RE.test(new URL(baseUrl).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 冷辅助摘要请求（Pi 原生 Compaction 与 `fallbackConclude`）的代理层协议对齐：
+ * 1. 对 `x-fruit-compaction: 1` 请求施加有界输出封顶（<= 6144 tokens），防止 `adaptive_tokens` 将冷摘要上限放宽到 32k–64k；
+ * 2. 当调用方（含 Pi 1.12 原生 `compact()`）已显式声明 `enable_thinking: false` 且目标不是阿里云 DashScope 云端时，
+ *    同步镜像 `chat_template_kwargs.enable_thinking = false`，确保标准自托管 OpenAI-compatible 引擎（vLLM/SGLang）真正落实关闭思考。
+ */
+export function prepareColdSummaryProxyBody(
+  rawBody: Buffer,
+  opts: { isCompactionReq: boolean; isConcludeRole: boolean; targetBaseUrl: string; isJson: boolean },
+): { body: Buffer; cappedMaxTokens?: number } {
+  if (!opts.isJson || (!opts.isCompactionReq && !opts.isConcludeRole) || rawBody.length === 0) {
+    return { body: rawBody };
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(rawBody.toString("utf-8")) as Record<string, unknown>;
+  } catch {
+    return { body: rawBody };
+  }
+  let changed = false;
+  let cappedMaxTokens: number | undefined;
+  if (opts.isCompactionReq) {
+    for (const field of ["max_tokens", "max_completion_tokens"] as const) {
+      const val = parsed[field];
+      if (typeof val === "number" && Number.isFinite(val) && val > COMPACTION_MAX_OUTPUT_TOKENS) {
+        parsed[field] = COMPACTION_MAX_OUTPUT_TOKENS;
+        cappedMaxTokens = COMPACTION_MAX_OUTPUT_TOKENS;
+        changed = true;
+      }
+    }
+  }
+  if (parsed.enable_thinking === false && !isDashScopeCloudBaseUrl(opts.targetBaseUrl)) {
+    const existing =
+      parsed.chat_template_kwargs && typeof parsed.chat_template_kwargs === "object"
+        ? (parsed.chat_template_kwargs as Record<string, unknown>)
+        : {};
+    if (existing.enable_thinking !== false) {
+      parsed.chat_template_kwargs = { ...existing, enable_thinking: false };
+      changed = true;
+    }
+  }
+  return changed ? { body: Buffer.from(JSON.stringify(parsed)), cappedMaxTokens } : { body: rawBody };
+}
+
+/**
  * 为单个 Worker 生成隔离的 `models.json` 与 `settings.json`：
  * - `baseUrl` 强指向 L0 本地 127.0.0.1 代理，`apiKey` 仅为会话绑定令牌或占位符 `local-proxy`；
  * - 按 `resolveModelReasoningProfile` 为所有推理模型族正确声明 `reasoning` 与 `compat`（不再硬编码 `isDeepSeek`）；

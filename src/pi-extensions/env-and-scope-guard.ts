@@ -22,6 +22,7 @@ import {
   SECURITY_COMPACTION_INSTRUCTIONS,
 } from "../kernel/compaction_policy.js";
 import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/offline_guard.js";
+import { createCommandSandboxWrapper } from "../kernel/os_sandbox.js";
 import { checkProcessKillCommand } from "../kernel/process_isolation.js";
 import { setProcessOomScoreAdj } from "../kernel/resource_limits.js";
 import {
@@ -60,7 +61,10 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     /^\s*(?:(?:env\s+(?:[A-Za-z_]\w*=\S+\s+)*)?(?:ssh|sshpass|nc|ncat|netcat|socat|telnet|gdb|pwndbg|gef|lldb|r2|rizin|mysql|psql|redis-cli|mongosh|ftp|sftp|smbclient|evil-winrm|rlwrap)\b)/i;
   const compactionBreaker = new CompactionCircuitBreaker();
   const bashCwd = cfg?.workerDir ?? process.cwd();
-  const bgManager = !cfg?.readOnly ? new BackgroundJobManager({ workerDir: bashCwd }) : null;
+  const sandboxWrapper = createCommandSandboxWrapper(cfg);
+  const bgManager = !cfg?.readOnly
+    ? new BackgroundJobManager({ workerDir: bashCwd, commandWrapper: sandboxWrapper })
+    : null;
   let isShuttingDown = false;
   let consecutiveSilentBgWakes = 0;
 
@@ -281,7 +285,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     }
   });
 
-  // 压缩落盘后即时通知 L0 清零 L2 掩码切点并记录遥测，让新压缩段立刻重建 95%+ KV-Cache
+  // 压缩落盘后即时通知 L0 清零 L2 掩码切点并记录遥测，同步透传紧凑压缩摘要供活工作记忆被动吸收
   pi.on("session_compact", async (event) => {
     if (!cfg) return;
     await callInternal(cfg, "/internal/asset", "POST", {
@@ -289,6 +293,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       reason: event.reason,
       tokensBefore: event.compactionEntry.tokensBefore,
       fromExtension: event.fromExtension,
+      summary: typeof event.compactionEntry.summary === "string" ? event.compactionEntry.summary.slice(0, 6000) : "",
     });
   });
 
@@ -540,8 +545,12 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
 
     if (!commandToInspect) return;
 
+    const osFsSandboxed = cfg.osSandboxMode === "bwrap" || cfg.osSandboxMode === "seatbelt";
+    // 当 OS 内核级文件系统沙箱已激活（bwrap/Seatbelt）时，宿主机 $HOME/.control/.pinwhy/跨 run 在内核 VFS 已物理隐藏且 ro/ 为只读，
+    // 跳过易误杀远端 RCE/LFI 利用载荷的 bash 路径正则；仅在降级模式（osSandboxMode="none"）下启用应用层静态路径兜底。
     if (
       !isNonLocalPtySend &&
+      !osFsSandboxed &&
       hasCrossRunIsolationViolation(commandToInspect, cfg.challengeDir, cfg.workerDir, cfg.runDir)
     ) {
       void callInternal(cfg, "/internal/asset", "POST", {
@@ -561,7 +570,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     const processKillVerdict = isNonLocalPtySend
       ? { forbidden: false }
       : checkProcessKillCommand(commandToInspect, {
-          namespaceIsolated: Boolean(cfg.processNamespaceIsolated),
+          namespaceIsolated: Boolean(cfg.processNamespaceIsolated || cfg.osSandboxMode === "bwrap"),
           processTag: cfg.processTag,
         });
     if (processKillVerdict.forbidden) {
@@ -575,12 +584,17 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
         reason: `[ProcessGuard BLOCKED] ${processKillVerdict.reason}. Workers may only terminate processes they started themselves (use kill $!, kill %n, or numeric PIDs from your own process tree).`,
       };
     }
+    // 静态离线题若已由 OS 内核断网（osNetIsolated），跳过基于文本正则的离线公网域名/包管理扫描，彻底杜绝脚本内域名误杀
+    const effectiveEnvConstraints =
+      cfg.osNetIsolated && cfg.environmentConstraints?.blockPublicInternet
+        ? { ...cfg.environmentConstraints, blockPublicInternet: false }
+        : cfg.environmentConstraints;
     const verdict = checkCommandScope(commandToInspect, {
       proxyPort: cfg.proxyPort,
       extraForbidden: cfg.forbiddenHosts,
       allowedHosts: cfg.allowedHosts,
       ...(offlineAllowedHosts.length > 0 ? { offlineAllowedHosts } : {}),
-      environmentConstraints: cfg.environmentConstraints,
+      environmentConstraints: effectiveEnvConstraints,
     });
 
     if (verdict.forbidden) {

@@ -14,6 +14,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { listSharedPtySessions } from "./pty_tool.js";
+import { renderLiveWorkingMemoryBlock } from "./live_memory.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { Challenge } from "./types.js";
 
@@ -298,6 +299,11 @@ export function buildRewindContinuationPrompt(opts: {
     for (const c of creds) lines.push(`- Cred [${c.kind}]: principal=${c.principal} secret=${c.secret.slice(0, 80)} scope=${c.scope}`);
     for (const p of pivots) lines.push(`- Pivot ${p.host} (${p.access}${p.via ? `, via=${p.via}` : ""})`);
     if (sharedPtys.length > 0) lines.push(`- Live shared PTYs: ${sharedPtys.map((s) => s.name).join(", ")}`);
+  }
+
+  const liveMemory = renderLiveWorkingMemoryBlock(opts.store, 1000);
+  if (liveMemory) {
+    lines.push("", liveMemory);
   }
 
   lines.push("", "## New Direction From Clean Baseline", opts.nextDirective.trim());

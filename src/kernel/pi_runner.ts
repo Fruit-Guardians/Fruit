@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildGitCeilingDirectories } from "./offline_guard.js";
+import { probeOsSandbox, shouldEnableOsNetIsolation } from "./os_sandbox.js";
 import {
   buildWorkerIsolationLaunch,
   reapWorkerDetachedResources,
@@ -26,15 +27,7 @@ import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
 import { stripSensitiveEnv } from "./utils.js";
 
-export {
-  resolveModelReasoningProfile,
-  resolveThinkingLevel,
-  writeIsolatedModelsJson,
-  type ModelCompatConfig,
-  type ModelReasoningProfile,
-  type PiThinkingFormat,
-  type PiThinkingLevel,
-};
+export { resolveModelReasoningProfile, resolveThinkingLevel, writeIsolatedModelsJson, type ModelCompatConfig, type ModelReasoningProfile, type PiThinkingFormat, type PiThinkingLevel };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../..");
@@ -357,6 +350,12 @@ export class PiRpcWorker {
     fs.mkdirSync(path.dirname(this.workerConfigPath), { recursive: true, mode: 0o700 });
 
     const pidIsolated = supportsPidNamespace();
+    const osSandbox = probeOsSandbox();
+    const osNetIsolated = shouldEnableOsNetIsolation(osSandbox, {
+      offline: Boolean(this.options.environmentConstraints?.blockPublicInternet),
+      allowedTargets: this.options.allowedTargets,
+      allowedHosts: this.options.allowedHosts,
+    });
     const processTag = `fruit:${this.challengeCode}:${this.workerId}:${crypto.randomUUID().slice(0, 8)}`;
     this.pidIsolated = pidIsolated;
     this.processTag = processTag;
@@ -405,6 +404,8 @@ export class PiRpcWorker {
         : {}),
       ...(processTag ? { processTag } : {}),
       ...(pidIsolated ? { processNamespaceIsolated: true } : {}),
+      osSandboxMode: osSandbox.mode,
+      ...(osNetIsolated ? { osNetIsolated: true } : {}),
       maxTurns: this.options.maxTurns,
     };
     fs.writeFileSync(this.workerConfigPath, JSON.stringify(workerCfg, null, 2), { mode: 0o600 });
@@ -442,28 +443,15 @@ export class PiRpcWorker {
     }
 
     const args = [
-      "--mode",
-      "rpc",
-      ...sessionArgs,
-      "--no-extensions",
-      "--no-mcp",
-      "--no-skills",
-      "--no-prompt-templates",
-      "--no-context-files",
-      "--no-themes",
-      "--offline",
-      "--approve",
-      "--agent-dir",
-      this.agentDir,
-      "--provider",
-      "fruit-proxy",
-      "--model",
-      this.options.modelId,
+      "--mode", "rpc", ...sessionArgs,
+      "--no-extensions", "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-context-files", "--no-themes",
+      "--offline", "--approve",
+      "--agent-dir", this.agentDir,
+      "--provider", "fruit-proxy",
+      "--model", this.options.modelId,
       ...(thinkingLevel ? ["--thinking", thinkingLevel] : []),
-      "--tools",
-      toolsList,
-      "--system-prompt",
-      this.options.systemPrompt,
+      "--tools", toolsList,
+      "--system-prompt", this.options.systemPrompt,
       ...extensionPaths.flatMap((p) => ["-e", p]),
     ];
 

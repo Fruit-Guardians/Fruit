@@ -653,10 +653,17 @@ export function replayPinwhyEvents(eventsPath: string): PinwhyGraphData {
         downgraded: Boolean(detail && detail.includes("[VerifierGate]")),
         evidence: evMatch?.[1]?.trim(),
       });
-    } else if (ev.op === "patch" && typeof ev.id === "string" && ev.patch && typeof ev.patch === "object") {
-      const existing = nodesMap.get(ev.id);
-      if (!existing) continue;
-      const p = ev.patch as Record<string, unknown>;
+    } else if (ev.op === "patch" && typeof ev.id === "string") {
+      // 兼容 pinwhy-core 原生 `{ op: "patch", id, set: {...} }` 与历史 `{ patch: {...} }` 两种结构，杜绝静默丢弃状态演进
+      const rawPatch =
+        ev.set && typeof ev.set === "object"
+          ? (ev.set as Record<string, unknown>)
+          : ev.patch && typeof ev.patch === "object"
+            ? (ev.patch as Record<string, unknown>)
+            : null;
+      const existing = rawPatch ? nodesMap.get(ev.id) : undefined;
+      if (!existing || !rawPatch) continue;
+      const p = rawPatch;
       if (typeof p.title === "string") existing.title = p.title;
       if (typeof p.detail === "string") {
         existing.detail = p.detail;
@@ -685,7 +692,8 @@ export function replayPinwhyEvents(eventsPath: string): PinwhyGraphData {
         id: String(cp.id ?? `cp-${checkpoints.length + 1}`),
         summary: String(cp.summary ?? ""),
         trigger: typeof cp.trigger === "string" ? cp.trigger : undefined,
-        ts: Number(cp.ts ?? 0),
+        // pinwhy-core 写入时间戳字段名为 `at`，兼容旧 `ts`
+        ts: Number(cp.at ?? cp.ts ?? 0),
       });
     }
   }

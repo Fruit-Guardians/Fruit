@@ -963,53 +963,55 @@ test("P0 orphan reaper: extracts docker container names, rejects unsafe roots, a
   }
 });
 
-test("Issue #6: two-layer deterministic shell sleep/polling guard blocks stagnant waits with zero false positives", () => {
+test("Issue #6: relaxed deterministic shell sleep/polling guard avoids false positives while hinting/stopping bare sleep waste", () => {
   // Heredoc/quotes/URLs containing sleep must NEVER be treated as top-level shell sleep
   assert.equal(analyzeShellSleepCommand("python3 -c 'import time; time.sleep(60)'").totalSleepSec, 0);
   assert.equal(analyzeShellSleepCommand("python3 - <<'EOF'\nimport time\ntime.sleep(120)\nEOF").totalSleepSec, 0);
   assert.equal(analyzeShellSleepCommand("curl -s http://10.0.0.5/sleep/60 && grep \"sleep 45\" app.py").totalSleepSec, 0);
 
-  // Layer 1: single long top-level sleep (>=25s) or busy-wait loop blocked; short sleeps allowed
+  // Relaxed Layer 1: legitimate work with sleep or watchdogs/loops ALLOWED (bg_jobs auto-backgrounds at 45s); bare sleep >=60s blocked
   const tracker = new SleepPollingTracker();
   assert.equal(tracker.evaluateBash("sleep 2 && curl -s http://10.0.0.5/").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 30 && curl -s http://10.0.0.5/").blocked, false);
   assert.equal(tracker.evaluateBash("for i in $(seq 1 4); do sleep 2; curl -s http://10.0.0.5/; done").blocked, false);
-  assert.equal(tracker.evaluateBash("sleep 25 && tail -n 5 out.log").blocked, true);
+  assert.equal(tracker.evaluateBash("while true; do sleep 5; tail -n 5 out.log; done").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 60").blocked, true);
   assert.equal(tracker.evaluateBash("sleep 1m").blocked, true);
-  assert.equal(tracker.evaluateBash("while true; do sleep 5; tail -n 5 out.log; done").blocked, true);
-  assert.equal(tracker.evaluateBash("for i in $(seq 1 8); do sleep 5; ls out.log; done").blocked, true);
+  assert.equal(tracker.evaluateBash('/bin/sh -ec "sleep 90"').blocked, true);
 
-  // Layer 2a: >=3 consecutive top-level sleeps (>=5s each, >=30s total) even when duration varies
+  // Layer 2: 3x consecutive sleeps >=30s emits non-blocking [PACING HINT]; 5x consecutive >=60s hard-blocks
   tracker.reset();
   assert.equal(tracker.evaluateBash("sleep 12 && tail -n 5 run.log").blocked, false);
   assert.equal(tracker.evaluateBash("sleep 11 && tail -n 5 run.log").blocked, false);
   const third = tracker.evaluateBash("sleep 10 && tail -n 5 run.log");
-  assert.equal(third.blocked, true);
-  assert.match(third.detail ?? "", /consecutive_sleep_poll/);
+  assert.equal(third.blocked, false);
+  assert.match(third.hint ?? "", /\[PACING HINT\]/);
+  assert.equal(tracker.evaluateBash("sleep 15 && tail -n 5 run.log").blocked, false);
+  const fifth = tracker.evaluateBash("sleep 15 && tail -n 5 run.log");
+  assert.equal(fifth.blocked, true);
+  assert.match(fifth.detail ?? "", /consecutive_sleep_poll/);
 
-  // Layer 2b: >=4 identical sleep-normalized skeletons totaling >=20s
+  // 4x identical sleep-normalized skeletons emits non-blocking hint instead of hard-blocking
   tracker.reset();
   assert.equal(tracker.evaluateBash("sleep 6 && cat job.log").blocked, false);
   assert.equal(tracker.evaluateBash("sleep 5 && cat job.log").blocked, false);
   assert.equal(tracker.evaluateBash("sleep 5 && cat job.log").blocked, false);
   const fourth = tracker.evaluateBash("sleep 6 && cat job.log");
-  assert.equal(fourth.blocked, true);
-  assert.match(fourth.detail ?? "", /repeat_sleep_skeleton/);
+  assert.equal(fourth.blocked, false);
+  assert.match(fourth.hint ?? "", /\[PACING HINT\]/);
 
-  // Reset on non-sleep bash or explicit productive-tool reset clears streak cleanly
+  // Reset on non-sleep bash clears streak cleanly
   tracker.reset();
   assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
   assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
   assert.equal(tracker.evaluateBash("ls -la").blocked, false);
-  assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").blocked, false);
+  assert.equal(tracker.evaluateBash("sleep 12 && cat job.log").hint, undefined);
 
-  // v7: inline shell invocation (`timeout 400 bash -c 'while ...; sleep 5; done'`) must be unwrapped and blocked
+  // Inline shell invocation still parsed cleanly without false-positiving non-shell strings
   const inlineLoop = analyzeShellSleepCommand("timeout 400 bash -c 'while ! grep -q DONE out.log; do sleep 5; done'");
-  assert.equal(inlineLoop.busyWaitLoop, true, "bash -c quoted while/sleep loop must be unwrapped");
-  assert.equal(tracker.evaluateBash("timeout 400 bash -c 'while ! grep -q DONE out.log; do sleep 5; done'").blocked, true);
-  assert.equal(tracker.evaluateBash('/bin/sh -ec "sleep 30"').blocked, true);
-  // Non-shell quoted text mentioning bash -c or python time.sleep must NOT false-positive
-  assert.equal(tracker.evaluateBash(`echo "bash -c 'while true; do sleep 30; done'"`).blocked, false);
-  assert.equal(tracker.evaluateBash(`python3 -c 'import time; time.sleep(60)'`).blocked, false);
+  assert.equal(inlineLoop.busyWaitLoop, true, "bash -c quoted while/sleep loop must still be analyzed");
+  assert.equal(tracker.evaluateBash(`echo "bash -c 'while true; do sleep 90; done'"`).blocked, false);
+  assert.equal(tracker.evaluateBash(`python3 -c 'import time; time.sleep(90)'`).blocked, false);
 });
 
 test("v7 security edge fixes: kill FD redirections and remote HTTP .py scripts referencing /proc/1", () => {

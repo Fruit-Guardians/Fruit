@@ -235,6 +235,8 @@ export class AdaptiveMaxTokensController {
       model: string;
       knownPromptTokens?: number;
       isJson: boolean;
+      /** 冷摘要/兜底总结调用显式传入紧凑上限时跳过自动放宽，仍严格遵守硬顶与剩余窗口夹紧 */
+      skipProactiveExpand?: boolean;
       env?: NodeJS.ProcessEnv;
     },
   ): {
@@ -274,7 +276,7 @@ export class AdaptiveMaxTokensController {
     const explicitLocked = this.hasExplicitMaxTokensEnv(env);
 
     let desired = requested;
-    if (!explicitLocked && requested >= MIN_PROACTIVE_ADAPT_REQUEST) {
+    if (!opts.skipProactiveExpand && !explicitLocked && requested >= MIN_PROACTIVE_ADAPT_REQUEST) {
       const reasoning = resolveModelReasoningProfile(opts.model, env).reasoning;
       if (reasoning) {
         const reasoningBase = Math.min(

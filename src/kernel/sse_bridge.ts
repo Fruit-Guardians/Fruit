@@ -36,6 +36,8 @@ export interface SseForwardResult {
   rawUsage: Record<string, unknown> | null;
   /** 上游原始或护栏触发的终止原因（如 stop / length / tool_calls / guard_abort / empty_upstream_stream / incomplete_stream） */
   finishReason: string | null;
+  /** 本轮是否产生了任意可见文本或工具调用（区分「正文/工具参数被腰斩」与「纯内部思考零输出耗尽」） */
+  hasVisibleOutput: boolean;
   preFirstByteIdleTimeout: boolean;
   /** 上游返回 200 SSE 但未输出任何有效分片/usage/finish_reason 即提前断开（且尚未向客户端写出响应头），可由 L0 无损重试 */
   preFirstByteEmptyStream: boolean;
@@ -87,6 +89,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
   const MAX_BUFFERED_TOOL_CALLS = 64;
   let toolCallsFlushed = false;
   let sawNativeToolCalls = false;
+  let sawVisibleOutput = false;
   let accumReasoning = "";
   let accumContent = "";
   let pendingRoleChunk: Record<string, unknown> | null = null;
@@ -296,6 +299,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
 
     const cDelta = typeof delta.content === "string" ? delta.content : "";
     if (cDelta.length > 0) {
+      if (cDelta.trim().length > 0) sawVisibleOutput = true;
       armIdleTimer();
       if (ttftMs === 0) ttftMs = Date.now() - startTs;
       if (declaredTools.size > 0 && !sawNativeToolCalls) {
@@ -305,6 +309,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
 
     let strippedToolCalls = false;
     if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+      sawVisibleOutput = true;
       armIdleTimer();
       if (ttftMs === 0) ttftMs = Date.now() - startTs;
       sawNativeToolCalls = true;
@@ -377,6 +382,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
       ) {
         const recovered = extractLeakedToolCalls(accumReasoning, accumContent, declaredTools);
         if (recovered.calls.length > 0) {
+          sawVisibleOutput = true;
           triggeredGuards.add("leaked_tool_recovered");
           if (!strippedToolCalls && Object.keys(delta).length > 0) {
             writeSseJson({
@@ -490,6 +496,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
       usage: capturedUsage,
       rawUsage: capturedRawUsage,
       finishReason: "stream_idle_timeout",
+      hasVisibleOutput: sawVisibleOutput,
       preFirstByteIdleTimeout: true,
       preFirstByteEmptyStream: false,
       guards: Array.from(triggeredGuards),
@@ -513,6 +520,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
       usage: capturedUsage,
       rawUsage: capturedRawUsage,
       finishReason: "empty_upstream_stream",
+      hasVisibleOutput: false,
       preFirstByteIdleTimeout: false,
       preFirstByteEmptyStream: true,
       guards: Array.from(triggeredGuards),
@@ -539,6 +547,7 @@ export async function forwardSseStream(opts: SseForwardOptions): Promise<SseForw
     usage: capturedUsage,
     rawUsage: capturedRawUsage,
     finishReason: capturedFinishReason,
+    hasVisibleOutput: sawVisibleOutput,
     preFirstByteIdleTimeout: false,
     preFirstByteEmptyStream: false,
     guards: Array.from(triggeredGuards),
@@ -557,11 +566,13 @@ export function transformNonStreamingCompletion(
   usage: CapturedUsage | null;
   rawUsage: Record<string, unknown> | null;
   finishReason: string | null;
+  hasVisibleOutput: boolean;
   guards: string[];
 } {
   let usage: CapturedUsage | null = null;
   let rawUsage: Record<string, unknown> | null = null;
   let finishReason: string | null = null;
+  let hasVisibleOutput = false;
   const triggeredGuards = new Set<string>();
   try {
     const obj = JSON.parse(rawBuf.toString("utf-8")) as Record<string, unknown>;
@@ -573,6 +584,12 @@ export function transformNonStreamingCompletion(
       const firstChoice = obj.choices[0] as Record<string, unknown>;
       if (typeof firstChoice?.finish_reason === "string") {
         finishReason = firstChoice.finish_reason;
+      }
+      const firstMsg = firstChoice?.message as Record<string, unknown> | undefined;
+      if (firstMsg) {
+        const txt = typeof firstMsg.content === "string" ? firstMsg.content.trim() : "";
+        const tcs = Array.isArray(firstMsg.tool_calls) ? firstMsg.tool_calls.length : 0;
+        hasVisibleOutput = txt.length > 0 || tcs > 0;
       }
     }
     if (declaredTools.size > 0 && Array.isArray(obj.choices) && obj.choices.length > 0) {
@@ -615,6 +632,7 @@ export function transformNonStreamingCompletion(
               msg.reasoning = recovered.cleanedReasoning;
             }
             choice.finish_reason = "tool_calls";
+            hasVisibleOutput = true;
             triggeredGuards.add("leaked_tool_recovered");
             mutated = true;
           }
@@ -626,6 +644,7 @@ export function transformNonStreamingCompletion(
           usage,
           rawUsage,
           finishReason,
+          hasVisibleOutput,
           guards: Array.from(triggeredGuards),
         };
       }
@@ -633,5 +652,5 @@ export function transformNonStreamingCompletion(
   } catch {
     // Non-JSON body
   }
-  return { body: rawBuf, usage, rawUsage, finishReason, guards: Array.from(triggeredGuards) };
+  return { body: rawBuf, usage, rawUsage, finishReason, hasVisibleOutput, guards: Array.from(triggeredGuards) };
 }

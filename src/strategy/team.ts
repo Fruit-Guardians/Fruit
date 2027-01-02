@@ -8,7 +8,6 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { replay } from "../../vendor/pinwhy-core/lib/core.js";
 import {
   formatRelayTeamRosterBlock,
   type CollabMemberSnapshot,
@@ -23,6 +22,8 @@ import {
   exportWorkerTraceArtifact,
   writeLeadHandoffArtifact,
 } from "../kernel/evidence_index.js";
+import { ingestCriticExhaustedToPinwhy } from "../kernel/live_memory.js";
+import { projectActivePinwhy } from "../kernel/pinwhy_projection.js";
 import { listSharedPtySessions } from "../kernel/pty_tool.js";
 import { canonicalizePriorEpochText } from "../kernel/snapshot_renderer.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
@@ -45,10 +46,11 @@ const DEFAULT_AUTO_WAKE_STALL_THRESHOLD_MS = 300_000;
 const BUDGET_WRAP_UP_WINDOW_MS = 90_000;
 const MIN_REMAINING_START_MS = 30_000;
 const MIN_REMAINING_RELAY_MS = 60_000;
-/** Trigger B 异步语义体检 Critic 的纯物理节律默认值（每 Pass 最多 1 次；是否真正打扰 Lead 由 Critic 语义 verdict 决定） */
+/** Trigger B 异步语义体检 Critic 的纯物理节律默认值（每 Pass 最多 2 次，二次须再过完整节律与冷却窗；是否打扰 Lead 由 Critic 语义 verdict 决定） */
 const DEFAULT_CRITIC_STAGNATION_TURNS = 28;
 const DEFAULT_CRITIC_MIN_ELAPSED_MS = 8 * 60_000;
 const DEFAULT_CRITIC_MIN_REMAINING_MS = 5 * 60_000;
+const MAX_STAGNATION_CRITICS_PER_PASS = 2;
 
 /**
  * 拼装 Lead 尾部 `[Budget: ...]` 团队状态（纯客观遥测，零 Prefix Cache 破坏）：
@@ -190,17 +192,17 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
       `Analyze the target and ${store.roDir} independently from first principles. Pass 1 workspace scripts/artifacts remain readable on disk if you choose to inspect or reuse them (write ONLY inside your own workspace), but remember Pass 1 failed to solve — verify any reused script, offset, or assumption before trusting it.`,
     );
 
-    const graph = replay(challengeDir);
-    const nodes = Object.values(graph.nodes);
-    const verifiedFacts = nodes
-      .filter(
-        (n) =>
-          (n.type === "fact" || (n.status === "confirmed" && n.type !== "hypothesis")) &&
-          n.status !== "open" &&
-          !/^Environment bootstrap\b/i.test(String(n.title ?? "").trim()),
-      )
-      .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
-      .slice(0, 12);
+    // 统一经单一只读投影 projectActivePinwhy() 消费当前仍成立的事实、未解阻塞与带范围死路（零 superseded/已解僵尸/元噪声）
+    const activeView = projectActivePinwhy(challengeDir);
+    const openBlockers = activeView.blockers.slice(0, 4);
+    if (openBlockers.length > 0) {
+      lines.push("", "## Open Blocking Anomalies Preserved from Pass 1 (Unresolved)");
+      for (const b of openBlockers) {
+        const rawLine = `- [${b.id}] ${String(b.title ?? "").slice(0, 180)}${b.detail ? ` — ${String(b.detail).slice(0, 320)}` : ""}`;
+        lines.push(canonicalizePriorEpochText(rawLine, assets));
+      }
+    }
+    const verifiedFacts = activeView.facts.slice(0, 12);
     if (verifiedFacts.length > 0) {
       lines.push("", "## Verified Facts Preserved from Pass 1 (Confirmed — Do Not Re-Verify)");
       if ((assets.instance_epoch ?? 1) > 1) {
@@ -213,14 +215,12 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
         lines.push(canonicalizePriorEpochText(rawLine, assets));
       }
     }
-    const deadEnds = nodes
-      .filter((n) => n.status === "dead" || n.status === "refuted")
-      .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
-      .slice(0, 12);
+    const deadEnds = activeView.deadEnds.slice(0, 12);
     if (deadEnds.length > 0) {
       lines.push("", "## Confirmed Dead Ends (Do NOT Repeat)");
       for (const d of deadEnds) {
-        const rawLine = `- [${d.id}] ${String(d.title ?? "").slice(0, 180)}${d.detail ? ` — ${String(d.detail).slice(0, 500)}` : ""}`;
+        const scope = String(d.excluded_scope ?? "").trim();
+        const rawLine = `- [${d.id}] ${String(d.title ?? "").slice(0, 180)}${scope ? ` [scope=${scope.slice(0, 120)}]` : ""}${d.detail ? ` — ${String(d.detail).slice(0, 500)}` : ""}`;
         lines.push(canonicalizePriorEpochText(rawLine, assets));
       }
     }
@@ -341,7 +341,9 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
     ctx.externalAbortSignal?.addEventListener("abort", onOuterAbort, { once: true });
   }
   const pendingLeadTeamSyncNotices: string[] = [];
-  let stagnationCriticTriggered = false;
+  let stagnationCriticCount = 0;
+  let stagnationCriticInFlight = false;
+  let lastStagnationCriticAtMs = 0;
   const criticMinTurns = Math.max(1, ctx.criticStagnationTurns ?? DEFAULT_CRITIC_STAGNATION_TURNS);
   const criticMinElapsedMs = Math.max(0, ctx.criticStagnationMinElapsedMs ?? DEFAULT_CRITIC_MIN_ELAPSED_MS);
   const criticMinRemainingMs = Math.max(0, ctx.criticStagnationMinRemainingMs ?? DEFAULT_CRITIC_MIN_REMAINING_MS);
@@ -380,6 +382,9 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           });
           if (cRes.ok && cRes.briefMarkdown) {
             pass2CriticBrief = cRes.briefMarkdown;
+            if (cRes.exhaustedPaths?.length) {
+              ingestCriticExhaustedToPinwhy(store, cRes.exhaustedPaths, cRes.filesInspected);
+            }
             try {
               fs.mkdirSync(store.artifactsDir, { recursive: true });
               atomicWriteFileSync(path.join(store.artifactsDir, "critic_brief_p2.md"), `${pass2CriticBrief}\n`);
@@ -453,7 +458,12 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         ctx.teamLeadTier === "sniper" || (pass === 2 && ctx.pass2ForceSniper) ? "sniper" : "executor";
       let leadToolTicks = 0;
       let lastOutcomeTick = 0;
-      let triggerLeadEscalation: ((reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>) | null = null;
+      let lastStagnationCriticTick = 0;
+      const leadEscalationRef: {
+        trigger:
+          | ((reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>)
+          | null;
+      } = { trigger: null };
       // 纯客观成果节律基线：仅响应外部验收 Flag 或 Agent 显式登记的 verified finding，不再依赖脆弱的正则里程碑
       let lastOutcomeMark = store.acceptedFlagCount() + recordedFindingsCount;
       const leadWorker = await ctx.spawnWorker(leadId, {
@@ -465,7 +475,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         collabMode: "team",
         hasExternalWake: () => runtime.hasPendingLeadUpdates() || pendingLeadTeamSyncNotices.length > 0,
         systemPromptOverride: leadSystemPrompt,
-        onBindEscalation: (fn) => { triggerLeadEscalation = fn; },
+        onBindEscalation: (fn) => { leadEscalationRef.trigger = fn; },
         getExtraTeamSync: () => pendingLeadTeamSyncNotices.splice(0),
         getCompactionTeamContext: () =>
           formatRelayTeamRosterBlock(runtime.listMemberSnapshots(), runtime.taskBoard.listTasks()),
@@ -476,31 +486,37 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             lastOutcomeMark = outcomeMark;
             lastOutcomeTick = leadToolTicks;
           }
-          const turnsSinceOutcome = leadToolTicks - lastOutcomeTick;
+          const turnsSinceAnchor = leadToolTicks - Math.max(lastOutcomeTick, lastStagnationCriticTick);
           const nowMs = Date.now();
           const elapsedMs = nowMs - passStartMs;
+          const elapsedSinceAnchorMs = stagnationCriticCount === 0 ? elapsedMs : nowMs - lastStagnationCriticAtMs;
           const remainingMs = Math.max(0, ctx.getDeadlineMs() - nowMs);
           const s = runtime.getStats();
 
-          // Trigger B：单 Pass 内达到物理工作量节律（轮次 + 耗时 + 剩余时间）时后台异步派发一次只读 Critic 做语义体检；
-          // 若 Critic 语义判定 on_track 则完全静默不打扰 Lead，仅 needs_second_opinion 时送达软建议卡。
+          // Trigger B：单 Pass 内达到物理工作量节律（轮次 + 耗时冷却 + 剩余时间）时后台异步派发只读 Critic 做语义体检；
+          // 支持长程难题至多 2 轮独立体检（第 2 轮须再经完整轮次与耗时冷却窗，且自动消费前序沉淀到 Pinwhy 的已排死路）。
           if (
-            !stagnationCriticTriggered &&
+            !stagnationCriticInFlight &&
+            stagnationCriticCount < MAX_STAGNATION_CRITICS_PER_PASS &&
             ctx.runSparseCritic &&
-            turnsSinceOutcome >= criticMinTurns &&
-            elapsedMs >= criticMinElapsedMs &&
+            turnsSinceAnchor >= criticMinTurns &&
+            elapsedSinceAnchorMs >= criticMinElapsedMs &&
             remainingMs > criticMinRemainingMs &&
             !allFlagsCaptured() &&
             !passAbortController.signal.aborted
           ) {
-            stagnationCriticTriggered = true;
+            stagnationCriticInFlight = true;
+            stagnationCriticCount += 1;
+            const criticRunSeq = stagnationCriticCount;
+            lastStagnationCriticTick = leadToolTicks;
+            lastStagnationCriticAtMs = nowMs;
             const memberBrief = runtime
               .listMemberSnapshots()
               .slice(-6)
               .map((m) => `- ${m.worker_id} [${m.status}, ${m.turns}t] ${m.title}${m.last_report_preview ? `: ${m.last_report_preview.slice(0, 120)}` : ""}`)
               .join("\n");
             const recentSummary = [
-              `Lead ${leadId}: ${turnsSinceOutcome} tool turns elapsed since last accepted output (${Math.round(elapsedMs / 1000)}s elapsed, ${Math.round(remainingMs / 1000)}s remaining).`,
+              `Check-in #${criticRunSeq}/${MAX_STAGNATION_CRITICS_PER_PASS} — Lead ${leadId}: ${turnsSinceAnchor} tool turns elapsed since last checkpoint/output (${Math.round(elapsedMs / 1000)}s total elapsed, ${Math.round(remainingMs / 1000)}s remaining).`,
               `Team stats: spawns=${s.spawns}, forks=${s.forks}, active=${s.active}, warm=${s.warm}.`,
               ...(memberBrief ? ["Recent teammates:", memberBrief] : []),
             ].join("\n");
@@ -514,12 +530,16 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
               })
               .then((cRes) => {
                 if (passAbortController.signal.aborted || allFlagsCaptured()) return;
+                if (cRes.ok && cRes.exhaustedPaths?.length) {
+                  ingestCriticExhaustedToPinwhy(store, cRes.exhaustedPaths, cRes.filesInspected);
+                }
                 if (cRes.ok && cRes.verdict === "on_track" && !cRes.briefMarkdown) {
                   // 语义判定 Lead 正在稳步推进：静默放行，不写建议卡、不打扰 Lead
                   ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
                     pass,
                     action: "critic_brief",
                     trigger: "stagnation",
+                    check_in: criticRunSeq,
                     ok: true,
                     verdict: "on_track",
                     injected: false,
@@ -530,7 +550,10 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
                   let relArtifact: string | undefined;
                   try {
                     fs.mkdirSync(store.artifactsDir, { recursive: true });
-                    const fileName = `critic_brief_p${pass}_stagnation.md`;
+                    const fileName =
+                      criticRunSeq === 1
+                        ? `critic_brief_p${pass}_stagnation.md`
+                        : `critic_brief_p${pass}_stagnation_${criticRunSeq}.md`;
                     atomicWriteFileSync(path.join(store.artifactsDir, fileName), `${cRes.briefMarkdown}\n`);
                     relArtifact = `artifacts/${fileName}`;
                   } catch {
@@ -538,13 +561,14 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
                   }
                   pendingLeadTeamSyncNotices.push(formatCriticTeamSyncNotice(cRes.briefMarkdown, relArtifact));
                   // 稀疏 Critic 语义判定需要第二视角破局时，在原 Lead 会话原地授予有界强模型/深思考窗口（不启新进程、不丢上下文）
-                  if (triggerLeadEscalation && !passAbortController.signal.aborted && !allFlagsCaptured()) {
-                    void triggerLeadEscalation("critic_needs_second_opinion");
+                  if (leadEscalationRef.trigger && !passAbortController.signal.aborted && !allFlagsCaptured()) {
+                    void leadEscalationRef.trigger("critic_needs_second_opinion");
                   }
                   ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
                     pass,
                     action: "critic_brief",
                     trigger: "stagnation",
+                    check_in: criticRunSeq,
                     ok: true,
                     verdict: cRes.verdict ?? "needs_second_opinion",
                     injected: true,
@@ -555,20 +579,24 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
                   ctx.log(
                     "INFO",
                     ch.unique_code,
-                    `[TEAM][CRITIC] Async advisory queued for Lead (${cRes.briefMarkdown.length} chars)`,
+                    `[TEAM][CRITIC] Async advisory #${criticRunSeq} queued for Lead (${cRes.briefMarkdown.length} chars)`,
                   );
                 } else {
                   ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
                     pass,
                     action: "critic_brief",
                     trigger: "stagnation",
+                    check_in: criticRunSeq,
                     ok: false,
                     reason: cRes.reason ?? "empty",
                     duration_ms: cRes.durationMs,
                   });
                 }
               })
-              .catch(() => undefined);
+              .catch(() => undefined)
+              .finally(() => {
+                stagnationCriticInFlight = false;
+              });
           }
 
           return formatLeadBudgetSuffix({

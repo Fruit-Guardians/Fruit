@@ -9,8 +9,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { replay } from "../../vendor/pinwhy-core/lib/core.js";
 import { buildChallengeFileIndex } from "../kernel/evidence_index.js";
+import { projectActivePinwhy } from "../kernel/pinwhy_projection.js";
 import { canonicalizePriorEpochText } from "../kernel/snapshot_renderer.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { Challenge, CriticRunInput, CriticRunResult, CriticVerdict, PreflightResult } from "../kernel/types.js";
@@ -53,7 +53,7 @@ First judge semantically from concrete workspace evidence:
 - On a cadence check-in (trigger=stagnation): if the Lead is demonstrably making steady, verified progress toward the goal without tunnel vision, set "verdict": "on_track" and leave arrays empty so you stay completely silent and do not distract the Lead.
 - If the Lead is repeating unproductive steps, anchored on an unverified assumption, missing an obvious orthogonal angle, OR on trigger=pass2_handoff (where Pass 1 already failed to finish), set "verdict": "needs_second_opinion" and focus on:
 1. hidden_assumptions (1-2 concise items): unverified premises prior attempts silently treated as true.
-2. exhausted_paths (1-3 concise items): concrete attempts already proven unproductive so they are not repeated.
+2. exhausted_paths (1-3 concise items): concrete failed/unproductive approaches or disproved hypotheses to avoid repeating (do NOT list completed productive analysis steps here).
 3. orthogonal_hypotheses (exactly 1-2 items): genuinely distinct, untested technical angles with a concrete, fast first_check (command/file/endpoint).
 4. dispatch_hint (1 short sentence): soft suggestion on whether Lead should test directly or spawn an unanchored team_spawn(mode='clean') teammate.
 
@@ -207,17 +207,18 @@ function buildCriticUserPrompt(
   const assets = store.getAssets();
   const curEpoch = assets.instance_epoch;
   const activeTargets = store.getActiveTargets();
-  const graph = replay(store.challengeDir);
-  const nodes = Object.values(graph.nodes);
+  const activeView = projectActivePinwhy(store.challengeDir);
 
-  const verifiedFacts = nodes
-    .filter(
-      (n) =>
-        (n.type === "fact" || (n.status === "confirmed" && n.type !== "hypothesis")) &&
-        n.status !== "open" &&
-        !/^Environment bootstrap\b/i.test(String(n.title ?? "").trim()),
-    )
-    .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
+  const openBlockers = activeView.blockers
+    .slice(0, 5)
+    .map((b) =>
+      canonicalizePriorEpochText(
+        `- [${b.id}] ${String(b.title ?? "").slice(0, 140)}${b.detail ? ` — ${String(b.detail).slice(0, 220)}` : ""}`,
+        assets,
+      ),
+    );
+
+  const verifiedFacts = activeView.facts
     .slice(0, 10)
     .map((f) =>
       canonicalizePriorEpochText(
@@ -226,16 +227,15 @@ function buildCriticUserPrompt(
       ),
     );
 
-  const deadEnds = nodes
-    .filter((n) => n.status === "dead" || n.status === "refuted")
-    .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0))
+  const deadEnds = activeView.deadEnds
     .slice(0, 10)
-    .map((d) =>
-      canonicalizePriorEpochText(
-        `- [${d.id}] ${String(d.title ?? "").slice(0, 140)}${d.detail ? ` — ${String(d.detail).slice(0, 220)}` : ""}`,
+    .map((d) => {
+      const scope = String(d.excluded_scope ?? "").trim();
+      return canonicalizePriorEpochText(
+        `- [${d.id}] ${String(d.title ?? "").slice(0, 140)}${scope ? ` [scope=${scope.slice(0, 90)}]` : ""}${d.detail ? ` — ${String(d.detail).slice(0, 220)}` : ""}`,
         assets,
-      ),
-    );
+      );
+    });
 
   const validCreds = assets.credentials
     .filter((c) => c.epoch === curEpoch)
@@ -264,9 +264,7 @@ function buildCriticUserPrompt(
 
   const isOpenAssessment = ch.flag_count <= 0;
   const verifiedFindingsCount = isOpenAssessment
-    ? nodes.filter(
-        (n) => n.type === "finding" && n.status === "confirmed" && !String(n.title ?? "").startsWith("[BLOCKING]"),
-      ).length
+    ? activeView.findings.filter((n) => n.status === "confirmed").length
     : 0;
   const sections: string[] = [
     isOpenAssessment
@@ -283,6 +281,9 @@ function buildCriticUserPrompt(
     sections.push("", "## Current Epoch Assets");
     if (validCreds.length > 0) sections.push(...validCreds);
     if (recentEndpoints.length > 0) sections.push(`- Observed endpoints: ${recentEndpoints.join(", ")}`);
+  }
+  if (openBlockers.length > 0) {
+    sections.push("", "## Open Blocking Anomalies", ...openBlockers);
   }
   if (verifiedFacts.length > 0) {
     sections.push("", "## Confirmed Facts", ...verifiedFacts);
@@ -487,6 +488,7 @@ export async function runSparseCritic(
       ok: true,
       verdict: "needs_second_opinion",
       briefMarkdown,
+      exhaustedPaths: report.exhausted_paths.map((p) => canonicalizePriorEpochText(p, store.getAssets())),
       durationMs: Date.now() - startedAt,
       filesInspected: Array.from(inspectedPaths),
     };

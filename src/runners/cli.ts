@@ -14,7 +14,10 @@ import { createDefaultStrategyHooks } from "../strategy/index.js";
 import { probeToolCapabilities } from "../strategy/preflight/capabilities.js";
 import { LocalLlmProxy } from "../kernel/llm_proxy.js";
 import { OfflineEgressProxy } from "../kernel/offline_guard.js";
+import { probeOsSandbox } from "../kernel/os_sandbox.js";
 import { resolveCodemodeExtensionPath, resolvePiBinary } from "../kernel/pi_runner.js";
+import { supportsPidNamespace } from "../kernel/process_isolation.js";
+import { supportsSystemdUserScope } from "../kernel/resource_limits.js";
 import {
   MIN_CONTEXT_RESET_TOKENS,
   parseExplicitMaskWatermarkEnv,
@@ -326,6 +329,12 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
       `Verified domain tools: cli=[${caps.availableBins.join(", ") || "none"}] · py=[${caps.availablePyLibs.join(", ") || "none"}]`,
     );
   }
+
+  // 3b. OS 沙箱与隔离等级显式体检（绝不静默降级）
+  const osSandbox = probeOsSandbox();
+  const isolationSummary = `os_sandbox=${osSandbox.mode} (${osSandbox.detail}) · pid_ns=${supportsPidNamespace() ? "on" : "off"} · cgroup_v2=${supportsSystemdUserScope() ? "on" : "off"}`;
+  if (osSandbox.mode !== "none") ok(`Execution isolation: ${isolationSummary}`);
+  else warn(`Execution isolation degraded (app_guard_only): ${isolationSummary}`);
 
   // 4. LLM configuration & lightweight reachability check
   const llmBase = (process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com/v1").replace(
@@ -817,12 +826,31 @@ async function main(): Promise<void> {
     profile.model,
     process.env,
   );
+  const osSandboxProbe = probeOsSandbox();
   const effectiveProfileSnapshot: Record<string, unknown> = {
     ...profile,
     effectiveContextWindow,
     effectiveMaxTokens,
     effectiveMaskWatermarkTokens,
+    osSandboxMode: osSandboxProbe.mode,
+    osSandboxDetail: osSandboxProbe.detail,
+    osSandboxNetCapable: osSandboxProbe.netIsolationSupported,
   };
+  appendRunEvent(runsDir, {
+    ts: Date.now(),
+    scope: "run",
+    level: osSandboxProbe.mode === "none" ? "WARN" : "INFO",
+    kind: "guard",
+    message: `Execution sandbox: ${osSandboxProbe.mode} (${osSandboxProbe.detail})`,
+    data: {
+      guard: "sandbox_audit",
+      os_sandbox_mode: osSandboxProbe.mode,
+      os_sandbox_detail: osSandboxProbe.detail,
+      os_net_capable: osSandboxProbe.netIsolationSupported,
+      pid_ns: supportsPidNamespace(),
+      cgroup_v2: supportsSystemdUserScope(),
+    },
+  });
   let latestSummaries: ChallengeRunSummary[] = Array.from(priorSummariesByCode.values());
 
   const mergeAndPersist = (

@@ -1569,19 +1569,19 @@ test("P1-31: Phase 1 context unlock — full-command SHA-256 avoids prefix colli
     assert.equal(tracker.onTurnEnd().action, "none", `Same command with changing output #${i} must not trigger exact_loop`);
   }
 
-  // 2. L1 threshold widened to 16KB / 300 lines; medium outputs stay intact, single-line >16KB slices cleanly without doubling
-  assert.equal(OUTPUT_MAX_BYTES, 16_384);
-  assert.equal(OUTPUT_MAX_LINES, 300);
+  // 2. L1 threshold widened to 32KB / 600 lines; medium outputs stay intact, single-line >32KB slices cleanly without doubling
+  assert.equal(OUTPUT_MAX_BYTES, 32_768);
+  assert.equal(OUTPUT_MAX_LINES, 600);
   const mediumText = Array.from({ length: 180 }, (_, i) => `line_${i + 1}: payload_value_${i}`).join("\n");
-  assert.ok(Buffer.byteLength(mediumText, "utf-8") > 4096 && Buffer.byteLength(mediumText, "utf-8") < 16_384);
+  assert.ok(Buffer.byteLength(mediumText, "utf-8") > 4096 && Buffer.byteLength(mediumText, "utf-8") < 32_768);
   const mediumRes = shapeToolOutput("bash", mediumText, "/tmp/medium.log");
-  assert.equal(mediumRes.shaped, false, "Medium output <=16KB and <=300 lines should remain intact");
+  assert.equal(mediumRes.shaped, false, "Medium output <=32KB and <=600 lines should remain intact");
   assert.equal(mediumRes.text, mediumText);
 
-  const singleLineHuge = "A".repeat(12_000) + "MIDDLE_MARKER" + "Z".repeat(12_000);
+  const singleLineHuge = "A".repeat(20_000) + "MIDDLE_MARKER" + "Z".repeat(20_000);
   const hugeRes = shapeToolOutput("bash", singleLineHuge, "/tmp/huge.log");
   assert.equal(hugeRes.shaped, true);
-  assert.ok(hugeRes.text.length < singleLineHuge.length, "Single-line >16KB text must shrink rather than duplicate");
+  assert.ok(hugeRes.text.length < singleLineHuge.length, "Single-line >32KB text must shrink rather than duplicate");
   assert.match(hugeRes.text, /truncated .* chars in long-line output/);
   assert.equal(hugeRes.text.includes("MIDDLE_MARKER"), false);
 

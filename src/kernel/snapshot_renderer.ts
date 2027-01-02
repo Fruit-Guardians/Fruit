@@ -1,10 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import {
-  buildAgentContext,
-  replay,
-  type PinwhyNode,
-} from "../../vendor/pinwhy-core/lib/core.js";
+import type { PinwhyNode } from "../../vendor/pinwhy-core/lib/core.js";
+import { projectActivePinwhy } from "./pinwhy_projection.js";
 import type { SharedPtyInfo } from "./pty_tool.js";
 import type { AssetRegistry } from "./types.js";
 
@@ -70,7 +67,8 @@ export function partitionHotColdNodes(
   const coldDeadEnds: PinwhyNode[] = [];
 
   for (const n of Object.values(nodes)) {
-    if (n.type === "fact" || n.status === "confirmed") {
+    if (n.collabTask || n.status === "superseded" || n.status === "done") continue;
+    if (n.type === "fact" || (n.status === "confirmed" && n.type !== "hypothesis")) {
       if (hotIds.has(n.id)) hotFacts.push(n);
       else coldFacts.push(n);
     } else if (n.status === "dead" || n.status === "refuted") {
@@ -287,8 +285,8 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   } = input;
   const assetsOnly = mode === "assets_only";
 
-  const g = replay(challengeDir);
-  const packet = buildAgentContext(g, { budgetTokens });
+  const view = projectActivePinwhy(challengeDir);
+  const g = view.rawGraph;
   const latestCheckpoint = Object.values(g.checkpoints ?? {}).sort(
     (a, b) => Number(b.at ?? b.ts ?? 0) - Number(a.at ?? a.ts ?? 0),
   )[0];
@@ -428,19 +426,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const isBlockingAnomalyNode = (n: { title?: unknown; tags?: unknown }): boolean =>
-    String(n.title ?? "").startsWith("[BLOCKING") ||
-    (Array.isArray(n.tags) && n.tags.includes("blocking_anomaly"));
-
-  const blockingAnomalies = Object.values(g.nodes)
-    .filter(
-      (n) =>
-        n.status !== "dead" &&
-        n.status !== "refuted" &&
-        n.status !== "superseded" &&
-        isBlockingAnomalyNode(n),
-    )
-    .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+  const blockingAnomalies = view.blockers;
   if (blockingAnomalies.length) {
     lines.push(`\n## Blocking Anomalies (Explain Causality First — Do Not Blindly Expand Fuzzing)`);
     for (const n of blockingAnomalies.slice(0, assetsOnly ? 3 : 5)) {
@@ -449,7 +435,13 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
   }
 
   const hc = partitionHotColdNodes(g.nodes, g.edges ?? {});
-  const allDeadEnds = [...hc.hotDeadEnds, ...hc.coldDeadEnds];
+  // 统一以 projectActivePinwhy() 活跃集合为权威：仅在存在真实边时保留 HOT 置顶排序，零 superseded/done/meta-noise 泄漏
+  const activeFactIds = new Set(view.facts.map((f) => f.id));
+  const activeDeadIds = new Set(view.deadEnds.map((d) => d.id));
+  const allDeadEnds = [
+    ...hc.hotDeadEnds.filter((n) => activeDeadIds.has(n.id)),
+    ...hc.coldDeadEnds.filter((n) => activeDeadIds.has(n.id)),
+  ];
   if (assetsOnly) {
     const scopedDead = allDeadEnds.filter((n) => String(n.excluded_scope ?? "").trim().length >= 4);
     if (scopedDead.length) {
@@ -472,7 +464,10 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const orderedFacts = [...hc.hotFacts, ...hc.coldFacts];
+  const orderedFacts = [
+    ...hc.hotFacts.filter((n) => activeFactIds.has(n.id)),
+    ...hc.coldFacts.filter((n) => activeFactIds.has(n.id)),
+  ];
   if (!assetsOnly && orderedFacts.length) {
     lines.push(`\n## Confirmed Facts`);
     for (const n of orderedFacts.slice(0, 30)) {
@@ -484,7 +479,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const realFindings = (packet.findings ?? []).filter((n) => !isBlockingAnomalyNode(n));
+  const realFindings = view.findings;
   if (!assetsOnly && realFindings.length) {
     lines.push(`\n## Findings & Vulns`);
     for (const n of realFindings.slice(0, 12)) {
@@ -492,7 +487,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const openThreads = (packet.openThreads ?? []).filter((n) => n.type !== "intent" && n.type !== "goal");
+  const openThreads = view.openHypotheses;
   if (!assetsOnly && openThreads.length) {
     lines.push(`\n## Open Leads & Unverified Threads`);
     for (const n of openThreads.slice(0, 15)) {
@@ -500,9 +495,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const intents = Object.values(g.nodes).filter(
-    (n) => n.type === "intent" && (n.status === "open" || n.status === "active"),
-  );
+  const intents = view.activeIntents;
   if (intents.length) {
     lines.push(`\n## Active / Open Intents`);
     for (const i of intents.slice(0, 10)) {

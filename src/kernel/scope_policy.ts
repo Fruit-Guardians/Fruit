@@ -111,7 +111,7 @@ const CODE_RECEIVER_PREFIXES = new Set([
 ]);
 // HTTP 负载/头/XML 命名空间常见字段前缀：用于避免误杀发往靶机的 CORS Origin、Referer、Redirect、X-Forwarded-For、SVG xmlns、SSRF 测试参数等合法负载
 const PAYLOAD_KEY_BEFORE_URL_RE =
-  /(?:origin|referer|referrer|host|location|redirect(?:_uri|_url)?|callback|next|return_url|target_url|url|uri|dest|endpoint|webhook|proxy|file|iss|aud|xmlns(?::\w+)?|schemalocation|xlink:href|href|src|action)["']?\s*[:=]\s*["']?$/i;
+  /(?:origin|referer|referrer|host|location|redirect(?:_uri|_url)?|callback|next|return_url|target_url|target|url|uri|u|dest|endpoint|webhook|proxy|file|fetch|site|link|img|image|avatar|feed|remote|iss|aud|xmlns(?::\w+)?|schemalocation|xlink:href|href|src|action)["']?\s*[:=]\s*["']?$/i;
 const RUNTIME_SECRET_RE =
   /\b(?:benchmark_token|deepseek_api_key(?:_2)?|fruit_planner_api_key|fruit_fallback_api_key|fruit_vision_api_key|fruit_worker_config)\b/i;
 const CONTROL_DIR_CMD_RE = /(?:^|[\s"'`/;(=])(?:\.\.\/)*\.control(?:\/|$|[\s"'`;|&)])/i;
@@ -826,27 +826,40 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
   // 离线模式下公网判定已由 checkOfflinePublicInternetCommand 完成，这里关闭 blockPublicInternet 避免重复误判。
   const scrubbedForTargetScan = stripHttpPayloadArgs(stripLiteralHeredocBodies(command));
   const pureLocalRead = isPureLocalReadPipeline(scrubbedForTargetScan);
-  // Layer 1 不可关闭底线（本地代理端口、云元数据 169.254.169.254 / fd00:ec2::254、本机代理 Fake-IP）与 Layer 3 显式禁止名单（extraForbidden / Deny Overrides）
-  // 在非纯本地只读管道上始终扫描原始命令，杜绝借 `-H`/`-d` 剥离绕过；仅 Layer 2 网关/公网离线与 Layer 3 白名单（allowedHosts）基于剥离负载后的视图裁决。
+  // Layer 1（代理端口/元数据/Fake-IP）与 Layer 3（extraForbidden）在非纯本地只读管道上检查：
+  // 豁免明确作为发往远端靶机 SSRF 测试参数的 URL/脚本正文（如 `-d 'url=http://169.254.169.254/'`、`?u=http://169.254.169.254/`、`cat <<'EOF' > ssrf.py`），
+  // 同时仍严格阻断本机直连、代理端口、extraForbidden 与伪造头 `X-Forwarded-For: 169.254.169.254`。
+  const isSsrfPayloadPrefix = (src: string, idx: number): boolean => {
+    const pre = src.slice(Math.max(0, idx - 60), idx).replace(/[a-z][a-z0-9+.-]*:\/\/$/i, "");
+    return PAYLOAD_KEY_BEFORE_URL_RE.test(pre);
+  };
   if (!pureLocalRead) {
     const denyOnlyCtx: ScopeCheckContext = { proxyPort: ctx.proxyPort, extraForbidden: ctx.extraForbidden };
+    const noHeredocCmd = stripLiteralHeredocBodies(command);
+    const checkRawToken = (raw: string, src: string, idx: number): ScopeVerdict => {
+      const { host, port } = parseHostAndPort(raw);
+      if (host && isLoopbackHost(host) && port !== null && port === ctx.proxyPort) {
+        return checkRuntimeSecurityBaseline(raw, ctx.proxyPort);
+      }
+      if (ctx.extraForbidden?.length) {
+        const denied = checkAuthorizationPolicy(raw, denyOnlyCtx);
+        if (denied.forbidden) return denied;
+      }
+      if (!isSsrfPayloadPrefix(src, idx)) {
+        const l1 = checkRuntimeSecurityBaseline(raw, ctx.proxyPort);
+        if (l1.forbidden) return l1;
+      }
+      return { forbidden: false };
+    };
     const rawHostRe =
       /\b(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\b|\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?/gi;
-    for (const m of command.matchAll(rawHostRe)) {
-      const l1 = checkRuntimeSecurityBaseline(m[0], ctx.proxyPort);
-      if (l1.forbidden) return l1;
-      if (ctx.extraForbidden?.length) {
-        const denied = checkAuthorizationPolicy(m[0], denyOnlyCtx);
-        if (denied.forbidden) return denied;
-      }
+    for (const m of noHeredocCmd.matchAll(rawHostRe)) {
+      const v = checkRawToken(m[0], noHeredocCmd, m.index ?? 0);
+      if (v.forbidden) return v;
     }
-    for (const m of command.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>]+/gi)) {
-      const l1 = checkRuntimeSecurityBaseline(m[0], ctx.proxyPort);
-      if (l1.forbidden) return l1;
-      if (ctx.extraForbidden?.length) {
-        const denied = checkAuthorizationPolicy(m[0], denyOnlyCtx);
-        if (denied.forbidden) return denied;
-      }
+    for (const m of noHeredocCmd.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>]+/gi)) {
+      const v = checkRawToken(m[0], noHeredocCmd, m.index ?? 0);
+      if (v.forbidden) return v;
     }
   }
   const baseCheckCtx: ScopeCheckContext = blockPublicInternet
@@ -874,10 +887,12 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
     const idx = m.index ?? 0;
     const prefix = scrubbedForTargetScan.slice(Math.max(0, idx - 40), idx);
     const { host } = parseHostAndPort(url);
-    // 明确作为请求参数值（如 `?next=https://evil.com`、`redirect_uri=...`）或标准 XML 命名空间的 URL：
-    // 仅过 Layer 1 防线，不因 Layer 3 allowedHosts 误杀合法 Open Redirect / CORS / SVG 测试载荷
+    // 明确作为请求参数值（如 `?next=https://evil.com`、`?url=http://169.254.169.254/...`）或标准 XML 命名空间的 URL：
+    // 仅拦截 L0 代理端口与密钥，不误杀针对远端靶机的 SSRF / Open Redirect / CORS / SVG 测试载荷
     const isPayloadValueUrl = PAYLOAD_KEY_BEFORE_URL_RE.test(prefix) || XML_SCHEMA_NAMESPACE_HOSTS.has(host);
-    const v = isPayloadValueUrl ? checkRuntimeSecurityBaseline(url, baseCheckCtx.proxyPort) : scanTarget(url, baseCheckCtx);
+    const v = isPayloadValueUrl
+      ? (parseHostAndPort(url).port === baseCheckCtx.proxyPort ? checkRuntimeSecurityBaseline(url, baseCheckCtx.proxyPort) : { forbidden: false })
+      : scanTarget(url, baseCheckCtx);
     if (v.forbidden) return v;
   }
 
@@ -885,7 +900,16 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
     /\b(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\b/gi;
   for (const m of scrubbedForTargetScan.matchAll(hostPortRe)) {
     const token = m[0];
-    const tokenCtx = isClientIpSpoofHeaderGatewayMatch(scrubbedForTargetScan, m.index ?? 0, token)
+    const idx = m.index ?? 0;
+    if (isSsrfPayloadPrefix(scrubbedForTargetScan, idx)) {
+      const { port } = parseHostAndPort(token);
+      if (port === baseCheckCtx.proxyPort) {
+        const l1 = checkRuntimeSecurityBaseline(token, baseCheckCtx.proxyPort);
+        if (l1.forbidden) return l1;
+      }
+      continue;
+    }
+    const tokenCtx = isClientIpSpoofHeaderGatewayMatch(scrubbedForTargetScan, idx, token)
       ? { ...baseCheckCtx, environmentConstraints: { ...baseCheckCtx.environmentConstraints, blockPrivateGateways: false } }
       : baseCheckCtx;
     const v = scanTarget(token, tokenCtx);

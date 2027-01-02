@@ -355,12 +355,15 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
               escalationModelId,
               primaryThinkingLevel: primaryThinking,
               primarySupportsReasoning: primaryProfile.reasoning,
+              primarySupportsReasoningEffort: primaryProfile.compat.supportsReasoningEffort,
               escalationThinkingLevel: escalationModelId
                 ? (resolveThinkingLevel(escalationModelId) ?? "high")
                 : "high",
             })
           : null;
         let lastFlagCountAtWorkerTurn = store.acceptedFlagCount();
+        let lastFindingsCountAtWorkerTurn = verifiedFindingsCount;
+        let lastOutcomeTurnAtWorker = 0;
         const emitEscalationAudit = (ev: EscalationAuditEvent) => {
           if (ev.type === "escalated") {
             emitLog(
@@ -465,8 +468,10 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                   syncSlotGraphStats();
                   if (escalationCtrl) {
                     const nowFlags = store.acceptedFlagCount();
-                    const progressed = nowFlags > lastFlagCountAtWorkerTurn;
+                    const progressed = nowFlags > lastFlagCountAtWorkerTurn || verifiedFindingsCount > lastFindingsCountAtWorkerTurn;
                     lastFlagCountAtWorkerTurn = nowFlags;
+                    lastFindingsCountAtWorkerTurn = verifiedFindingsCount;
+                    if (progressed) lastOutcomeTurnAtWorker = worker.getTurnCount();
                     void applyInPlaceDeescalationOnTurnEnd(worker, escalationCtrl, progressed, emitEscalationAudit);
                   }
                 } else if (rec.type === "agent_end") {
@@ -633,11 +638,14 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             if (payload.kind === "doom_loop_stop") {
               intentionalAbortWorkers.add(workerId);
             }
-            // Pi 原生同会话压缩完成：立即清零 L2 掩码切点并记录遥测，绝不打断或杀死当前会话
+            // Pi 原生同会话压缩完成：清零 L2 掩码切点并按需触发压缩后停滞升档（不靠脆弱正则反解析自由 Markdown 摘要）
             if (payload.kind === "compaction_done") {
               const tokensBefore = Number(payload.tokensBefore ?? 0);
               const reason = String(payload.reason ?? "threshold");
               opts.proxy.resetWorkerMaskState(workerId);
+              if (escalationCtrl && !allFlagsCaptured() && worker.getTurnCount() - lastOutcomeTurnAtWorker >= 20) {
+                void applyInPlaceEscalation(worker, escalationCtrl, "post_compaction_stagnation", budget.getDeadlineMs() - Date.now(), emitEscalationAudit);
+              }
               emitLog(
                 "INFO",
                 ch.unique_code,

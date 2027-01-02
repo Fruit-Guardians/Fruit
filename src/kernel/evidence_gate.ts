@@ -50,11 +50,11 @@ export interface SanitizedBoardWrite {
   downgradedReason?: string;
 }
 
-// 过滤 Fruit Harness 自身运行期元噪声（进程被外力终止、流截断、Token 遥测等）；
-// 精确匹配框架诊断短语（如 `worker died with exit code 143`），刻意避免裸匹配通用 OS/应用词汇（`SIGTERM`/`killed by`/`message_update`），
-// 防止误杀真实 DoS、信号处理或 WebSocket 漏洞报告。
+// 过滤 Fruit Harness 自身运行期元噪声（进程被外力终止、流截断、Conclude 空回退、团队调度瞬态、Token 遥测等）；
+// 精确匹配框架诊断短语（如 `worker died with exit code 143`、`conclude turn emitted zero tokens`），
+// 刻意避免裸匹配通用 OS/应用词汇（`SIGTERM`/`killed by`/`message_update`），防止误杀真实 DoS、信号处理或 WebSocket 漏洞报告。
 const FRAMEWORK_META_NOISE_RE =
-  /\b(?:worker\s+(?:died|exited)\s+(?:with\s+exit\s+code\s*=?\s*143|on\b)|exit\s+code\s*=?\s*143\b[^\n]{0,24}\bsigterm|terminated\s+by\s+external|stream\s+was\s+truncated|mid-token|usage\/cost\s+accounting|empty-conclude|worker\s+trace\b|telemetry\s+meta-noise|message_update\s+spam|agent_settled)\b/i;
+  /\b(?:worker\s+(?:died|exited)\s+(?:with\s+exit\s+code\s*=?\s*143|on\b)|exit\s+code\s*=?\s*143\b[^\n]{0,24}\bsigterm|terminated\s+by\s+external|stream\s+was\s+truncated|mid-token|usage\/cost\s+accounting|empty-conclude|warm[-_]conclude[-_]empty|fallback[-_]conclude|worker\s+context:\s+s\d+-p\d+|crash\s+context:\s+worker\s+exited|conclude\s+(?:turn|request|directive)\s+(?:started|opened|accepted|failed|returned|emitted)|(?:emitted|returned)\s+zero\s+(?:tokens|content)\b|zero\s+input\s+accounting|all-zero\s+usage|completion\s+billed\/returned\s+zero\s+tokens|team\s+pool\s+empty|critic\s+advisory\s+pending|team\s+state\s+at\s+segment\s+handoff|both\s+idle\/aborted\s+mid-investigation|worker\s+trace\b|telemetry\s+meta-noise|message_update\s+spam|agent_settled)\b/i;
 
 /**
  * 判定一段文本是否为 Harness 自身运行期元噪声（进程中断、流截断、Token 遥测等），

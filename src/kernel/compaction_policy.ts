@@ -8,8 +8,11 @@
  */
 import { formatRelayTeamRosterBlock, type CollabMemberSnapshot } from "./collab_context.js";
 import type { CollabTaskRecord } from "./collab_tasks.js";
+import { REHYDRATION_SECTION_MARKER, renderLiveWorkingMemoryBlock } from "./live_memory.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { Challenge } from "./types.js";
+
+export { REHYDRATION_SECTION_MARKER };
 
 export interface PiCompactionSettings {
   enabled: boolean;
@@ -24,14 +27,13 @@ export const MAX_COMPACTION_SERIALIZED_CHARS = 180_000;
 export const DEFAULT_MAX_CONSECUTIVE_COMPACTION_FAILURES = 2;
 export const DEFAULT_MAX_COMPACTIONS_PER_SESSION = 8;
 
-export const REHYDRATION_SECTION_MARKER = "## Live Runtime State (Rehydrated by L0)";
-
 /**
  * 安全攻防专属结构化摘要指令（配合 Pi 1.11.0 原生 `SUMMARIZATION_PROMPT` / `UPDATE_SUMMARIZATION_PROMPT` 使用）：
  * 聚焦精确技术锚点、已排除死胡同条件与清晰时序分离，防止压缩后丢失偏移/凭据或重复已验证步骤。
  */
 export const SECURITY_COMPACTION_INSTRUCTIONS = [
   "This is an autonomous security engineering / penetration testing / code audit session.",
+  "Keep the entire checkpoint summary concise and bullet-dense (<= 1,500 words / <= 6,000 chars). NEVER re-copy the full challenge description, repository origin/credits, host CLI/Python package inventory, or skill methodology text (those remain persisted outside the conversation).",
   "Preserve EXACT technical anchors verbatim: file paths with line ranges (`path:start-end`), URLs/endpoints, ports, verified credentials/cookies/tokens, binary offsets/gadgets, crypto parameters, PoC commands, reusable script paths, and archived artifact pointers (`artifacts/...`).",
   "Under Blocked / Key Decisions, preserve explicitly ruled-out dead ends WITH the exact condition/scope tested so they are NEVER blindly retried.",
   "Keep strict temporal separation between what is ALREADY VERIFIED/DONE versus what is IN PROGRESS versus the SINGLE NEXT CONCRETE ACTION—never re-list completed steps as pending.",
@@ -232,6 +234,11 @@ export function buildCompactionRehydrationBlock(opts: {
     lines.push(`- Live shared PTYs: ${ptys.map((p) => p.name).join(", ")}`);
   }
 
+  const liveMemory = renderLiveWorkingMemoryBlock(store, 1100);
+  if (liveMemory) {
+    lines.push("", liveMemory);
+  }
+
   const rosterBlock =
     opts.teamRosterBlock?.trim() || formatRelayTeamRosterBlock(opts.liveMembers ?? [], opts.sharedTasks ?? []);
   if (rosterBlock) {
@@ -239,8 +246,8 @@ export function buildCompactionRehydrationBlock(opts: {
   }
 
   const raw = lines.join("\n").trim();
-  if (raw.length <= 2800) return raw;
-  return `${raw.slice(0, 2760)}\n... (rehydrated state truncated)`;
+  if (raw.length <= 3400) return raw;
+  return `${raw.slice(0, 3360)}\n... (rehydrated state truncated)`;
 }
 
 /**

@@ -16,7 +16,9 @@ import {
   computeReopenTier,
   reopenBlockedDeadEnds,
   reopenDeadEndByTier,
+  resolveBlockingAnomalyNode,
   retireHypothesisNode,
+  supersedeFactNode,
 } from "./dead_end_revival.js";
 import { listSharedPtySessions } from "./pty_tool.js";
 import {
@@ -52,9 +54,16 @@ import { isHarnessInternalPath } from "./scope_policy.js";
 export { partitionHotColdNodes, type HotColdPartition };
 
 const VALID_HOST_ID_RE = /^[a-zA-Z0-9._:[\]-]{2,128}$/;
-// 仅过滤明确未认证/验证码/失效的临时 Cookie 噪点，绝不误杀 guest 等真实低权账号会话
+// 仅过滤明确未认证/验证码/失效的临时 Cookie 噪点、占位符、被平台拒收的假 Flag 以及代码常量说明，绝不误杀真实低权账号/JWT/SSH 密钥
 const NOISE_COOKIE_RE = /\b(?:anon(?:ymous)?|unauth(?:enticated)?|pre-?auth|captcha|stale|expired)\b/i;
 const STALE_COOKIE_SCOPE_RE = /(?:stale\s+from\s+prior|expired\s+(?:session|cookie)|pre-?auth\s+captcha)/i;
+const PLACEHOLDER_SECRET_RE = /^(?:unknown|unread|none|n\/a|tbd|pending|todo|null|redacted|full\s+jwt\s+in\b)/i;
+const NON_CREDENTIAL_NOTE_RE =
+  /(?:rejected\s+by\s+platform|do\s+not\s+resubmit|fake\s+flag|decoy\s+message|pending\s+read|raw-even\s+\d+-byte\s+period)/i;
+const CODE_CONSTANT_SECRET_RE =
+  /(?:^0x[0-9a-f]+\s*\(|getline\s+input|weight\s+write|int32;)/i;
+const LOCAL_ONLY_PIVOT_RE =
+  /\b(?:verified\s+locally|local\s+docker|locally\s+in\s+docker|docker\s+chop\d*|remote\s+shell\s+requires|not\s+yet\s+remote)\b/i;
 
 const PIVOT_ACCESS_RANK: Record<PivotAccessLevel, number> = {
   discovered: 0,
@@ -79,11 +88,16 @@ function isValidHostIdentifier(raw: string): boolean {
   return VALID_HOST_ID_RE.test(h);
 }
 
-/** 过滤未认证/匿名验证码/过期残留 Cookie 噪点，避免淹没真正打下来的有效凭据 */
-function isNoiseCredential(cred: { kind: string; principal: string; scope: string; source?: string }): boolean {
-  if (cred.kind.trim().toLowerCase() !== "cookie") return false;
+/** 过滤未认证/匿名 Cookie、占位符（UNKNOWN/UNREAD）、被拒假 Flag 与代码常量注释，防止非凭据污染硬资产台账 */
+function isNoiseCredential(cred: { kind: string; principal: string; secret: string; scope: string; source?: string }): boolean {
+  const kind = cred.kind.trim().toLowerCase();
   const principal = cred.principal.trim();
+  const secret = cred.secret.trim();
   const scope = cred.scope.trim();
+  if (!secret || PLACEHOLDER_SECRET_RE.test(secret)) return true;
+  if (NON_CREDENTIAL_NOTE_RE.test(`${principal} ${secret} ${scope}`)) return true;
+  if (kind === "password" && CODE_CONSTANT_SECRET_RE.test(secret)) return true;
+  if (kind !== "cookie") return false;
   if (NOISE_COOKIE_RE.test(principal)) return true;
   if ((!principal || principal.toLowerCase() === "unknown") && NOISE_COOKIE_RE.test(scope)) return true;
   if (STALE_COOKIE_SCOPE_RE.test(`${scope} ${cred.source ?? ""}`)) return true;
@@ -269,10 +283,7 @@ export class ChallengeStateStore {
       ts: Date.now(),
     });
     this.pushTeamSync(workerId, `New credential (${normKind}) ${cred.principal} @ ${cred.scope}`);
-    this.reopenBlockedDeadEndsOnUnlock(workerId, `credential:${normKind}`, {
-      tokens: [cred.scope, cred.principal],
-      failureClasses: ["access_denied"],
-    });
+    // 严格遵守 ADR-0021：硬资产更新绝不再后台静默批量复活 Pinwhy 死胡同（带 excluded_scope 的死路由模型/Critic 自主重评）
     this.saveAssets();
     return true;
   }
@@ -399,10 +410,6 @@ export class ChallengeStateStore {
 
     this.assets.internal_hosts.push({ ...host, ip: cleanIp, epoch, ts: Date.now() });
     this.pushTeamSync(workerId, `New internal host ${cleanIp} (${host.source})`);
-    this.reopenBlockedDeadEndsOnUnlock(workerId, `internal_host:${cleanIp}`, {
-      tokens: [cleanIp, cleanIp.split(".").slice(0, 3).join(".")],
-      failureClasses: ["unmet_precondition", "no_observable_effect"],
-    });
     this.saveAssets();
     return { accepted: true, added: true };
   }
@@ -428,6 +435,14 @@ export class ChallengeStateStore {
     const cleanHost = input.host.trim();
     if (!isValidHostIdentifier(cleanHost)) {
       return { accepted: false, reason: "invalid_host_identifier" };
+    }
+    const lowerHost = cleanHost.toLowerCase();
+    if (
+      lowerHost === "127.0.0.1" ||
+      lowerHost === "localhost" ||
+      LOCAL_ONLY_PIVOT_RE.test(`${input.via ?? ""} ${input.note ?? ""}`)
+    ) {
+      return { accepted: false, reason: "local_only_pivot_ignored" };
     }
     if (cleanHost.endsWith(".255") || cleanHost.endsWith(".0")) {
       return { accepted: false, reason: "broadcast_or_network_ip_ignored" };
@@ -505,12 +520,6 @@ export class ChallengeStateStore {
           workerId,
           `Pivot updated: ${cleanHost} [${existing.access}]${existing.pty_session ? ` pty=${existing.pty_session}` : ""}${existing.via ? ` via=${existing.via}` : ""}`,
         );
-        if (existing.access === "user" || existing.access === "root") {
-          this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${existing.access}`, {
-            tokens: [cleanHost, ...(existing.reachable_subnets ?? []).map((s) => s.split(".").slice(0, 3).join("."))],
-            failureClasses: ["access_denied", "unmet_precondition", "no_observable_effect"],
-          });
-        }
       }
       this.saveAssets();
       return { accepted: true };
@@ -532,12 +541,6 @@ export class ChallengeStateStore {
       workerId,
       `New pivot: ${cleanHost} [${access}]${cleanPty ? ` pty=${cleanPty}` : ""}${cleanVia ? ` via=${cleanVia}` : ""}`,
     );
-    if (access === "user" || access === "root") {
-      this.reopenBlockedDeadEndsOnUnlock(workerId, `pivot:${cleanHost}:${access}`, {
-        tokens: [cleanHost, ...(cleanSubnets ?? []).map((s) => s.split(".").slice(0, 3).join("."))],
-        failureClasses: ["access_denied", "unmet_precondition", "no_observable_effect"],
-      });
-    }
     this.saveAssets();
     return { accepted: true };
   }
@@ -759,6 +762,29 @@ export class ChallengeStateStore {
     return { retired: res.retired, ...(res.reason ? { reason: res.reason } : {}) };
   }
 
+  /** 显式关闭已查明/解决的机制级阻塞异常（委托 dead_end_revival.ts 写入不可变 patch） */
+  resolveBlockingAnomaly(nodeId: string, resolutionNote: string, by = "conclude"): boolean {
+    return resolveBlockingAnomalyNode(this.challengeDir, nodeId, resolutionNote, by);
+  }
+
+  /** 将已被更精确新事实取代的旧事实标记为 `superseded`（保持事件链不可变，活跃视图零旧版矛盾） */
+  supersedeFact(nodeId: string, replacedById: string, reason: string, by = "conclude"): boolean {
+    return supersedeFactNode(this.challengeDir, nodeId, replacedById, reason, by);
+  }
+
+  /** 幂等写入 Environment bootstrap 事实：同一挑战已存在同标题节点时跳过，消除跨 Pass 重复 bootstrap 节点 */
+  recordBootstrapFact(title: string, detail: string, evidenceArtifact: string): boolean {
+    const g = replay(this.challengeDir);
+    const norm = title.trim().toLowerCase();
+    if (Object.values(g.nodes).some((n) => n.type === "fact" && String(n.title ?? "").trim().toLowerCase() === norm)) {
+      return false;
+    }
+    this.recordValidatedNode({
+      type: "fact", title, detail, status: "confirmed", evidence_artifact: evidenceArtifact, author: "preflight",
+    });
+    return true;
+  }
+
   /**
    * 创建原生 Pinwhy `intent` 任务节点（单一事实源，取代独立 probes.json），
    * 并可选挂接多条 `derived-from` 超边指向上游支撑 Fact。
@@ -856,7 +882,9 @@ export class ChallengeStateStore {
 
   confirmedFactCount(): number {
     const g = replay(this.challengeDir);
-    return Object.values(g.nodes).filter((n) => n.type === "fact" || n.status === "confirmed").length;
+    return Object.values(g.nodes).filter(
+      (n) => !n.collabTask && n.status !== "superseded" && n.status !== "dead" && (n.type === "fact" || n.status === "confirmed"),
+    ).length;
   }
 
   /**

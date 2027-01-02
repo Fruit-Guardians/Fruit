@@ -1,5 +1,11 @@
 import { scanJsonlFile } from "../kernel/jsonl_stream.js";
+import { buildColdSummaryRequestParams } from "../kernel/model_profile.js";
 import type { PiRpcWorker } from "../kernel/pi_runner.js";
+import {
+  formatActivePinwhyIndexForConclude,
+  isDuplicateMemoryTitle,
+  projectActivePinwhy,
+} from "../kernel/pinwhy_projection.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { ConcludeReport } from "../kernel/types.js";
 import { readTailText } from "../kernel/utils.js";
@@ -8,21 +14,30 @@ import { isFrameworkMetaNoise, type ScopeCheckContext } from "../kernel/verifier
 const CONCLUDE_INSTRUCTION = `STOP calling any tools. Do NOT run commands.
 Based strictly on what you directly observed in this session, output ONLY a single valid JSON object (no extra prose) matching this exact schema:
 {
-  "confirmed_facts": [{ "title": "short fact", "detail": "concise specifics", "evidence_artifact": "path to artifact log or verbatim response snippet" }],
+  "confirmed_facts": [{ "title": "short NEW fact", "detail": "concise specifics", "evidence_artifact": "path to artifact log or verbatim response snippet", "supersedes": ["optional old fact id e.g. f4 if this replaces/refines it"] }],
   "credentials": [{ "kind": "password|token|jwt|ssh_key|cookie", "principal": "user", "secret": "value", "scope": "target/service" }],
   "internal_hosts": [{ "ip": "172.x.x.x", "source": "how discovered", "ports": [8080] }],
   "pivots": [{ "host": "172.x.x.x", "access": "unauth|user|root|pivot_only", "via": "direct|socks5://127.0.0.1:10808", "pty_session": "shared pty name if open", "reachable_subnets": ["192.168.10.0/24"], "flags_claimed": 1, "note": "role/service" }],
   "dead_ends": [{ "title": "specific tried method ruled out", "detail": "why ruled out", "evidence_artifact": "artifact path or response proof", "excluded_scope": "exact payloads/params/encodings/conditions tested — NEVER claim an entire endpoint/vulnerability class is dead from partial trials", "failure_class": "access_denied|unmet_precondition|no_observable_effect|input_rejected|verified_mitigated", "target_scope": "affected service/host/endpoint/component identifier" }],
   "blocking_anomalies": [{ "title": "unexplained expected-vs-observed discrepancy", "detail": "why this blocks progress", "expected": "expected behavior", "observed": "observed behavior", "evidence_artifact": "artifact path or response proof" }],
+  "resolved_blockers": [{ "id": "existing open blocker id e.g. fd2", "reason": "concise root cause / resolution observed this session", "evidence_artifact": "artifact path or verbatim proof" }],
   "open_leads": [{ "title": "promising next angle", "detail": "concrete next step" }],
   "artifact_refs": ["path/to/reusable_script_or_disasm — optional 1-line objective purpose (e.g. client script, disassembly)"]
 }
 Rules:
+- DELTA ONLY: If an Existing Active Pinwhy Index is listed below, emit ONLY newly discovered facts/dead_ends/blockers—do NOT re-copy unchanged facts as "(carried)" duplicates. Use "supersedes" only when replacing an older fact with a more accurate/contradicting measurement, and "resolved_blockers" whenever a previously open [BLOCKING] anomaly was solved or explained.
 - Every confirmed_fact and dead_end MUST include a real evidence_artifact (file path or verbatim response digest). Claims without evidence will be automatically downgraded to hypotheses.
 - Every dead_end MUST include excluded_scope describing the exact tested payloads/parameters/encoding/conditions; missing or over-broad scope will be auto-downgraded to an open hypothesis instead of poisoning the graph.
 - Every dead_end MUST include failure_class (one of access_denied, unmet_precondition, no_observable_effect, input_rejected, verified_mitigated) and target_scope (the affected service/host/endpoint/component identifier), never inferred from wording quirks.
-- Use blocking_anomalies ONLY for mechanism-level blockers that satisfy ALL three: (1) a prerequisite action or bypass is observably in effect (processed/written, boundary passed, or valid input accepted); (2) downstream did not produce the expected effect matching that prerequisite (empty result, state not applied, or still rejected by a downstream check); (3) which layer (decoding, routing, state binding, validation, or downstream service) causes the discrepancy is not yet localized. Ordinary 404/403, missing credentials, or normal dictionary misses are NOT blocking_anomalies; record them as regular dead_ends with excluded_scope.
-- Only list verified live hosts (with open ports/services or foothold) in internal_hosts/pivots; never list Docker bridge default gateways (.1 or .254), unresponsive scan IPs, or anonymous/pre-auth captcha cookies.`;
+- Use blocking_anomalies ONLY for target-side mechanism blockers that satisfy ALL three: (1) a prerequisite action or bypass is observably in effect; (2) downstream did not produce the expected effect matching that prerequisite; (3) which layer causes the discrepancy is not yet localized. NEVER report harness/LLM/stream/conclude errors, team pool status, or ordinary 404/403 misses.
+- Only list verified REMOTE live hosts (with open ports/services or foothold) in internal_hosts/pivots—NEVER record local test Docker containers, rejected decoy flags, or binary magic constants as credentials/pivots.`;
+
+/** 构造带活跃 Pinwhy ID 索引的 Delta Conclude 指令（空图时零额外字符；非空图时仅追加 ~300 tokens 索引防 Xerox 复印） */
+export function buildConcludeInstruction(store: ChallengeStateStore): string {
+  const indexBlock = formatActivePinwhyIndexForConclude(store.challengeDir);
+  if (!indexBlock) return CONCLUDE_INSTRUCTION;
+  return `${CONCLUDE_INSTRUCTION}\n\n${indexBlock}`;
+}
 
 /**
  * 确定性修复 LLM 输出 JSON 字符串内的常见语法瑕疵（仅在 `JSON.parse` 失败后作为兜底调用）：
@@ -81,6 +96,7 @@ function toNormalizedConcludeReport(obj: Partial<ConcludeReport>): ConcludeRepor
     pivots: Array.isArray(obj.pivots) ? obj.pivots : [],
     dead_ends: Array.isArray(obj.dead_ends) ? obj.dead_ends : [],
     blocking_anomalies: Array.isArray(obj.blocking_anomalies) ? obj.blocking_anomalies : [],
+    resolved_blockers: Array.isArray(obj.resolved_blockers) ? obj.resolved_blockers : [],
     open_leads: Array.isArray(obj.open_leads) ? obj.open_leads : [],
     artifact_refs: Array.isArray(obj.artifact_refs) ? obj.artifact_refs : [],
   };
@@ -171,8 +187,34 @@ export function ingestConcludeReport(
     );
   }
 
+  // 1. 先关闭本轮已解决的 [BLOCKING] 阻塞异常（保持事件链不可变，活跃视图立刻移除僵尸阻塞）
+  let blockersResolved = 0;
+  for (const rb of report.resolved_blockers ?? []) {
+    if (!rb) continue;
+    const id = typeof rb === "string" ? rb.trim() : String(rb.id ?? "").trim();
+    const reasonText =
+      typeof rb === "string"
+        ? "Resolved during session"
+        : [rb.reason ?? "", rb.evidence_artifact ? `[Evidence: ${rb.evidence_artifact}]` : ""].filter(Boolean).join(" ").trim();
+    if (id && reasonText && store.resolveBlockingAnomaly(id, reasonText, workerId)) {
+      blockersResolved += 1;
+    }
+  }
+
+  // 读取当前活跃标题集合，执行确定性防 Xerox 复印去重（显式 supersedes 更新的除外）
+  const activeView = projectActivePinwhy(store.challengeDir);
+  const activeFactTitles = activeView.facts.map((n) => String(n.title ?? ""));
+  const activeDeadTitles = activeView.deadEnds.map((n) => String(n.title ?? ""));
+  const activeBlockerTitles = activeView.blockers.map((n) => String(n.title ?? ""));
+
   for (const f of report.confirmed_facts) {
     if (!f?.title || isFrameworkMetaNoise(`${f.title} ${f.detail ?? ""}`)) continue;
+    const supersedeIds = Array.isArray(f.supersedes)
+      ? f.supersedes.map((s) => String(s).trim()).filter(Boolean)
+      : typeof f.supersedes === "string" && f.supersedes.trim()
+        ? [f.supersedes.trim()]
+        : [];
+    if (supersedeIds.length === 0 && isDuplicateMemoryTitle(f.title, activeFactTitles)) continue;
     const res = store.recordValidatedNode({
       type: "fact",
       title: f.title,
@@ -182,11 +224,20 @@ export function ingestConcludeReport(
       author: workerId,
     });
     factsWritten += 1;
-    if (res.downgraded) downgradedCount += 1;
+    if (res.downgraded) {
+      downgradedCount += 1;
+    } else {
+      activeFactTitles.push(f.title);
+      // 安全不变量：仅当新事实本身通过 EvidenceGate（!downgraded）时才允许把旧事实标为 superseded，严禁无证据宣称淘汰已验事实
+      for (const oldId of supersedeIds) {
+        store.supersedeFact(oldId, res.node.id, f.title, workerId);
+      }
+    }
   }
 
   for (const d of report.dead_ends) {
     if (!d?.title || isFrameworkMetaNoise(`${d.title} ${d.detail ?? ""}`)) continue;
+    if (isDuplicateMemoryTitle(d.title, activeDeadTitles)) continue;
     const res = store.recordValidatedNode({
       type: "hypothesis",
       title: d.title,
@@ -199,10 +250,13 @@ export function ingestConcludeReport(
       author: workerId,
     });
     if (res.downgraded) downgradedCount += 1;
+    else activeDeadTitles.push(d.title);
   }
 
   for (const a of report.blocking_anomalies ?? []) {
-    if (!a?.title || isFrameworkMetaNoise(`${a.title} ${a.detail ?? ""}`)) continue;
+    if (!a?.title || isFrameworkMetaNoise(`${a.title} ${a.detail ?? ""} ${a.observed ?? ""}`)) continue;
+    const fullTitle = a.title.trim().startsWith("[BLOCKING") ? a.title.trim() : `[BLOCKING] ${a.title.trim()}`;
+    if (isDuplicateMemoryTitle(fullTitle, activeBlockerTitles)) continue;
     const anomalyDetail = [
       a.expected ? `Expected: ${a.expected}` : "",
       a.observed ? `Observed: ${a.observed}` : "",
@@ -212,13 +266,14 @@ export function ingestConcludeReport(
       .join("\n");
     store.recordValidatedNode({
       type: "finding",
-      title: `[BLOCKING] ${a.title}`,
+      title: fullTitle,
       detail: anomalyDetail,
       status: "open",
       confidence: "suspected",
       evidence_artifact: a.evidence_artifact,
       author: workerId,
     });
+    activeBlockerTitles.push(fullTitle);
   }
 
   for (const lead of report.open_leads) {
@@ -248,7 +303,7 @@ export function ingestConcludeReport(
   }
 
   store.addGlobalCheckpoint(
-    `Conclude(${workerId}, reason=${reason}): ${factsWritten} facts (${downgradedCount} downgraded), ${credsWritten} new creds, ${report.open_leads.length} open leads.`,
+    `Conclude(${workerId}, reason=${reason}): ${factsWritten} facts (${downgradedCount} downgraded), ${blockersResolved} blockers resolved, ${credsWritten} new creds, ${report.open_leads.length} open leads.`,
     reason,
   );
 
@@ -284,7 +339,22 @@ export async function runWarmConclude(
   }
   const isQuickClose = reason.startsWith("lead_stop:") || reason.startsWith("team_close:");
   const effectiveTimeoutMs = timeoutMs ?? (isQuickClose ? WARM_CONCLUDE_STOP_TIMEOUT_MS : WARM_CONCLUDE_TIMEOUT_MS);
-  const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, effectiveTimeoutMs);
+  const abortRunningOnFailure = async (): Promise<void> => {
+    if (typeof worker.isRunning === "function" && worker.isRunning() && typeof worker.abort === "function") {
+      await Promise.race([
+        worker.abort().catch(() => undefined),
+        new Promise<void>((resolve) => { const t = setTimeout(resolve, 2_000); t.unref(); }),
+      ]);
+    }
+  };
+  let reply: string;
+  try {
+    reply = await worker.promptAndWait(buildConcludeInstruction(store), effectiveTimeoutMs);
+  } catch (err) {
+    // 温热总结超时或中断时必须立即 abort 在途 RPC 流，杜绝上游幽灵请求继续空跑占算力
+    await abortRunningOnFailure();
+    throw err;
+  }
   let report = parseConcludeJson(reply);
   // 若温热总结因偶发 JSON 语法错误解析失败，吃满原会话前缀缓存再给 1 次极短 JSON 修正机会，避免盲退 4KB 尾巴丢失全盘记忆
   if (!report && !isQuickClose && reply.trim().length > 0 && ready()) {
@@ -295,6 +365,7 @@ export async function runWarmConclude(
       );
       report = parseConcludeJson(retryReply);
     } catch {
+      await abortRunningOnFailure();
       // Fall through cleanly to null -> caller handles fallback
     }
   }
@@ -328,7 +399,7 @@ function extractWorkerScopedTraceTail(tracePath: string, workerId: string, maxCh
               .join("\n")
               .trim()
               .slice(0, 900);
-            if (txt) {
+            if (txt && !isFrameworkMetaNoise(txt) && !/STOP calling any tools\. Do NOT run commands\./i.test(txt)) {
               line = msg.role === "toolResult"
                 ? `[RESULT ${String(msg.toolName ?? "tool")}] ${txt}`
                 : msg.role === "assistant"
@@ -384,6 +455,7 @@ export async function runFallbackConclude(
       body: JSON.stringify({
         model: modelId,
         stream: false,
+        ...buildColdSummaryRequestParams(modelId, 4096),
         messages: [
           {
             role: "system",
@@ -391,7 +463,7 @@ export async function runFallbackConclude(
           },
           {
             role: "user",
-            content: `Worker ${workerId} exited unexpectedly (${crashReason}).\n\nRecent trace tail:\n${traceTail}\n\n${CONCLUDE_INSTRUCTION}`,
+            content: `Worker ${workerId} exited unexpectedly (${crashReason}).\n\nRecent trace tail:\n${traceTail}\n\n${buildConcludeInstruction(store)}`,
           },
         ],
       }),

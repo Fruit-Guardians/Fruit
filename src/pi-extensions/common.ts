@@ -15,7 +15,7 @@ export type ToolResultContent = NonNullable<ToolResultEventResult["content"]>;
 
 /** L0 控制面与可信扩展追加到 `tool_result` 尾部的受信任块起点（绝不可被裁剪或裹入 `<untrusted_tool_output>`） */
 export const TRUSTED_L0_FOOTER_RE =
-  /\n\n(?=\[(?:Budget:|TEAM SYNC|FLAG |BG JOB|EXACT-LOOP BREAKER|DOOM-LOOP|SYSTEM\]|Hint\]))/;
+  /\n\n(?=\[(?:Budget:|TEAM SYNC|FLAG |BG JOB|EXACT-LOOP BREAKER|DOOM-LOOP|PACING HINT|SYSTEM\]|Hint\]))/;
 
 /** 将 `tool_result` 文本拆分为「外部工具正文 + 尾部 L0 可信通知块」 */
 export function splitTrustedL0Footer(text: string): { body: string; footer: string } {

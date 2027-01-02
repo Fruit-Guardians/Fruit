@@ -25,6 +25,7 @@ import { isFlagGoalComplete } from "./utils.js";
 import { CollabMailbox, formatTeamInboxBlock, type CollabMessageKind, type CollabMessageRecord, type CollabMode } from "./collab_mailbox.js";
 import { SharedTaskBoard, type CollabTaskRecord } from "./collab_tasks.js";
 import { countSafeFileLines, exportWorkerTraceArtifact } from "./evidence_index.js";
+import { ingestTeammateReportToPinwhy } from "./live_memory.js";
 import { captureWorkerBaselineCheckpoint, maybeRewindPollutedIdleWorker, SessionCheckpointTracker } from "./session_tree.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 
@@ -96,12 +97,9 @@ export class CollabRuntime {
   /** 返回客观统计：spawns 为成功启动总队友数（含 fork）；warm 包含仍在物理退出的 closing 进程 */
   getStats(): { spawns: number; forks: number; resumes: number; messages: number; active: number; warm: number } {
     return {
-      spawns: this.launchedFreshSpawns + this.launchedForks,
-      forks: this.launchedForks,
-      resumes: this.resumeCount,
-      messages: this.mailbox.getMessageCount(),
-      active: this.runningMembers().length,
-      warm: this.liveWarmMembers().length,
+      spawns: this.launchedFreshSpawns + this.launchedForks, forks: this.launchedForks,
+      resumes: this.resumeCount, messages: this.mailbox.getMessageCount(),
+      active: this.runningMembers().length, warm: this.liveWarmMembers().length,
     };
   }
 
@@ -122,18 +120,10 @@ export class CollabRuntime {
     );
   }
 
-  private effectiveActiveCount(): number {
-    return this.runningMembers().length + this.reservedActiveSlots;
-  }
-
-  hasRunningMembers(): boolean {
-    return this.runningMembers().length > 0;
-  }
-
+  private effectiveActiveCount(): number { return this.runningMembers().length + this.reservedActiveSlots; }
+  hasRunningMembers(): boolean { return this.runningMembers().length > 0; }
   /** 单一消费态检测：只要存在未消费事件或 Lead 未读信箱（含分页溢出项），Lead 就不可提前结束 */
-  hasPendingLeadUpdates(): boolean {
-    return this.events.hasUnread() || this.mailbox.hasUnread("lead");
-  }
+  hasPendingLeadUpdates(): boolean { return this.events.hasUnread() || this.mailbox.hasUnread("lead"); }
 
   notifyExternalEvent(
     kind:
@@ -359,8 +349,12 @@ export class CollabRuntime {
             continue;
           }
 
-          if (settlement.turnOutcome === "completed" && member.checkpointTracker) {
-            await captureWorkerBaselineCheckpoint(w, member.checkpointTracker, member.workerDir, "baseline");
+          if (settlement.turnOutcome === "completed") {
+            if (member.checkpointTracker) await captureWorkerBaselineCheckpoint(w, member.checkpointTracker, member.workerDir, "baseline");
+            ingestTeammateReportToPinwhy(this.opts.store, {
+              workerId: member.workerId, title: member.title, reportText: settlement.inlineReport,
+              turnOutcome: settlement.turnOutcome, workerDir: member.workerDir,
+            });
           }
           // 写入规范信箱记录并绑定 message_seq + 真实 turn_outcome + 无损截断指针
           const posted = this.mailbox.postMessage({

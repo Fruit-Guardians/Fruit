@@ -227,3 +227,53 @@ export function retireHypothesisNode(
     return { retired: false, reason: "patch_failed" };
   }
 }
+
+/** 显式关闭已查明/解决的机制级阻塞异常（保持事件链不可变，活跃视图立刻清零僵尸阻塞） */
+export function resolveBlockingAnomalyNode(
+  challengeDir: string,
+  nodeId: string,
+  resolutionNote: string,
+  by = "conclude",
+): boolean {
+  const cleanId = nodeId.trim();
+  const note = resolutionNote.trim();
+  if (!cleanId || !note) return false;
+  const g = replay(challengeDir);
+  const existing = g.nodes[cleanId];
+  if (!existing) return false;
+  const isBlocking =
+    String(existing.title ?? "").trim().startsWith("[BLOCKING") ||
+    (Array.isArray(existing.tags) && existing.tags.includes("blocking_anomaly"));
+  if (!isBlocking || existing.status !== "open") return false;
+  const nextDetail = `${existing.detail ? `${existing.detail}\n` : ""}[Resolved by ${by}] ${note.slice(0, 360)}`;
+  try {
+    patchNode(cleanId, { status: "done", detail: nextDetail }, challengeDir, { by });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 将已被更精确新事实取代的旧事实标记为 `superseded`（保留完整审计历史，活跃投影不再输出旧版冲突陈述） */
+export function supersedeFactNode(
+  challengeDir: string,
+  nodeId: string,
+  replacedById: string,
+  reason: string,
+  by = "conclude",
+): boolean {
+  const cleanId = nodeId.trim();
+  if (!cleanId || cleanId === replacedById) return false;
+  const g = replay(challengeDir);
+  const existing = g.nodes[cleanId];
+  if (!existing || existing.type !== "fact" || existing.collabTask === true) return false;
+  if (existing.status === "superseded" || existing.status === "dead") return false;
+  const note = reason.trim().slice(0, 240);
+  const nextDetail = `${existing.detail ? `${existing.detail}\n` : ""}[Superseded by ${replacedById} (${by})]${note ? ` ${note}` : ""}`;
+  try {
+    patchNode(cleanId, { status: "superseded", detail: nextDetail }, challengeDir, { by });
+    return true;
+  } catch {
+    return false;
+  }
+}

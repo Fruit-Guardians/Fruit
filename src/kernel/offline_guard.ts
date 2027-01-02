@@ -131,17 +131,33 @@ export function buildWorkerCommandEnv(
         | "challengeDir"
         | "workerDir"
         | "processTag"
+        | "osSandboxMode"
+        | "osNetIsolated"
       > & { forbiddenHosts?: string[] })
     | null
     | undefined,
 ): NodeJS.ProcessEnv {
   const clean = stripSensitiveEnv(baseEnv);
+  // 禁用发行版默认 debuginfod（如 Ubuntu 26.04 的 debuginfod.ubuntu.com），避免 gdb 每次调试发起无意义公网请求并触发离线告警
+  clean.DEBUGINFOD_URLS = "";
   if (cfg?.processTag) clean.FRUIT_PROCESS_TAG = cfg.processTag;
+  // macOS Seatbelt 无假 tmpfs $HOME：将 XDG 缓存/配置目录重定向至可写的 workerDir 私有子目录，防止 r2/pwntools/matplotlib 写 ~/.cache 触发 EPERM
+  if (cfg?.osSandboxMode === "seatbelt" && cfg.workerDir) {
+    const xdgBase = path.join(cfg.workerDir, ".sandbox_tmp", "xdg");
+    clean.XDG_CACHE_HOME = path.join(xdgBase, "cache");
+    clean.XDG_CONFIG_HOME = path.join(xdgBase, "config");
+    clean.XDG_DATA_HOME = path.join(xdgBase, "data");
+  }
   const gitCeiling = buildGitCeilingDirectories(cfg?.challengeDir, cfg?.workerDir, clean.GIT_CEILING_DIRECTORIES);
   if (gitCeiling) {
     clean.GIT_CEILING_DIRECTORIES = gitCeiling;
   }
-  if (!cfg?.offlineProxyPort) {
+  // 当 OS 沙箱已对静态离线题启用内核级断网（`bwrap --unshare-net` / Seatbelt 禁出网）时，绝不注入宿主机回环 HTTP_PROXY
+  // （在隔离网络命名空间内宿主机 127.0.0.1 代理不可达，反而会打断本地 127.0.0.1 PoC/工具）
+  if (!cfg?.offlineProxyPort || cfg.osNetIsolated) {
+    if (cfg?.osNetIsolated) {
+      for (const k of PROXY_ENV_KEYS) delete clean[k];
+    }
     return clean;
   }
 

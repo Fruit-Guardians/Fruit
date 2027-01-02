@@ -10,7 +10,7 @@
 | [0002](0002-worker-zero-bookkeeping-and-authority-separation.md) | Worker 零记账、外部验收唯一权威与禁止 Worker 间私聊 | Accepted | `src/strategy/conclude.ts`, `src/kernel/scheduler.ts`, `src/kernel/lifecycle.ts` |
 | [0003](0003-prefix-cache-first-and-four-tier-compression.md) | Prefix Cache First 与四级确定性上下文压缩 | Partially Superseded by 0014 | 保留静态前缀与 L1/L2 粘性掩码（`llm_proxy.ts`、`output-and-pacing.ts`）；L3 见 0014 |
 | [0004](0004-single-source-of-truth-and-evidence-gate.md) | Pinwhy + `assets.json` 双投影、统一证据门禁与进展/知识解耦 | Accepted | `src/kernel/state_store.ts`, `src/kernel/evidence_gate.ts`, `src/kernel/snapshot_renderer.ts`, `src/kernel/mission_accounting.ts` |
-| [0005](0005-three-layer-scope-policy-and-clean-room.md) | 双重密钥洁净室、三层 Fail-Closed 安全边界与 5 环扩展顺序 | Accepted | `src/kernel/scope_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/` |
+| [0005](0005-three-layer-scope-policy-and-clean-room.md) | 双重密钥洁净室、三层 Fail-Closed 安全边界、原生 OS 执行沙箱与 5 环扩展顺序 | Accepted | `src/kernel/os_sandbox.ts`, `src/kernel/scope_policy.ts`, `src/kernel/pi_runner.ts`, `src/pi-extensions/` |
 | [0006](0006-studio-physical-isolation.md) | Fruit Studio 物理隔离架构（L1 只读数据面 + L2 受管启动器） | Accepted | `studio/server/index.ts`, `studio/server/security.ts`, `studio/server/launcher.ts`, `studio/server/workspace_db.ts` |
 | [0007](0007-local-llm-proxy-stream-guards-and-accounting.md) | L0 本地 LLM 代理、确定性流式护栏与同源三时间记账 | Accepted | `src/kernel/llm_proxy.ts`, `src/kernel/sse_bridge.ts`, `src/kernel/stream_guards.ts`, `src/kernel/diagnostics.ts` |
 | [0008](0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md) | Collab V2：全能型 Pi Lead、三态热保活池、原生 `--fork` 与策略分层双向信箱 | Accepted | `src/kernel/collab_mailbox.ts`, `src/kernel/collab_runtime.ts`, `src/pi-extensions/team-collab.ts`, `src/pi-extensions/team-member.ts`, `src/strategy/team.ts` |
@@ -26,6 +26,7 @@
 | [0018](0018-objective-pass2-artifact-handoff.md) | Pass 2 客观可复用产物指针与交接卡反锚定去内联 | Accepted | `src/kernel/state_store.ts`, `src/kernel/evidence_index.ts`, `src/strategy/conclude.ts`, `src/strategy/team.ts`, `src/strategy/deep.ts` |
 | [0019](0019-reactive-bg-wakeup-model-profiles-and-fork-cache.md) | 后台 `bash` 反应式唤醒、通用推理模型画像、Fork L2 缓存继承与 PTY 控制键 | Accepted | `src/kernel/bg_jobs.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/kernel/model_profile.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/pty_tool.ts` |
 | [0020](0020-homomorphic-fork-cache-escalation-and-rewind.md) | 同态 Fork 前缀缓存、L0 受控原地升档与空闲态会话树回溯 | Accepted | `src/pi-extensions/team-tool-schemas.ts`, `src/kernel/model_escalation.ts`, `src/kernel/session_tree.ts`, `src/kernel/pi_runner.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/collab_runtime.ts` |
+| [0021](0021-live-pinwhy-working-memory-and-single-model-thinking-elasticity.md) | 执行期活工作记忆（Live Pinwhy）、热冷分离预算护栏与双轮稀疏 Critic | Accepted | `src/kernel/live_memory.ts`, `src/kernel/pinwhy_projection.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/model_profile.ts`, `src/kernel/scope_cross_run.ts`, `src/strategy/conclude.ts`, `src/strategy/team.ts` |
 
 ---
 

@@ -11,8 +11,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { judgeReadFileRef } from "./evidence_index.js";
 import { scanJsonlFile } from "./jsonl_stream.js";
-import { resolveNearestRealPath } from "./scope_cross_run.js";
+import { isHarnessInternalRef } from "./scope_cross_run.js";
 
+export { isHarnessInternalRef };
 export { SharedTaskBoard, type CollabTaskRecord, type CollabTaskStatus } from "./collab_tasks.js";
 
 export type CollabMode = "team" | "clean";
@@ -68,54 +69,6 @@ export interface CollabMemberMeta {
 const MAX_CONSECUTIVE_MSG_ONLY = 3;
 const MAX_OUTBOUND_PER_MEMBER = 24;
 const MAX_MESSAGE_CHARS = 3_200;
-
-/**
- * Layer 1 内部账本/凭据/会话路径（所有模式均严禁经附件或聚焦文件注入 Prompt）：
- * 涵盖 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/` 与 `.pi-agent/`，
- * 同时放行工作区内的普通客观产物（如 `ro/` 或 Lead 反编译的 `workers/<lead>/main.asm`），消除队友读监狱误杀。
- */
-export function isHarnessInternalRef(challengeDir: string, rawRef: string, baseDir?: string): boolean {
-  const trimmed = rawRef.trim();
-  if (!trimmed) return true;
-  const filePart = trimmed.replace(/:\d+(?:-\d+)?$/, "").trim();
-  if (!filePart) return true;
-  const realRoot = resolveNearestRealPath(challengeDir);
-  // 与 `resolveSafeChallengePath` 严格采用相同解析顺序，优先命中真实存在的候选路径，杜绝符号链接错位绕过
-  const candidates: string[] = [];
-  if (path.isAbsolute(filePart)) {
-    candidates.push(filePart);
-  } else {
-    if (baseDir) candidates.push(path.resolve(baseDir, filePart));
-    candidates.push(path.resolve(realRoot, filePart));
-    if (filePart.startsWith("../../") && filePart.length > 6) {
-      candidates.push(path.resolve(realRoot, filePart.slice(6)));
-    }
-  }
-  let chosen = candidates[0];
-  for (const c of candidates) {
-    try {
-      fs.lstatSync(c);
-      chosen = c;
-      break;
-    } catch {
-      // Try next candidate
-    }
-  }
-  const canonicalTarget = resolveNearestRealPath(chosen);
-  const rel = path.relative(realRoot, canonicalTarget);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return true;
-  const posixRel = rel.split(path.sep).join("/");
-  return (
-    posixRel === ".control" ||
-    posixRel.startsWith(".control/") ||
-    posixRel === ".pinwhy" ||
-    posixRel.startsWith(".pinwhy/") ||
-    posixRel === "mailbox.jsonl" ||
-    posixRel === "trace.jsonl" ||
-    posixRel === "llm_proxy.jsonl" ||
-    /(?:^|\/)(?:\.pi-sessions|\.pi-agent)(?:\/|$)/i.test(posixRel)
-  );
-}
 
 /** 启动时流式扫描既有 `mailbox.jsonl` 最大 seq，保证同一 Challenge 跨 Pass 续跑时消息序号全局单调不冲突（R2-1） */
 function readExistingMaxMailboxSeq(mailboxPath: string): number {

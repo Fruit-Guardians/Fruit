@@ -134,8 +134,15 @@ test("KG-2: dead-end revival uses structured failure_class/target_scope and capa
     assert.equal(replay(dir).nodes[related.node.id]?.status, "dead");
     assert.equal(replay(dir).nodes[unrelated.node.id]?.status, "dead");
 
-    // New credential for admin-panel raises capability score and matches scope + access_denied class.
+    // ADR-0021: upsertCredential MUST NOT silently auto-reopen dead ends in the background;
+    // explicit reopenBlockedDeadEndsOnUnlock remains deterministic when deliberately invoked.
     store.upsertCredential({ kind: "cookie", principal: "user1", secret: "s1", scope: "admin-panel" }, "w1");
+    assert.equal(replay(dir).nodes[related.node.id]?.status, "dead");
+    const reopenedCount = store.reopenBlockedDeadEndsOnUnlock("w1", "credential:cookie", {
+      tokens: ["admin-panel", "user1"],
+      failureClasses: ["access_denied"],
+    });
+    assert.equal(reopenedCount, 1);
     const reopened = replay(dir).nodes[related.node.id];
     assert.equal(reopened?.status, "open");
     assert.match(String(reopened?.detail ?? ""), /\[ReopenedTier=/);
@@ -144,8 +151,12 @@ test("KG-2: dead-end revival uses structured failure_class/target_scope and capa
     store.upsertCredential({ kind: "cookie", principal: "user2", secret: "s2", scope: "admin-panel" }, "w2");
     assert.equal(replay(dir).nodes[unrelated.node.id]?.status, "dead");
 
-    // Unrelated class/entity remains dead even after a new capability bucket appears.
+    // Unrelated class/entity remains dead even on explicit unlock after a new capability bucket appears.
     store.upsertCredential({ kind: "password", principal: "admin", secret: "p3", scope: "admin-panel" }, "w2");
+    store.reopenBlockedDeadEndsOnUnlock("w2", "credential:password", {
+      tokens: ["admin-panel", "admin"],
+      failureClasses: ["access_denied"],
+    });
     assert.equal(replay(dir).nodes[unrelated.node.id]?.status, "dead");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { AdaptiveMaxTokensController, type AdaptiveMaxTokensSummary } from "./adaptive_tokens.js";
-import { adaptChatPayloadForModel, sanitizeCrossFamilyHistoryForModel } from "./model_profile.js";
+import { adaptChatPayloadForModel, prepareColdSummaryProxyBody, sanitizeCrossFamilyHistoryForModel } from "./model_profile.js";
 import {
   applyObservationMasking,
   applyStickyMaskingForSession,
@@ -643,16 +643,16 @@ export class LocalLlmProxy {
         }
       }
 
-      // 双向自适应 max_tokens：自动放宽推理模型天花板、按剩余窗口夹紧，并遵守该上游已学习的硬顶；
-      // Compaction 请求体已由 Pi 预折叠，必须传 knownPromptTokens=0 避免用压缩前满窗 token 数把摘要 max_tokens 压死到 1024
       const adaptivePrep = this.adaptiveTokens.applyToTargetBody(targetBody, {
-        baseUrl: target.baseUrl,
-        model: effectiveModel,
+        baseUrl: target.baseUrl, model: effectiveModel,
         knownPromptTokens: isCompactionReq ? 0 : (this.workerContextTokens.get(workerId) ?? 0),
-        isJson: isJsonReq,
+        isJson: isJsonReq, skipProactiveExpand: isCompactionReq || role === "conclude",
       });
-      targetBody = adaptivePrep.body;
-      let sentMaxTokens = adaptivePrep.sentMaxTokens;
+      const coldPrep = prepareColdSummaryProxyBody(adaptivePrep.body, {
+        isCompactionReq, isConcludeRole: role === "conclude", targetBaseUrl: target.baseUrl, isJson: isJsonReq,
+      });
+      targetBody = coldPrep.body;
+      let sentMaxTokens = coldPrep.cappedMaxTokens ?? adaptivePrep.sentMaxTokens;
       const maxTokensField = adaptivePrep.field;
       let adaptiveClamps = 0;
       let timeoutRetries = 0;
@@ -805,6 +805,7 @@ export class LocalLlmProxy {
         let capturedUsage: { prompt: number; cached: number; completion: number } | null = null;
         let capturedRawUsage: Record<string, unknown> | null = null;
         let capturedFinishReason: string | null = null;
+        let capturedHasVisibleOutput = false;
 
         if (contentType.includes("text/event-stream") && upstreamRes.body) {
           const sse = await forwardSseStream({
@@ -825,6 +826,7 @@ export class LocalLlmProxy {
           capturedUsage = sse.usage;
           capturedRawUsage = sse.rawUsage;
           capturedFinishReason = sse.finishReason;
+          capturedHasVisibleOutput = sse.hasVisibleOutput;
           for (const g of sse.guards) reqGuards.add(g);
 
           if (sse.preFirstByteIdleTimeout || sse.preFirstByteEmptyStream) {
@@ -862,6 +864,7 @@ export class LocalLlmProxy {
           capturedUsage = transformed.usage;
           capturedRawUsage = transformed.rawUsage;
           capturedFinishReason = transformed.finishReason;
+          capturedHasVisibleOutput = transformed.hasVisibleOutput;
           for (const g of transformed.guards) reqGuards.add(g);
           res.writeHead(upstreamRes.status, responseHeaders);
           if (!res.writableEnded) res.end(transformed.body);
@@ -897,15 +900,14 @@ export class LocalLlmProxy {
             }
           }
 
-          // 真实触顶截断（finish_reason=length）时按阶梯自动抬升后续轮次上限，避免深度推理反复被腰斩
-          if (upstreamRes.status === 200 && capturedFinishReason === "length" && sentMaxTokens) {
-            const bumpedCap = this.adaptiveTokens.recordLengthTruncation(
-              target.baseUrl,
-              effectiveModel,
-              sentMaxTokens,
-              usageVals.completion,
-            );
-            if (bumpedCap) reqGuards.add(`max_tokens_bump:${bumpedCap}`);
+          // 仅当有可见文本或工具调用被真实腰斩时才上浮上限；纯内部思考零输出耗尽（0 visible output）严禁上浮污染全局天花板
+          if (upstreamRes.status === 200 && capturedFinishReason === "length" && sentMaxTokens && !isCompactionReq) {
+            if (capturedHasVisibleOutput) {
+              const bumpedCap = this.adaptiveTokens.recordLengthTruncation(target.baseUrl, effectiveModel, sentMaxTokens, usageVals.completion);
+              if (bumpedCap) reqGuards.add(`max_tokens_bump:${bumpedCap}`);
+            } else {
+              reqGuards.add("length_zero_output_no_bump");
+            }
           }
 
           if (logOwner) {

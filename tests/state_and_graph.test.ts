@@ -213,7 +213,8 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
       target_scope: "/admin",
     });
 
-    // First credential unlock reopens the 403-blocked dead end
+    // ADR-0021: upsertCredential MUST preserve scoped dead ends (zero silent auto-revival),
+    // while explicit reopenBlockedDeadEndsOnUnlock honors [reopened-once] per tier when invoked deliberately.
     assert.equal(
       store.upsertCredential({ kind: "cookie", principal: "admin", secret: "sess=ok", scope: "target_0" }, "w1"),
       true,
@@ -226,11 +227,19 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
       ),
       false,
     );
+    assert.equal(replayGraph(dir).nodes[deadRes.node.id]?.status, "dead");
+    assert.equal(
+      store.reopenBlockedDeadEndsOnUnlock("w1", "credential:cookie", {
+        tokens: ["target_0", "admin"],
+        failureClasses: ["access_denied"],
+      }),
+      1,
+    );
     const reopened = replayGraph(dir).nodes[deadRes.node.id];
     assert.equal(reopened?.status, "open");
     assert.match(String(reopened?.detail ?? ""), /\[reopened-once\]/);
 
-    // Marking the same node dead a second time MUST NOT reopen again on another credential unlock
+    // Marking a new node dead stays dead on upsertCredential unless explicitly unlocked at a higher tier
     const deadAgain = store.recordValidatedNode({
       type: "hypothesis",
       title: "Still blocked even with admin",
@@ -245,7 +254,11 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
       store.upsertCredential({ kind: "token", principal: "ops", secret: "tok=2", scope: "target_0" }, "w2"),
       true,
     );
-    // Tier changed by a new credential capability -> per-prerequisite-tier revival allows one more evaluation
+    assert.equal(replayGraph(dir).nodes[deadAgain.node.id]?.status, "dead");
+    store.reopenBlockedDeadEndsOnUnlock("w2", "credential:token", {
+      tokens: ["target_0", "ops"],
+      failureClasses: ["access_denied"],
+    });
     assert.equal(replayGraph(dir).nodes[deadAgain.node.id]?.status, "open");
 
     // Reusable worker files filter: keeps scripts, drops stale state files
@@ -1449,15 +1462,15 @@ test("Conclude hardening: asset-before-dead_end prevents self-reopening AND JSON
     assert.ok(warmRes, "Warm conclude should recover on single syntax-repair retry");
     assert.equal(promptsSeen.length, 2, "Exactly one warm repair retry expected");
 
-    // 3. Asset-before-dead_end ordering: same-session dead end stays DEAD, while prior-session dead end legitimately reopens!
+    // 3. ADR-0021: scoped dead ends are NEVER silently flipped back to open by Conclude credential ingestion!
     const g = replayGraph(dir);
     const nodes = Object.values(g.nodes);
     const sameSessionDead = nodes.find((n) => n.title === "Same-session tested static path");
     const priorDead = nodes.find((n) => n.title === "Prior unauth admin route check");
     assert.ok(sameSessionDead);
-    assert.equal(sameSessionDead.status, "dead", "Same-session dead_end must NOT be self-reopened by same-session credentials");
+    assert.equal(sameSessionDead.status, "dead", "Same-session dead_end must stay DEAD");
     assert.ok(priorDead);
-    assert.equal(priorDead.status, "open", "Prior-session access_denied dead_end should still legitimately reopen after new credentials");
+    assert.equal(priorDead.status, "dead", "Prior-session scoped dead_end must NOT be silently auto-reopened by credentials");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

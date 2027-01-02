@@ -13,6 +13,7 @@ import {
   replay,
   type PinwhyNode,
 } from "../../vendor/pinwhy-core/lib/core.js";
+import { ingestTaskTerminalToPinwhy } from "./live_memory.js";
 import type { ChallengeStateStore } from "./state_store.js";
 
 export type CollabTaskStatus = "open" | "in_progress" | "blocked" | "done" | "abandoned";
@@ -61,9 +62,11 @@ function rawStatusToPinwhy(status: "open" | "in_progress" | "done" | "abandoned"
 
 /** 共享 DAG 任务板（零影子状态，完全投影自 Pinwhy `.pinwhy/events.jsonl`） */
 export class SharedTaskBoard {
+  private readonly store: ChallengeStateStore;
   private readonly challengeDir: string;
 
   constructor(store: ChallengeStateStore) {
+    this.store = store;
     this.challengeDir = store.challengeDir;
   }
 
@@ -270,6 +273,10 @@ export class SharedTaskBoard {
       return { ok: false, error: `Task '${taskId}' disappeared after persistence reload.` };
     }
     const updatedTask = this.toPublicRecord(updatedNode, afterMap);
+    // 任务进入 done / abandoned 终态且携带有效证据路径时，被动沉淀至 Pinwhy 活工作记忆（全量过 EvidenceGate）
+    if (updatedTask.status === "done" || updatedTask.status === "abandoned") {
+      ingestTaskTerminalToPinwhy(this.store, updatedTask, actor);
+    }
 
     const unblocked: CollabTaskRecord[] = [];
     if (updatedTask.status === "done") {

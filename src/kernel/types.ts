@@ -234,6 +234,10 @@ export interface WorkerConfigFile {
   processTag?: string;
   /** 是否已在独立 Linux user+PID namespace 中运行 */
   processNamespaceIsolated?: boolean;
+  /** 本 Worker 的 bash/pty 子进程原生 OS 沙箱模式（bwrap / seatbelt / none，用于审计与按实生效等级松绑正则） */
+  osSandboxMode?: "bwrap" | "seatbelt" | "none";
+  /** 是否已由 OS 内核对静态无靶机离线题物理断网（保留独立 localhost/127.0.0.1） */
+  osNetIsolated?: boolean;
   maxTurns?: number;
 }
 
@@ -331,7 +335,13 @@ export interface PreflightResult {
 export type FailureClass = "access_denied" | "unmet_precondition" | "no_observable_effect" | "input_rejected" | "verified_mitigated";
 
 export interface ConcludeReport {
-  confirmed_facts: Array<{ title: string; detail: string; evidence_artifact: string }>;
+  confirmed_facts: Array<{
+    title: string;
+    detail: string;
+    evidence_artifact: string;
+    /** 可选：该更精确事实取代的既有 Pinwhy 事实 ID（如 ["f4"]），仅在通过 EvidenceGate 后将旧节点标为 superseded */
+    supersedes?: string | string[];
+  }>;
   credentials: Array<{ kind: string; principal: string; secret: string; scope: string }>;
   internal_hosts: Array<{ ip: string; source: string; ports?: number[] }>;
   pivots?: Array<{
@@ -361,6 +371,8 @@ export interface ConcludeReport {
     observed?: string;
     evidence_artifact?: string;
   }>;
+  /** 可选：本轮已查明或解决的既有 [BLOCKING] 阻塞异常 ID，将原节点由 open 转为 done 消除僵尸阻塞 */
+  resolved_blockers?: Array<string | { id: string; reason?: string; evidence_artifact?: string }>;
   open_leads: Array<{ title: string; detail: string }>;
   artifact_refs: Array<string | { path: string; note?: string }>;
 }
@@ -532,6 +544,8 @@ export interface CriticRunResult {
   /** 语义体检裁决：Trigger B 判定 `on_track` 时静默放行，绝不打断正在稳步推进的 Lead */
   verdict?: CriticVerdict;
   briefMarkdown?: string;
+  /** Critic 独立核验后识别出的已穷尽路径（供 L0 经 EvidenceGate 沉淀至 Pinwhy 活工作记忆） */
+  exhaustedPaths?: string[];
   reason?: string;
   durationMs: number;
   filesInspected: string[];
@@ -594,8 +608,10 @@ export interface TeamSessionContext {
       getExtraTeamSync?: () => string[];
       /** 可选：为同会话压缩重注当前活跃团队池与共享任务板快照（仅 Lead 传入） */
       getCompactionTeamContext?: () => string;
-      /** 可选：接收 L0 绑定的受控原地升档触发器（仅 Lead 停滞体检使用） */
-      onBindEscalation?: (trigger: (reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>) => void;
+      /** 可选：接收 L0 绑定的受控原地升档触发器（停滞体检需要第二视角时触发） */
+      onBindEscalation?: (
+        trigger: (reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>,
+      ) => void;
       onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity?: (toolName: string, action: string) => void;
     },

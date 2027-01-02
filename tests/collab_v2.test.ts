@@ -1260,16 +1260,16 @@ test("C2-12: Review P2-10, P2-11 & P2-12 — Monotonic step artifacts across LRU
           },
         } as unknown as Parameters<typeof outputAndPacing>[0]);
         assert.ok(handler);
-        await handler({ toolName: "read", content: [{ type: "text", text: payload }], details: {} });
+        await handler({ toolName: "bash", content: [{ type: "text", text: payload }], details: {} });
       };
-      // Life 1 writes >16KB -> archives step_0001_read.log
-      await invokeLife("BEFORE_LIFE_1_".repeat(1500));
-      // Life 2 (simulating LRU --session resume with SAME workerId) -> archives step_0002_read.log without overwriting step_0001!
-      await invokeLife("AFTER_LIFE_2_".repeat(1500));
+      // Life 1 writes >32KB -> archives step_0001_bash.log
+      await invokeLife("BEFORE_LIFE_1_".repeat(2600));
+      // Life 2 (simulating LRU --session resume with SAME workerId) -> archives step_0002_bash.log without overwriting step_0001!
+      await invokeLife("AFTER_LIFE_2_".repeat(2600));
       const files = fs.readdirSync(artDir).sort();
-      assert.deepEqual(files, ["step_0001_read.log", "step_0002_read.log"]);
-      assert.match(fs.readFileSync(path.join(artDir, "step_0001_read.log"), "utf-8"), /^BEFORE_LIFE_1_/);
-      assert.match(fs.readFileSync(path.join(artDir, "step_0002_read.log"), "utf-8"), /^AFTER_LIFE_2_/);
+      assert.deepEqual(files, ["step_0001_bash.log", "step_0002_bash.log"]);
+      assert.match(fs.readFileSync(path.join(artDir, "step_0001_bash.log"), "utf-8"), /^BEFORE_LIFE_1_/);
+      assert.match(fs.readFileSync(path.join(artDir, "step_0002_bash.log"), "utf-8"), /^AFTER_LIFE_2_/);
       assert.equal(resolveNextArtifactStepOffset(artDir), 2);
     } finally {
       if (prevCfgEnv === undefined) delete process.env.FRUIT_WORKER_CONFIG;

@@ -14,6 +14,7 @@ import {
   type WorkerTurnOutcome,
 } from "./collab_mailbox.js";
 import { judgeReadFileRef } from "./evidence_index.js";
+import { renderLiveWorkingMemoryBlock } from "./live_memory.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import { listSharedPtySessions } from "./pty_tool.js";
 import type { SessionCheckpointTracker } from "./session_tree.js";
@@ -121,6 +122,9 @@ export interface CollabRuntimeOptions {
       forkHomomorphicTools?: boolean;
       forkSourceCwd?: string;
       systemPromptOverride?: string;
+      onBindEscalation?: (
+        trigger: (reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>,
+      ) => void;
       onCollab: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity: (toolName: string, action: string) => void;
     },
@@ -457,6 +461,10 @@ export function buildTeammateInitialPrompt(opts: {
   ];
 
   if (!isClean) {
+    const liveMemory = renderLiveWorkingMemoryBlock(store, 1200);
+    if (liveMemory) {
+      lines.push("", liveMemory);
+    }
     if (roster.length > 0) {
       lines.push("", "## Active Team Roster", ...roster.map((r) => `- ${r.memberId}: ${r.title} (${r.mode})`));
     }
@@ -700,7 +708,11 @@ export function resolveTeammateTurnRecovery(params: {
   didCallTools: boolean;
   remainingMs: number;
   state: TeammateRecoveryState;
-}): { prompt: string; action: "guard_abort_continue" | "length_continue"; mode: string } | null {
+}): {
+  prompt: string;
+  action: "guard_abort_continue" | "length_continue";
+  mode: string;
+} | null {
   if (params.remainingMs <= 45_000 || params.didCallTools) return null;
   if (params.turnOutcome === "guard_aborted" && params.state.guardRetries < 1) {
     params.state.guardRetries += 1;

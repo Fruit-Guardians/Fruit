@@ -453,14 +453,14 @@ test("flag-sniffer provenance ignores echoed inputs, explicit submit is never de
   }
 });
 
-test("output-and-pacing shapes verbose HTML while preserving raw HTTP headers and stripping ANSI spam", () => {
+test("output-and-pacing preserves raw HTML without skeleton rewriting, strips ANSI spam, and truncates >32KB cleanly", () => {
   const norm = shapeToolOutput("bash", "\x1b[32mStarting\x1b[0m\n10%\r50%\r100% done\n", null);
   assert.equal(norm.shaped, true);
   assert.equal(norm.text.includes("\x1b["), false);
   assert.match(norm.text, /100% done/);
   assert.equal(norm.text.includes("10%"), false);
 
-  const bigStyle = `<style>${".a{color:red;}\n".repeat(400)}</style>`;
+  const bigStyle = `<style>${".a{color:red;}\n".repeat(2200)}</style>`;
   const bigHtml = [
     "HTTP/1.1 200 OK",
     "Set-Cookie: sid=xyz123; HttpOnly",
@@ -478,14 +478,13 @@ test("output-and-pacing shapes verbose HTML while preserving raw HTTP headers an
 
   const shaped = shapeToolOutput("bash", bigHtml, "/tmp/step_0001_bash.log");
   assert.equal(shaped.shaped, true);
+  assert.doesNotMatch(shaped.text, /shaped HTML -> semantic skeleton/, "HTML must never be rewritten into a lossy regex skeleton");
   assert.match(shaped.text, /Set-Cookie: sid=xyz123/);
-  assert.match(shaped.text, /Title: Portal Login/);
+  assert.match(shaped.text, /<title>Portal Login<\/title>/);
   assert.match(shaped.text, /debug endpoint: \/internal\/health/);
-  assert.match(shaped.text, /\[POST\] \/api\/login/);
-  assert.match(shaped.text, /\/static\/app\.js/);
+  assert.match(shaped.text, /action="\/api\/login"/);
   assert.match(shaped.text, /fetch\("\/api\/v2\/secret/);
   assert.match(shaped.text, /archived at \/tmp\/step_0001_bash\.log/);
-  assert.equal(shaped.text.includes(".a{color:red;}"), false);
 });
 
 test("DoomLoopTracker ignores regex/semantic output patterns and only breaks consecutive verbatim identical (command, output) loops", () => {
@@ -1006,15 +1005,15 @@ test("pi-extensions pipeline preserves image blocks, keeps FLAG/EXACT-LOOP foote
     assert.deepEqual(imgOut?.content?.[1], imgBlock);
     assert.match(String(imgOut?.content?.[0]?.text ?? ""), /\[Budget: 10m left/);
 
-    // 2. >16KB HTML with upstream [FLAG ACCEPTED] from flag-sniffer: notice survives HTML skeletonization & stays outside <untrusted_tool_output>
-    const hugeHtml = `<!DOCTYPE html><html><head><title>Big</title><style>${".x{color:red}\n".repeat(700)}</style></head><body><p>Body</p></body></html>\n\n[FLAG ACCEPTED] flag{big_html_survived_42}`;
+    // 2. >32KB HTML with upstream [FLAG ACCEPTED] from flag-sniffer: notice survives raw head+tail truncation & stays outside <untrusted_tool_output>
+    const hugeHtml = `<!DOCTYPE html><html><head><title>Big</title><style>${".x{color:red}\n".repeat(2600)}</style></head><body><p>Body</p></body></html>\n\n[FLAG ACCEPTED] flag{big_html_survived_42}`;
     const opHtml = await opToolResult({
       toolName: "bash",
       content: [{ type: "text", text: hugeHtml }],
     });
     const opHtmlText = String(opHtml?.content?.[0]?.text ?? "");
-    assert.match(opHtmlText, /output-governor shaped HTML/, "HTML body itself should still be shaped");
-    assert.match(opHtmlText, /\[FLAG ACCEPTED\] flag\{big_html_survived_42\}/, "FLAG ACCEPTED must survive >16KB HTML shaping");
+    assert.match(opHtmlText, /output-governor truncated/, "Huge >32KB HTML body should be raw head+tail truncated");
+    assert.match(opHtmlText, /\[FLAG ACCEPTED\] flag\{big_html_survived_42\}/, "FLAG ACCEPTED must survive >32KB truncation");
     const wrappedHtml = await scopeToolResult({
       toolName: "bash",
       content: opHtml?.content ?? [],

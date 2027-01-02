@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { buildWorkerCommandEnv } from "./offline_guard.js";
+import { createCommandSandboxWrapper, type CommandLaunchSpec } from "./os_sandbox.js";
 import { sleep } from "./utils.js";
 import { loadWorkerConfig } from "./worker_config.js";
 
@@ -173,6 +174,7 @@ export async function executePtyAction(
   cwd: string,
   params: PtyActionParams,
   env?: NodeJS.ProcessEnv,
+  commandWrapper?: (binary: string, args: string[], cwd: string) => CommandLaunchSpec,
 ): Promise<string> {
   if (params.action === "list") {
     try {
@@ -203,7 +205,14 @@ export async function executePtyAction(
     } catch {
       // Session didn't exist yet
     }
-    // 在同一 tmux 命令序列内原子启用 `remain-on-exit on` 并用 `--` 阻断命令首字符 `-` 触发选项注入
+    // 在同一 tmux 命令序列内原子启用 `remain-on-exit on` 并用 `--` 阻断命令首字符 `-` 触发选项注入；
+    // 当启用 OS 沙箱时仅包裹 pane 内执行命令（tmux 服务端留在外层管理 socket，支持 worker/shared 双生命周期）
+    const paneCmdArgs = commandWrapper
+      ? (() => {
+          const wrapped = commandWrapper("/bin/bash", ["-c", startCmd], cwd);
+          return [wrapped.command, ...wrapped.args];
+        })()
+      : [startCmd];
     runTmux(
       socket,
       [
@@ -218,7 +227,7 @@ export async function executePtyAction(
         "-y",
         "60",
         "--",
-        startCmd,
+        ...paneCmdArgs,
         ";",
         "set-option",
         "-t",
@@ -358,6 +367,7 @@ export default function registerPtyTool(pi: ExtensionAPI): void {
   const workerId = cfg?.workerId ?? "w0";
   const workerSocket = tmuxSocketName(challengeCode, workerId);
   const sharedSocket = sharedTmuxSocketName(challengeCode);
+  const sandboxWrapper = createCommandSandboxWrapper(cfg);
 
   pi.registerTool({
     name: "pty",
@@ -374,7 +384,7 @@ export default function registerPtyTool(pi: ExtensionAPI): void {
       if (p.scope === "shared") {
         delete ptyEnv.FRUIT_PROCESS_TAG;
       }
-      const output = await executePtyAction(targetSocket, ctx.cwd, p, ptyEnv);
+      const output = await executePtyAction(targetSocket, ctx.cwd, p, ptyEnv, sandboxWrapper);
       return {
         content: [{ type: "text", text: output }],
         details: { session: p.session ?? "", scope: p.scope ?? "worker", action: p.action },

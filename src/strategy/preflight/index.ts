@@ -723,14 +723,11 @@ export async function runPreflight(
     const preflightLog = path.join(store.artifactsDir, "preflight.log");
     fs.mkdirSync(store.artifactsDir, { recursive: true });
     fs.writeFileSync(preflightLog, fullLog, "utf-8");
-    store.recordValidatedNode({
-      type: "fact",
-      title: `Environment bootstrap (${domain}, ${reachableTargets}/${started.container_addr.length} target(s) ready)`,
-      detail: briefing,
-      status: "confirmed",
-      evidence_artifact: preflightLog,
-      author: "preflight",
-    });
+    store.recordBootstrapFact(
+      `Environment bootstrap (${domain}, ${reachableTargets}/${started.container_addr.length} target(s) ready)`,
+      briefing,
+      preflightLog,
+    );
 
     return {
       ready,

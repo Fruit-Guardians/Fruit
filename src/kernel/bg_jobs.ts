@@ -58,6 +58,8 @@ export interface BackgroundJobManagerOptions {
   /** RSS 看门狗采样间隔（毫秒，默认 750ms） */
   rssPollIntervalMs?: number;
   shellConfig?: ShellLaunchConfig;
+  /** 可选原生 OS 沙箱启动包装器（Linux `bwrap` / macOS `sandbox-exec`） */
+  commandWrapper?: (binary: string, args: string[], cwd: string) => { command: string; args: string[] };
 }
 
 export interface RunBashCommandOptions {
@@ -310,6 +312,7 @@ export class BackgroundJobManager {
   private readonly maxCommandRssMb: number;
   private readonly rssPollIntervalMs: number;
   private readonly shellConfig: ShellLaunchConfig;
+  private readonly commandWrapper?: (binary: string, args: string[], cwd: string) => { command: string; args: string[] };
 
   private nextJobSeq = 0;
   private nextSpillSeq = 0;
@@ -330,6 +333,7 @@ export class BackgroundJobManager {
     this.maxCommandRssMb = opts.maxCommandRssMb ?? resolveBashCommandMaxRssMb();
     this.rssPollIntervalMs = Math.max(100, opts.rssPollIntervalMs ?? 750);
     this.shellConfig = opts.shellConfig ?? resolveDefaultShellConfig();
+    this.commandWrapper = opts.commandWrapper;
   }
 
   getActiveJobs(): BackgroundJobSnapshot[] {
@@ -642,13 +646,16 @@ export class BackgroundJobManager {
     }
 
     const launchCommand = wrapCommandWithOomScoreAdj(opts.command, this.shellConfig.shell, 800);
+    const launch = this.commandWrapper
+      ? this.commandWrapper(this.shellConfig.shell, [...this.shellConfig.args, launchCommand], opts.cwd)
+      : { command: this.shellConfig.shell, args: [...this.shellConfig.args, launchCommand] };
 
     if (opts.background === true) {
       if (this.activeJobs.size >= this.maxConcurrentBgJobs) {
         return { kind: "bg_limit_exceeded", maxConcurrent: this.maxConcurrentBgJobs, activeJobs: this.getActiveJobs(), output: "" };
       }
       const startedAtMs = Date.now();
-      const child = spawn(this.shellConfig.shell, [...this.shellConfig.args, launchCommand], {
+      const child = spawn(launch.command, launch.args, {
         cwd: opts.cwd,
         detached: process.platform !== "win32",
         env: opts.env,
@@ -683,7 +690,7 @@ export class BackgroundJobManager {
     const fgWaitSec = explicitTimeoutSec !== undefined ? Math.min(explicitTimeoutSec, this.maxFgTimeoutSec) : this.defaultFgTimeoutSec;
 
     const startedAtMs = Date.now();
-    const child = spawn(this.shellConfig.shell, [...this.shellConfig.args, launchCommand], {
+    const child = spawn(launch.command, launch.args, {
       cwd: opts.cwd,
       detached: process.platform !== "win32",
       env: opts.env,

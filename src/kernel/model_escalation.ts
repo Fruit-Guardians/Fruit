@@ -1,20 +1,26 @@
 import type { PiThinkingLevel } from "./model_profile.js";
 
 /**
- * L0 受控的原地动态升档/降档策略状态机（Phase 2，纯确定性无副作用）：
+ * L0 受控的原地有界升档状态机（Phase 2，纯确定性无副作用）：
  *
- * 设计约束（Small & Sharp + 物理洁净室不变量）：
- * 1. 仅由 L0 控制面在真实已证实卡点信号（`doom_steer` 逐字死循环 / `critic_needs_second_opinion` 稀疏体检停滞）
- *    下触发，绝不暴露为 Worker 自由调用的工具（防不可信模型自抬算力烧预算）；
- * 2. 优先选择配置好的独立强模型进行原地 `set_model` 有界破局窗口（默认最多 2 次、每次 4 轮），
- *    无独立强模型时退化为同模型 `set_thinking_level` 深度思考升档（100% 保持同模型 KV-Cache）；
- * 3. 配额耗尽、取得客观成果（新 Flag / Finding）、或剩余时间不足时确定性自动回落到主模型/基线思考深度；
- * 4. 可经 `FRUIT_ENABLE_ESCALATION=0` 一键关闭，所有升档/回落行为均通过结构化返回值交由 L0 落盘审计。
+ * 设计约束（Small & Sharp + Prefix Cache First + 物理洁净室不变量）：
+ * 1. 仅由 L0 控制面在真实已证实卡点信号下触发（`doom_steer` / `critic_needs_second_opinion` / `post_compaction_stagnation`），
+ *    绝不暴露为 Worker 自由调用的工具（防不可信模型自抬算力烧预算）；
+ * 2. 跨厂商实证结论（Anthropic / OpenAI / DeepSeek / vLLM）：热会话中盘随意切 `thinkingLevel` 会打穿前缀 KV-Cache，
+ *    因此移除单模型向下 `relief_thinking` 降档；有独立强模型时切原地 `set_model` 有界破局窗口（默认 2 次 × 4 轮），
+ *    无独立强模型且基线显式低于 `high` 时允许按配置阶梯升档（基线已是 `high` 时保持静默不动以保护 KV-Cache）；
+ * 3. 可经 `FRUIT_ENABLE_ESCALATION=0` 一键关闭，所有切换与恢复均通过结构化事件交由 L0 落盘审计。
  */
 
 const THINKING_LADDER: readonly PiThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh"];
 
-export type EscalationTriggerReason = "doom_steer" | "critic_needs_second_opinion" | "manual_lead";
+export type EscalationTriggerReason =
+  | "doom_steer"
+  | "critic_needs_second_opinion"
+  | "post_compaction_stagnation"
+  | "manual_lead";
+
+export type EscalationActiveMode = "none" | "model" | "thinking";
 
 export type EscalationAction =
   | {
@@ -51,24 +57,26 @@ export interface InPlaceEscalationOptions {
   primaryModelId: string;
   escalationModelId?: string;
   primaryThinkingLevel?: PiThinkingLevel;
-  /** 主模型是否支持思考深度切换 */
+  /** 主模型是否支持思考模式 */
   primarySupportsReasoning: boolean;
+  /** 主模型是否支持多档 reasoning_effort 连续调节（为 false 时禁止同模型思考阶梯切换，防 DeepSeek 二元协议无效切换） */
+  primarySupportsReasoningEffort?: boolean;
   /** 强模型推荐思考深度（默认 high） */
   escalationThinkingLevel?: PiThinkingLevel;
-  /** 单 Worker 最多允许原地升档次数（默认 2） */
+  /** 单 Worker 最多允许原地向上升档次数（默认 2） */
   maxEscalations?: number;
   /** 每次强模型破局窗口轮次上限（默认 4） */
   modelEscalationTurns?: number;
   /** 每次同模型思考升档轮次上限（默认 3） */
   thinkingEscalationTurns?: number;
-  /** 剩余时间低于该阈值时不触发升档（默认 90s） */
+  /** 剩余时间低于该阈值时不触发向上升档（默认 90s） */
   minRemainingMs?: number;
   /** 环境变量覆写源（默认 process.env） */
   env?: NodeJS.ProcessEnv;
 }
 
 export interface EscalationStatusSnapshot {
-  activeMode: "none" | "model" | "thinking";
+  activeMode: EscalationActiveMode;
   activeRemainingTurns: number;
   escalationsUsed: number;
   maxEscalations: number;
@@ -107,6 +115,7 @@ export class InPlaceEscalationController {
   private readonly primaryThinkingLevel?: PiThinkingLevel;
   private readonly escalationThinkingLevel: PiThinkingLevel;
   private readonly primarySupportsReasoning: boolean;
+  private readonly primarySupportsReasoningEffort: boolean;
   private readonly maxEscalations: number;
   private readonly modelEscalationTurns: number;
   private readonly thinkingEscalationTurns: number;
@@ -114,7 +123,7 @@ export class InPlaceEscalationController {
   private readonly enabled: boolean;
   private readonly allowXHigh: boolean;
 
-  private activeMode: "none" | "model" | "thinking" = "none";
+  private activeMode: EscalationActiveMode = "none";
   private activeRemainingTurns = 0;
   private escalationsUsed = 0;
   private currentModelId: string;
@@ -130,6 +139,7 @@ export class InPlaceEscalationController {
     this.escalationModelId = esc && esc !== this.primaryModelId ? esc : undefined;
     this.primaryThinkingLevel = opts.primaryThinkingLevel;
     this.primarySupportsReasoning = opts.primarySupportsReasoning;
+    this.primarySupportsReasoningEffort = opts.primarySupportsReasoningEffort ?? opts.primarySupportsReasoning;
     this.escalationThinkingLevel = opts.escalationThinkingLevel ?? "high";
     this.maxEscalations = opts.maxEscalations ?? parseBoundedInt(env.FRUIT_ESCALATION_MAX, 2, 0, 6);
     this.modelEscalationTurns = opts.modelEscalationTurns ?? parseBoundedInt(env.FRUIT_ESCALATION_TURNS, 4, 1, 12);
@@ -152,9 +162,10 @@ export class InPlaceEscalationController {
     };
   }
 
-  /** 请求一次有界原地升档：严格按预算、配额和可用高阶档位决定动作，不自行发任何网络或 RPC 调用 */
+  /** 请求一次有界原地升档：严格按预算、配额与模型协议能力决定动作，不自行发任何网络或 RPC 调用 */
   requestEscalation(reason: EscalationTriggerReason, remainingMs: number): EscalationAction {
-    if (!this.enabled || this.maxEscalations <= 0) return { action: "skip", why: "disabled" };
+    if (!this.enabled) return { action: "skip", why: "disabled" };
+    if (this.maxEscalations <= 0) return { action: "skip", why: "disabled" };
     if (this.activeMode !== "none") return { action: "skip", why: "already_escalated" };
     if (this.escalationsUsed >= this.maxEscalations) return { action: "skip", why: "cap_reached" };
     if (remainingMs < this.minRemainingMs) return { action: "skip", why: "low_budget" };
@@ -178,7 +189,7 @@ export class InPlaceEscalationController {
 
     const nextThinking = resolveNextThinkingLevel(
       this.primaryThinkingLevel,
-      this.primarySupportsReasoning,
+      this.primarySupportsReasoning && this.primarySupportsReasoningEffort,
       this.allowXHigh,
     );
     if (nextThinking) {
@@ -202,9 +213,9 @@ export class InPlaceEscalationController {
   /** 若 RPC 切换实际失败，立即回滚状态机，避免消耗配额或残留假激活状态 */
   rollbackFailedEscalation(): void {
     if (this.activeMode === "none") return;
+    this.escalationsUsed = Math.max(0, this.escalationsUsed - 1);
     this.activeMode = "none";
     this.activeRemainingTurns = 0;
-    this.escalationsUsed = Math.max(0, this.escalationsUsed - 1);
     this.currentModelId = this.primaryModelId;
     this.currentThinkingLevel = this.primaryThinkingLevel;
   }
@@ -263,7 +274,7 @@ export type EscalationAuditEvent =
       why: "quota_exhausted" | "objective_progress";
     };
 
-/** 执行一次 L0 受控原地升档（先切模型再设思考深度；RPC 失败立即回滚配额，绝不残留假状态） */
+/** 执行一次 L0 受控原地升档（RPC 失败立即回滚配额，绝不残留假状态） */
 export async function applyInPlaceEscalation(
   worker: EscalatableWorker,
   controller: InPlaceEscalationController,
