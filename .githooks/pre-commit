@@ -32,7 +32,7 @@ while IFS= read -r f; do
     *.py)
       python3 -m py_compile "$f"
       ;;
-    skills/*.md)
+    src/skills/*.md)
       size=$(wc -c < "$f")
       if (( size > 1536 )); then
         echo "ERROR [pre-commit]: $f exceeds 1536 bytes (${size} bytes)" >&2

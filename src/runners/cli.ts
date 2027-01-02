@@ -12,12 +12,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import YAML from "yaml";
 import { createDefaultStrategyHooks } from "../strategy/index.js";
 import { probeToolCapabilities, summarizeMissingTier1Capabilities } from "../strategy/preflight/capabilities.js";
-import { LocalLlmProxy } from "../kernel/llm_proxy.js";
-import { OfflineEgressProxy } from "../kernel/offline_guard.js";
-import { probeOsSandbox } from "../kernel/os_sandbox.js";
-import { resolveCodemodeExtensionPath, resolvePiBinary } from "../kernel/pi_runner.js";
-import { supportsPidNamespace } from "../kernel/process_isolation.js";
-import { supportsSystemdUserScope } from "../kernel/resource_limits.js";
+import { LocalLlmProxy } from "../kernel/llm/llm_proxy.js";
+import { OfflineEgressProxy } from "../kernel/security/offline_guard.js";
+import { probeOsSandbox } from "../kernel/security/os_sandbox.js";
+import { resolveCodemodeExtensionPath, resolvePiBinary } from "../kernel/runtime/pi_runner.js";
+import { supportsPidNamespace } from "../kernel/security/process_isolation.js";
+import { supportsSystemdUserScope } from "../kernel/security/resource_limits.js";
 import {
   MIN_CONTEXT_RESET_TOKENS,
   parseExplicitMaskWatermarkEnv,
@@ -25,13 +25,13 @@ import {
   resolveEffectiveContextWindow,
   resolveEffectiveMaxTokens,
   resolveObservationMaskWatermark,
-} from "../kernel/proxy_helpers.js";
-import { appendRunEvent, formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "../kernel/report.js";
-import { DualTrackScheduler } from "../kernel/scheduler.js";
-import { TSecClient } from "../kernel/tsec_client.js";
-import type { ChallengeDomain, ChallengeRunSummary, ProfileConfig } from "../kernel/types.js";
-import { maskSecret, TerminalUI } from "../kernel/ui.js";
-import { KernelWatchdog } from "../kernel/watchdog.js";
+} from "../kernel/llm/proxy_helpers.js";
+import { appendRunEvent, formatChallengeInspectReport, reconstructSummariesFromRunDir, writeRunSummary } from "../kernel/observability/report.js";
+import { DualTrackScheduler } from "../kernel/runtime/scheduler.js";
+import { createArenaAdapter } from "../arenas/index.js";
+import type { ChallengeDomain, ChallengeRunSummary, ProfileConfig } from "../kernel/core/types.js";
+import { maskSecret, TerminalUI } from "../kernel/observability/ui.js";
+import { KernelWatchdog } from "../kernel/runtime/watchdog.js";
 import {
   extractExplicitHosts,
   extractExplicitTargetsFromText,
@@ -133,15 +133,19 @@ Options:
   --max-concurrency <N>     Override profile maxConcurrency slots
   --orchestration <mode>    Orchestration mode: team (default, Collab V2 full-cap Lead) | deep | waves
   --max-live-workers <N>    Max concurrent teammates per challenge in team mode
-  --base-url <url>          Override BENCHMARK_BASE_URL
-  --token <token>           Override BENCHMARK_TOKEN
+  --arena <id>              Arena adapter id (default: tsecbench; or path to a custom adapter module)
+  --base-url <url>          Override platform base URL (env: BENCHMARK_BASE_URL / FRUIT_ARENA_BASE_URL)
+  --token <token>           Override platform token (env: BENCHMARK_TOKEN / FRUIT_ARENA_TOKEN)
   --offline, --no-internet  Offline evaluation mode: block worker public internet egress (env FRUIT_OFFLINE=true)
   --plain                   Disable ANSI colors & live TTY footer (plain timestamped logs)
   -h, --help                Show this help message
 
 Key Environment Variables (see .env.example):
-  BENCHMARK_BASE_URL        TSecBench platform URL
-  BENCHMARK_TOKEN           Evaluation session token
+  FRUIT_ARENA               Arena adapter id (default: tsecbench); set FRUIT_ARENA_MODULE for a custom contest adapter
+  FRUIT_ARENA_BASE_URL      Generic platform base URL fallback (any adapter)
+  FRUIT_ARENA_TOKEN         Generic platform token fallback (any adapter)
+  BENCHMARK_BASE_URL        TSecBench platform URL (tsecbench adapter)
+  BENCHMARK_TOKEN           Evaluation session token (tsecbench adapter)
   DEEPSEEK_BASE_URL         Primary OpenAI-compatible LLM endpoint
   DEEPSEEK_API_KEY          Primary API key (optional DEEPSEEK_API_KEY_2 for failover)
   DEEPSEEK_MODEL            Override execution model ID
@@ -157,6 +161,18 @@ Examples:
   npm run report -- runs/www
 `;
   process.stdout.write(help.trimStart());
+}
+
+/**
+ * 解析当前赛事平台适配器（`--arena` > `FRUIT_ARENA` > `FRUIT_ARENA_MODULE` > 默认 `tsecbench`）。
+ * 缺凭据时不抛错，由调用方按命令语义决定 warn（doctor）或 fail（run/clean）。
+ */
+async function resolveArena(flags: Record<string, string>) {
+  return createArenaAdapter({
+    id: flags.arena,
+    baseUrl: flags["base-url"],
+    token: flags.token,
+  });
 }
 
 /** 解析 CLI/环境变量编排模式；旧版 `--orchestration lead` 已由 Collab V2 `team` 取代，平滑告警映射避免存量脚本报错 */
@@ -401,29 +417,31 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
     );
   }
 
-  // 5. TSecBench API connectivity & orphan container check
-  const benchUrl = flags["base-url"] || process.env.BENCHMARK_BASE_URL || "";
-  const benchTok = flags.token || process.env.BENCHMARK_TOKEN || "";
-  if (!benchUrl || !benchTok) {
-    warn("BENCHMARK_BASE_URL or BENCHMARK_TOKEN is unset (skipping platform check)");
-  } else {
-    try {
-      const client = new TSecClient({ baseUrl: benchUrl, token: benchTok });
-      const list = await client.listChallenges();
+  // 5. Arena platform API connectivity & orphan container check (adapter-selected; default tsecbench)
+  try {
+    const created = await resolveArena(flags);
+    if (created.missingCredentials) {
+      warn(
+        `${created.baseUrlEnv} or ${created.tokenEnv} is unset (skipping ${created.id} platform check; see --arena / FRUIT_ARENA)`,
+      );
+    } else {
+      const list = await created.adapter.listTasks();
       const solved = list.filter((c) => c.is_completed).length;
       const liveOrphans = list.filter((c) => {
         const st = (c.container_status ?? "").toLowerCase();
         return st === "available" || st === "running" || st === "start_pending";
       });
-      ok(`TSecBench API reachable (${benchUrl}): ${list.length} total, ${solved} solved, ${list.length - solved} remaining`);
+      ok(
+        `Arena[${created.id}] API reachable (${created.baseUrl || created.adapter.getPlatformHost() || "n/a"}): ${list.length} total, ${solved} solved, ${list.length - solved} remaining`,
+      );
       if (liveOrphans.length > 0) {
         warn(
           `${liveOrphans.length} live container(s) currently active: ${liveOrphans.map((c) => c.unique_code).join(", ")} (run 'npm run clean-orphans' for a read-only inventory)`,
         );
       }
-    } catch (err) {
-      fail(`TSecBench API check failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+  } catch (err) {
+    fail(`Arena API check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   // 6. Packaging hygiene
@@ -437,14 +455,16 @@ async function runDoctor(flags: Record<string, string>): Promise<void> {
 }
 
 async function runCleanOrphans(flags: Record<string, string>): Promise<void> {
-  const baseUrl = flags["base-url"] || process.env.BENCHMARK_BASE_URL || "";
-  const token = flags.token || process.env.BENCHMARK_TOKEN || "";
-  if (!baseUrl || !token) {
-    console.error("Missing BENCHMARK_BASE_URL or BENCHMARK_TOKEN (--base-url / --token)");
+  const created = await resolveArena(flags);
+  if (created.missingCredentials) {
+    console.error(`Missing ${created.baseUrlEnv} or ${created.tokenEnv} (--base-url / --token)`);
     process.exit(1);
   }
-  const client = new TSecClient({ baseUrl, token });
-  const candidates = await client.listCleanupCandidates();
+  if (!created.adapter.listCleanupCandidates) {
+    console.log(`Arena[${created.id}](${created.adapter.name}) does not support read-only cleanup inventory; nothing to list.`);
+    return;
+  }
+  const candidates = await created.adapter.listCleanupCandidates();
   console.log(`Read-only inventory: ${candidates.length} candidate(s); no containers closed.`);
   for (const code of candidates) {
     console.log(`Skipped ${JSON.stringify(code)}: ownership unknown; verify manually.`);
@@ -784,10 +804,9 @@ async function main(): Promise<void> {
     profile.offline = true;
   }
 
-  const baseUrl = args["base-url"] || process.env.BENCHMARK_BASE_URL || "";
-  const token = args.token || process.env.BENCHMARK_TOKEN || "";
-  if (!baseUrl || !token) {
-    console.error("Missing BENCHMARK_BASE_URL or BENCHMARK_TOKEN (--base-url / --token)");
+  const createdArena = await resolveArena(args);
+  if (createdArena.missingCredentials) {
+    console.error(`Missing ${createdArena.baseUrlEnv} or ${createdArena.tokenEnv} (--base-url / --token)`);
     process.exit(1);
   }
 
@@ -816,7 +835,7 @@ async function main(): Promise<void> {
     }
   }
 
-  const client = new TSecClient({ baseUrl, token });
+  const { adapter } = createdArena;
   const proxy = createLocalProxyFromEnv(profile, apiKeys);
 
   const ui = new TerminalUI({
@@ -892,7 +911,7 @@ async function main(): Promise<void> {
     });
   };
 
-  const watchdog = new KernelWatchdog(client, {
+  const watchdog = new KernelWatchdog(adapter, {
     onShutdownStart: () => {
       ui.logEvent("WARN", "signal", "Graceful shutdown requested — stopping workers & closing containers...");
     },
@@ -904,13 +923,7 @@ async function main(): Promise<void> {
   watchdog.installSignalHandlers();
 
   await proxy.start();
-  const benchmarkHost = (() => {
-    try {
-      return new URL(client.baseUrl).hostname;
-    } catch {
-      return undefined;
-    }
-  })();
+  const benchmarkHost = adapter.getPlatformHost();
 
   let offlineGuard: OfflineEgressProxy | null = null;
   let offlineProxyPort: number | undefined;
@@ -952,7 +965,7 @@ async function main(): Promise<void> {
     offline: Boolean(profile.offline),
     runsDir,
     upstreamBaseUrl: proxy.getUpstreamBaseUrl(),
-    benchmarkBaseUrl: client.baseUrl,
+    benchmarkBaseUrl: createdArena.baseUrl || adapter.baseUrl || adapter.getPlatformHost() || "",
     resumedCount: skipCodes.size,
     contextWindow: effectiveContextWindow,
     contextResetTokens: profile.contextResetTokens,
@@ -962,7 +975,7 @@ async function main(): Promise<void> {
   try {
     const scheduler = new DualTrackScheduler({
       runId: runInstanceId,
-      client,
+      adapter,
       proxy,
       watchdog,
       profile,

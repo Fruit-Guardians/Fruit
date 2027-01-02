@@ -4,9 +4,10 @@ dist/
 dist-server/
 *.tsbuildinfo
 
-# Runtime & benchmark artifacts
+# Runtime & benchmark artifacts & local-only notes
 runs/
 .studio/
+.local/
 .local-xbow/
 .pinwhy/
 *.tar.gz

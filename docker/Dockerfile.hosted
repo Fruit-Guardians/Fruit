@@ -69,8 +69,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /root/.cache
 
 # 3c. 补齐 config/tools.yaml 中声明的 Tier 1 跨架构离线知识库/识别/仿真引擎（增量小且远在 3GB 红线内）
+# 并安装反序列化 gadget 工具链：phpggc（PHP 反序列化链生成）+ mono + ysoserial.net（.NET 反序列化 Payload 生成）
+# 说明：ysoserial.net 是 .NET Framework 4.x 程序，Linux 下用 mono 运行；常见 ViewState/BinaryFormatter 生成
+# 需带 `--minify --ust` 走纯 JSON 模板路径，否则 mono 缺 WPF 程序集会抛异常。使用 mono-complete 是为了
+# 一次装齐 System.Web/System.Xml 等程序集，避免 gadget 运行时缺程序集报错。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    php-cli \
+    php-cli mono-complete unzip \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://github.com/ambionics/phpggc/archive/refs/heads/master.tar.gz -o /tmp/phpggc.tar.gz \
     && mkdir -p /opt/phpggc \
@@ -79,6 +83,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -sf /opt/phpggc/phpggc /usr/local/bin/phpggc \
     && python3 -m pip install --no-cache-dir --break-system-packages --retries 5 --timeout 60 \
     badsecrets ddddocr unicorn scapy rarfile websocket-client \
+    && curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://github.com/pwntester/ysoserial.net/releases/download/v1.36/ysoserial-1dba9c4416ba6e79b6b262b758fa75e2ee9008e9.zip -o /tmp/ysoserial.net.zip \
+    && mkdir -p /opt/ysoserial.net && unzip -qo /tmp/ysoserial.net.zip -d /opt/ysoserial.net \
+    && printf '#!/bin/sh\nexec mono /opt/ysoserial.net/Release/ysoserial.exe "$@"\n' > /usr/local/bin/ysoserial.net \
+    && chmod +x /usr/local/bin/ysoserial.net && ln -sf /usr/local/bin/ysoserial.net /usr/local/bin/ysoserial.exe \
     && rm -rf /tmp/* /root/.cache
 
 # 4. Non-root user for Hosted sandbox compliance
@@ -93,10 +101,8 @@ COPY --chown=fruit:fruit package.json package-lock.json tsconfig.json ./
 RUN npm ci --include=dev && npm cache clean --force
 
 COPY --chown=fruit:fruit src ./src
-COPY --chown=fruit:fruit vendor/pinwhy-core ./vendor/pinwhy-core
-COPY --chown=fruit:fruit skills ./skills
 COPY --chown=fruit:fruit config ./config
-COPY --chown=fruit:fruit tools /opt/tools
+COPY --chown=fruit:fruit src/tools /opt/tools
 COPY --chown=fruit:fruit docker/entrypoint.sh /app/entrypoint.sh
 
 RUN npm run build \

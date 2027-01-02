@@ -60,13 +60,13 @@ flowchart TB
 
 | 模块路径 | 层级 | 职责边界 |
 | :--- | :--- | :--- |
-| `src/kernel/collab_mailbox.ts` | Kernel | 持久化双向信箱（`mailbox.jsonl`，按接收者逐条确认 `deliveredSeqs` 避免非连续 `steer` 丢消息）、`team`/`clean` 路由策略与规范化路径隔离守卫（`isCleanIsolatedPath`）、聊天风暴限流 |
-| `src/kernel/collab_tasks.ts` | Kernel | 共享 DAG 任务板（无内存影子表，完全投影自 Pinwhy `intent` 单一事实源）、`blocked_by` 依赖强制校验与任务归属/字段级 L0 权限校验 |
-| `src/kernel/collab_context.ts` | Kernel | Collab V2 契约类型、批量 `spawn` 入参规整（`normalizeSpawnSpecs`）、心跳静默卡死检测（`collectStalledRunningMembers`）、接力花名册格式化（`formatRelayTeamRosterBlock`）、干净分叉快照裁剪（`prepareCleanForkSnapshot`）与 4 锚点队友/分叉提示词组装 |
-| `src/kernel/collab_ipc.ts` | Kernel | `CollabEventBus` 事件队列/等待器、分页响应组装（`buildWaitEventsResponse`）与 `/internal/collab/*` 角色鉴权路由（物理锁死 Depth=1） |
-| `src/kernel/collab_runtime.ts` | Kernel | 热保活进程池（`running`/`idle`/`closed`）、原子容量准入锁（`withCapacityLock` + 同步槽位预留）、两阶段真正并发扇出（`spawnMembers`）、单调 LRU 回收与满槽唤醒队列、透明 `--session` 恢复、在途启停追踪（`inFlightLaunches`） |
-| `src/kernel/pi_runner.ts` | Kernel | 扩展 `PiRpcWorker` 支持 `sessionDir` / `forkFromSessionPath` / `resumeSessionPath`（原生 `--session-dir`、`--fork` 与 `--session`）、采集 `get_state.sessionFile`、支持按 `collabRole: "lead" | "member"` 与物理只读成员 `readOnly: true` 精确裁剪工具面与扩展链 |
-| `src/kernel/llm_proxy.ts` | Kernel | 在 `/internal/collab/*` 暴露经 `x-fruit-worker-token` 鉴权的协作路由，将请求转发给注册在 Worker 上下文上的 `onCollab` 处理器 |
+| `src/kernel/collab/collab_mailbox.ts` | Kernel | 持久化双向信箱（`mailbox.jsonl`，按接收者逐条确认 `deliveredSeqs` 避免非连续 `steer` 丢消息）、`team`/`clean` 路由策略与规范化路径隔离守卫（`isCleanIsolatedPath`）、聊天风暴限流 |
+| `src/kernel/collab/collab_tasks.ts` | Kernel | 共享 DAG 任务板（无内存影子表，完全投影自 Pinwhy `intent` 单一事实源）、`blocked_by` 依赖强制校验与任务归属/字段级 L0 权限校验 |
+| `src/kernel/collab/collab_context.ts` | Kernel | Collab V2 契约类型、批量 `spawn` 入参规整（`normalizeSpawnSpecs`）、心跳静默卡死检测（`collectStalledRunningMembers`）、接力花名册格式化（`formatRelayTeamRosterBlock`）、干净分叉快照裁剪（`prepareCleanForkSnapshot`）与 4 锚点队友/分叉提示词组装 |
+| `src/kernel/collab/collab_ipc.ts` | Kernel | `CollabEventBus` 事件队列/等待器、分页响应组装（`buildWaitEventsResponse`）与 `/internal/collab/*` 角色鉴权路由（物理锁死 Depth=1） |
+| `src/kernel/collab/collab_runtime.ts` | Kernel | 热保活进程池（`running`/`idle`/`closed`）、原子容量准入锁（`withCapacityLock` + 同步槽位预留）、两阶段真正并发扇出（`spawnMembers`）、单调 LRU 回收与满槽唤醒队列、透明 `--session` 恢复、在途启停追踪（`inFlightLaunches`） |
+| `src/kernel/runtime/pi_runner.ts` | Kernel | 扩展 `PiRpcWorker` 支持 `sessionDir` / `forkFromSessionPath` / `resumeSessionPath`（原生 `--session-dir`、`--fork` 与 `--session`）、采集 `get_state.sessionFile`、支持按 `collabRole: "lead" | "member"` 与物理只读成员 `readOnly: true` 精确裁剪工具面与扩展链 |
+| `src/kernel/llm/llm_proxy.ts` | Kernel | 在 `/internal/collab/*` 暴露经 `x-fruit-worker-token` 鉴权的协作路由，将请求转发给注册在 Worker 上下文上的 `onCollab` 处理器 |
 | `src/pi-extensions/team-collab.ts` | Extension | 仅挂载于 Team Lead 进程：注册 6 个团队编排工具，并在 Lead 自身任意 `tool_result` 尾部被动投递未读 `<team_inbox>` |
 | `src/pi-extensions/team-member.ts` | Extension | 仅挂载于 Teammate 进程：注册 `send_message`（与 `mode="team"` 专属 `team_tasks`），并在 `tool_result` 尾部被动投递未读 `<team_inbox>` |
 | `src/strategy/team.ts` | Strategy | `runTeamOrchestrator`：构造全能型 Pi Lead 的初始任务上下文、Pass 2 纯净重置交接（含跨 Epoch 主机规范化）、650k 窗口续航、纯事实 `[Budget]` 团队态尾注、按工作量节律触发的稀疏 Critic 编排，以及「Lead 停下但后台队友仍在跑」时的自动事件唤醒循环 |
@@ -166,7 +166,7 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
   - `blocked_by?: string[]`（前置依赖任务 ID 列表；只要存在未 `done` 的前置依赖，对外视图自动计算为 `blocked`）；
   - `claimable?: boolean`（**默认 `false`**，避免探索型任务在前提已变时被队友盲目抢单；仅当 Lead 显式标记 `claimable: true` 时，`mode="team"` 队友可通过 `team_tasks(action="claim")` 自动认领下一个未阻塞任务）；
   - `result_summary?: string`、`evidence_paths?: string[]`。
-- **纯粹 Pinwhy 单一事实源与跨 Pass 权限主体（`src/kernel/collab_tasks.ts`）**：无任何内存影子表，所有创建/认领/更新直接通过 `addNode` / `patchNode` 持久化到 `.pinwhy/events.jsonl` 的 `intent` 节点；同时持久化显示别名 `owner`（如 `w1`）与跨 Pass 唯一权限主体 `owner_principal`（如 `s1-p1-w1`），新 Pass 复用 `w1` 别名绝不会越权修改前 Pass 的旧任务；`mailbox.jsonl` 启动时同样继承磁盘最大序号确保全局单调不重复。
+- **纯粹 Pinwhy 单一事实源与跨 Pass 权限主体（`src/kernel/collab/collab_tasks.ts`）**：无任何内存影子表，所有创建/认领/更新直接通过 `addNode` / `patchNode` 持久化到 `.pinwhy/events.jsonl` 的 `intent` 节点；同时持久化显示别名 `owner`（如 `w1`）与跨 Pass 唯一权限主体 `owner_principal`（如 `s1-p1-w1`），新 Pass 复用 `w1` 别名绝不会越权修改前 Pass 的旧任务；`mailbox.jsonl` 启动时同样继承磁盘最大序号确保全局单调不重复。
 - **DAG 阻断与权限边界**：创建时显式拒绝不存在的 `blocked_by` 依赖 ID；只要存在未 `done` 的前置依赖，对外状态恒为 `blocked` 且禁止流转为 `in_progress` 或 `done`；已预分配 `owner` 的任务解除阻塞后不会被其他成员 `claim` 抢领；握手期间若任务重新阻塞导致绑定失败，L0 立刻清理新进程并如实返回错误；`update` 在 L0 强制校验 `owner_principal === senderPrincipal` 且禁止非 Lead 篡改 `owner` / `claimable`。
 - **自动解锁通知**：当某个任务被更新为 `done` 且导致下游任务全部前置依赖满足时，L0 向 Lead 推送 `task_unblocked` 事件。
 

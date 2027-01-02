@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-27
-- **代码锚点**：`src/kernel/state_store.ts`、`src/kernel/evidence_gate.ts`、`src/kernel/snapshot_renderer.ts`、`src/kernel/mission_accounting.ts`
+- **代码锚点**：`src/kernel/state/state_store.ts`、`src/kernel/state/evidence_gate.ts`、`src/kernel/state/snapshot_renderer.ts`、`src/kernel/accounting/mission_accounting.ts`
 - **验证测试**：`tests/harness_invariants.test.ts`（`P1-2`、`P1-3`、`P1-5`、`P1-8`、`P1-9`）、`tests/state_and_graph.test.ts`、`tests/mission_runner.test.ts`
 
 ## 背景（Context）
@@ -12,7 +12,7 @@
 3. 冷热分区从根 `goal` 出发，导致无关历史冷节点全部被加热挤爆快照预算（[PM-003](../postmortems/003-epoch-ip-drift-and-cold-graph-overheating.md)）。
 
 ## 决策（Decision）
-1. **双投影单一事实源（L0 独占写入）**：因果图谱与原生 `intent` 任务统一存离线 `vendor/pinwhy-core`（`.pinwhy/events.jsonl`）；结构化硬资产（Epoch 靶机、服务、去噪凭据、单调 `pivots`、Flag）统一存 `assets.json`，禁止平行状态文件。
+1. **双投影单一事实源（L0 独占写入）**：因果图谱与原生 `intent` 任务统一存离线 `src/vendor/pinwhy-core`（`.pinwhy/events.jsonl`）；结构化硬资产（Epoch 靶机、服务、去噪凭据、单调 `pivots`、Flag）统一存 `assets.json`，禁止平行状态文件。
 2. **统一证据门禁（`evidence_gate.ts`）**：所有 `confirmed`/`dead`/`refuted`/`reproduced` 写入必须携带可核验 `evidence_artifact`，否则降级 `hypothesis(open, suspected)`；Reasoner 关停假设必须走 `retireHypothesis()`；过滤 `SIGTERM`/流截断等框架元噪声。
 3. **Cold-Graph 冷热分区 + 跨 Epoch 精确改写**：仅从活跃 `intent`/`finding` 沿依赖边上溯标记 `HOT`；重开容器换 IP 时按边界精确改写旧地址。
 4. **双维度解耦**：拆分 `goalScore`（客观 Flag/里程碑/立足点/凭据/验证主机，排除 `pocs`）与 `knowledgeScore`（事实/端点），Waves 下由文件探索型 Judge Reasoner 自主核验一手文件输出 `progress_verdict`。

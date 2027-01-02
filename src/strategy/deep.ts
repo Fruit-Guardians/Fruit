@@ -7,11 +7,11 @@
  * - Pass 2 执行「纯净视角重置」：绝不灌入 Pass 1 失败叙事与未验证假设，仅挂载当前 Epoch 客观环境、已验基建与已收 Flag 账本，打破确认偏误。
  */
 import path from "node:path";
-import { collectObjectivePassArtifacts, exportWorkerTraceArtifact } from "../kernel/evidence_index.js";
-import { listSharedPtySessions } from "../kernel/pty_tool.js";
-import type { ChallengeStateStore } from "../kernel/state_store.js";
-import type { Challenge, DeepSessionContext, DeepSessionResult, PreflightResult } from "../kernel/types.js";
-import { isFlagGoalComplete } from "../kernel/utils.js";
+import { collectObjectivePassArtifacts, exportWorkerTraceArtifact } from "../kernel/state/evidence_index.js";
+import { listSharedPtySessions } from "../kernel/runtime/pty_tool.js";
+import type { ChallengeStateStore } from "../kernel/state/state_store.js";
+import type { Challenge, DeepSessionContext, DeepSessionResult, PreflightResult } from "../kernel/core/types.js";
+import { isFlagGoalComplete } from "../kernel/core/utils.js";
 
 const MAX_DEEP_SEGMENTS = 3;
 const DEEP_WORKER_MAX_TURNS = 200;

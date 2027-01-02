@@ -5,42 +5,42 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { replay as replayPinwhy } from "../vendor/pinwhy-core/lib/core.js";
+import { replay as replayPinwhy } from "../src/vendor/pinwhy-core/lib/core.js";
 import {
   CollabMailbox,
   formatTeamInboxBlock,
   isHarnessInternalRef,
   SharedTaskBoard,
-} from "../src/kernel/collab_mailbox.js";
-import { createWorkerIpcCallbacks } from "../src/kernel/challenge_ipc.js";
+} from "../src/kernel/collab/collab_mailbox.js";
+import { createWorkerIpcCallbacks } from "../src/kernel/collab/challenge_ipc.js";
 import {
   buildTeammateInitialPrompt,
   CollabRuntime,
   prepareCleanForkSnapshot,
-} from "../src/kernel/collab_runtime.js";
-import { withBoundedTimeout } from "../src/kernel/collab_ipc.js";
-import { buildChallengeFileIndex } from "../src/kernel/evidence_index.js";
-import { AttemptLease } from "../src/kernel/lifecycle.js";
-import { LocalLlmProxy, resolveObservationMaskWatermark } from "../src/kernel/llm_proxy.js";
-import { PiRpcWorker, resolveWorkerRuntimeSpec } from "../src/kernel/pi_runner.js";
+} from "../src/kernel/collab/collab_runtime.js";
+import { withBoundedTimeout } from "../src/kernel/collab/collab_ipc.js";
+import { buildChallengeFileIndex } from "../src/kernel/state/evidence_index.js";
+import { AttemptLease } from "../src/kernel/runtime/lifecycle.js";
+import { LocalLlmProxy, resolveObservationMaskWatermark } from "../src/kernel/llm/llm_proxy.js";
+import { PiRpcWorker, resolveWorkerRuntimeSpec } from "../src/kernel/runtime/pi_runner.js";
 import {
   appendRunEvent,
   buildRunDiagnostics,
   formatChallengeInspectReport,
   formatRunDiagnosticsMarkdown,
   writeRunSummary,
-} from "../src/kernel/report.js";
-import { DualTrackScheduler } from "../src/kernel/scheduler.js";
+} from "../src/kernel/observability/report.js";
+import { DualTrackScheduler } from "../src/kernel/runtime/scheduler.js";
 import {
   checkCommandScope,
   isHarnessInternalPath,
   isPeerWorkerWritePath,
-} from "../src/kernel/scope_policy.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import { canonicalizePriorEpochText } from "../src/kernel/snapshot_renderer.js";
-import { TSecClient } from "../src/kernel/tsec_client.js";
-import type { Challenge } from "../src/kernel/types.js";
-import { KernelWatchdog } from "../src/kernel/watchdog.js";
+} from "../src/kernel/security/scope_policy.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import { canonicalizePriorEpochText } from "../src/kernel/state/snapshot_renderer.js";
+import { TSecClient } from "../src/arenas/tsecbench.js";
+import type { Challenge } from "../src/kernel/core/types.js";
+import { KernelWatchdog } from "../src/kernel/runtime/watchdog.js";
 import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import outputAndPacing, { resolveNextArtifactStepOffset } from "../src/pi-extensions/output-and-pacing.js";
 import {

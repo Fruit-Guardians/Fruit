@@ -5,16 +5,16 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { classifyWarmConcludeOutcome } from "../src/kernel/attempt_control.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { classifyWarmConcludeOutcome } from "../src/kernel/runtime/attempt_control.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
 import {
   appendRunEvent,
   buildRunDiagnostics,
   formatChallengeInspectReport,
   writeRunSummary,
-} from "../src/kernel/report.js";
-import { transformNonStreamingCompletion } from "../src/kernel/sse_bridge.js";
-import type { ChallengeRunSummary } from "../src/kernel/types.js";
+} from "../src/kernel/observability/report.js";
+import { transformNonStreamingCompletion } from "../src/kernel/llm/sse_bridge.js";
+import type { ChallengeRunSummary } from "../src/kernel/core/types.js";
 
 test("LocalLlmProxy persists finish_reason and pass on SSE and non-streaming responses without altering payload", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fruit-diag-proxy-"));

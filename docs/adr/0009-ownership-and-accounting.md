@@ -2,7 +2,7 @@
 
 - 状态：Accepted
 - 背景：[PM-007](../postmortems/007-cross-run-cleanup.md)。账户列表是可见性范围，不是所有权清单；同一目录可能包含多次运行。
-- 代码：`tsec_client.ts`、`lifecycle.ts`、`scheduler.ts`、`run_accounting.ts`。回归：[collab_accounting.test.ts](../../tests/collab_accounting.test.ts)。
+- 代码：`src/arenas/tsecbench.ts`、`lifecycle.ts`、`scheduler.ts`、`run_accounting.ts`。回归：[collab_accounting.test.ts](../../tests/collab_accounting.test.ts)。
 
 ## 决策
 

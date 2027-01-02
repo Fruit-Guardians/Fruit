@@ -4,18 +4,18 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import type { AddressInfo } from "node:net";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { PiRpcWorker } from "../src/kernel/pi_runner.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { PiRpcWorker } from "../src/kernel/runtime/pi_runner.js";
 import {
   executePtyAction,
   killPtyServer,
   killSharedPtyServer,
   sharedTmuxSocketName,
   tmuxSocketName,
-} from "../src/kernel/pty_tool.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import { TSecClient } from "../src/kernel/tsec_client.js";
-import { isSensitiveEnvKey, stripSensitiveEnv } from "../src/kernel/utils.js";
+} from "../src/kernel/runtime/pty_tool.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import { TSecClient } from "../src/arenas/tsecbench.js";
+import { isSensitiveEnvKey, stripSensitiveEnv } from "../src/kernel/core/utils.js";
 import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
 import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import flagSniffer, {

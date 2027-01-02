@@ -16,30 +16,30 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
 import {
   AttemptLease,
   mapExitReasonToTerminationReason,
   resolveObjectiveResult,
   type StoppableWorker,
-} from "../src/kernel/lifecycle.js";
+} from "../src/kernel/runtime/lifecycle.js";
 import {
   mergeAttemptWithPriorFailures,
   mergeFailedAttemptsSummary,
-} from "../src/kernel/mission_accounting.js";
+} from "../src/kernel/accounting/mission_accounting.js";
 import {
   PiRpcWorker,
   resolveWorkerRuntimeSpec,
   writeIsolatedModelsJson,
-} from "../src/kernel/pi_runner.js";
-import ptyTool from "../src/kernel/pty_tool.js";
-import { appendRunEvent, reconstructSummariesFromRunDir } from "../src/kernel/report.js";
-import { DualTrackScheduler } from "../src/kernel/scheduler.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import { TSecClient } from "../src/kernel/tsec_client.js";
-import type { Challenge, ChallengeDomain, ChallengeRunSummary } from "../src/kernel/types.js";
-import { KernelWatchdog } from "../src/kernel/watchdog.js";
-import { buildStage1InitialPrompt, buildWaveExplorerPrompt } from "../src/kernel/wave_context.js";
+} from "../src/kernel/runtime/pi_runner.js";
+import ptyTool from "../src/kernel/runtime/pty_tool.js";
+import { appendRunEvent, reconstructSummariesFromRunDir } from "../src/kernel/observability/report.js";
+import { DualTrackScheduler } from "../src/kernel/runtime/scheduler.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import { TSecClient } from "../src/arenas/tsecbench.js";
+import type { Challenge, ChallengeDomain, ChallengeRunSummary } from "../src/kernel/core/types.js";
+import { KernelWatchdog } from "../src/kernel/runtime/watchdog.js";
+import { buildStage1InitialPrompt, buildWaveExplorerPrompt } from "../src/kernel/runtime/wave_context.js";
 import flagSniffer from "../src/pi-extensions/flag-sniffer.js";
 import subagentDelegate from "../src/pi-extensions/subagent-delegate.js";
 import { buildMissionSystemPrompt, buildMissionTeamLeadSystemPrompt } from "../src/strategy/mission_prompt.js";

@@ -1,6 +1,6 @@
 # PM-005：控制面状态语义混淆、跨轮丢时与证据门禁旁路
 
-- **涉及模块**：[scheduler.ts](../../src/kernel/scheduler.ts)、[challenge_ipc.ts](../../src/kernel/challenge_ipc.ts)、[state_store.ts](../../src/kernel/state_store.ts)、[report.ts](../../src/kernel/report.ts)、[diagnostics.ts](../../src/kernel/diagnostics.ts)、[reasoner.ts](../../src/strategy/reasoner.ts)、[sse_bridge.ts](../../src/kernel/sse_bridge.ts)、[llm_proxy.ts](../../src/kernel/llm_proxy.ts)
+- **涉及模块**：[scheduler.ts](../../src/kernel/runtime/scheduler.ts)、[challenge_ipc.ts](../../src/kernel/collab/challenge_ipc.ts)、[state_store.ts](../../src/kernel/state/state_store.ts)、[report.ts](../../src/kernel/observability/report.ts)、[diagnostics.ts](../../src/kernel/observability/diagnostics.ts)、[reasoner.ts](../../src/strategy/reasoner.ts)、[sse_bridge.ts](../../src/kernel/llm/sse_bridge.ts)、[llm_proxy.ts](../../src/kernel/llm/llm_proxy.ts)
 - **回归测试**：[harness_invariants.test.ts](../../tests/harness_invariants.test.ts)、[diagnostics_telemetry.test.ts](../../tests/diagnostics_telemetry.test.ts)
 
 ## 现象

@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-27
-- **代码锚点**：`src/strategy/conclude.ts`、`src/kernel/scheduler.ts`、`src/kernel/lifecycle.ts`、`src/kernel/worker_pool.ts`
+- **代码锚点**：`src/strategy/conclude.ts`、`src/kernel/runtime/scheduler.ts`、`src/kernel/runtime/lifecycle.ts`、`src/kernel/worker_pool.ts`
 - **验证测试**：`tests/harness_invariants.test.ts`（`P1-4`、`P1-11`、`P1-13`）、`tests/phase0_baseline_contract.test.ts`（三维终态与 `AttemptLease`）
 
 ## 背景（Context）

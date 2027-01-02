@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-28
-- **代码锚点**：`src/kernel/collab_mailbox.ts`、`src/kernel/collab_tasks.ts`、`src/kernel/collab_context.ts`、`src/kernel/collab_ipc.ts`、`src/kernel/collab_runtime.ts`、`src/pi-extensions/team-collab.ts`、`src/pi-extensions/team-member.ts`、`src/strategy/team.ts`、`src/kernel/pi_runner.ts`
+- **代码锚点**：`src/kernel/collab/collab_mailbox.ts`、`src/kernel/collab/collab_tasks.ts`、`src/kernel/collab/collab_context.ts`、`src/kernel/collab/collab_ipc.ts`、`src/kernel/collab/collab_runtime.ts`、`src/pi-extensions/team-collab.ts`、`src/pi-extensions/team-member.ts`、`src/strategy/team.ts`、`src/kernel/runtime/pi_runner.ts`
 - **架构文档**：[docs/learn/agent-collaboration.md](../learn/agent-collaboration.md)
 - **验证测试**：`tests/collab_v2.test.ts`
 

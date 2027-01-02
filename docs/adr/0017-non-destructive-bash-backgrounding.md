@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2027-01-02
-- **代码锚点**：`src/kernel/bg_jobs.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/pi-extensions/common.ts`
+- **代码锚点**：`src/kernel/runtime/bg_jobs.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/pi-extensions/common.ts`
 - **验证测试**：`tests/bash_background.test.ts`
 
 ## 背景（Context）
@@ -16,7 +16,7 @@
 ## 决策（Decision）
 
 1. **零新增工具，原位增强 `bash`（小而精）**：
-   - 在 `src/kernel/bg_jobs.ts` 实现零第三方依赖的 `BackgroundJobManager`，通过 `env-and-scope-guard.ts` 原位复写内置 `bash` 工具，仅增加 1 个可选布尔参数 `background?: boolean`；绝不新增 `bash_status` / `bash_output` / `bash_kill` 等多余工具 Schema 膨胀工具面。
+   - 在 `src/kernel/runtime/bg_jobs.ts` 实现零第三方依赖的 `BackgroundJobManager`，通过 `env-and-scope-guard.ts` 原位复写内置 `bash` 工具，仅增加 1 个可选布尔参数 `background?: boolean`；绝不新增 `bash_status` / `bash_output` / `bash_kill` 等多余工具 Schema 膨胀工具面。
 2. **非破坏性前台转后台（按意图区分探活与长任务）**：
    - **默认超时（45s，支持 `FRUIT_BASH_FG_TIMEOUT_SEC` 覆写）或显式 `timeout >= 30s`（前台等待封顶 180s）**：到期**绝不杀进程**，而是暂停管道 → 无损刷盘并搬迁前段输出至 `workers/<wid>/bg_jobs/bg_<N>.log` → 持续通过同步 fd 追加写入后段输出 → 立即返回 `[BACKGROUNDED]`（含 `job_id`、`pid`、`bg_jobs/bg_<N>.log` 路径与最后 30 行预览）；
    - **显式短探活（`timeout < 30s` 且非 `background=true`）**：保留原语义，到期强杀进程组，避免 `curl`/`nc` 等快探针残留；

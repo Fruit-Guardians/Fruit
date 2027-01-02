@@ -4,9 +4,9 @@
  * - 严格区分三维度结果：执行状态（ExecutionState）、停止原因（TerminationReason）与安全评估结论（MissionAssessmentOutcome），
  *   明确「未发现漏洞 != 任务失败」「发现单个漏洞 != 评估自动完成」。
  */
-import type { ExecutionState, ReleaseStatus, TerminationReason } from "../../kernel/lifecycle.js";
-import type { EnvironmentConstraints } from "../../kernel/scope_policy.js";
-import type { ChallengeDomain } from "../../kernel/types.js";
+import type { ExecutionState, ReleaseStatus, TerminationReason } from "../../kernel/runtime/lifecycle.js";
+import type { EnvironmentConstraints } from "../../kernel/security/scope_policy.js";
+import type { ChallengeDomain } from "../../kernel/core/types.js";
 
 export type FindingSeverity = "critical" | "high" | "medium" | "low" | "info";
 export type FindingConfidence = "reproduced" | "confirmed" | "static-confirmed" | "suspected";

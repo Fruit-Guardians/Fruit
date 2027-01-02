@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
-import { patchNode, replay } from "../../vendor/pinwhy-core/lib/core.js";
+import { patchNode, replay } from "../../src/vendor/pinwhy-core/lib/core.js";
 import {
   buildChallengeFileIndex,
   judgeGrepFiles,
   judgeListDir,
   judgeReadFile,
-} from "../kernel/evidence_index.js";
-import type { ChallengeStateStore } from "../kernel/state_store.js";
+} from "../kernel/state/evidence_index.js";
+import type { ChallengeStateStore } from "../kernel/state/state_store.js";
 import type {
   Challenge,
   DelegateContextMode,
@@ -15,9 +15,9 @@ import type {
   ReasonDecision,
   ReasonIntentSpec,
   ReasonRunMeta,
-} from "../kernel/types.js";
-import { isFlagGoalComplete, sleep } from "../kernel/utils.js";
-import { normalizeFailureClass } from "../kernel/evidence_gate.js";
+} from "../kernel/core/types.js";
+import { isFlagGoalComplete, sleep } from "../kernel/core/utils.js";
+import { normalizeFailureClass } from "../kernel/state/evidence_gate.js";
 
 const MAX_JUDGE_INSPECT_ROUNDS = 5;
 

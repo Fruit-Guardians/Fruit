@@ -8,11 +8,11 @@
 
 | 命令 | 支持参数 | 用途 |
 | :--- | :--- | :--- |
-| `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <team\|deep\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--base-url <url>` `--token <tok>` `--offline` / `--no-internet` `--plain` | 运行评测批次（默认 `balanced` + Collab V2 `team` 全能型 Lead，可选 `deep` / `waves`；旧 `--orchestration lead` 自动告警映射至 `team`；`--offline` 严格禁止 Worker 出公网） |
+| `npm start -- [opts]` | `--profile <eco\|balanced\|max\|debug>` `--orchestration <team\|deep\|waves>` `--max-live-workers <N>` `--max-concurrency <N>` `--only <c1,c2>` `--resume <runs/id>` `--run-id <id>` `--runs-dir <dir>` `--arena <id>` `--base-url <url>` `--token <tok>` `--offline` / `--no-internet` `--plain` | 运行评测批次（默认 `balanced` + Collab V2 `team` 全能型 Lead，可选 `deep` / `waves`；旧 `--orchestration lead` 自动告警映射至 `team`；`--offline` 严格禁止 Worker 出公网）；`--arena` 选择赛事平台适配器（默认 `tsecbench`，可传 `src/arenas/` 内置 id 或外部适配器模块路径，见 [Arena Adapters Guide](../guides/arena-adapters.md)） |
 | `npm run mission -- [opts]` | `--target <u1,u2>` `--repo <path>` `--goal "<text>"` `--domain <name>` `--orchestration <team\|deep\|waves>` `--max-live-workers <N>` `--allow-host <h1,h2>` `--deny-host <h1,h2>` `--budget-sec <N>` `--max-waves <N>` `--allow-private-gateways` `--offline` `--profile <name>` `--run-id <id>` `--runs-dir <dir>` `--mission-id <id>` | 脱离评测平台的自主安全评估（显式 Fail-Closed 作用域，默认 `team`，兼容 `deep` / `waves`） |
 | `npm run ask -- [opts]` | `--question "<text>"` `--model <id>` `--profile <name>`，或通过 stdin 传入 JSON `{ question, history?, contextSummary?, model? }` | 零工具纯只读分析通道（供 CLI 与 Studio Chat 调用） |
-| `npm run doctor` | `[--base-url <url>] [--token <tok>] [--plain]` | 起跑前体检（Node 22、Pi/codemode、tmux、基于 `config/tools.yaml` 的实测工具链/同名冲突/Tier 1 缺口、OS 沙箱、LLM 与平台连通性） |
-| `npm run clean-orphans` | `[--base-url <url>] [--token <tok>]` | 只读列出活跃/启动中候选及跳过原因；不发送关闭请求 |
+| `npm run doctor` | `[--arena <id>] [--base-url <url>] [--token <tok>] [--plain]` | 起跑前体检（Node 22、Pi/codemode、tmux、基于 `config/tools.yaml` 的实测工具链/同名冲突/Tier 1 缺口、OS 沙箱、LLM 与所选赛事适配器 `Arena[<id>]` 连通性） |
+| `npm run clean-orphans` | `[--arena <id>] [--base-url <url>] [--token <tok>]` | 只读列出活跃/启动中候选及跳过原因；不发送关闭请求（经所选赛事适配器 `listCleanupCandidates`） |
 | `npm run report -- <runs/id>` | `[--plain]` | 基于 `events.jsonl` 与 `llm_proxy.jsonl` 同源离线重建 `summary.md` 与 `live_status.json` |
 | `npm run inspect -- <runs/id/code>` | `[--limit <N>] [--all]` | 输出单题时间线、`finish_reason` 分布、护栏计数与图谱摘要 |
 | `npm run evolve -- <runs/id>` | — | 基于全批次 Trace 生成策略复盘与演化建议简报 |
@@ -41,7 +41,7 @@
 
 ## 工具清单单一事实源（`config/tools.yaml`）
 
-Fruit 全部可探测 CLI、Python 库、唯一保留的无头浏览器助手 `tools/browse.py`、跨平台字典目录与 `doctor` 的 Tier 1 能力缺口规则统一在 [config/tools.yaml](../../config/tools.yaml) 中维护：
+Fruit 全部可探测 CLI、Python 库、唯一保留的无头浏览器助手 `src/tools/browse.py`、跨平台字典目录与 `doctor` 的 Tier 1 能力缺口规则统一在 [config/tools.yaml](../../config/tools.yaml) 中维护：
 - **分级准入**：`tier: 1` 为模型离线无法手搓的引擎/离线权重/框架知识库/协议栈，`tier: 2` 为每类只留 1 个的高频标准 CLI/库；每条均记录 `why` 与 `hosted` 边界（`why` 绝不灌入 LLM Prompt）。
 - **三处联动**：`src/strategy/preflight/capabilities.ts`（运行时探测、Verified-or-Hidden 冲突过滤、多 Python 差集与 Tier 1 优先排序）、`scripts/setup_tools.sh`（跨平台零 `sudo`、零 `/opt` 安装到 `~/.local`）与 `tests/state_and_graph.test.ts`（`hosted: true` 条目与 `docker/Dockerfile.hosted` 静态防漂移校验）全部直接消费此文件。
 
@@ -53,7 +53,9 @@ Fruit 全部可探测 CLI、Python 库、唯一保留的无头浏览器助手 `t
 
 | 变量 | 默认值 / 说明 |
 | :--- | :--- |
-| `BENCHMARK_BASE_URL` / `BENCHMARK_TOKEN` | TSecBench 平台地址与会话令牌 |
+| `FRUIT_ARENA` / `FRUIT_ARENA_MODULE` | 赛事平台适配器 id（默认 `tsecbench`；可选任意内置 id 或 `FRUIT_ARENA_MODULE=/abs/path/adapter.mjs` 外挂模块；`--arena` 参数优先级最高） |
+| `FRUIT_ARENA_BASE_URL` / `FRUIT_ARENA_TOKEN` | 通用平台地址/令牌回退（任意适配器专属环境变量未设置时使用） |
+| `BENCHMARK_BASE_URL` / `BENCHMARK_TOKEN` | TSecBench（`tsecbench` 适配器）平台地址与会话令牌 |
 | `TSECBENCH_HOSTED` | `false`；`true` 时自动启用 `https → http://*.tsecbench.gw` 降级与 `NO_PROXY` |
 | `DEEPSEEK_BASE_URL` / `DEEPSEEK_API_KEY` / `DEEPSEEK_API_KEY_2` / `DEEPSEEK_MODEL` | 主 OpenAI 兼容端点、双 Key 轮转与执行模型 ID |
 | `FRUIT_PLANNER_BASE_URL` / `FRUIT_PLANNER_API_KEY` / `FRUIT_PLANNER_MODEL` | 可选独立强模型端点与模型（用于 `reasoner` / `lead` / `advisor`） |

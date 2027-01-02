@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-28
-- **代码锚点**：`src/kernel/arena_adapter.ts`、`src/kernel/task_session.ts`、`src/kernel/scheduler.ts`、`src/kernel/watchdog.ts`、`src/kernel/utils.ts`、`src/runners/mission/runner.ts`
+- **代码锚点**：`src/kernel/core/arena_adapter.ts`、`src/kernel/runtime/task_session.ts`、`src/kernel/runtime/scheduler.ts`、`src/kernel/runtime/watchdog.ts`、`src/kernel/core/utils.ts`、`src/runners/mission/runner.ts`
 - **架构文档**：[docs/learn/architecture.md](../learn/architecture.md)
 - **关联决策**：[ADR-0009](0009-ownership-and-accounting.md)（资源归属与运行对账）
 - **验证测试**：`tests/task_session_and_adapter.test.ts`、`tests/mission_runner.test.ts`、`tests/collab_accounting.test.ts`
@@ -14,10 +14,10 @@ Fruit 早期演进中，`DualTrackScheduler` 同时耦合了「跨题多槽排�
 3. **无 Flag 模式隐蔽短路**：多处代码直接判断 `acceptedFlagCount() >= ch.flag_count`，在无 Flag 语义的开放式评估（`flag_count = 0`）下因 `0 >= 0` 为真触发提前短路或误杀在途 Worker。
 
 ## 决策（Decision）
-1. **引入统一靶场适配器契约 `ArenaAdapter`（`src/kernel/arena_adapter.ts`）**：
+1. **引入统一靶场适配器契约 `ArenaAdapter`（`src/kernel/core/arena_adapter.ts`）**：
    - 抽象出极简生命周期接口（`listTasks` / `startTask` / `submitFlag` / `closeTask` 及可选 `getHint` / `listCleanupCandidates` / `pollTaskState` / `resetTask`），严格遵循 [ADR-0009](0009-ownership-and-accounting.md) 的只读盘点与自有实例释放权边界；
    - 提供开箱即用的 `createTSecArenaAdapter(client)` 与 `createStaticTargetAdapter(...)`；`KernelWatchdog` 同步泛化为 `WatchdogCloseHandle`，`challenge_ipc.ts` 支持直接注入 `submitFlag` 回调。
-2. **抽离平台无关单任务引擎 `TaskSessionEngine`（`src/kernel/task_session.ts`）**：
+2. **抽离平台无关单任务引擎 `TaskSessionEngine`（`src/kernel/runtime/task_session.ts`）**：
    - 单一事实源托管目标启动（仅 `started.reused === false` 才登记 `AttemptLease` 关闭权）、只读侦察、Worker 派生与 IPC、编排分流（`team` 默认 / `deep` / `waves`；旧版 V1 `lead` 已由 ADR-0008 取代并移除）、温热总结与单点幂等 `AttemptLease`；
    - `DualTrackScheduler` 瘦身为纯跨题双轨并发队列调度器（保留共享 503 背压退避、`PLATFORM_ERROR` 标签与 `AttemptIdentity` 审计对账）；`MissionRunner` 直接复用 `runTaskSession()`，默认启用 Collab V2 `team` 并共享统一代理配置（`createLocalProxyFromEnv`）；
    - 原生支持外部控制面中止信号（`externalAbortSignal`，贯穿 `AttemptLease`、`CollabEventBus.wait` 与各编排主循环）以及实时高优指令注入（`onCollabHooksReady` + `CollabMailbox.postControlMessageToLead` + `message_seq` 单消费态联动）。

@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（经真机 A/B 实证校准）
 - **日期**：2027-01-02
-- **代码锚点**：`src/kernel/pinwhy_projection.ts`、`src/kernel/live_memory.ts`、`src/kernel/dead_end_revival.ts`、`src/kernel/evidence_gate.ts`、`src/kernel/state_store.ts`、`src/kernel/snapshot_renderer.ts`、`src/kernel/scope_cross_run.ts`、`src/kernel/collab_tasks.ts`、`src/kernel/collab_runtime.ts`、`src/kernel/compaction_policy.ts`、`src/kernel/collab_context.ts`、`src/kernel/session_tree.ts`、`src/kernel/model_escalation.ts`、`src/kernel/model_profile.ts`、`src/kernel/sse_bridge.ts`、`src/kernel/llm_proxy.ts`、`src/kernel/task_session.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/strategy/conclude.ts`、`src/strategy/preflight/index.ts`、`src/strategy/critic.ts`、`src/strategy/team.ts`、`studio/server/reader.ts`
+- **代码锚点**：`src/kernel/state/pinwhy_projection.ts`、`src/kernel/state/live_memory.ts`、`src/kernel/state/dead_end_revival.ts`、`src/kernel/state/evidence_gate.ts`、`src/kernel/state/state_store.ts`、`src/kernel/state/snapshot_renderer.ts`、`src/kernel/security/scope_cross_run.ts`、`src/kernel/collab/collab_tasks.ts`、`src/kernel/collab/collab_runtime.ts`、`src/kernel/runtime/compaction_policy.ts`、`src/kernel/collab/collab_context.ts`、`src/kernel/runtime/session_tree.ts`、`src/kernel/llm/model_escalation.ts`、`src/kernel/llm/model_profile.ts`、`src/kernel/llm/sse_bridge.ts`、`src/kernel/llm/llm_proxy.ts`、`src/kernel/runtime/task_session.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/strategy/conclude.ts`、`src/strategy/preflight/index.ts`、`src/strategy/critic.ts`、`src/strategy/team.ts`、`studio/server/reader.ts`
 - **验证测试**：`tests/live_memory_and_thinking.test.ts`（含活工作记忆、祖先目录安全边界、零输出截断不涨顶、冷压缩/冷总结协议对齐与 `warmConclude` 超时取消、双轮稀疏 Critic、信任边界、Delta Conclude 演化闭环与 Studio 事件格式对齐测试）
 
 ## 背景（Context）
@@ -23,7 +23,7 @@
 
 ## 决策（Decision）
 
-1. **四层正交记忆契约与单一活跃投影（`src/kernel/pinwhy_projection.ts` + `src/kernel/live_memory.ts`）**
+1. **四层正交记忆契约与单一活跃投影（`src/kernel/state/pinwhy_projection.ts` + `src/kernel/state/live_memory.ts`）**
    - **信任边界加固**：
      - 停止 `upsertCredential` / `upsertInternalHost` / `upsertPivot` 在后台自动触发 `reopenBlockedDeadEnds` 静默篡改死路状态（带 `excluded_scope` 的死路交由模型/Critic 自主判断，显式复活方法保留兼容）；
      - `isNoiseCredential` / `upsertPivot` 拦截被拒假 Flag、`UNKNOWN`/`UNREAD` 占位、代码魔数常量注释及本地 Docker 测试壳；`recordBootstrapFact` 同挑战幂等防跨 Pass 重复写入；
@@ -42,7 +42,7 @@
    - **冷辅助调用有界且按协议关闭思考（`model_profile.ts` + `compaction_policy.ts` + `conclude.ts`）**：
      - `SECURITY_COMPACTION_INSTRUCTIONS` 通用约束摘要篇幅（`<= 1,500` 词 / `<= 6,000` 字符，禁止复抄题面与环境清单）；代理层对 `x-fruit-compaction: 1` 封顶 `8192` tokens 且跳过 `adaptive_tokens` 自动放宽，并在非 DashScope 端点将 Pi 显式发出的 `enable_thinking: false` 镜像到 `chat_template_kwargs.enable_thinking = false`；
      - `warmConclude` 超时/异常时显式 `abort()` 在途 RPC 流防幽灵请求空跑；冷 `fallbackConclude` 使用 `buildColdSummaryRequestParams(modelId, 4096)` 按协议关思考并限长；
-   - **Layer 1 `bash`/`pty` 祖先目录封锁（`scope_cross_run.ts`）**：同步封锁指向 `$HOME`（当前挑战、`tools/`、`skills/` 之外）以及 `runs/` 直接父目录的命令路径，杜绝 `find /home/<user>` / `find $HOME` / `ls ~` 越界扫描。
+   - **Layer 1 `bash`/`pty` 祖先目录封锁（`scope_cross_run.ts`）**：同步封锁指向 `$HOME`（当前挑战、`src/tools/`、`src/skills/` 之外）以及 `runs/` 直接父目录的命令路径，杜绝 `find /home/<user>` / `find $HOME` / `ls ~` 越界扫描。
 
 3. **长程双轮稀疏停滞 Critic（`src/strategy/team.ts`）**
    - Trigger B 异步停滞 Critic 上限由 1 轮提升至最多 **2 轮/Pass**；第 2 轮须等待前序完成且再经历完整轮次（`criticMinTurns`）与时间冷却窗（`criticMinElapsedMs`）且剩余时间充足（`> criticMinRemainingMs`），并天然消费活 Pinwhy 中已沉淀的前序死路与事实；语义判定 `on_track` 仍保持完全静默。

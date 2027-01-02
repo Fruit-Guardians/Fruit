@@ -9,15 +9,15 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { createStaticTargetAdapter } from "../../kernel/arena_adapter.js";
-import type { ReleaseStatus, TerminationReason } from "../../kernel/lifecycle.js";
-import type { LocalLlmProxy } from "../../kernel/llm_proxy.js";
-import { OfflineEgressProxy } from "../../kernel/offline_guard.js";
-import { appendRunEvent } from "../../kernel/report.js";
-import { ChallengeStateStore } from "../../kernel/state_store.js";
-import { runTaskSession } from "../../kernel/task_session.js";
-import type { Challenge, ProfileConfig, StrategyHooks } from "../../kernel/types.js";
-import type { LogLevel } from "../../kernel/ui.js";
+import { createStaticTargetAdapter } from "../../arenas/static.js";
+import type { ReleaseStatus, TerminationReason } from "../../kernel/runtime/lifecycle.js";
+import type { LocalLlmProxy } from "../../kernel/llm/llm_proxy.js";
+import { OfflineEgressProxy } from "../../kernel/security/offline_guard.js";
+import { appendRunEvent } from "../../kernel/observability/report.js";
+import { ChallengeStateStore } from "../../kernel/state/state_store.js";
+import { runTaskSession } from "../../kernel/runtime/task_session.js";
+import type { Challenge, ProfileConfig, StrategyHooks } from "../../kernel/core/types.js";
+import type { LogLevel } from "../../kernel/observability/ui.js";
 import { buildMissionSystemPrompt, buildMissionTeamLeadSystemPrompt } from "../../strategy/mission_prompt.js";
 import { formatDomainToolsForBriefing, probeToolCapabilities } from "../../strategy/preflight/capabilities.js";
 import { persistMissionArtifacts } from "./report.js";

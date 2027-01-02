@@ -29,8 +29,18 @@
 
 | 组件 | 目录 | 定位与隔离 |
 | :--- | :--- | :--- |
-| **Fruit** | `src/`、`skills/`、`config/`、`vendor/pinwhy-core/` | 无头自主攻防引擎 & CLI，近零依赖，适配本地打榜、自主实战（`mission`）与 Hosted 容器部署 |
+| **Fruit** | `src/`、`src/skills/`、`config/`、`src/vendor/pinwhy-core/` | 无头自主攻防引擎 & CLI，近零依赖，适配本地打榜、自主实战（`mission`）与 Hosted 容器部署 |
 | **Fruit Studio** | `studio/` | 物理隔离的可视化伴生台（实时监控、轨迹回放、Pinwhy 图谱、A/B Diff、受管启动器）；严禁 `import src/*`，Hosted 打包时彻底排除 |
+
+`src/` 五层单向依赖（下层绝不反向 import 上层）：
+
+| 层 | 目录 | 职责 |
+| :--- | :--- | :--- |
+| 接入层 | `src/arenas/` | 赛事/靶场适配器注册表（`--arena` / `FRUIT_ARENA` / `FRUIT_ARENA_MODULE` 外挂 `.mjs`）；内置 `tsecbench` 与 `static`。详见 [Arena Adapters Guide](docs/guides/arena-adapters.md) |
+| 产品入口 | `src/runners/` | CLI 装配根（`run` / `doctor` / `clean` / `report` / `inspect`）与 `mission` / `ask` |
+| 策略层 | `src/strategy/` + `src/skills/` | 可演化编排与提示词（Team / Deep / Waves / Preflight / Critic） |
+| 执行扩展 | `src/pi-extensions/` | Worker 透明拦截与协作（scope guard / flag sniffer / team-* / delegate） |
+| 微内核 | `src/kernel/` | 平台无关运行时契约与确定性控制面（调度、TaskSession、LLM 代理、状态存储、安全边界、`arena_adapter.ts` 契约） |
 
 ---
 
@@ -58,6 +68,6 @@ npm run studio:install && npm run studio:build && npm run studio:start
 ## 文档导航
 
 - **原理**：[Agent 内核工作原理](docs/learn/architecture.md)
-- **指南**：[TSecBench Hosted 上线](docs/guides/hosted-deployment.md) · [Fruit Studio 配置](docs/guides/studio.md)
+- **指南**：[赛事平台接入（Arena Adapters）](docs/guides/arena-adapters.md) · [TSecBench Hosted 上线](docs/guides/hosted-deployment.md) · [Fruit Studio 配置](docs/guides/studio.md)
 - **参考**：[CLI、配置档与落盘契约](docs/reference/configuration-and-cli.md)
 - **治理**：[ADR 同步矩阵](docs/adr/README.md) · [事故复盘](docs/postmortems/README.md) · [工程红线（AGENTS.md）](AGENTS.md)

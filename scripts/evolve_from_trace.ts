@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { LlmUsageRecord } from "../src/kernel/types.js";
+import type { LlmUsageRecord } from "../src/kernel/core/types.js";
 
 export interface EvolutionStats {
   runDir: string;
@@ -102,7 +102,7 @@ export function generateEvolutionBrief(runDir: string): string {
     `- **Unsolved Challenges**: ${stats.unsolvedCodes.length ? stats.unsolvedCodes.join(", ") : "None"}`,
     "",
     `## Evolution Guardrails`,
-    `- Only edit files under \`src/strategy/\`, \`skills/\`, and \`config/profiles.yaml\`.`,
+    `- Only edit files under \`src/strategy/\`, \`src/skills/\`, and \`config/profiles.yaml\`.`,
     `- Do NOT modify frozen microkernel invariants in \`src/kernel/\` without explicit architecture review.`,
     `- Re-verify unsolved challenges locally via: \`npx tsx src/runners/cli.ts --only ${stats.unsolvedCodes.join(",") || "<codes>"} --profile debug\``,
     `- Inspect cognitive graphs visually via: \`pinwhy serve --cwd ${stats.runDir}/<code> --open\``,
