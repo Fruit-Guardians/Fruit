@@ -11,6 +11,7 @@ import {
   replay,
   type PinwhyNode,
 } from "../../vendor/pinwhy-core/lib/core.js";
+import { attemptLogPath } from "./attempt_coverage.js";
 import {
   computeCapabilityProfile,
   computeReopenTier,
@@ -116,6 +117,7 @@ export class ChallengeStateStore {
   public readonly workersDir: string;
   public readonly artifactsDir: string;
   public readonly assetsPath: string;
+  public readonly attemptsPath: string;
   public readonly tracePath: string;
   public readonly proxyLogPath: string;
 
@@ -129,6 +131,7 @@ export class ChallengeStateStore {
     this.workersDir = path.join(this.challengeDir, "workers");
     this.artifactsDir = path.join(this.challengeDir, "artifacts");
     this.assetsPath = path.join(this.challengeDir, "assets.json");
+    this.attemptsPath = attemptLogPath(this.challengeDir);
     this.tracePath = path.join(this.challengeDir, "trace.jsonl");
     this.proxyLogPath = path.join(this.challengeDir, "llm_proxy.jsonl");
 
@@ -290,6 +293,14 @@ export class ChallengeStateStore {
 
   recordAttempt(attempt: Omit<AttemptAsset, "epoch" | "ts">): boolean {
     const epoch = this.assets.instance_epoch;
+    const entry: AttemptAsset = { ...attempt, epoch, ts: Date.now() };
+    // 关键不变量：全量尝试先 append 到磁盘 JSONL（含重复命中，保留真实次数），
+    // 绝不因 80 条窗口丢失覆盖证据；assets.attempts 仅作去重后的兼容索引，同样不再截断。
+    try {
+      fs.appendFileSync(this.attemptsPath, `${JSON.stringify(entry)}\n`);
+    } catch {
+      // 磁盘写失败不阻断探测链路，仍保留内存索引
+    }
     this.assets.attempts ??= [];
     const exists = this.assets.attempts.some(
       (a) =>
@@ -300,10 +311,7 @@ export class ChallengeStateStore {
         a.status === attempt.status,
     );
     if (exists) return false;
-    this.assets.attempts.push({ ...attempt, epoch, ts: Date.now() });
-    if (this.assets.attempts.length > 80) {
-      this.assets.attempts = this.assets.attempts.slice(-80);
-    }
+    this.assets.attempts.push(entry);
     this.saveAssets();
     return true;
   }
@@ -969,18 +977,25 @@ export class ChallengeStateStore {
 
   /**
    * 通过无副作用的 `snapshot_renderer.ts` 渲染约 2.5~3.5KB 的紧凑攻防快照，用于注入新一波次 Worker。
+   * `includeWorkerFiles=false` 用于 Pass 2 纯净重置：只给目标+K/G 客观图，不暴露上一 Pass 的 worker 脚本指针。
    */
-  renderCompactSnapshot(budgetTokens = 6000, focusIntentId?: string, mode: "full" | "assets_only" = "full"): string {
+  renderCompactSnapshot(
+    budgetTokens = 6000,
+    focusIntentId?: string,
+    mode: "full" | "assets_only" = "full",
+    options?: { includeWorkerFiles?: boolean; omitCheckpoint?: boolean },
+  ): string {
     return renderChallengeSnapshot({
       challengeDir: this.challengeDir,
       assets: this.assets,
       acceptedFlags: this.acceptedFlagCount(),
       budgetTokens,
       focusIntentId,
-      reusableWorkerFiles: this.listReusableWorkerFiles(12),
+      reusableWorkerFiles: options?.includeWorkerFiles === false ? [] : this.listReusableWorkerFiles(12),
       staleToActiveIpMap: this.getStaleToActiveIpMap(),
       liveSharedPtys: listSharedPtySessions(this.assets.unique_code),
       mode,
+      ...(options?.omitCheckpoint ? { omitCheckpoint: true } : {}),
     });
   }
 

@@ -183,6 +183,7 @@ test("LocalLlmProxy routes advisor/sniper/cross-family lanes to planner upstream
   const dir = makeTempDir("fruit-hetero-");
   const mainLlm = new MockLlmServer([
     { content: "main-ok", promptTokens: 70000, cachedTokens: 10000, completionTokens: 40 },
+    { content: "minimax-ok", promptTokens: 20, cachedTokens: 0, completionTokens: 5 },
   ]);
   const plannerLlm = new MockLlmServer([
     { content: "reasoner-reply", promptTokens: 95000, cachedTokens: 0, completionTokens: 20 },
@@ -287,7 +288,38 @@ test("LocalLlmProxy routes advisor/sniper/cross-family lanes to planner upstream
       "model-family-b",
     ]);
     assert.equal(proxy.getChallengeUsage("ch-B").prompt, 0);
+
+    // 5. Explicit per-worker model override (Pass 2 hetero peer) wins over role/sniper routing and uses main upstream
+    proxy.registerWorker({
+      workerId: "s1-p2-p1",
+      workerToken: "tok-minimax",
+      challengeCode: "ch-A",
+      challengeDir: dir,
+      proxyLogPath: path.join(dir, "proxy.jsonl"),
+      modelOverride: "minimax-m4",
+      deadlineMs: liveDeadline,
+      getDeadlineMs: () => liveDeadline,
+      contextResetTokens: 65_000,
+      onFlag: async () => ({ accepted: false }),
+      onAsset: async () => ({ accepted: true }),
+      getTeamSync: () => [],
+      getFlagStatus: () => ({ collected: 0, total: 1, completed: false }),
+    });
+    await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer tok-minimax",
+        "x-fruit-worker-id": "s1-p2-p1",
+        "x-fruit-role": "sniper",
+        "x-fruit-lane-index": "0",
+      },
+      body: JSON.stringify({ model: "fast-worker", messages: [{ role: "user", content: "minimax check" }] }),
+    });
+    assert.equal(mainLlm.receivedModels.at(-1), "minimax-m4");
+    assert.equal(plannerLlm.receivedModels.at(-1), "model-family-b");
   } finally {
+    proxy.unregisterWorker("tok-minimax");
     proxy.unregisterWorker("tok-ctx");
     await proxy.stop();
     await mainLlm.stop();

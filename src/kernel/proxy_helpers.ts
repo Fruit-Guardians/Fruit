@@ -480,6 +480,8 @@ export interface RegisteredWorkerContext {
   challengeDir: string;
   proxyLogPath: string;
   pass?: number;
+  /** 可选 Worker 显式模型覆盖（Pass 2 异构 peer；优先于 role/sniper 路由，走普通上游） */
+  modelOverride?: string;
   deadlineMs: number;
   getDeadlineMs?: () => number;
   contextResetTokens: number;

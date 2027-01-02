@@ -48,6 +48,8 @@ export interface SanitizedBoardWrite {
   target_scope?: string;
   downgraded: boolean;
   downgradedReason?: string;
+  /** 缺字段 dead_end 被隔离保留（仍为 dead/refuted，绝不升级为 open 新线索） */
+  quarantined?: boolean;
 }
 
 // 过滤 Fruit Harness 自身运行期元噪声（进程被外力终止、流截断、Conclude 空回退、团队调度瞬态、Token 遥测等）；
@@ -227,7 +229,24 @@ export function sanitizeBoardWrite(
   const ev = (op.evidence_artifact ?? "").trim();
   const hasValidEvidence = hasValidEvidenceArtifact(ev, op.title, op.detail, challengeDir, op.author);
 
+  // 关键不变量：缺字段的 dead_end/refuted 仍留在死胡同隔离区，绝不降级成 open hypothesis。
+  // 否则 Pass 1 未完成验证的旧坑会被重新贴上“Open Lead”标签喂给 Pass 2，诱导重复探索。
+  const quarantinedExclusion = (reason: string): SanitizedBoardWrite => ({
+    type: "hypothesis",
+    title: op.title,
+    detail: `${op.detail ?? ""}\n[VerifierGate] Quarantined as ${op.status === "refuted" ? "refuted" : "dead"} (NOT an open lead): ${reason}.`.trim(),
+    status: op.status === "refuted" ? "refuted" : "dead",
+    confidence: "suspected",
+    ...(excludedScope.length >= 4 ? { excluded_scope: excludedScope } : {}),
+    ...(failureClass ? { failure_class: failureClass } : {}),
+    ...(targetScope.length >= 2 ? { target_scope: targetScope } : {}),
+    downgraded: true,
+    downgradedReason: reason,
+    quarantined: true,
+  });
+
   if (needsEvidence && !hasValidEvidence) {
+    if (isExclusion) return quarantinedExclusion("missing valid evidence_artifact");
     return {
       type: "hypothesis",
       title: op.title,
@@ -239,37 +258,13 @@ export function sanitizeBoardWrite(
     };
   }
   if (isExclusion && excludedScope.length < 4) {
-    return {
-      type: "hypothesis",
-      title: op.title,
-      detail: `${op.detail ?? ""}\n[VerifierGate] Auto-downgraded from ${op.type}(status=${op.status}): missing scoped excluded_scope; only specific tried methods may be marked dead.`.trim(),
-      status: "open",
-      confidence: "suspected",
-      downgraded: true,
-      downgradedReason: "missing excluded_scope",
-    };
+    return quarantinedExclusion("missing excluded_scope");
   }
   if (isExclusion && !failureClass) {
-    return {
-      type: "hypothesis",
-      title: op.title,
-      detail: `${op.detail ?? ""}\n[VerifierGate] Auto-downgraded from ${op.type}(status=${op.status}): missing structured failure_class enum.`.trim(),
-      status: "open",
-      confidence: "suspected",
-      downgraded: true,
-      downgradedReason: "missing_failure_class",
-    };
+    return quarantinedExclusion("missing_failure_class");
   }
   if (isExclusion && targetScope.length < 2) {
-    return {
-      type: "hypothesis",
-      title: op.title,
-      detail: `${op.detail ?? ""}\n[VerifierGate] Auto-downgraded from ${op.type}(status=${op.status}): missing structured target_scope entity.`.trim(),
-      status: "open",
-      confidence: "suspected",
-      downgraded: true,
-      downgradedReason: "missing_target_scope",
-    };
+    return quarantinedExclusion("missing_target_scope");
   }
 
   return {

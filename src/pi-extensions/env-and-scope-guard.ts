@@ -23,6 +23,7 @@ import {
 } from "../kernel/compaction_policy.js";
 import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/offline_guard.js";
 import { createCommandSandboxWrapper } from "../kernel/os_sandbox.js";
+import { isBlackboxFuzzCommand } from "../kernel/perspective_lock.js";
 import { checkProcessKillCommand } from "../kernel/process_isolation.js";
 import { setProcessOomScoreAdj } from "../kernel/resource_limits.js";
 import {
@@ -624,6 +625,38 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     const sep = footer ? "\n" : "\n\n";
     return text ? `${text}${sep}${bgLines.join("\n")}` : bgLines.join("\n");
   };
+
+  // Pass 2 单模型兜底视角锁：L0 任务未 done 前在 tool_call 层硬拦截黑盒 fuzz/注入工具命令。
+  // 独立异步 handler 仅在配置了 perspectiveLockTaskId 时注册，保持普通 Worker 的 tool_call 同步契约不变。
+  if (cfg?.perspectiveLockTaskId) {
+    pi.on("tool_call", async (event) => {
+      let command = "";
+      if (event.toolName === "bash") {
+        const inp = event.input as Record<string, unknown>;
+        if (typeof inp.command === "string") command = inp.command;
+      } else if (event.toolName === "pty") {
+        const inp = event.input as Record<string, unknown>;
+        if (inp.action === "open" && typeof inp.cmd === "string") command = inp.cmd;
+        else if (inp.action === "send" && typeof inp.input === "string") command = inp.input;
+      }
+      if (!command || !isBlackboxFuzzCommand(command)) return;
+      const tasksResp = await callInternal<{
+        ok?: boolean;
+        tasks?: Array<{ id?: string; status?: string }>;
+      }>(cfg, "/internal/collab/tasks", "POST", { action: "list" }, 3_000);
+      const lockTask = tasksResp?.tasks?.find((t) => t.id === cfg.perspectiveLockTaskId);
+      if (lockTask && lockTask.status === "done") return;
+      void callInternal(cfg, "/internal/asset", "POST", {
+        kind: "telemetry_guard",
+        guard: "perspective_lock_block",
+        detail: command.slice(0, 80),
+      });
+      return {
+        block: true,
+        reason: `[Perspective Lock BLOCKED] L0 requires the first Pass 2 dimension to be business-logic/auth-state/local-source analysis. Claim and complete task ${cfg.perspectiveLockTaskId} with concrete evidence and result_summary via team_tasks(action='update', ...) before black-box fuzz/injection tools are unlocked.`,
+      };
+    });
+  }
 
   // 1) 当纯文本主模型调用原生 `read` 查看图片被 Pi 标为 imageUnsupportedByModel 时，透明转发至 L0 独立视觉通道；
   // 2) 仅包裹外部不可信工具正文，将 L0 追加的可信尾部（[Budget:] / [TEAM SYNC] / [FLAG ...] / [BG JOB ...] / [EXACT-LOOP BREAKER]）留在边界标签之外；

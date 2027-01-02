@@ -175,6 +175,8 @@ export interface ProfileConfig {
   multiFlagMaxTimeoutSec: number;
   hotForkWorkers: number;
   pass2Workers: number;
+  /** Pass 2 异构 peer 模型（默认取环境变量 FRUIT_PASS2_MODEL；至少 1 个 peer 换模型家族） */
+  pass2HeterogeneousModel?: string;
   /** 编排模式：team（默认，Collab V2 全能型 Pi Lead + 热池/分叉/双向信箱）、deep（单主控连续上下文）或 waves（传统波次） */
   orchestration?: "team" | "deep" | "waves";
   /** Team 协作模式下单题允许同时运行的执行队友硬上限（默认 5） */
@@ -220,12 +222,14 @@ export interface WorkerConfigFile {
   isSubagent?: boolean;
   /** clean 独立上下文模式下物理隔离其他 Worker 的私人目录与 .pinwhy/ 主观图谱 */
   isolatePeerWorkers?: boolean;
-  /** Collab V2 团队协作角色（lead 加载 team-collab 扩展，member 加载 team-member 扩展） */
-  collabRole?: "lead" | "member";
+  /** Collab V2 团队协作角色（lead 加载 team-collab，member/peer 加载 team-member 扩展） */
+  collabRole?: "lead" | "member" | "peer";
   /** Collab V2 成员协作模式（team 允许点对点互通与共享任务板，clean 物理锁死仅与 lead 单线互通） */
   collabMode?: "team" | "clean";
   /** 物理只读调研成员标志（仅暴露 read/grep/find/ls + send_message，禁用 bash/write/edit/pty/codemode，零副作用并发审计） */
   readOnly?: boolean;
+  /** L0 视角锁任务 ID：未完成前由 env-and-scope-guard 拦截黑盒 fuzz/注入工具（单模型 Pass 2 兜底） */
+  perspectiveLockTaskId?: string;
   /** Lead 同态分叉标志：仅从 Lead 派生的 team_fork 分支启用，与 Lead 对齐静态工具 Schema 保 Token-0 KV-Cache（扩展层+L0 双层锁死 Depth=1） */
   forkHomomorphicTools?: boolean;
   /** 分叉源会话头记录的 `<cwd>`（仅用于对齐系统提示词 `<cwd>` 段保 Token-0 KV-Cache；工具实际执行目录仍严格为本 Worker 的 `workerDir`） */
@@ -598,9 +602,11 @@ export interface TeamSessionContext {
       hasExternalWake?: () => boolean;
       /** 后台 bash 作业静默等待期保活心跳，防 Lead 误判 `worker_stall` */
       onBackgroundHeartbeat?: (activeBgJobs: number) => void;
-      collabRole?: "lead" | "member";
+      collabRole?: "lead" | "member" | "peer";
       collabMode?: "team" | "clean";
       readOnly?: boolean;
+      modelId?: string;
+      perspectiveLockTaskId?: string;
       forkHomomorphicTools?: boolean;
       forkSourceCwd?: string;
       systemPromptOverride?: string;
@@ -658,6 +664,97 @@ export interface TeamSessionResult {
   hotForked: boolean;
 }
 
+export interface Pass2PerspectiveLock {
+  mode: "logic_source_first";
+  reason: string;
+  requiredDimension: string;
+  blockedTools: string[];
+  pass1Attempts: number;
+  blackboxAttempts: number;
+  taskTitle: string;
+  taskId?: string;
+}
+
+export interface Pass2SwarmContext {
+  challenge: Challenge;
+  challengeDir: string;
+  store: ChallengeStateStore;
+  preflight: PreflightResult;
+  slotId: number;
+  pass: 2;
+  /** Pass 2 对等 peer 数量上限（由 profile.pass2Workers 决定并硬上限 4） */
+  maxPeers: number;
+  pass2ForceSniper: boolean;
+  /** Pass 2 至少 1 个 peer 使用的异构模型（如 minimax-m4）；空则退回 L0 视角锁 */
+  pass2HeterogeneousModel?: string;
+  /** 是否开启离线评测模式 */
+  offline?: boolean;
+  externalAbortSignal?: AbortSignal;
+  getDeadlineMs: () => number;
+  getWorkerContextTokens: (workerId: string) => number;
+  spawnWorker: (
+    workerId: string,
+    opts?: {
+      role?: "executor" | "sniper";
+      laneIndex?: number;
+      maxTurns?: number;
+      isolatePeerWorkers?: boolean;
+      workerDir?: string;
+      sessionDir?: string;
+      collabRole?: "lead" | "member" | "peer";
+      collabMode?: "team" | "clean";
+      readOnly?: boolean;
+      modelId?: string;
+      perspectiveLockTaskId?: string;
+      systemPromptOverride?: string;
+      getBudgetSuffix?: () => string;
+      getExtraTeamSync?: () => string[];
+      onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      onToolActivity?: (toolName: string, action: string) => void;
+    },
+  ) => Promise<PiRpcWorker>;
+  cleanupWorker: (worker: PiRpcWorker) => Promise<void>;
+  onWorkerErrorTag: () => void;
+  onWorkerError?: (message: string) => void;
+  onUiPhase: (phase: string, lastAction: string) => void;
+  log: (level: "INFO" | "WARN" | "RESET" | "ERROR", scope: string, message: string) => void;
+  recordEvent: (
+    level: "INFO" | "WARN" | "RESET" | "ERROR",
+    scope: string,
+    message: string,
+    kind: "team" | "guard" | "conclude",
+    data?: Record<string, unknown>,
+  ) => void;
+  /** 稀疏反锚定 Critic（每个 Pass 2 peer 停滞时按需拉取空白审查员） */
+  runSparseCritic?: (input: CriticRunInput) => Promise<CriticRunResult>;
+  /** 可选：稀疏 Critic 触发阈值覆盖（默认 28 tool calls / 8 分钟 / 剩余 > 5 分钟） */
+  criticStagnationTurns?: number;
+  criticStagnationMinElapsedMs?: number;
+  criticStagnationMinRemainingMs?: number;
+  bindRuntimeHooks?: (hooks: {
+    onExternalEvent: (
+      kind:
+        | "flag_accepted"
+        | "all_flags_captured"
+        | "finding_recorded"
+        | "external_directive"
+        | "credential"
+        | "pivot"
+        | "worker_loop_alert",
+      summary: string,
+      workerId?: string,
+    ) => void;
+  } | null) => void;
+}
+
+export interface Pass2SwarmResult {
+  exitReason: string;
+  shouldParkForPass2: boolean;
+  peers: number;
+  messages: number;
+  hotForked: boolean;
+}
+
 export interface StrategyHooks {
   buildSystemPrompt?: (domain: ChallengeDomain) => string;
   preflight?: (ch: Challenge, started: StartResult, store: ChallengeStateStore) => Promise<PreflightResult>;
@@ -678,6 +775,8 @@ export interface StrategyHooks {
   runDeepSession?: (ctx: DeepSessionContext) => Promise<DeepSessionResult>;
   /** Collab V2 团队协作入口（全能型 Pi Lead + 三态热保活池 + 原生 --fork + 策略分层双向信箱 + 共享 DAG 任务板） */
   runTeamSession?: (ctx: TeamSessionContext) => Promise<TeamSessionResult>;
+  /** Pass 2 多 peer 洁净分配入口（目标+KG 重置、最多 4 peer 通信与共享任务板、稀疏 Critic） */
+  runPass2SwarmSession?: (ctx: Pass2SwarmContext) => Promise<Pass2SwarmResult>;
   /** 稀疏反锚定 Critic（软引导第二视角，Fail-Open，仅在 Pass 2 切入或长时间停滞时按需触发） */
   runSparseCritic?: (
     ch: Challenge,

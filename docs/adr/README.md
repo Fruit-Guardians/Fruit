@@ -27,6 +27,7 @@
 | [0019](0019-reactive-bg-wakeup-model-profiles-and-fork-cache.md) | 后台 `bash` 反应式唤醒、通用推理模型画像、Fork L2 缓存继承与 PTY 控制键 | Accepted | `src/kernel/bg_jobs.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/kernel/model_profile.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/pty_tool.ts` |
 | [0020](0020-homomorphic-fork-cache-escalation-and-rewind.md) | 同态 Fork 前缀缓存、L0 受控原地升档与空闲态会话树回溯 | Accepted | `src/pi-extensions/team-tool-schemas.ts`, `src/kernel/model_escalation.ts`, `src/kernel/session_tree.ts`, `src/kernel/pi_runner.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/collab_runtime.ts` |
 | [0021](0021-live-pinwhy-working-memory-and-single-model-thinking-elasticity.md) | 执行期活工作记忆（Live Pinwhy）、热冷分离预算护栏与双轮稀疏 Critic | Accepted | `src/kernel/live_memory.ts`, `src/kernel/pinwhy_projection.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/model_profile.ts`, `src/kernel/scope_cross_run.ts`, `src/strategy/conclude.ts`, `src/strategy/team.ts` |
+| [0022](0022-pass2-clean-peer-swarm.md) | Pass 2 多 Peer 洁净分发（三张冷清单、异构模型/视角锁、最多 4 peer、通信去重、稀疏 Critic、死胡同隔离与覆盖桶账本） | Accepted | `src/strategy/pass2_swarm.ts`, `src/kernel/pass2_cold_lists.ts`, `src/kernel/perspective_lock.ts`, `src/kernel/attempt_coverage.ts`, `src/kernel/task_session.ts`, `src/kernel/collab_tasks.ts`, `src/pi-extensions/team-member.ts` |
 
 ---
 

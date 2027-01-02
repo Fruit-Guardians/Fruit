@@ -70,6 +70,7 @@ flowchart TB
 | `src/pi-extensions/team-collab.ts` | Extension | 仅挂载于 Team Lead 进程：注册 6 个团队编排工具，并在 Lead 自身任意 `tool_result` 尾部被动投递未读 `<team_inbox>` |
 | `src/pi-extensions/team-member.ts` | Extension | 仅挂载于 Teammate 进程：注册 `send_message`（与 `mode="team"` 专属 `team_tasks`），并在 `tool_result` 尾部被动投递未读 `<team_inbox>` |
 | `src/strategy/team.ts` | Strategy | `runTeamOrchestrator`：构造全能型 Pi Lead 的初始任务上下文、Pass 2 纯净重置交接（含跨 Epoch 主机规范化）、650k 窗口续航、纯事实 `[Budget]` 团队态尾注、按工作量节律触发的稀疏 Critic 编排，以及「Lead 停下但后台队友仍在跑」时的自动事件唤醒循环 |
+| `src/strategy/pass2_swarm.ts` | Strategy | `runPass2SwarmSession`：Pass 2 目标+KG 重置、最多 4 个 clean peer 并发、共享 mailbox/任务板通信去重、每 peer 稀疏空白 Critic，以及共享同一 Attempt 目标资源释放 |
 | `src/strategy/critic.ts` | Strategy | `runSparseCritic`：稀疏反锚定独立评审器（仅软引导、Fail-Open、45s 硬超时、最多 3 轮只读查阅），在 Pass 1→2 切入（Trigger A）与单 Pass 工作量体检（Trigger B，每 Pass 至多 1 次）给出语义裁决 `verdict: "on_track" \| "needs_second_opinion"`；判定 `on_track` 时静默放行，判定需要第二视角时经 Lead 专属 `[TEAM SYNC]` 零缓存破坏送达 `<= 2400` 字符的非强制建议卡 |
 
 > **关键约束**：`src/pi-extensions/team-collab.ts` 仅挂载在 Lead（使用专属静态 `TEAM_LEAD_SYSTEM_PROMPT`，不重复加载旧 `delegate` 避免工具面冲突，并在 `[Budget]` 尾部附带纯客观 `Team: X active, Y idle` 保持团队池可见）；`team-member.ts` 仅挂载在 Teammate，且 Teammate 绝不加载 `team_spawn` / `team_fork` / `subagent-delegate`，物理保证**层级深度锁死为 Depth=1**。Lead 与 Teammate 回合超时直接绑定真实剩余题目预算，不施加固定 15 分钟单回合截断。
@@ -194,11 +195,16 @@ Collab V2 放弃 `--no-session`，为每个 Team Lead 与 Teammate 启用隔离�
    - Lead 结束回合时，只要后台仍有 `running` Teammate **或**存在尚未被 Lead 消费的协作事件/未读信箱（`hasPendingLeadUpdates()`），且未完成全部外部目标：外层 `strategy/team.ts` 按心跳切片静默等待，**运行中队友只要保持心跳/工具活跃，空超时切片零 Token 续等且不扣减自动唤醒额度（上限 64 次）**；仅当真实事件/首份汇报到达（`events`）、队友静默超阈值（`worker_stall`，默认 300s）或进入预算收尾窗（`budget_wrap_up`，`<= 90s`）时立即唤醒同一热 Lead 会话，并以 **Verify-Before-Trust** 契约引导 Lead 在兄弟继续并行的同时增量核验已返回分支的 4 锚点结论（`Verdict` / `Exact Anchors` / `Artifacts` / `Unresolved / Next`）。
    - **Lead 上下文重置接力连续性（`lead-1 -> lead-2`）**：当 Lead 触及上下文上限切段时，新段首轮提示词自动挂载当前仍在热池中的活跃/`idle` 队友花名册、最新汇报预览指针与未完共享任务，避免换段丢失在途团队状态；Pass 1→2 的 `artifacts/lead_handoff.md` 同步承载队友结项报告预览与完整报告指针。
    - **异构 Lead 模型分层（`FRUIT_TEAM_LEAD_TIER`）**：支持显式配置 `FRUIT_TEAM_LEAD_TIER=sniper` 让 Pass 1 / Mission 的 Team Lead 使用强模型（`sniper` 路由）编排与核验，同时队友默认走高性价比主模型（`executor`），按需通过 `tier="sniper"` 单路升级。
-3. **外部验收唯一权威与 Pass 2 有差别继承**：
+3. **外部验收唯一权威与 Pass 2 多 Peer 洁净分发（ADR-0022）**：
    - 与全系统一致，无论 Lead 或 Teammate 在文本中如何声明完成，唯有平台外部验收 `accepted_flags >= flag_count` 才是终态权威；Pass 1 未拿齐全部 Flag 时统一泊入 Pass 2（Pass 2 执行纯净视角重置，不灌入 Pass 1 未验证 `hypothesis` 与主观叙事）。
    - `team` 模式 Pass 1 未通关时同样确定性落盘 `artifacts/lead_handoff.md`；Pass 2 首轮保留已验证 `fact`、有效凭据/客观基建与死胡同清单并挂载交接卡，只隔离未验证假设与叙事，并通过 `canonicalizePriorEpochText` 将旧 Epoch 临时容器 IP 统一改写为当前 Epoch 目标（已消失别名标记 `[EXPIRED_PRIOR_EPOCH_HOST]`），防止跨轮次 IP 污染。
    - **稀疏反锚定语义门控 Critic（Sparse Critic）**：Pass 1→2 交接前（Trigger A）与单 Pass 达到纯物理工作量节律时（Trigger B：距上次外部成果 `>= 28` 轮、已耗时 `>= 8m`、剩余 `> 5m`、每 Pass 至多 1 次）可按需调用独立只读 Critic；Trigger B 具备 `verdict: "on_track" | "needs_second_opinion"` 语义静默门控——若 Critic 判定正在稳步推进则 100% 静默不打扰，仅在发现锚定/循环/盲区时经 Lead 专属 `[TEAM SYNC]` 动态尾部投递 `<= 2400` 字符的非强制建议卡（不污染 `clean` 队友且零 Prefix Cache 破坏）；`[Budget]` 尾部只报告纯事实团队池状态，不做机械催促（见 [ADR-0013](../adr/0013-honest-budget-window-and-semantic-critic-gate.md)）。
    - **诚实单窗预算**：单旗/常规任务严格使用显式单次预算窗口（仅保留宿主机休眠时钟补偿与多旗外部验收顺延），不再基于正则里程碑隐式续命。
+   - **Pass 2 多 Peer 洁净分发（默认）**：`team` 编排在 `pass === 2` 且提供 `strategy.runPass2SwarmSession` 时，由 `strategy/pass2_swarm.ts` 执行：最多 `min(4, profile.pass2Workers)` 个独立 clean peer（`collabRole="peer"`，物理禁用 delegate、独立工作区/会话）在**同一 Attempt/同一目标容器**内并行；每个 peer 只接收**目标 + 环境简报 + 三张冷清单（硬筹码 / 未碰或轻触面 / 死胡同与禁区）**，不继承 Pass 1 对话、Lead 叙事、`artifacts/lead_handoff.md`、Confirmed Facts、Open Leads 或历史脚本。p1 默认路由到异构模型家族（`pass2HeterogeneousModel=minimax-m4`）；无异构模型时 L0 创建 `[L0 PERSPECTIVE LOCK]` 共享任务，未完成前 `env-and-scope-guard` 硬拦截黑盒 fuzz 工具。缺字段 `dead_end` 由 `evidence_gate` 隔离为 `dead/refuted`（`quarantined: true`），不再降级成 `open` 新线索喂给 Pass 2。
+   - **Peer 通信去重**：Pass 2 peer 通过共享 `mailbox.jsonl` 的 `send_message(to=<peerId>|'all')` 广播计划/发现/问题，并通过共享 Pinwhy 任务板 `team_tasks(action='list'|'create'|'claim'|'update')` 认领/更新自己的工作切片；`allowPeerCreate` 仅对 Pass 2 peer 开放，普通 teammate 仍只能由 Lead 创建任务。
+   - **稀疏 Critic（Pass 2 每 peer）**：每个 Pass 2 peer 无进展达到阈值（默认 28 tool calls、已耗时 `>= 8m`、剩余 `> 5m`，每 peer 至多 1 次）时按需拉起空白只读 `runSparseCritic(trigger="stagnation")`，产出的建议卡经 `[TEAM SYNC]` / 回合续写回流该 peer；不继承 peer 上下文、不常驻。
+   - **尝试账本全量追加与覆盖桶**：每次尝试 append 到 `attempts.jsonl`（无 80 条上限），快照只展示按 `(target, technique)` 聚合的覆盖桶；Pass 2 冷清单基于全量账本生成。
+   - 旧 Pass 2 `lead_handoff.md` 交接卡路径仅保留给未提供 `runPass2SwarmSession` 的兼容/测试路径。
 4. **不可信数据安全边界**：
    - 经 `attachments` 或 `<team_inbox>` 跨 Agent 传递的消息统一标记发送者来源；外部环境返回仍由 `env-and-scope-guard.ts` 包裹 `<untrusted_tool_output>`；`clean` 模式路径与信箱双重物理隔离。
 5. **同源可观测性**：

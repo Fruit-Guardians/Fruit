@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { PinwhyNode } from "../../vendor/pinwhy-core/lib/core.js";
+import { formatStatusSummary, readCoverageBuckets } from "./attempt_coverage.js";
 import { projectActivePinwhy } from "./pinwhy_projection.js";
 import type { SharedPtyInfo } from "./pty_tool.js";
 import type { AssetRegistry } from "./types.js";
@@ -96,6 +97,8 @@ export interface SnapshotRenderInput {
   liveSharedPtys?: SharedPtyInfo[];
   /** full=完整图谱快照；assets_only=去锚定中间态：只保留硬资产、最高能力、阻塞异常与有作用域已试手段 */
   mode?: "full" | "assets_only";
+  /** 是否隐藏 Latest Checkpoint（Pass 2 纯净重置仅保留目标+KG 客观图，不继承上一 Pass 的叙事摘要） */
+  omitCheckpoint?: boolean;
 }
 
 function splitAuthorityHostPort(raw: string): { hostPort: string; host: string } {
@@ -282,6 +285,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     staleToActiveIpMap,
     liveSharedPtys,
     mode = "full",
+    omitCheckpoint = false,
   } = input;
   const assetsOnly = mode === "assets_only";
 
@@ -296,7 +300,7 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     `# Challenge Snapshot: ${assets.unique_code} (epoch=${assets.instance_epoch}, flags=${acceptedFlags}/${assets.flag_count})`,
   );
 
-  if (latestCheckpoint) {
+  if (latestCheckpoint && !omitCheckpoint) {
     lines.push(`\n## Latest Checkpoint\n- ${latestCheckpoint.summary}`);
   }
 
@@ -503,13 +507,20 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  const activeAttempts = (assets.attempts ?? []).filter((a) => a.epoch === assets.instance_epoch);
+  // 实时快照只看当前 Epoch 账本（历史覆盖语义属于 Pass 2 冷清单）
+  const { attempts: activeAttempts, buckets: activeBuckets } = readCoverageBuckets(challengeDir, assets, "current");
   if (!assetsOnly && activeAttempts.length) {
-    lines.push(`\n## Attempt Ledger (epoch ${assets.instance_epoch})`);
-    for (const a of activeAttempts.slice(-25)) {
-      const st = a.status !== undefined ? ` (${a.status})` : "";
-      const vc = a.vuln_class ? ` [${a.vuln_class}]` : "";
-      lines.push(`- [${a.method ?? "HTTP"}] ${a.endpoint}${st}${vc} -> ${a.outcome}`);
+    lines.push(`\n## Coverage Buckets (epoch ${assets.instance_epoch})`);
+    lines.push(
+      `- ${activeAttempts.length} logged attempt(s) aggregated into ${activeBuckets.length} (target, technique) bucket(s); low-coverage buckets (<=2): ${activeBuckets.filter((b) => b.attempts <= 2).length}`,
+    );
+    for (const b of activeBuckets.slice(0, 15)) {
+      lines.push(
+        `- [${b.technique}] ${b.target} · attempts=${b.attempts} · statuses=${formatStatusSummary(b.statuses)}`,
+      );
+    }
+    if (activeBuckets.length > 15) {
+      lines.push(`- ... [+${activeBuckets.length - 15} additional bucket(s) in attempts.jsonl]`);
     }
   }
 

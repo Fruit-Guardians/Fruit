@@ -330,6 +330,8 @@ export class SharedTaskBoard {
     senderPrincipal?: string;
     isLead: boolean;
     senderMode?: "team" | "clean";
+    /** Pass 2 peer 允许通过共享任务板自主创建归属自己的任务（普通 teammate 仅 Lead 可创建） */
+    allowPeerCreate?: boolean;
     resolvePrincipal?: (alias: string) => string;
     body: Record<string, unknown>;
     roster: CollabTaskRosterEntry[];
@@ -347,14 +349,18 @@ export class SharedTaskBoard {
       return { ok: true, tasks: this.listTasks(), roster };
     }
     if (action === "create") {
-      if (!isLead) return { ok: false, error: "Only Lead may create shared tasks." };
-      const ownerAlias = typeof body.owner === "string" && body.owner.trim() ? body.owner.trim() : undefined;
+      if (!isLead && !opts.allowPeerCreate) return { ok: false, error: "Only Lead may create shared tasks." };
+      const ownerAlias = isLead
+        ? (typeof body.owner === "string" && body.owner.trim() ? body.owner.trim() : undefined)
+        : senderId;
       try {
         const task = this.createTask({
           title: String(body.title ?? ""),
           description: typeof body.description === "string" ? body.description : undefined,
           owner: ownerAlias,
-          owner_principal: ownerAlias ? (opts.resolvePrincipal?.(ownerAlias) ?? ownerAlias) : undefined,
+          owner_principal: ownerAlias
+            ? (isLead ? (opts.resolvePrincipal?.(ownerAlias) ?? ownerAlias) : senderPrincipal)
+            : undefined,
           blocked_by: Array.isArray(body.blocked_by) ? body.blocked_by.map(String) : undefined,
           claimable: Boolean(body.claimable),
         });

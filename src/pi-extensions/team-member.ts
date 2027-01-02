@@ -26,7 +26,17 @@ const MemberSendMessageParams = Type.Object({
 });
 
 const MemberTasksParams = Type.Object({
-  action: Type.Union([Type.Literal("list"), Type.Literal("claim"), Type.Literal("update")]),
+  action: Type.Union([
+    Type.Literal("list"),
+    Type.Literal("claim"),
+    Type.Literal("update"),
+    Type.Literal("create"),
+  ]),
+  title: Type.Optional(Type.String({ description: "Task title (required for Pass 2 peer action='create')." })),
+  description: Type.Optional(Type.String({ description: "Concrete bounded plan (for action='create')." })),
+  blocked_by: Type.Optional(
+    Type.Array(Type.String({ description: "Optional prerequisite task IDs (for action='create')." })),
+  ),
   task_id: Type.Optional(Type.String({ description: "Task ID (required for action='update')." })),
   status: Type.Optional(
     Type.Union([Type.Literal("in_progress"), Type.Literal("done"), Type.Literal("abandoned")]),
@@ -57,8 +67,9 @@ function depthLimitRefusal(toolName: string) {
  */
 export default function registerTeamMember(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
-  if (!cfg || cfg.collabRole !== "member") return;
+  if (!cfg || (cfg.collabRole !== "member" && cfg.collabRole !== "peer")) return;
 
+  const isPeer = cfg.collabRole === "peer";
   const isClean = cfg.collabMode === "clean";
   const isHomomorphicFork = Boolean(cfg.forkHomomorphicTools && !isClean && !cfg.readOnly);
 
@@ -147,7 +158,9 @@ export default function registerTeamMember(pi: ExtensionAPI): void {
       label: "Send Team Message",
       description: isClean
         ? "Send a non-blocking update, verified finding, or blocking question to 'lead'. Clean-mode isolation restricts recipients strictly to 'lead'."
-        : "Send a non-blocking update, verified finding, handoff, or question to 'lead', a specific teammate (e.g. 'w2'), or 'all'. To wait for an answer, send kind='question' and finish your turn—you will wake up automatically in this warm session when replied to.",
+        : isPeer
+          ? "Send a non-blocking update, verified finding, handoff, or question to another Pass 2 peer ID (e.g. 's1-p2-p2') or 'all'. Use this first to announce your plan/claim and immediately broadcast verified findings or negative results so peers avoid duplicate work."
+          : "Send a non-blocking update, verified finding, handoff, or question to 'lead', a specific teammate (e.g. 'w2'), or 'all'. To wait for an answer, send kind='question' and finish your turn—you will wake up automatically in this warm session when replied to.",
       parameters: MemberSendMessageParams,
       async execute(_id, rawParams) {
         const resp = await callInternal<Record<string, unknown>>(
@@ -168,8 +181,9 @@ export default function registerTeamMember(pi: ExtensionAPI): void {
       pi.registerTool({
         name: "team_tasks",
         label: "Shared Task Board",
-        description:
-          "Inspect the shared DAG task board and team roster ('list'), update your assigned task status/summary ('update'), or claim the next unblocked task explicitly marked claimable=true ('claim').",
+        description: isPeer
+          ? "Shared Pass 2 task board: list all claims/results ('list'), create a task to claim your bounded hypothesis ('create', auto-owned by you), update your task status/result ('update'), or claim an unblocked claimable task ('claim'). Check list before starting a direction to avoid duplicate peer work."
+          : "Inspect the shared DAG task board and team roster ('list'), update your assigned task status/summary ('update'), or claim the next unblocked task explicitly marked claimable=true ('claim').",
         parameters: MemberTasksParams,
         async execute(_id, rawParams) {
           const resp = await callInternal<Record<string, unknown>>(

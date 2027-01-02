@@ -94,7 +94,7 @@ export interface SpawnWorkerOpts {
   inheritMaskFromWorkerId?: string;
   hasExternalWake?: () => boolean;
   onBackgroundHeartbeat?: (activeBgJobs: number) => void;
-  collabRole?: "lead" | "member";
+  collabRole?: "lead" | "member" | "peer";
   collabMode?: "team" | "clean";
   readOnly?: boolean;
   /** Lead 同态分叉标记：保持与 Lead 字节级一致的静态工具 Schema 以继承 Token-0 KV-Cache（Depth=1 仍物理锁死） */
@@ -106,6 +106,10 @@ export interface SpawnWorkerOpts {
   maxTurns?: number;
   role?: "executor" | "subagent" | "sniper";
   laneIndex?: number;
+  /** 可选 Worker 显式模型覆盖（Pass 2 异构 peer 用；空则继承 profile.model / 角色路由） */
+  modelId?: string;
+  /** 可选 L0 视角锁任务 ID（Pass 2 单模型兜底，由 env-and-scope-guard 强制拦截黑盒 fuzz 工具） */
+  perspectiveLockTaskId?: string;
   systemPromptOverride?: string;
   getBudgetSuffix?: () => string;
   /** 可选附加 `[TEAM SYNC]` 行提供器（仅针对当前 Worker 消费，如 Lead 专属异步 Critic 软提示，绝不污染 clean 队友） */

@@ -79,6 +79,7 @@ export function reopenDeadEndByTier(
   const g = replay(challengeDir);
   const existing = g.nodes[nodeId];
   if (!existing || (existing.status !== "dead" && existing.status !== "refuted")) return false;
+  if (String(existing.detail ?? "").includes("[VerifierGate] Quarantined")) return false;
   const tier = computeReopenTier(assets, acceptedFlags);
   if (String(existing.detail ?? "").includes(`[ReopenedTier=${tier}]`)) return false;
   try {
@@ -114,6 +115,8 @@ export function reopenBlockedDeadEnds(
   const candidates: Array<{ node: (typeof g.nodes)[string]; priority: number; ts: number }> = [];
   for (const n of Object.values(g.nodes)) {
     if (n.status !== "dead" && n.status !== "refuted") continue;
+    // 被证据门禁隔离的缺字段 dead_end 绝不因后续能力解锁自动变回 open
+    if (String(n.detail ?? "").includes("[VerifierGate] Quarantined")) continue;
     if (String(n.detail ?? "").includes(`[ReopenedTier=${tier}]`)) continue;
     const evaluatedTier = String(n.evaluated_tier ?? n.excluded_tier ?? "");
     if (evaluatedTier === tier) continue;

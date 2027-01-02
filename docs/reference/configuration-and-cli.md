@@ -64,6 +64,7 @@ Fruit 全部可探测 CLI、Python 库、唯一保留的无头浏览器助手 `t
 | `FRUIT_MODEL_VISION` | `false`；主模型自身原生支持多模态图像输入时设 `true` 放开 `models.json` 的 `input: ["text", "image"]` |
 | `FRUIT_PROFILE` / `FRUIT_ORCHESTRATION` / `FRUIT_MAX_LIVE_WORKERS` / `FRUIT_MAX_CONCURRENCY` | 覆盖 Profile、编排模式（`team\|deep\|waves`，默认 `team`；旧值 `lead` 自动告警映射至 `team`）、活队友上限与并发槽数 |
 | `FRUIT_TEAM_LEAD_TIER` | 可选异构 Team Lead 路由（`executor` 默认 \| `sniper`）；设为 `sniper` 时 Pass 1 与 Mission 的 Team Lead 路由至强模型池，队友默认仍走低成本 `executor`（按需单路 `tier="sniper"` 升级） |
+| `FRUIT_PASS2_MODEL` / `FRUIT_PASS2_HETEROGENEOUS_MODEL` | Pass 2 异构 peer 模型（默认取 Profile 的 `pass2HeterogeneousModel=minimax-m4`，至少 1 个 peer 走不同模型家族）；设为 `off`/`none` 关闭并回退 L0 视角锁 |
 | `FRUIT_THINKING_LEVEL` | 覆盖 Pi CLI `--thinking` 推理深度（`off\|minimal\|low\|medium\|high\|xhigh\|max`；已识别的推理模型族默认 `high`，非思考模型默认关闭） |
 | `FRUIT_MODEL_REASONING` / `FRUIT_THINKING_FORMAT` | 可选显式覆写隔离 `models.json` 的 `reasoning` 开关（`true\|false`）与 Pi `compat.thinkingFormat`（`deepseek\|qwen\|qwen-chat-template\|openai\|openrouter\|zai\|together\|string-thinking`），用于适配任意自定义/私有思考模型（见 [ADR-0019](../adr/0019-reactive-bg-wakeup-model-profiles-and-fork-cache.md)） |
 | `FRUIT_ENABLE_CODEMODE` | 顶层 Worker 是否加载 Pi 内置 `codemode`（默认 `true`） |
@@ -96,6 +97,7 @@ runs/<run-id>/
 ├── events.jsonl               # 全批次结构化事件流
 └── <challenge-code>/
     ├── assets.json            # 硬资产单一事实源（targets/epoch, services, endpoints, creds, pivots, flags）
+    ├── attempts.jsonl         # 全量 append-only 尝试日志（无 80 条截断；快照聚合为 (target, technique) 覆盖桶）
     ├── mailbox.jsonl          # Collab V2 持久化跨 Agent 双向信箱审计流
     ├── .pinwhy/events.jsonl   # Pinwhy 事件溯源图谱与共享 DAG 任务板（intent 节点）
     ├── .control/<wid>.json    # 0700 隔离凭据（Layer 1 全面封锁）

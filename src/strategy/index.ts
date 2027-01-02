@@ -12,12 +12,14 @@ import { buildStaticSystemPrompt } from "./pacing.js";
 import { runPreflight } from "./preflight/index.js";
 import { runReasoner } from "./reasoner.js";
 import { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "./team.js";
+import { buildPass2PeerPrompt, runPass2SwarmSession, resolvePass2PeerCount, MAX_PASS2_PEERS } from "./pass2_swarm.js";
 
 export { buildStaticSystemPrompt, loadDomainSop } from "./pacing.js";
 export { runFallbackConclude, runWarmConclude } from "./conclude.js";
 export { formatCriticBriefMarkdown, formatCriticTeamSyncNotice, parseCriticReport, runSparseCritic } from "./critic.js";
 export { buildDeepInitialPrompt, runDeepOrchestrator } from "./deep.js";
 export { buildTeamLeadInitialPrompt, runTeamOrchestrator } from "./team.js";
+export { buildPass2PeerPrompt, runPass2SwarmSession, resolvePass2PeerCount, MAX_PASS2_PEERS } from "./pass2_swarm.js";
 export { runPreflight, safeExtractArchive, safeExtractArchiveDetailed } from "./preflight/index.js";
 export { formatDomainToolsForBriefing, probeToolCapabilities } from "./preflight/capabilities.js";
 export { runReasoner } from "./reasoner.js";
@@ -64,6 +66,7 @@ export function createDefaultStrategyHooks(options: {
       }),
     runDeepSession: async (ctx) => runDeepOrchestrator(ctx),
     runTeamSession: async (ctx) => runTeamOrchestrator(ctx),
+    runPass2SwarmSession: async (ctx) => runPass2SwarmSession(ctx),
     runSparseCritic: async (ch, store, preflight, input) =>
       runSparseCritic(ch, store, preflight, input, {
         proxyPort: options.proxyPort(),

@@ -215,12 +215,22 @@ export function loadProfile(name: string): ProfileConfig {
   const envLeadTier = (process.env.FRUIT_TEAM_LEAD_TIER ?? "").trim().toLowerCase();
   const teamLeadTier: ProfileConfig["teamLeadTier"] =
     envLeadTier === "sniper" || envLeadTier === "executor" ? envLeadTier : profile.teamLeadTier;
+  const rawPass2Model = (
+    process.env.FRUIT_PASS2_MODEL ||
+    process.env.FRUIT_PASS2_HETEROGENEOUS_MODEL ||
+    ""
+  ).trim();
+  const pass2HeterogeneousModel =
+    rawPass2Model.toLowerCase() === "off" || rawPass2Model.toLowerCase() === "none"
+      ? undefined
+      : rawPass2Model || profile.pass2HeterogeneousModel;
 
   return {
     ...profile,
     model: resolvedModel,
     plannerModel: resolvedPlannerModel,
     ...(teamLeadTier ? { teamLeadTier } : {}),
+    ...(pass2HeterogeneousModel ? { pass2HeterogeneousModel } : { pass2HeterogeneousModel: undefined }),
     contextResetTokens,
     totalBudgetSec,
     endgameNoNewSec,

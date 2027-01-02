@@ -75,8 +75,8 @@ export interface PiWorkerSpawnOptions {
   forkFromSessionPath?: string;
   /** 从已有会话 JSONL 文件恢复（传入 Pi `--session`，用于 LRU 淘汰后的透明热恢复） */
   resumeSessionPath?: string;
-  /** Collab V2 协作角色（lead 加载 team-collab；member 加载 team-member 且物理禁用 delegate） */
-  collabRole?: "lead" | "member";
+  /** Collab V2 协作角色（lead 加载 team-collab；member/peer 加载 team-member 且物理禁用 delegate） */
+  collabRole?: "lead" | "member" | "peer";
   /** Collab V2 成员协作模式（team 互通 + 任务板；clean 物理隔离仅限 lead） */
   collabMode?: "team" | "clean";
   /** 物理只读调研成员：仅挂载 read/grep/find/ls + send_message，剥离 write/edit/bash/pty/codemode 防并发踩踏 */
@@ -85,6 +85,8 @@ export interface PiWorkerSpawnOptions {
   forkHomomorphicTools?: boolean;
   /** 分叉源会话头 `<cwd>`（仅用于保持系统提示词 `<cwd>` 与父会话逐字节一致保 KV-Cache） */
   forkSourceCwd?: string;
+  /** L0 视角锁任务 ID：未完成前 env-and-scope-guard 拦截黑盒 fuzz/注入工具 */
+  perspectiveLockTaskId?: string;
   piBinary?: string;
   onEvent?: (event: Record<string, unknown>) => void;
   onExit?: (code: number | null, signal: NodeJS.Signals | null, intentional: boolean) => void;
@@ -164,7 +166,7 @@ export function resolveWorkerRuntimeSpec(opts: {
   isSubagent?: boolean;
   enableCodemode?: boolean;
   mode?: "benchmark" | "mission";
-  collabRole?: "lead" | "member";
+  collabRole?: "lead" | "member" | "peer";
   collabMode?: "team" | "clean";
   readOnly?: boolean;
   forkHomomorphicTools?: boolean;
@@ -172,6 +174,7 @@ export function resolveWorkerRuntimeSpec(opts: {
   const mode = opts.mode ?? "benchmark";
   const isCollabMember = opts.collabRole === "member";
   const isCollabLead = opts.collabRole === "lead";
+  const isCollabPeer = opts.collabRole === "peer";
   const isReadOnlyMember = Boolean(opts.readOnly && isCollabMember);
   const codemodePath =
     !opts.isSubagent && !isReadOnlyMember && opts.enableCodemode ? resolveCodemodeExtensionPath() : null;
@@ -193,7 +196,7 @@ export function resolveWorkerRuntimeSpec(opts: {
   const objectiveTool = mode === "mission" ? "record_finding" : "submit_flag";
 
   // 严格维持 5 环扩展顺序不变量；只读调研成员（readOnly）物理剥离 pty/objective/codemode，仅保留读工具与信箱零副作用并发
-  const allowDelegate = !opts.isSubagent && !isCollabMember && !isCollabLead;
+  const allowDelegate = !opts.isSubagent && !isCollabMember && !isCollabLead && !isCollabPeer;
   const extensionPaths = isReadOnlyMember
     ? [
         path.join(extDir, `output-and-pacing${extSuffix}`),
@@ -209,7 +212,7 @@ export function resolveWorkerRuntimeSpec(opts: {
         path.join(extDir, `env-and-scope-guard${extSuffix}`),
         ...(allowDelegate ? [path.join(extDir, `subagent-delegate${extSuffix}`)] : []),
         ...(isCollabLead ? [path.join(extDir, `team-collab${extSuffix}`)] : []),
-        ...(isCollabMember ? [path.join(extDir, `team-member${extSuffix}`)] : []),
+        ...(isCollabMember || isCollabPeer ? [path.join(extDir, `team-member${extSuffix}`)] : []),
         ...(codemodePath ? [codemodePath] : []),
       ];
 
@@ -226,7 +229,7 @@ export function resolveWorkerRuntimeSpec(opts: {
   );
   if (isCollabLead || isHomomorphicMember) {
     baseTools.push("team_spawn", "team_fork", "team_message", "team_wait", "team_close", "team_tasks");
-  } else if (isCollabMember) {
+  } else if (isCollabMember || isCollabPeer) {
     baseTools.push("send_message");
     if (opts.collabMode !== "clean") baseTools.push("team_tasks");
   }
@@ -402,6 +405,7 @@ export class PiRpcWorker {
       ...(this.options.collabRole === "member" && !this.options.readOnly && this.options.collabMode !== "clean" && this.options.forkSourceCwd
         ? { forkSourceCwd: this.options.forkSourceCwd }
         : {}),
+      ...(this.options.perspectiveLockTaskId ? { perspectiveLockTaskId: this.options.perspectiveLockTaskId } : {}),
       ...(processTag ? { processTag } : {}),
       ...(pidIsolated ? { processNamespaceIsolated: true } : {}),
       osSandboxMode: osSandbox.mode,

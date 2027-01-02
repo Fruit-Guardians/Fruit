@@ -37,8 +37,17 @@ test("KG-1: dead conclusions require scoped excluded_scope and preserve it on th
       dir,
     );
     assert.equal(missing.downgraded, true);
-    assert.equal(missing.status, "open");
+    assert.equal(missing.status, "dead");
+    assert.equal(missing.quarantined, true);
     assert.equal(missing.downgradedReason, "missing excluded_scope");
+    const missingEvidence = sanitizeBoardWrite(
+      { type: "hypothesis", title: "Unbacked dead end", status: "dead", evidence_artifact: "" },
+      dir,
+    );
+    assert.equal(missingEvidence.status, "dead");
+    assert.equal(missingEvidence.quarantined, true);
+    assert.equal(missingEvidence.downgradedReason, "missing valid evidence_artifact");
+    assert.ok(!("open" === missingEvidence.status), "missing-field dead_end must never become an open lead");
     const missingClass = sanitizeBoardWrite(
       {
         type: "hypothesis",
@@ -98,6 +107,22 @@ test("KG-1: dead conclusions require scoped excluded_scope and preserve it on th
     assert.equal(node?.failure_class, "access_denied");
     assert.equal(node?.target_scope, "/admin");
     assert.ok((node?.tags ?? []).includes("exhausted_method"));
+
+    // 缺证据的 dead_end 仍被隔离为 dead，且后续能力解锁也不得自动把它变回 open 新线索
+    const quarantined = store.recordValidatedNode({
+      type: "hypothesis",
+      title: "Quarantined unbacked admin dead end",
+      status: "dead",
+      evidence_artifact: "",
+      excluded_scope: "GET /admin with anonymous cookie",
+      failure_class: "access_denied",
+      target_scope: "/admin",
+    });
+    assert.equal(quarantined.downgraded, true);
+    assert.equal(quarantined.node.status, "dead");
+    assert.match(String(quarantined.node.detail ?? ""), /VerifierGate.*Quarantined/);
+    store.upsertCredential({ kind: "cookie", principal: "admin", secret: "s=1", scope: "/admin" }, "w1");
+    assert.equal(replay(dir).nodes[quarantined.node.id]?.status, "dead", "quarantined dead end must not auto-reopen");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -194,6 +219,13 @@ test("KG-4: blocking anomalies are first-class findings and assets_only snapshot
   try {
     const store = storeFor(dir, "kg-anchor-01");
     store.upsertEndpoint({ target_alias: "target_0", method: "GET", path: "/noise-endpoint", status: 200 });
+    store.recordAttempt({
+      endpoint: "/noise-endpoint",
+      method: "GET",
+      status: 200,
+      outcome: "HTTP 200",
+      source: "sniffer:bash",
+    });
     store.recordValidatedNode({
       type: "fact",
       title: "Low-value banner fact",
@@ -246,6 +278,8 @@ test("KG-4: blocking anomalies are first-class findings and assets_only snapshot
     const full = store.renderCompactSnapshot(6000);
     assert.match(full, /Low-value banner fact/);
     assert.match(full, /Blocking Anomalies/);
+    assert.match(full, /Coverage Buckets/);
+    assert.ok(!full.includes("## Attempt Ledger"), "raw attempt ledger must be replaced by coverage buckets");
 
     assert.equal(extractIntentContextSpec("[context_mode=assets_only]").contextMode, "assets_only");
   } finally {

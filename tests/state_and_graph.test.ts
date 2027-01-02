@@ -283,10 +283,37 @@ test("Dead-end auto-revival honors [reopened-once] guard and snapshot renders fo
       outcome: "HTTP 403 (42B)",
       source: "sniffer:bash",
     });
+    // 重复命中也要 append 到 attempts.jsonl，并对同一 (target, technique) 聚合成次数 >1 的覆盖桶
+    store.recordAttempt({
+      endpoint: "/api/login",
+      method: "POST",
+      vuln_class: "sqli",
+      status: 403,
+      body_len: 42,
+      outcome: "HTTP 403 (42B)",
+      source: "sniffer:bash",
+    });
     const intent = store.createIntent("Exploit /admin with cookie", "Use admin session", [factRes.node.id]);
     const snap = store.renderCompactSnapshot(2500, intent.id);
     assert.match(snap, /\[POST\] \/api\/admin\/login \(403\) — WAF blocked/);
-    assert.match(snap, /## Attempt Ledger \(epoch 1\)/);
+    assert.match(snap, /## Coverage Buckets \(epoch 1\)/);
+    assert.match(snap, /\[POST:sqli\] \/api\/login · attempts=2 · statuses=403×2/);
+    const attemptLogLines = fs.readFileSync(store.attemptsPath, "utf-8").trim().split("\n");
+    assert.equal(attemptLogLines.length, 2, "every attempt must be append-only on disk");
+    for (let i = 0; i < 90; i++) {
+      store.recordAttempt({
+        endpoint: `/api/bucket-${i}`,
+        method: i % 2 === 0 ? "GET" : "POST",
+        vuln_class: i % 3 === 0 ? "xss" : undefined,
+        status: i % 4 === 0 ? 403 : 200,
+        body_len: 10,
+        outcome: "probe",
+        source: "sniffer:bash",
+      });
+    }
+    assert.ok(store.getAssets().attempts!.length > 80, "assets attempts must no longer truncate at 80");
+    const fullLog = fs.readFileSync(store.attemptsPath, "utf-8").trim().split("\n");
+    assert.equal(fullLog.length, 92, "full append-only log must retain all 92 attempts including duplicates");
     assert.match(snap, new RegExp(`## Focus Subgraph for Intent \\[${intent.id}\\]`));
     assert.match(snap, /\.\.\/s1-p1-w1\/jwt_exploit\.py/);
 

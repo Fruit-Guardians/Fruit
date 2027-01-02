@@ -335,9 +335,10 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
 
         const workerRole = workerOpts?.role ?? "executor";
         const effectiveModelId =
-          typeof opts.proxy.resolveModelForRole === "function"
+          workerOpts?.modelId ??
+          (typeof opts.proxy.resolveModelForRole === "function"
             ? opts.proxy.resolveModelForRole(workerRole, opts.profile.model, workerOpts?.laneIndex ?? 0)
-            : opts.profile.model;
+            : opts.profile.model);
         const escalationModelId =
           !isSubagent && workerRole === "executor" && typeof opts.proxy.getEscalationModel === "function"
             ? opts.proxy.getEscalationModel(effectiveModelId, workerOpts?.laneIndex ?? 0)
@@ -438,6 +439,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           collabRole: workerOpts?.collabRole,
           collabMode: workerOpts?.collabMode,
           ...(workerOpts?.readOnly ? { readOnly: true } : {}),
+          ...(workerOpts?.perspectiveLockTaskId ? { perspectiveLockTaskId: workerOpts.perspectiveLockTaskId } : {}),
           ...(workerOpts?.forkHomomorphicTools ? { forkHomomorphicTools: true } : {}),
           ...(workerOpts?.forkSourceCwd ? { forkSourceCwd: workerOpts.forkSourceCwd } : {}),
           maxTurns: workerOpts?.maxTurns,
@@ -517,7 +519,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
         }
 
         const handleDelegate =
-          !isSubagent && workerOpts?.collabRole !== "lead" && workerOpts?.collabRole !== "member"
+          !isSubagent && workerOpts?.collabRole !== "lead" && workerOpts?.collabRole !== "member" && workerOpts?.collabRole !== "peer"
             ? createDelegateHandler({
                 workerId,
                 challenge: ch,
@@ -601,6 +603,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           challengeDir,
           proxyLogPath: store.proxyLogPath,
           pass,
+          ...(workerOpts?.modelId ? { modelOverride: workerOpts.modelId } : {}),
           deadlineMs: budget.getDeadlineMs(),
           getDeadlineMs: () => budget.getDeadlineMs(),
           contextResetTokens: effectiveContextResetTokens,
@@ -684,7 +687,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                 },
               );
               contextResetCount += 1;
-              if (workerOpts?.collabRole !== "member") {
+              // 仅非 member/peer 主控（Lead / Deep / Wave）触发上限时才标记主会话接力，防止队友超限误触发 Lead 重置
+              if (workerOpts?.collabRole !== "member" && workerOpts?.collabRole !== "peer") {
                 lastRunHitContextReset = true;
               }
               intentionalAbortWorkers.add(workerId);
@@ -698,7 +702,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             }
             return res;
           },
-          onDelegate: !isSubagent && workerOpts?.collabRole !== "member" ? handleDelegate : undefined,
+          onDelegate: !isSubagent && workerOpts?.collabRole !== "member" && workerOpts?.collabRole !== "peer" ? handleDelegate : undefined,
           onCollab: workerOpts?.onCollab,
           getCompactionState: () =>
             buildCompactionRehydrationBlock({
@@ -812,6 +816,46 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           kind: "guard",
           data: { ...(opts.attemptIdentity ?? {}), guard: "preflight_not_ready", reason, pass },
         });
+      } else if (opts.profile.orchestration === "team" && pass === 2 && opts.strategy?.runPass2SwarmSession) {
+        const maxPeers = Math.max(1, Math.min(4, opts.profile.pass2Workers || 4));
+        const swarmRes = await opts.strategy.runPass2SwarmSession({
+          challenge: ch,
+          challengeDir,
+          store,
+          preflight,
+          slotId,
+          pass: 2,
+          maxPeers,
+          pass2ForceSniper,
+          ...(opts.profile.pass2HeterogeneousModel
+            ? { pass2HeterogeneousModel: opts.profile.pass2HeterogeneousModel }
+            : {}),
+          offline: isOfflineMode,
+          externalAbortSignal: opts.externalAbortSignal,
+          getDeadlineMs: () => budget.getDeadlineMs(),
+          getWorkerContextTokens: (wid) => opts.proxy.getWorkerContextTokens(wid),
+          spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, wOpts),
+          cleanupWorker,
+          onWorkerErrorTag: workerCallbacks.onWorkerErrorTag,
+          onWorkerError: (msg) => workerErrors.push(msg),
+          onUiPhase,
+          log: logFn,
+          recordEvent: recFn,
+          ...(opts.strategy?.runSparseCritic
+            ? {
+                runSparseCritic: (input) => opts.strategy!.runSparseCritic!(ch, store, preflight, input),
+              }
+            : {}),
+          bindRuntimeHooks: (hooks) => {
+            activeCollabHooks = hooks;
+            opts.onCollabHooksReady?.(hooks);
+          },
+        });
+        exitReason = swarmRes.exitReason;
+        shouldParkForPass2 = false;
+        hotForked = swarmRes.hotForked;
+        resets = Math.max(0, swarmRes.peers - 1);
+        wavesExecuted = resets;
       } else if (opts.profile.orchestration === "team" && opts.strategy?.runTeamSession) {
         const maxActiveWorkers = opts.profile.maxLiveWorkers ?? Math.max(4, opts.profile.pass2Workers + 1);
         const teamRes = await opts.strategy.runTeamSession({

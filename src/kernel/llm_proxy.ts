@@ -497,7 +497,9 @@ export class LocalLlmProxy {
     let declaredTools = new Map<string, DeclaredToolSchema>();
 
     // 必须基于原始 rawRole 判定强推理上游：Sniper 触发原生同会话 Compaction 时同样要走 plannerBaseUrl/plannerApiKey，绝不把强模型名错发给普通上游
-    let isStrongRole = rawRole === "reasoner" || rawRole === "advisor" || rawRole === "sniper";
+    // Pass 2 异构 peer 的显式 modelOverride 优先于 role/sniper 路由（走普通上游，不切 planner 通道）。
+    const explicitWorkerModel = authedWorker?.modelOverride?.trim();
+    let isStrongRole = !explicitWorkerModel && (rawRole === "reasoner" || rawRole === "advisor" || rawRole === "sniper");
 
     if (rawBody.length > 0 && req.headers["content-type"]?.includes("application/json")) {
       try {
@@ -512,13 +514,14 @@ export class LocalLlmProxy {
             ? this.sniperModels[laneIdx % this.sniperModels.length]
             : undefined;
         const overrideModel =
-          rawRole === "advisor"
+          explicitWorkerModel ||
+          (rawRole === "advisor"
             ? this.advisorModel
             : rawRole === "sniper"
               ? sniperModelForLane
               : rawRole === "reasoner"
                 ? this.plannerModel
-                : undefined;
+                : undefined);
         if (overrideModel) {
           parsed.model = overrideModel;
           modelName = overrideModel;

@@ -310,7 +310,7 @@ sequenceDiagram
 
 | 能力域 | 容器内精简工具 | 按需加载 SOP 核心规则 |
 | :--- | :--- | :--- |
-| **1. Web & 前端/Java** | `curl`, `httpx`, `ffuf`, `nuclei`（精简高危模板）, `sqlmap`, `git-dumper`, Python(`requests`/`httpx`/`bs4`), **`openjdk-17-jre-headless` + `jadx` CLI**, **Playwright (Chromium-only)** | 优先 API / `.js.map` SourceMap / `jadx` 反编译 Jar 快路；确需 DOM 渲染、前端加密、XSS 或多角色越权再调 Playwright（硬编码 `--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage`） |
+| **1. Web & 前端/Java** | `curl`, `httpx`, `ffuf`, `nuclei`（精简高危模板）, `sqlmap`, `git-dumper`, Python(`requests`/`httpx`/`bs4`), **`openjdk-17-jre-headless` + `jadx` CLI**, `phpggc`（PHP 反序列化 gadget 链生成）, `mono` + `ysoserial.net`（.NET ViewState/BinaryFormatter Payload，`--minify --ust`）, **Playwright (Chromium-only)** | 优先 API / `.js.map` SourceMap / `jadx` 反编译 Jar 快路；PHP 反序列化题用 `phpggc` 出链，.NET ViewState/ToolPane 反序列化题用 `ysoserial.net` 出 Payload；确需 DOM 渲染、前端加密、XSS 或多角色越权再调 Playwright（硬编码 `--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage`） |
 | **2. Binary / Pwn / Rev** | `gdb` + **`gef`**, `rizin` + **`rz-ghidra`（原生 C++ 类 C 伪代码）**, `pwntools`, `binutils`, `checksec`, `ROPgadget`, `one_gadget`, `seccomp-tools`, `patchelf`, `z3-solver`, `strace`/`ltrace` | **EnIGMA 动态闭环**：`rizin` 执行 `pdg` 看 C 伪代码定位漏洞 → 单一 `pty` 工具启 GDB 实测崩溃偏移/寄存器/seccomp → `pwntools` 本地复现成功后再打远程 |
 | **3. 漏洞利用** | Python 3.11+、常用加密/JWT/序列化库、`rg`/`jq` | **PoC-First + 证据门禁**：所有假设必须转化为可执行最小 PoC 并留存 `artifacts/` 日志 |
 | **4. 多阶段内网渗透** | `nmap`, `chisel`, `gost`, `proxychains4`, `ssh`/`sshpass`, `socat`, `impacket` 精选 | 拿到首跳 Shell 后执行 Post-Exploitation Checklist（`env`/配置/SSH key/历史/路由/邻接网段/监听端口），**严禁扫默认网关 `.1/.254` 及平台管理端口**；用 `pty` 维持 SOCKS5 隧道 |
