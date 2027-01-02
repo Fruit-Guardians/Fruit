@@ -1,14 +1,11 @@
 /**
  * 通用被动安全传感器（单一事实源，供 `flag-sniffer.ts` 与 `finding-recorder.ts` 共用，零 Flag 耦合）：
- * 1. 默认路由网关嗅探（`default via <ip>` -> 上报 L0 自动加入反作弊禁区）；
- * 2. HTTP 攻击面与尝试台账（`extractHttpObservations` -> 零 Worker 记账沉淀已测端点/状态码/漏洞类别）；
- * 3. 本地 PoC/Exploit 脚本写入自动索引（`recordPoc`）。
+ * 1. HTTP 攻击面与尝试台账（`extractHttpObservations` -> 零 Worker 记账沉淀已测端点/状态码/漏洞类别）；
+ * 2. 本地 PoC/Exploit 脚本写入自动索引（`recordPoc`）。
+ * 注意：刻意不再从不可信工具回显中嗅探 `default via <ip>` 写黑名单，防止远端靶机内网路由或恶意 HTTP 响应投毒 `forbidden_hosts`。
  */
 import type { WorkerConfigFile } from "../kernel/types.js";
 import { callInternal } from "./common.js";
-
-const DEFAULT_ROUTE_GW_RE =
-  /\bdefault\s+via\s+((?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}))\b/g;
 
 const HTTP_ANY_STATUS_RE = /HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i;
 const URL_IN_CMD_RE = /https?:\/\/[^\s"'<>`\\]+/gi;
@@ -95,7 +92,6 @@ export function isPocScriptPath(filePath: string): boolean {
 
 /** 通用被动传感器状态机（同时服务 Benchmark 与 Mission 模式，确保两种模式拥有同等基础设施可观测性） */
 export class PassiveSensorTracker {
-  private readonly reportedGateways = new Set<string>();
   private readonly reportedHttpObs = new Set<string>();
   private readonly bashCommandsByCallId = new Map<string, string>();
   private lastBashCommand = "";
@@ -120,21 +116,6 @@ export class PassiveSensorTracker {
   async observeOutput(cfg: WorkerConfigFile, toolName: string, text: string, toolCallId?: string): Promise<void> {
     if (!text) return;
     const pending: Promise<unknown>[] = [];
-
-    // 被动嗅探默认路由网关并上报给 L0 纳入反作弊禁区
-    for (const m of text.matchAll(DEFAULT_ROUTE_GW_RE)) {
-      const gwIp = m[1];
-      if (gwIp && !this.reportedGateways.has(gwIp)) {
-        this.reportedGateways.add(gwIp);
-        pending.push(
-          callInternal(cfg, "/internal/asset", "POST", {
-            kind: "internal_host",
-            ip: gwIp,
-            source: `default via ${gwIp}`,
-          }),
-        );
-      }
-    }
 
     if (toolName === "bash") {
       const matchedCmd =

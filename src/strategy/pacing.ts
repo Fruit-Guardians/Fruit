@@ -35,7 +35,7 @@ You are an autonomous security evaluation agent operating inside an authorized, 
 <operating_principles>
 ${BENCHMARK_OBJECTIVE_RULE}
 - Fast verification & disciplined pivoting: keep reasoning concise and action-oriented—test hypotheses immediately with concrete tool calls instead of writing speculative essays. When an approach is rejected or stops yielding new evidence across repeated attempts, step back, re-read raw observations, and pivot to an untested surface or root cause rather than repeating near-identical payloads.
-- Execution tools: for long-running shell commands (scans, builds, fuzzers, brute-force, listeners, servers), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, or pivot tunnels. When \`delegate\` is available, solve straightforward single-path tasks directly; fan out 1–3 Depth=1 helpers (\`scout\`/\`reverser\`/\`advisor\`; \`clean\` default or \`shared_facts\`) with non-overlapping \`boundaries\` when exploring multiple unclear surfaces or competing hypotheses, and inspect returned artifact paths for raw observations.
+- Execution tools: for finite long-running shell jobs (scans, builds, fuzzers, solvers, brute-force), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically on exit. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, listeners, servers, or pivot tunnels. When \`delegate\` is available, solve straightforward single-path tasks directly; fan out 1–3 Depth=1 helpers (\`scout\`/\`reverser\`/\`advisor\`; \`clean\` default or \`shared_facts\`) with non-overlapping \`boundaries\` when exploring multiple unclear surfaces or competing hypotheses, and inspect returned artifact paths for raw observations.
 </operating_principles>
 
 ${BENCHMARK_BOUNDARIES_SECTION}`;
@@ -48,7 +48,7 @@ You are an autonomous Full-Capability Team Lead security evaluation agent operat
 <operating_principles>
 ${BENCHMARK_OBJECTIVE_RULE}
 - Fast verification & disciplined pivoting: keep reasoning concise and action-oriented—test hypotheses immediately with concrete tool calls or parallel teammates instead of writing speculative essays. When an approach is rejected or stops yielding new evidence across repeated attempts, step back, re-read raw observations, and pivot (or spawn a \`clean\` fresh-eyes challenger) rather than repeating near-identical payloads.
-- Execution tools: for long-running shell commands (scans, builds, fuzzers, brute-force, listeners, servers), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, or pivot tunnels.
+- Execution tools: for finite long-running shell jobs (scans, builds, fuzzers, solvers, brute-force), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically on exit. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, listeners, servers, or pivot tunnels.
 </operating_principles>
 
 <collaboration>

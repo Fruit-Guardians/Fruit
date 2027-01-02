@@ -5,6 +5,7 @@
  */
 import type { PiRpcWorker } from "./pi_runner.js";
 import type { RunEventKind } from "./report.js";
+import type { ScopeCheckContext } from "./scope_policy.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { TSecClient } from "./tsec_client.js";
 import type { Challenge, ChallengeDomain, FlagAsset, SubmitResult } from "./types.js";
@@ -37,6 +38,8 @@ export interface WorkerIpcContext {
   submitFlag?: (uniqueCode: string, flag: string) => Promise<SubmitResult>;
   proxyPort: number;
   benchmarkHost?: string;
+  allowedHosts?: string[];
+  environmentConstraints?: ScopeCheckContext["environmentConstraints"];
   siblingTargetIps: () => string[];
   submittingFlags: Set<string>;
   doomReasons: Set<string>;
@@ -256,6 +259,8 @@ export function createWorkerIpcCallbacks(ctx: WorkerIpcContext): {
         {
           proxyPort: ctx.proxyPort,
           benchmarkHost: ctx.benchmarkHost,
+          allowedHosts: ctx.allowedHosts,
+          environmentConstraints: ctx.environmentConstraints,
           extraForbidden: ctx.siblingTargetIps(),
         },
       );

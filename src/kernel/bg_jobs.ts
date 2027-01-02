@@ -322,6 +322,15 @@ export class BackgroundJobManager {
     return this.activeJobs.size;
   }
 
+  /** 返回所有运行中后台作业累计写入日志的总字节数，供 `agent_before_settle` 区分有产出作业与静默常驻 server */
+  getTotalActiveBytesWritten(): number {
+    let total = 0;
+    for (const { snapshot } of this.activeJobs.values()) {
+      total += snapshot.bytesWritten;
+    }
+    return total;
+  }
+
   /** 是否存在尚未被消费的后台完成通知 */
   hasPendingCompletedNotices(): boolean {
     return this.completedNotices.length > 0;

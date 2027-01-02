@@ -17,7 +17,8 @@ import type { Challenge, CriticRunInput, CriticRunResult, CriticVerdict, Preflig
 import { executeJudgeReadOnlyTool, JUDGE_READONLY_TOOLS, type JudgeToolCall } from "./reasoner.js";
 
 const MAX_CRITIC_TOOL_ROUNDS = 3;
-export const DEFAULT_CRITIC_TIMEOUT_MS = 45_000;
+export const DEFAULT_CRITIC_TIMEOUT_MS = 90_000;
+export const DEFAULT_ASYNC_CRITIC_TIMEOUT_MS = 120_000;
 /** 建议卡软引导总长上限（实测 1200 字会频繁腰斩第 3 段 first_check 命令；2400 字足以完整保留 2 条正交方向与可执行首步命令） */
 export const MAX_CRITIC_BRIEF_CHARS = 2400;
 
@@ -261,8 +262,17 @@ function buildCriticUserPrompt(
 
   const fileIndex = buildChallengeFileIndex(store.challengeDir, { excludeInternalLogs: true }).slice(0, 2600);
 
+  const isOpenAssessment = ch.flag_count <= 0;
+  const verifiedFindingsCount = isOpenAssessment
+    ? nodes.filter(
+        (n) => n.type === "finding" && n.status === "confirmed" && !String(n.title ?? "").startsWith("[BLOCKING]"),
+      ).length
+    : 0;
   const sections: string[] = [
-    `Trigger: ${input.trigger} | Challenge: ${ch.unique_code} (${ch.name}) | Pass: ${input.pass} | Flags: ${store.acceptedFlagCount()}/${ch.flag_count}`,
+    isOpenAssessment
+      ? `Trigger: ${input.trigger} | Mission: ${ch.unique_code} (${ch.name}) | Pass: ${input.pass} | Verified Findings: ${verifiedFindingsCount} (open security assessment)`
+      : `Trigger: ${input.trigger} | Challenge: ${ch.unique_code} (${ch.name}) | Pass: ${input.pass} | Flags: ${store.acceptedFlagCount()}/${ch.flag_count}`,
+    ...(isOpenAssessment ? [`Mission Goal: ${ch.description.slice(0, 400)}`] : []),
     `Current Active Targets (epoch ${curEpoch}): ${activeTargets.join(", ") || "(local/static)"}`,
     "",
     "## Preflight Summary",
@@ -297,7 +307,7 @@ function buildCriticUserPrompt(
     "",
     ...(input.trigger === "pass2_handoff"
       ? [
-          "Note: Pass 2 Lead runs in clean-reset mode (Pass 1 workers/ and artifacts/exec_team_* are physically isolated); base all first_check commands on ro/, current active targets, or fresh commands.",
+          "Note: Pass 2 Lead starts with a clean blank context (de-anchored from Pass 1 narrative, while ro/ and verified artifacts remain readable on disk); base all first_check commands on ro/, current active targets, or fresh verifiable commands.",
         ]
       : []),
     "Optionally inspect up to 3 relevant files (e.g. ro/* or recent execution traces) if helpful, then output ONLY the compact JSON brief.",
@@ -316,7 +326,8 @@ export async function runSparseCritic(
   ctx: SparseCriticContext,
 ): Promise<CriticRunResult> {
   const startedAt = Date.now();
-  const timeoutMs = Math.max(2_000, ctx.timeoutMs ?? DEFAULT_CRITIC_TIMEOUT_MS);
+  const defaultTimeout = input.trigger === "stagnation" ? DEFAULT_ASYNC_CRITIC_TIMEOUT_MS : DEFAULT_CRITIC_TIMEOUT_MS;
+  const timeoutMs = Math.max(2_000, ctx.timeoutMs ?? defaultTimeout);
   const inspectedPaths = new Set<string>();
 
   if (input.signal?.aborted) {
@@ -407,10 +418,12 @@ export async function runSparseCritic(
       const toolCalls = allowTools && Array.isArray(msg?.tool_calls) ? msg!.tool_calls : [];
 
       if (toolCalls.length > 0) {
+        // 必须先截断上限再写入 assistantMsg.tool_calls，避免发出未配对的 tool_call_id 触发 HTTP 400
+        const boundedCalls = toolCalls.slice(0, 4);
         const assistantMsg: Record<string, unknown> = {
           role: "assistant",
           content: msg?.content ?? null,
-          tool_calls: toolCalls,
+          tool_calls: boundedCalls,
         };
         if (typeof msg?.reasoning_content === "string") {
           assistantMsg.reasoning_content = msg.reasoning_content;
@@ -418,7 +431,7 @@ export async function runSparseCritic(
           assistantMsg.reasoning = msg.reasoning;
         }
         messages.push(assistantMsg);
-        for (const tc of toolCalls.slice(0, 4)) {
+        for (const tc of boundedCalls) {
           const fnName = String(tc.function?.name ?? "");
           const fnArgs = String(tc.function?.arguments ?? "{}");
           const toolOut = executeJudgeReadOnlyTool(store.challengeDir, fnName, fnArgs, inspectedPaths);

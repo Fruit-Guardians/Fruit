@@ -522,12 +522,71 @@ test("Mission P0 regression: record_finding upgrades prior suspected/downgraded 
 
     const assets = JSON.parse(fs.readFileSync(path.join(res.missionDir, "assets.json"), "utf-8")) as {
       forbidden_hosts: string[];
+      instance_epoch: number;
     };
-    assert.ok(assets.forbidden_hosts.includes("172.28.0.1"), "Mission passive sensor must auto-ban observed default route gateway");
+    assert.equal(
+      assets.forbidden_hosts.includes("172.28.0.1"),
+      false,
+      "Untrusted target HTTP response containing 'default via' must NOT poison Layer 3 forbidden_hosts",
+    );
+    assert.equal(assets.instance_epoch, 1, "Mission Pass 1 must register container epoch exactly once (epoch=1)");
   } finally {
     await proxy.stop();
     await mockLlm.stop();
     await new Promise<void>((r) => targetSrv.close(() => r()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Mission P0 regression: externally cancelled mission reports assessmentOutcome='cancelled' (never completed_no_findings)", async () => {
+  const tmp = makeTempDir("fruit-mission-cancel-");
+  const repoDir = path.join(tmp, "repo");
+  const runDir = path.join(tmp, "run");
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(path.join(repoDir, "app.py"), "print('ok')\n", "utf-8");
+
+  const mockLlm = new MockLlmServer([{ content: "Should not run" }]);
+  const llmUrl = await mockLlm.start();
+  const proxy = new LocalLlmProxy({ upstreamBaseUrl: llmUrl, apiKeys: ["k-test"], hosted: false });
+  await proxy.start();
+  const ac = new AbortController();
+  ac.abort();
+  try {
+    const res = await runSecurityMission(
+      {
+        missionId: "audit-cancel-01",
+        goal: "Verify cancelled mission never reports clean bill of health",
+        domain: "general",
+        targets: [],
+        allowedHosts: [],
+        deniedHosts: [],
+        repoPath: repoDir,
+        budgetSec: 60,
+        maxWaves: 0,
+        maxWaveWorkers: 1,
+        orchestration: "deep",
+        profileName: "debug",
+      },
+      {
+        proxy,
+        profile: makeTestProfile({ enableCodemode: false, orchestration: "deep" }),
+        runDir,
+        runId: "mission-cancel",
+        externalAbortSignal: ac.signal,
+        log: () => undefined,
+      },
+    );
+    assert.equal(res.terminationReason, "cancelled");
+    assert.equal(res.assessmentOutcome, "cancelled");
+    const live = JSON.parse(fs.readFileSync(path.join(runDir, "live_status.json"), "utf-8")) as {
+      status: string;
+      mission_outcome: string;
+    };
+    assert.equal(live.status, "interrupted");
+    assert.equal(live.mission_outcome, "cancelled");
+  } finally {
+    await proxy.stop();
+    await mockLlm.stop();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

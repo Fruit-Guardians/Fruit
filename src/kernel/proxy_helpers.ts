@@ -614,8 +614,13 @@ export function buildPacingAndSyncPayload(
   const abortRequested = Boolean(worker.isAbortRequested?.());
   const hasExternalWake = Boolean(worker.hasExternalWake?.());
 
+  const progressSegment =
+    flagStatus.total > 0
+      ? `Flags: ${flagStatus.collected}/${flagStatus.total}`
+      : `Findings: ${flagStatus.collected}`;
+
   return {
-    budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | Flags: ${flagStatus.collected}/${flagStatus.total}${budgetSuffix ? ` | ${budgetSuffix}` : ""}]`,
+    budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | ${progressSegment}${budgetSuffix ? ` | ${budgetSuffix}` : ""}]`,
     teamSyncLines: isPeek ? [] : worker.getTeamSync(),
     contextTokens: ctxTokens,
     // 上下文增长由 Pi 原生同会话压缩平滑接管，shouldConclude 仅响应真实时间预算耗尽或控制面显式 abort

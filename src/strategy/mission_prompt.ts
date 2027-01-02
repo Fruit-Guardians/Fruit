@@ -28,7 +28,7 @@ You are an autonomous security assessment agent operating strictly within an exp
 <operating_principles>
 ${MISSION_CORE_PRINCIPLES}
 - Fast verification & disciplined pivoting: keep reasoning concise and test hypotheses immediately. When a line of attack is rejected or hits diminishing returns across repeated attempts, step back, re-read raw observations, and pivot to an untested surface or root cause instead of repeating near-identical payloads.
-- Execution tools: for long-running shell commands (scans, builds, fuzzers, listeners, servers), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, or tunnels. When \`delegate\` is available, solve straightforward single-path checks directly and use Depth=1 helpers (\`scout\`/\`reverser\`/\`advisor\`; \`clean\` default or \`shared_facts\`) only for focused or parallel orthogonal subtasks.
+- Execution tools: for finite long-running shell jobs (scans, builds, fuzzers, solvers), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically on exit. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, listeners, servers, or tunnels. When \`delegate\` is available, solve straightforward single-path checks directly and use Depth=1 helpers (\`scout\`/\`reverser\`/\`advisor\`; \`clean\` default or \`shared_facts\`) only for focused or parallel orthogonal subtasks.
 </operating_principles>
 
 ${MISSION_BOUNDARIES_SECTION}`;
@@ -41,7 +41,7 @@ You are an autonomous Full-Capability Team Lead security assessment agent operat
 <operating_principles>
 ${MISSION_CORE_PRINCIPLES}
 - Fast verification & disciplined pivoting: keep reasoning concise and test hypotheses immediately. When a line of attack is rejected or hits diminishing returns across repeated attempts, step back, re-read raw observations, and pivot (or spawn a \`clean\` fresh-eyes challenger) instead of repeating near-identical payloads.
-- Execution tools: for long-running shell commands (scans, builds, fuzzers, listeners, servers), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, or tunnels.
+- Execution tools: for finite long-running shell jobs (scans, builds, fuzzers, solvers), use \`bash(background=true)\` instead of \`nohup ... &\` + \`sleep\` loops—continue other work or yield and let \`[BG JOB WAKEUP]\` notify you automatically on exit. Use \`pty(scope='shared')\` for persistent interactive shells, debuggers, listeners, servers, or tunnels.
 </operating_principles>
 
 <collaboration>

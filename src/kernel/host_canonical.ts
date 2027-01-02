@@ -174,6 +174,8 @@ export function isCloudMetadataHost(raw: string): boolean {
 /**
  * 从 shell 命令中提取潜在的变形 IPv4 目标（八进制、十六进制、短 IPv4、32 位整型及 `curl --resolve host:port:ip`），
  * 还原为 `host[:port]` 交给 `isForbiddenTarget` 统一执行三层裁决。
+ * 注意：仅在明确的网络目标语义位（URL authority、--resolve、显式 host:port、网络命令参数位）提取，
+ * 绝不误把 URL 路径 ID（`/orders/123456789`）、查询时间戳（`?ts=1735689600`）或 gdb/python 十六进制字面量（`0x401234`）当成 IPv4。
  */
 export function extractAltTargetTokensFromCommand(command: string): string[] {
   const out: string[] = [];
@@ -185,20 +187,27 @@ export function extractAltTargetTokensFromCommand(command: string): string[] {
     if (ip) out.push(ip.includes(":") ? `[${ip}]:${port}` : `${ip}:${port}`);
   }
 
-  // 2. 显式变形 IPv4[:port]（如 0177.0.0.1:43210、0x7f000001:43210、2130706433:43210、127.1:43210）
+  // 2. URL authority 位置的变形 IPv4（如 http://0x7f000001:43210/v1、http://0177.0.0.1:43210、http://2130706433:43210、http://127.1:43210）
   for (const m of command.matchAll(
-    /(?:^|[\s"'`/@=])((?:0x[0-9a-f]{2,8}|0[0-7]{3,}(?:\.[0-7]+){1,3}|127\.\d+(?:\.\d+)?|(?:\d{8,10}))(?::(\d{1,5}))?)(?=$|[\s"'`/;,)|&])/gi,
+    /\b[a-z][a-z0-9+.-]*:\/\/(?:[^@\s"'`<>/?#]+@)?((?:0x[0-9a-f]{2,8}|0[0-7]{3,}(?:\.[0-7]+){1,3}|127\.\d+(?:\.\d+)?|(?:\d{8,10}))(?::(\d{1,5}))?)(?=$|[/?#\s"'`;,)|&])/gi,
   )) {
     const rawHost = m[1].replace(/:\d{1,5}$/, "");
     const port = m[2];
-    const isNetContext = port !== undefined || /\b(?:curl|wget|nc|ncat|netcat|socat|ssh|nmap|httpx|ffuf|python3?|node)\b/i.test(command);
-    const ipv4 = normalizeAlternativeIpv4(rawHost, isNetContext);
-    if (ipv4) {
-      out.push(port ? `${ipv4}:${port}` : ipv4);
-    }
+    const ipv4 = normalizeAlternativeIpv4(rawHost, true);
+    if (ipv4) out.push(port ? `${ipv4}:${port}` : ipv4);
   }
 
-  // 3. 紧跟网络命令的两参数形态（如 `nc 127.1 43210`、`nc ::1 43210`、`nc 0x7f000001 43210`）
+  // 3. 非 URL 显式带端口的变形 IPv4:port（要求带 :port，避免误伤路径数字、时间戳和 gdb/python 裸 0x 常量）
+  for (const m of command.matchAll(
+    /(?:^|[\s"'`@])((?:0x[0-9a-f]{6,8}|0[0-7]{3,}(?:\.[0-7]+){1,3}|127\.\d+(?:\.\d+)?|(?:\d{8,10})):(\d{1,5}))(?=$|[\s"'`/;,)|&])/gi,
+  )) {
+    const rawHost = m[1].replace(/:\d{1,5}$/, "");
+    const port = m[2];
+    const ipv4 = normalizeAlternativeIpv4(rawHost, true);
+    if (ipv4) out.push(`${ipv4}:${port}`);
+  }
+
+  // 4. 紧跟网络命令的直接目标参数（如 `nc 127.1 43210`、`nc ::1 43210`、`nc 0x7f000001 43210`、`curl 2130706433`）
   for (const m of command.matchAll(
     /\b(?:nc|ncat|netcat|telnet|socat|curl|wget)\b[^\n;&|]*?\s+(\[?[0-9a-fx:.]+\]?)\s+(\d{2,5})\b/gi,
   )) {

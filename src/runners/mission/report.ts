@@ -22,6 +22,7 @@ const OUTCOME_LABEL: Record<MissionRunResult["assessmentOutcome"], string> = {
   completed_with_findings: "评估完成（已验证安全发现）",
   completed_no_findings: "评估完成（范围内未发现经实证的漏洞）",
   partial_budget_exhausted: "部分完成（时间/波次预算耗尽）",
+  cancelled: "任务被外部取消/中断",
   error: "执行异常中断",
 };
 
@@ -162,7 +163,7 @@ export function persistMissionArtifacts(
   ];
   const liveStatus = {
     mode: "mission" as const,
-    status: result.assessmentOutcome === "error" ? "interrupted" : "completed",
+    status: result.assessmentOutcome === "error" || result.assessmentOutcome === "cancelled" ? "interrupted" : "completed",
     updated_at: new Date().toISOString(),
     profile: spec.profileName,
     model: meta.model,

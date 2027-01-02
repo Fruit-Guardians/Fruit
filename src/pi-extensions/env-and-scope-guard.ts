@@ -54,8 +54,13 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
   const bashCwd = cfg?.workerDir ?? process.cwd();
   const bgManager = !cfg?.readOnly ? new BackgroundJobManager({ workerDir: bashCwd }) : null;
   let isShuttingDown = false;
+  let consecutiveSilentBgWakes = 0;
 
   if (bgManager) {
+    pi.on("tool_call", () => {
+      // Agent 主动调用任意工具即说明仍在积极推进，清零静默唤醒防死锁计数
+      consecutiveSilentBgWakes = 0;
+    });
     pi.on("session_shutdown", async () => {
       isShuttingDown = true;
       await bgManager.killAll();
@@ -68,7 +73,10 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     // 反应式后台作业唤醒（ADR-0019，闭环 ADR-0017）：
     // 当 Agent 在存在活跃后台 bash 作业时主动结束本轮（未调工具）等待结果：
     // 1) 若已有完成通知立刻注入纯元数据 `[BG JOB WAKEUP]` 并续跑同一热会话；
-    // 2) 若作业仍在运行则事件驱动零 Token 静默等待（作业退出 0ms 唤醒；每 1s 零副作用 peek L0 检查预算/完成/中止/外部协作事件，绝不阻塞 warmConclude、abort 或队友消息）。
+    // 2) 若作业仍在运行则事件驱动零 Token 静默等待（作业退出 0ms 唤醒；每 1s 零副作用 peek L0 检查预算/完成/中止/外部协作事件）；
+    // 3) 防常驻 server/listener 永久死锁：若全部活跃作业连续静默无新输出超过 silentWakeMs（默认 120s），
+    //    先唤醒一次发 `[BG JOB STILL RUNNING]` 让 Agent 决定继续等、改用 `pty(scope='shared')` 或 `kill`；
+    //    若 Agent 不调工具直接再次结束回合，则放行结算避免卡死整题或屏蔽 `worker_stall`。
     pi.on("agent_before_settle", async (event, ctx) => {
       if (isShuttingDown || event.outcome !== "completed" || ctx.hasPendingMessages()) return;
 
@@ -90,6 +98,7 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       const emitWakeup = () => {
         const notices = bgManager.drainCompletedNotices();
         if (notices.length === 0) return undefined;
+        consecutiveSilentBgWakes = 0;
         return {
           entries: [
             {
@@ -108,7 +117,45 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       }
       if (bgManager.getActiveCount() === 0) return;
 
+      // 已经因静默常驻后台进程唤醒过一次且 Agent 未调用任何工具再次结束本轮 -> 尊重其结束意图直接放行结算
+      if (consecutiveSilentBgWakes >= 1) {
+        return;
+      }
+
+      const rawSilentMs = Number(process.env.FRUIT_BG_SILENT_SETTLE_MS ?? "");
+      const silentWakeMs =
+        Number.isFinite(rawSilentMs) && rawSilentMs >= 100 ? Math.floor(rawSilentMs) : 120_000;
+      let lastProgressMs = Date.now();
+      let lastBytes = bgManager.getTotalActiveBytesWritten();
+
       while (!isShuttingDown && !ctx.hasPendingMessages() && bgManager.getActiveCount() > 0) {
+        const nowBytes = bgManager.getTotalActiveBytesWritten();
+        if (nowBytes !== lastBytes) {
+          lastBytes = nowBytes;
+          lastProgressMs = Date.now();
+        }
+        const silentMs = Date.now() - lastProgressMs;
+        if (silentMs >= silentWakeMs) {
+          consecutiveSilentBgWakes += 1;
+          const summary = bgManager.formatActiveSummary() ?? "[BG JOBS] active background process(es) still running";
+          const silentSec = Math.round(silentMs / 1000);
+          return {
+            entries: [
+              {
+                type: "custom_message" as const,
+                customType: "bg_job_wakeup",
+                content: [
+                  `[BG JOB STILL RUNNING] Active background job(s) produced no new output for ${silentSec}s while holding turn settlement.`,
+                  summary,
+                  "If this is a long-lived server/listener (e.g. http.server, nc, proxy), stop it (`kill <pid>`) or run persistent listeners in `pty(scope='shared')`. If you are done with this turn, reply concisely without tool calls to settle.",
+                ].join("\n"),
+                display: true,
+              },
+            ],
+            continue: true,
+          };
+        }
+
         if (cfg) {
           const activeBg = bgManager.getActiveCount();
           const pacing = await callInternal<PacingAndSyncResponse>(
@@ -122,7 +169,8 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
             return;
           }
         }
-        const gotCompletion = await bgManager.waitForNextCompletion(1_000);
+        const sliceMs = Math.min(1_000, Math.max(50, silentWakeMs - silentMs));
+        const gotCompletion = await bgManager.waitForNextCompletion(sliceMs);
         if (gotCompletion || bgManager.hasPendingCompletedNotices()) {
           return emitWakeup();
         }

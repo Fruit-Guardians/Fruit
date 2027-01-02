@@ -77,20 +77,20 @@ const INTERNAL_DOMAIN_SUFFIXES = [
   ".test",
   ".invalid",
 ];
-// 离线模式静态扫描裸公网域名时仅匹配常见真实公网顶级域，避免把本地文件名（index.html / app.php / exploit.py）误判为公网域名
+// 离线模式静态扫描裸公网域名时仅匹配常见真实公网顶级域，刻意排除 .sh/.so/.cc/.pl/.in 等高频脚本/二进制后缀，避免误杀 exploit.sh / libc.so
 const PUBLIC_TLD_SET = new Set([
   "com", "org", "net", "io", "dev", "ai", "co", "gov", "edu", "cn", "uk", "de", "jp", "fr", "ru",
   "me", "xyz", "app", "gg", "info", "biz", "cloud", "tech", "site", "online", "top", "vip", "pro",
-  "tv", "cc", "la", "pw", "to", "us", "eu", "ch", "nl", "se", "kr", "tw", "hk", "sg", "au", "ca",
-  "in", "br", "es", "it", "pl", "cz", "at", "be", "fi", "no", "dk", "nz", "za", "il", "tr", "ua",
-  "sh", "ac", "page", "run", "so", "fm", "ly", "gl", "is", "im", "cx", "ms", "vc",
+  "tv", "la", "pw", "to", "us", "eu", "ch", "nl", "se", "kr", "tw", "hk", "sg", "au", "ca",
+  "br", "es", "it", "cz", "at", "be", "fi", "no", "dk", "nz", "za", "il", "tr", "ua",
+  "page", "run", "fm", "ly", "cx",
 ]);
-// 离线模式下触发公网外连的非 HTTP 网络命令（用于检测无 scheme 的裸域名或公网 IP 参数）
+// 离线模式下触发公网外连的非 HTTP 网络命令（严格锚定在命令起始位，避免误匹配 `--host`、Python 变量名或文档正文）
 const OFFLINE_NET_CMD_RE =
-  /(?:^|[;&|]\s*|\b(?:timeout\s+\S+|env\s+(?:[A-Za-z_]\w*=\S+\s+)*|sudo\s+)?)(curl|wget|git|dig|nslookup|whois|host|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|nmap|ffuf|httpx|nuclei|sqlmap|gobuster|feroxbuster)\b([^\n;&|]*)/gi;
-// 离线模式下明确发起公网依赖拉取的包管理命令（允许 --no-index / --offline 或纯本地路径安装）
+  /(?:^|[;&|\n]\s*)(?:(?:timeout\s+\S+|env\s+(?:[A-Za-z_]\w*=\S+\s+)*|sudo)\s+)*(curl|wget|git|dig|nslookup|whois|host|nc|ncat|netcat|socat|ssh|scp|sftp|rsync|nmap|ffuf|httpx|nuclei|sqlmap|gobuster|feroxbuster)\b([^\n;&|]*)/gi;
+// 离线模式下明确发起公网依赖拉取的包管理命令（严格锚定命令起始位，允许 --no-index / --offline 或纯本地路径安装）
 const ONLINE_PKG_INSTALL_RE =
-  /(?:^|[;&|]\s*|\b(?:python3?(?:\.\d+)?\s+-m\s+)?)(?:(pip3?\s+install)|(npm\s+(?:install|i|ci))|(npx)|(yarn\s+add)|(pnpm\s+add)|(apt(?:-get)?\s+(?:update|install))|(apk\s+add)|(brew\s+install)|(go\s+(?:get|install))|(cargo\s+install)|(gem\s+install)|(composer\s+(?:require|install)))\b([^\n;&|]*)/gi;
+  /(?:^|[;&|\n]\s*)(?:(?:timeout\s+\S+|env\s+(?:[A-Za-z_]\w*=\S+\s+)*|sudo)\s+)*(?:python3?(?:\.\d+)?\s+-m\s+)?(?:(pip3?\s+install)|(npm\s+(?:install|i|ci))|(npx)|(yarn\s+add)|(pnpm\s+add)|(apt(?:-get)?\s+(?:update|install))|(apk\s+add)|(brew\s+install)|(go\s+(?:get|install))|(cargo\s+install)|(gem\s+install)|(composer\s+(?:require|install)))\b([^\n;&|]*)/gi;
 // 离线模式允许以内联文本载荷形式出现的标准 XML/XSD/SOAP/Java 命名空间域名（仅豁免命令静态扫描，运行时代理仍严禁真实外连）
 const XML_SCHEMA_NAMESPACE_HOSTS = new Set([
   "www.w3.org",
@@ -109,9 +109,9 @@ const CODE_RECEIVER_PREFIXES = new Set([
   "self", "this", "cls", "obj", "req", "res", "ctx", "cfg", "err", "app", "env", "os", "sys", "doc", "msg", "row",
   "col", "key", "val", "str", "buf", "fmt", "std", "net", "url", "dom", "win",
 ]);
-// HTTP 负载/头/XML 命名空间常见字段前缀：用于避免误杀发往内网靶机的 CORS Origin、Referer、Redirect、X-Forwarded-For、SVG xmlns 等合法测试负载
+// HTTP 负载/头/XML 命名空间常见字段前缀：用于避免误杀发往靶机的 CORS Origin、Referer、Redirect、X-Forwarded-For、SVG xmlns、SSRF 测试参数等合法负载
 const PAYLOAD_KEY_BEFORE_URL_RE =
-  /(?:origin|referer|referrer|host|location|redirect(?:_uri|_url)?|callback|next|return_url|target_url|iss|aud|xmlns(?::\w+)?|schemalocation|xlink:href|href|src|action)["']?\s*[:=]\s*["']?$/i;
+  /(?:origin|referer|referrer|host|location|redirect(?:_uri|_url)?|callback|next|return_url|target_url|url|uri|dest|endpoint|webhook|proxy|file|iss|aud|xmlns(?::\w+)?|schemalocation|xlink:href|href|src|action)["']?\s*[:=]\s*["']?$/i;
 const RUNTIME_SECRET_RE =
   /\b(?:benchmark_token|deepseek_api_key(?:_2)?|fruit_planner_api_key|fruit_fallback_api_key|fruit_vision_api_key|fruit_worker_config)\b/i;
 const CONTROL_DIR_CMD_RE = /(?:^|[\s"'`/;(=])(?:\.\.\/)*\.control(?:\/|$|[\s"'`;|&)])/i;
@@ -437,7 +437,14 @@ export function checkEnvironmentConstraint(
     };
   }
 
-  if (blockInfraPorts && port !== null && PLATFORM_PORTS.has(port)) {
+  // 若显式授权目标同时指定了该 host 与端口（如授权 K8s/Docker 靶机 `https://10.0.5.10:6443`），豁免 Layer 2 基础设施端口拦截
+  const isExplicitAssignedHostPort =
+    port !== null &&
+    explicitTargets.some((t) => {
+      const parsed = parseHostAndPort(t);
+      return stripBrackets(parsed.host || t) === host && parsed.port === port;
+    });
+  if (blockInfraPorts && port !== null && PLATFORM_PORTS.has(port) && !isExplicitAssignedHostPort) {
     return {
       forbidden: true,
       layer: "env_constraint",
@@ -510,11 +517,58 @@ export function isForbiddenTarget(rawTarget: string, ctx: ScopeCheckContext): Sc
 }
 
 /**
- * 离线模式下剥离显式 HTTP 请求头/请求体/XML 命名空间负载，避免把发往内网靶机的测试数据
- * （如 `-H "Origin: https://evil.com"`、`-H "Host: admin.corp.com"`、`-H "X-Forwarded-For: 8.8.8.8"`、
- * `-d "redirect=https://evil.com"`、`xmlns="http://www.w3.org/2000/svg"`）误判为公网外连。
+ * 剥离单引号/纯字面 heredoc 正文（如 `cat <<'EOF' > poc.py ... EOF`），避免写本地脚本或文档时正文里的测试 URL/版本号触发 Layer 2/3 静态误杀。
+ * 注意：仅在确认 heredoc 正文不含 `$(` / 反引号命令替换时剥离，且 Layer 1 密钥/.control/代理端口校验仍在原始命令上先行执行。
  */
-function stripHttpPayloadArgsForOfflineCheck(command: string): string {
+function stripLiteralHeredocBodies(command: string): string {
+  if (!command.includes("<<")) return command;
+  const lines = command.split(/\r?\n/);
+  const out: string[] = [];
+  let pendingEnd: { marker: string; quoted: boolean; buf: string[] } | null = null;
+  for (const line of lines) {
+    if (pendingEnd) {
+      if (line.trim() === pendingEnd.marker) {
+        const body = pendingEnd.buf.join("\n");
+        // 未加引号的 heredoc 若含命令替换则保留原文，防止隐藏执行绕过
+        if (!pendingEnd.quoted && (body.includes("$(") || body.includes("`"))) {
+          out.push(...pendingEnd.buf);
+        }
+        out.push(line);
+        pendingEnd = null;
+      } else {
+        pendingEnd.buf.push(line);
+      }
+      continue;
+    }
+    out.push(line);
+    const m = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?:\s|$|>|;|&&|\|\|)/.exec(line);
+    if (m) {
+      pendingEnd = { marker: m[2], quoted: Boolean(m[1]), buf: [] };
+    }
+  }
+  if (pendingEnd) out.push(...pendingEnd.buf);
+  return out.join("\n");
+}
+
+/** 判定命令是否为纯本地只读检索管道（如 `grep ... | head -20 | awk ...`），绝不含命令连接符、命令替换或重定向写 */
+function isPureLocalReadPipeline(command: string): boolean {
+  if (/[;&`]|(?:\$\()|>>?/.test(command)) return false;
+  const segments = command
+    .split("|")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length === 0) return false;
+  return segments.every((seg) =>
+    /^(?:grep|egrep|fgrep|rg|cat|head|tail|sed|awk|less|wc|find|cut|sort|uniq|tr|jq|strings|nl|column)\b/.test(seg),
+  );
+}
+
+/**
+ * 剥离显式 HTTP 请求头/请求体/XML 命名空间负载，避免把发往授权靶机的测试数据
+ * （如 `-H "Origin: https://evil.com"`、`-H "Host: admin.corp.com"`、`-H "X-Forwarded-For: 10.0.0.1"`、
+ * `-d "redirect=https://evil.com"`、`xmlns="http://www.w3.org/2000/svg"`）误判为越权目标或公网外连。
+ */
+function stripHttpPayloadArgs(command: string): string {
   return command
     // 剥离 curl/wget/httpx 等显式 Header / Data / Form / Referer / User-Agent 参数值（含 $( 或 ` 命令替换的双引号负载绝不剥离）
     .replace(
@@ -555,9 +609,9 @@ function isBarePublicDomainToken(raw: string, allowedHosts?: string[]): string |
  * 4. 拦截在线包安装命令（pip/npm/npx/brew/apt/go get/cargo install 等，放行 --no-index / --offline / 纯本地路径）。
  */
 function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckContext): ScopeVerdict {
-  const scrubbed = stripHttpPayloadArgsForOfflineCheck(command);
+  const scrubbed = stripHttpPayloadArgs(stripLiteralHeredocBodies(command));
 
-  // 0. 最先拦截绕过离线守卫代理的环境变量篡改或 curl 绕过选项（先于 isPureLocalRead，防止 `cat /dev/null; unset HTTP_PROXY` 逃逸）
+  // 0. 最先拦截绕过离线守卫代理的环境变量篡改或 curl 绕过选项（先于 isPureLocalReadPipeline，防止 `cat /dev/null; unset HTTP_PROXY` 逃逸）
   if (
     /\bunset\b[^\n;&|]*\b(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)\b/.test(scrubbed) ||
     /\benv\b[^\n;&|]*\s-u\s+(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy)\b/.test(scrubbed) ||
@@ -572,11 +626,8 @@ function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckConte
     };
   }
 
-  // 若整条命令只是单句纯本地只读查看（无复合命令连接符与命令替换），不误拦源码注释里的 URL
-  const isPureLocalRead =
-    !/[;&|`]|(?:\$\()/.test(scrubbed) &&
-    /^\s*(?:grep|egrep|fgrep|rg|cat|head|tail|sed|awk|less|wc|find)\b/.test(scrubbed);
-  if (isPureLocalRead) return { forbidden: false };
+  // 若整条命令只是纯本地只读查看/管道（如 `grep ... | head -20`），不误拦源码/Dockerfile 注释里的 URL 与命令字面量
+  if (isPureLocalReadPipeline(scrubbed)) return { forbidden: false };
 
   const offlineAllowed = mergedOfflineAllowedHosts(ctx);
 
@@ -658,11 +709,20 @@ function checkOfflinePublicInternetCommand(command: string, ctx: ScopeCheckConte
     const tokens = argStr.split(/\s+/).filter(Boolean);
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
+      if (tok === "<" || tok === "<<" || tok === ">" || tok === ">>") {
+        // 重定向目标是本地文件路径（如 `nc 10.0.1.5 9999 < payload.sh`），跳过
+        i += 1;
+        continue;
+      }
       if (tok.startsWith("-")) {
         // 仅跳过明确接受文件路径/输出格式/凭据值的选项参数，绝不跳过 -L/-i/-f/-p 等布尔开关或 -x 代理参数
-        if (/^(?:-[owcbDuK]|--output|--write-out|--cookie(?:-jar)?|--dump-header|--user|--config|--wordlist)$/.test(tok)) {
+        if (/^(?:-[owcbDuKT]|--output|--write-out|--cookie(?:-jar)?|--dump-header|--user|--config|--wordlist|--upload-file)$/.test(tok)) {
           i += 1;
         }
+        continue;
+      }
+      // scp/rsync 中不含 `@` 且不含 `:` 的参数为本地源/目标文件（如 `scp exploit.sh user@10.0.1.5:/tmp/`），不按公网域名误杀
+      if ((bin === "scp" || bin === "rsync") && !tok.includes("@") && !tok.includes(":")) {
         continue;
       }
       // 跳过形如 user@host 的 ssh/scp/rsync 目标中的主机部分
@@ -760,9 +820,35 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
     if (offlineVerdict.forbidden) return offlineVerdict;
   }
 
-  // URL / IPv4[:port] / localhost[:port] / [::1]:port 逐项过三层校验
-  // 注意：开启离线模式时，URL 与 IPv4 的公网判定已由 checkOfflinePublicInternetCommand 做 payload-aware 处理，
-  // 因此这里通用扫描需临时关闭 blockPublicInternet，避免误杀 `-H "Origin: https://evil.com"` 或 `-H "X-Forwarded-For: 8.8.8.8"`。
+  // URL / IPv4[:port] / localhost[:port] / [::1]:port 逐项过三层校验：
+  // 先剥离显式 HTTP Header/Body/XML 命名空间与纯字面 heredoc，避免在 Mission（带 allowedHosts）或 Benchmark 下误杀
+  // `-H "Origin: https://evil.com"`、`-H "X-Forwarded-For: 10.0.0.1"`、`-d "<svg xmlns=...>"` 及本地 `grep "192.168.1.1"`；
+  // 离线模式下公网判定已由 checkOfflinePublicInternetCommand 完成，这里关闭 blockPublicInternet 避免重复误判。
+  const scrubbedForTargetScan = stripHttpPayloadArgs(stripLiteralHeredocBodies(command));
+  const pureLocalRead = isPureLocalReadPipeline(scrubbedForTargetScan);
+  // Layer 1 不可关闭底线（本地代理端口、云元数据 169.254.169.254 / fd00:ec2::254、本机代理 Fake-IP）与 Layer 3 显式禁止名单（extraForbidden / Deny Overrides）
+  // 在非纯本地只读管道上始终扫描原始命令，杜绝借 `-H`/`-d` 剥离绕过；仅 Layer 2 网关/公网离线与 Layer 3 白名单（allowedHosts）基于剥离负载后的视图裁决。
+  if (!pureLocalRead) {
+    const denyOnlyCtx: ScopeCheckContext = { proxyPort: ctx.proxyPort, extraForbidden: ctx.extraForbidden };
+    const rawHostRe =
+      /\b(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\b|\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?/gi;
+    for (const m of command.matchAll(rawHostRe)) {
+      const l1 = checkRuntimeSecurityBaseline(m[0], ctx.proxyPort);
+      if (l1.forbidden) return l1;
+      if (ctx.extraForbidden?.length) {
+        const denied = checkAuthorizationPolicy(m[0], denyOnlyCtx);
+        if (denied.forbidden) return denied;
+      }
+    }
+    for (const m of command.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>]+/gi)) {
+      const l1 = checkRuntimeSecurityBaseline(m[0], ctx.proxyPort);
+      if (l1.forbidden) return l1;
+      if (ctx.extraForbidden?.length) {
+        const denied = checkAuthorizationPolicy(m[0], denyOnlyCtx);
+        if (denied.forbidden) return denied;
+      }
+    }
+  }
   const baseCheckCtx: ScopeCheckContext = blockPublicInternet
     ? {
         ...ctx,
@@ -773,32 +859,50 @@ export function checkCommandScope(command: string, ctx: ScopeCheckContext): Scop
       }
     : ctx;
 
-  const urlMatches = command.match(/\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>]+/gi) ?? [];
-  for (const url of urlMatches) {
-    const v = isForbiddenTarget(url, baseCheckCtx);
+  // 纯本地只读管道（grep/rg/cat/head/jq）仅保留 Layer 1 代理端口防线，不按目标网段/网关/元数据误拦源码检索
+  const scanTarget = (raw: string, checkCtx: ScopeCheckContext): ScopeVerdict => {
+    if (pureLocalRead) {
+      const { port } = parseHostAndPort(raw);
+      return port === checkCtx.proxyPort ? checkRuntimeSecurityBaseline(raw, checkCtx.proxyPort) : { forbidden: false };
+    }
+    return isForbiddenTarget(raw, checkCtx);
+  };
+
+  const urlRe = /\b[a-z][a-z0-9+.-]*:\/\/[^\s'"`<>]+/gi;
+  for (const m of scrubbedForTargetScan.matchAll(urlRe)) {
+    const url = m[0];
+    const idx = m.index ?? 0;
+    const prefix = scrubbedForTargetScan.slice(Math.max(0, idx - 40), idx);
+    const { host } = parseHostAndPort(url);
+    // 明确作为请求参数值（如 `?next=https://evil.com`、`redirect_uri=...`）或标准 XML 命名空间的 URL：
+    // 仅过 Layer 1 防线，不因 Layer 3 allowedHosts 误杀合法 Open Redirect / CORS / SVG 测试载荷
+    const isPayloadValueUrl = PAYLOAD_KEY_BEFORE_URL_RE.test(prefix) || XML_SCHEMA_NAMESPACE_HOSTS.has(host);
+    const v = isPayloadValueUrl ? checkRuntimeSecurityBaseline(url, baseCheckCtx.proxyPort) : scanTarget(url, baseCheckCtx);
     if (v.forbidden) return v;
   }
 
   const hostPortRe =
     /\b(?:(?:[a-z0-9-]+\.)*localhost\.?|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?\b/gi;
-  for (const m of command.matchAll(hostPortRe)) {
+  for (const m of scrubbedForTargetScan.matchAll(hostPortRe)) {
     const token = m[0];
-    const tokenCtx = isClientIpSpoofHeaderGatewayMatch(command, m.index ?? 0, token)
+    const tokenCtx = isClientIpSpoofHeaderGatewayMatch(scrubbedForTargetScan, m.index ?? 0, token)
       ? { ...baseCheckCtx, environmentConstraints: { ...baseCheckCtx.environmentConstraints, blockPrivateGateways: false } }
       : baseCheckCtx;
-    const v = isForbiddenTarget(token, tokenCtx);
+    const v = scanTarget(token, tokenCtx);
     if (v.forbidden) return v;
   }
 
-  // 通用方括号 IPv6（含 [::1]、[::]、[::ffff:127.0.0.1]、[fd00:ec2::254]）及变形 IPv4（八进制/十六进制/短 IP/32 位整数/--resolve）
-  const ipv6Matches = command.match(/\[[0-9a-f:.]+\](?::\d{1,5})?/gi) ?? [];
+  // 通用方括号 IPv6（强制要求包含冒号 `:`，绝不把 `jq '.[0]'` 或数组下标 `[0]` 误当成主机名）及变形 IPv4
+  const ipv6Matches = scrubbedForTargetScan.match(/\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d{1,5})?/gi) ?? [];
   for (const token of ipv6Matches) {
-    const v = isForbiddenTarget(token, baseCheckCtx);
+    const v = scanTarget(token, baseCheckCtx);
     if (v.forbidden) return v;
   }
-  for (const altToken of extractAltTargetTokensFromCommand(command)) {
-    const v = isForbiddenTarget(altToken, baseCheckCtx);
-    if (v.forbidden) return v;
+  if (!pureLocalRead) {
+    for (const altToken of extractAltTargetTokensFromCommand(scrubbedForTargetScan)) {
+      const v = isForbiddenTarget(altToken, baseCheckCtx);
+      if (v.forbidden) return v;
+    }
   }
 
   // Layer 2/3 裸域名补检：防止经 `nc`/`ncat`/`openssl`/`curl <host>` 直接连接 benchmarkHost 或邻槽 forbidden_hosts（兼容尾部根域点）

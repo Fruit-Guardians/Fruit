@@ -531,8 +531,10 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
 
   const profileName = flags.profile || process.env.FRUIT_PROFILE || "balanced";
   const profile = loadProfile(profileName);
-  const rawDomain = (flags.domain || (repoPath && targets.length === 0 ? "java_audit" : "web")).trim() as ChallengeDomain;
-  const domain: ChallengeDomain = VALID_DOMAINS.has(rawDomain) ? rawDomain : "web";
+  // 遵循 ADR-0015：未显式传 `--domain` 时一律保持领域中性 `general`，避免 `--repo` 误强灌 `java_audit` SOP 并抹掉渐进披露 `<skills>` 目录
+  const rawDomain = (flags.domain || "").trim();
+  const domain: ChallengeDomain =
+    rawDomain && VALID_DOMAINS.has(rawDomain as ChallengeDomain) ? (rawDomain as ChallengeDomain) : "general";
 
   const apiKeys = [process.env.DEEPSEEK_API_KEY, process.env.DEEPSEEK_API_KEY_2].filter(
     (k): k is string => Boolean(k && k.trim()),
@@ -625,8 +627,8 @@ async function runMissionCommand(flags: Record<string, string>): Promise<void> {
     console.log(`\n[Fruit][Mission] Outcome: ${res.assessmentOutcome} (termination=${res.terminationReason}, release=${res.releaseStatus})`);
     console.log(`[Fruit][Mission] Verified findings: ${res.verifiedFindings.length} · Unverified leads: ${res.unverifiedLeads.length} · Elapsed: ${res.elapsedSec}s`);
     console.log(`[Fruit][Mission] Report: ${res.reportPath}`);
-    // 业务结果与进程退出码保持一致：执行异常或资源释放未确认时返回非零退出码，防止外层启动器误判为正常退出
-    if (res.assessmentOutcome === "error" || res.releaseStatus === "failed") {
+    // 业务结果与进程退出码保持一致：执行异常、外部取消或资源释放未确认时返回非零退出码，防止外层启动器误判为正常完成
+    if (res.assessmentOutcome === "error" || res.assessmentOutcome === "cancelled" || res.releaseStatus === "failed") {
       process.exitCode = 1;
     }
   } finally {

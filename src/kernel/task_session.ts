@@ -154,6 +154,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
   opts.externalAbortSignal?.addEventListener("abort", onExternalAbort, { once: true });
 
   const allFlagsCaptured = () => isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
+  let verifiedFindingsCount = 0;
 
   try {
     if (pass === 1 && isFlagMode) {
@@ -469,6 +470,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           submitFlag: (code, flag) => opts.adapter.submitFlag(code, flag),
           proxyPort: opts.proxy.getPort(),
           benchmarkHost: platformHost,
+          allowedHosts: opts.allowedHosts,
+          environmentConstraints: opts.environmentConstraints,
           siblingTargetIps: () => [...(opts.extraForbiddenHosts ?? []), ...(opts.getSiblingTargetIps?.(ch.unique_code) ?? [])],
           submittingFlags,
           doomReasons,
@@ -521,6 +524,10 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             if (opts.onCustomAsset) {
               const custom = await opts.onCustomAsset(payload, workerId, store);
               if (custom.handled) {
+                const customRes = (custom.result ?? {}) as { verifiedCount?: number };
+                if (typeof customRes.verifiedCount === "number" && Number.isFinite(customRes.verifiedCount)) {
+                  verifiedFindingsCount = customRes.verifiedCount;
+                }
                 if (custom.poolEvent) {
                   activeCollabHooks?.onExternalEvent(custom.poolEvent.kind, custom.poolEvent.summary, workerId);
                 }
@@ -603,8 +610,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             return extra.length > 0 ? [...base, ...extra] : base;
           },
           getFlagStatus: () => ({
-            collected: store.acceptedFlagCount(),
-            total: isFlagMode ? ch.flag_count : 1,
+            collected: isFlagMode ? store.acceptedFlagCount() : verifiedFindingsCount,
+            total: isFlagMode ? ch.flag_count : 0,
             completed: allFlagsCaptured(),
           }),
           getBudgetSuffix: workerOpts?.getBudgetSuffix,

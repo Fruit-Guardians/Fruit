@@ -16,6 +16,7 @@ export type MissionAssessmentOutcome =
   | "completed_with_findings"
   | "completed_no_findings"
   | "partial_budget_exhausted"
+  | "cancelled"
   | "error";
 
 export interface MissionSpec {

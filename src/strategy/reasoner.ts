@@ -78,7 +78,7 @@ Your 5 mandates:
    - "narrowing": meaningful hypothesis elimination or narrowed surface, but no decisive exploit/foothold yet.
    - "stagnant": spinning in circles, repeating errors, writing unverified scratch scripts without real impact, or trapped in a wrong framing.
 2. CONTEXT ASSEMBLY & ORCHESTRATION ("intents"): Decide how many workers to run next (1 for "focus", 2-3 orthogonal lanes for "expand") and customize each worker's context:
-   - "context_mode": "shared_facts" (inherit verified snapshot to push a clear breakthrough) OR "clean" (fresh unanchored eyes — hides prior hypotheses/dead-ends and blocks peer workers/ dirs; ideal when prior framing looks stagnant or biased!) OR "assets_only" (anti-anchor: only hard assets, highest capability, blocking anomalies and scoped tried methods — no broad dead-end narrative).
+   - "context_mode": "shared_facts" (inherit verified snapshot to push a clear breakthrough) OR "clean" (fresh unanchored eyes — blank initial context without prior unverified hypotheses/dead-ends; ideal when prior framing looks stagnant or biased!) OR "assets_only" (anti-anchor: only hard assets, highest capability, blocking anomalies and scoped tried methods — no broad dead-end narrative).
    - "boundaries": explicit scope boundaries (what NOT to touch/overlap).
    - "focus_files": exact relative paths (from ro/ or artifacts/) you inspected and want injected into that worker's initial prompt.
 3. GRAPH CONSOLIDATION: Only list an open hypothesis in "consolidate.markDead" WITH an explicit "evidence_artifact" (confirmed fact ID "f3: ..." or artifact proof), "excluded_scope" describing the exact payloads/parameters/conditions tested, "failure_class" (access_denied|unmet_precondition|no_observable_effect|input_rejected), and "target_scope" (service/host/endpoint/component entity). Bare IDs, missing evidence, or missing structured scope are rejected by VerifierGate.
@@ -280,6 +280,7 @@ export async function runReasoner(
   store: ChallengeStateStore,
   ctx: ReasonerContext,
 ): Promise<ReasonDecision> {
+  const isOpenAssessment = ch.flag_count <= 0;
   const isMultiFlag = ch.flag_count > 1;
   const flagsCaptured = store.acceptedFlagCount();
 
@@ -296,6 +297,17 @@ export async function runReasoner(
 
   // 第 1 步：巩固 Pinwhy 图谱，并将最新渲染快照写入 artifacts/pinwhy_snapshot.md 作为普通可查文件，不强塞进 Prompt
   const metrics = store.consolidateGraph("pre_reason");
+  const graphSnapshot = isOpenAssessment ? replay(store.challengeDir) : null;
+  const verifiedFindingCount = graphSnapshot
+    ? Object.values(graphSnapshot.nodes).filter(
+        (n) => n.type === "finding" && n.status === "confirmed" && !String(n.title ?? "").startsWith("[BLOCKING]"),
+      ).length
+    : 0;
+  const unverifiedLeadCount = graphSnapshot
+    ? Object.values(graphSnapshot.nodes).filter(
+        (n) => n.type === "hypothesis" && n.status === "open",
+      ).length
+    : 0;
   try {
     fs.mkdirSync(store.artifactsDir, { recursive: true });
     fs.writeFileSync(
@@ -312,8 +324,17 @@ export async function runReasoner(
   });
 
   const userPrompt = [
-    `Challenge: ${ch.unique_code} (${ch.name})`,
-    `External Acceptance Status: ${flagsCaptured}/${ch.flag_count} flags accepted | Multi-flag killchain: ${isMultiFlag} | Unstarted challenges remaining: ${ctx.hasUnstartedChallenges}`,
+    isOpenAssessment
+      ? `Mission: ${ch.unique_code} (${ch.name}) — Open Authorized Security Assessment (no flags)`
+      : `Challenge: ${ch.unique_code} (${ch.name})`,
+    ...(isOpenAssessment
+      ? [
+          `Mission Goal: ${ch.description}`,
+          `Assessment Progress: verifiedFindings=${verifiedFindingCount} | openLeads=${unverifiedLeadCount} (finding zero vulnerabilities in a hardened target is valid, and finding one issue does NOT complete the assessment if major authorized surfaces remain untested)`,
+        ]
+      : [
+          `External Acceptance Status: ${flagsCaptured}/${ch.flag_count} flags accepted | Multi-flag killchain: ${isMultiFlag} | Unstarted challenges remaining: ${ctx.hasUnstartedChallenges}`,
+        ]),
     ...(ctx.meta
       ? [
           `Execution Context: pass=${ctx.meta.pass} | wave=${ctx.meta.wave} | consecutive_stagnant_waves=${ctx.meta.stagnantWaves} | remaining_sec=${ctx.meta.remainingSec}s`,
@@ -324,9 +345,11 @@ export async function runReasoner(
     "",
     fileIndex,
     "",
-    isMultiFlag && flagsCaptured > 0
-      ? "Inspect whichever files you need (especially [LATEST WAVE] execution records and artifacts/pinwhy_snapshot.md), then output your final JSON judgment. Note: multi-flag killchain with live progress — prefer 'hot_fork' on the live container rather than 'park'."
-      : "Inspect whichever files you need (especially [LATEST WAVE] execution records, artifacts/pinwhy_snapshot.md, assets.json, or ro/*) to accurately judge real progress and assemble the optimal context for the next workers, then output your final JSON judgment.",
+    isOpenAssessment
+      ? "Inspect whichever files you need (especially [LATEST WAVE] execution records, artifacts/pinwhy_snapshot.md, assets.json, or ro/*). Do NOT stop prematurely while major authorized surfaces remain unaudited; dispatch orthogonal investigation waves via 'hot_fork'/'continue' until coverage is complete or budget is nearly exhausted, then output your final JSON judgment."
+      : isMultiFlag && flagsCaptured > 0
+        ? "Inspect whichever files you need (especially [LATEST WAVE] execution records and artifacts/pinwhy_snapshot.md), then output your final JSON judgment. Note: multi-flag killchain with live progress — prefer 'hot_fork' on the live container rather than 'park'."
+        : "Inspect whichever files you need (especially [LATEST WAVE] execution records, artifacts/pinwhy_snapshot.md, assets.json, or ro/*) to accurately judge real progress and assemble the optimal context for the next workers, then output your final JSON judgment.",
   ].join("\n");
 
   const messages: Array<Record<string, unknown>> = [
@@ -401,10 +424,12 @@ export async function runReasoner(
     const toolCalls = allowTools && Array.isArray(msg?.tool_calls) ? msg!.tool_calls : [];
 
     if (toolCalls.length > 0) {
+      // 必须先截断上限再写入 assistantMsg.tool_calls，确保每条 tool_call_id 都有精确对应的 role="tool" 回复，根治 HTTP 400
+      const boundedCalls = toolCalls.slice(0, 6);
       const assistantMsg: Record<string, unknown> = {
         role: "assistant",
         content: msg?.content ?? null,
-        tool_calls: toolCalls,
+        tool_calls: boundedCalls,
       };
       if (typeof msg?.reasoning_content === "string") {
         assistantMsg.reasoning_content = msg.reasoning_content;
@@ -412,7 +437,7 @@ export async function runReasoner(
         assistantMsg.reasoning = msg.reasoning;
       }
       messages.push(assistantMsg);
-      for (const tc of toolCalls.slice(0, 6)) {
+      for (const tc of boundedCalls) {
         const fnName = String(tc.function?.name ?? "");
         const fnArgs = String(tc.function?.arguments ?? "{}");
         const toolOut = executeJudgeReadOnlyTool(store.challengeDir, fnName, fnArgs, inspectedPaths);
@@ -429,21 +454,25 @@ export async function runReasoner(
     break;
   }
 
+  // 规划器瞬时通信错误或 JSON 解析异常绝不能直接 park 杀死整道任务，降级为保活继续推进（Fail-Open）
+  const fallbackAction: ReasonDecision["action"] = isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "continue";
   if (!finalContent && fetchFailedErr) {
     return {
-      action: isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "park",
+      action: fallbackAction,
+      investment: "focus",
       progress_verdict: "narrowing",
       intents: [],
       files_inspected: Array.from(inspectedPaths),
-      rationale: `Reasoner request failed after retry (${fetchFailedErr}); falling back to default action.`,
+      rationale: `Reasoner request failed after retry (${fetchFailedErr}); falling back to ${fallbackAction} instead of prematurely parking.`,
     };
   }
 
   const decision = parseReasonDecision(finalContent) ?? {
-    action: isMultiFlag && flagsCaptured > 0 ? "hot_fork" : "park",
+    action: fallbackAction,
+    investment: "focus" as const,
     progress_verdict: "narrowing" as const,
     intents: [],
-    rationale: "Failed to parse Reasoner JSON; falling back.",
+    rationale: `Failed to parse Reasoner JSON; falling back to ${fallbackAction}.`,
   };
   decision.files_inspected = Array.from(inspectedPaths);
 

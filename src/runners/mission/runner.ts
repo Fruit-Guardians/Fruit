@@ -177,9 +177,7 @@ export async function runSecurityMission(
   };
   const store = new ChallengeStateStore(missionDir, storeSpec);
   store.addGoal(spec.goal, `Targets: ${spec.targets.join(", ") || "local repo"}`);
-  if (spec.targets.length > 0) {
-    store.registerContainerEpoch(spec.targets, false);
-  }
+  // 靶机 Epoch 统一由 runTaskSession 通过 StaticTargetAdapter 注册一次，避免 Pass 1 启动即重复递增到 epoch=2
 
   const emitLog = (level: LogLevel, scope: string, message: string) => {
     appendRunEvent(deps.runDir, { ts: Date.now(), level, scope, message });
@@ -346,6 +344,22 @@ export async function runSecurityMission(
           confidence === "reproduced" || confidence === "confirmed" || confidence === "static-confirmed"
             ? "confirmed"
             : "open";
+        // 若同 (title, target) 已被实证收录且新提交既未提升置信度也未提升严重度，直接幂等返回重复回执，避免污染图谱与统计
+        if (
+          existing?.inVerified &&
+          (CONFIDENCE_RANK[confidence] ?? 0) <= (CONFIDENCE_RANK[existing.item.confidence] ?? 0) &&
+          (SEVERITY_RANK[severity] ?? 0) <= (SEVERITY_RANK[existing.item.severity] ?? 0)
+        ) {
+          return {
+            handled: true,
+            result: {
+              accepted: true,
+              id: existing.item.id,
+              downgraded: existing.item.downgraded,
+              duplicate: true,
+            },
+          };
+        }
         const res = targetStore.recordValidatedNode({
           type: "finding",
           title,
@@ -406,7 +420,7 @@ export async function runSecurityMission(
           );
           return {
             handled: true,
-            result: { accepted: true, id: nodeId, downgraded: false, upgraded: true },
+            result: { accepted: true, id: nodeId, downgraded: false, upgraded: true, verifiedCount: verifiedFindings.length },
             poolEvent: {
               kind: "finding_recorded",
               summary: `[${existing.item.severity.toUpperCase()}] ${title} @ ${target}`,
@@ -440,7 +454,7 @@ export async function runSecurityMission(
         emitLog("DONE", spec.missionId, `[FINDING ${nodeId}] [${severity.toUpperCase()}] ${title} @ ${target}`);
         return {
           handled: true,
-          result: { accepted: true, id: nodeId, downgraded: false },
+          result: { accepted: true, id: nodeId, downgraded: false, verifiedCount: verifiedFindings.length },
           poolEvent: {
             kind: "finding_recorded",
             summary: `[${severity.toUpperCase()}] ${title} @ ${target}`,
@@ -471,11 +485,13 @@ export async function runSecurityMission(
   const assessmentOutcome: MissionAssessmentOutcome =
     terminationReason === "error"
       ? "error"
-      : terminationReason === "budget_exhausted"
-        ? "partial_budget_exhausted"
-        : verifiedFindings.length > 0
-          ? "completed_with_findings"
-          : "completed_no_findings";
+      : terminationReason === "cancelled"
+        ? "cancelled"
+        : terminationReason === "budget_exhausted"
+          ? "partial_budget_exhausted"
+          : verifiedFindings.length > 0
+            ? "completed_with_findings"
+            : "completed_no_findings";
 
   const result: MissionRunResult = {
     missionId: spec.missionId,
@@ -509,7 +525,7 @@ export async function runSecurityMission(
 
   appendRunEvent(deps.runDir, {
     ts: Date.now(),
-    level: terminationReason === "error" ? "ERROR" : "DONE",
+    level: terminationReason === "error" ? "ERROR" : terminationReason === "cancelled" ? "WARN" : "DONE",
     scope: spec.missionId,
     message: `mission ${assessmentOutcome} (verified=${verifiedFindings.length}, leads=${unverifiedLeads.length})`,
     kind: "attempt_end",
@@ -522,7 +538,8 @@ export async function runSecurityMission(
       objective_result:
         assessmentOutcome === "completed_with_findings" || assessmentOutcome === "completed_no_findings"
           ? "met"
-          : assessmentOutcome === "partial_budget_exhausted"
+          : assessmentOutcome === "partial_budget_exhausted" ||
+              (assessmentOutcome === "cancelled" && verifiedFindings.length > 0)
             ? "partial"
             : "unknown",
       assessment_outcome: assessmentOutcome,

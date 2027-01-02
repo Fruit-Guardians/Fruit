@@ -352,18 +352,32 @@ export class ChallengeStateStore {
     if (cleanIp.endsWith(".255") || cleanIp.endsWith(".0")) {
       return { accepted: false, reason: "broadcast_or_network_ip_ignored" };
     }
+    const blockPrivateGateways = scopeCtx.environmentConstraints?.blockPrivateGateways ?? true;
+    const isExplicitlyAuthorized =
+      entryIps.has(cleanIp) ||
+      (scopeCtx.allowedHosts ?? []).some(
+        (h) => h.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0].toLowerCase() === cleanIp.toLowerCase(),
+      );
     if (host.source.toLowerCase().includes("default via")) {
-      this.addForbiddenHost(cleanIp);
-      return { accepted: false, reason: `Rejected default route gateway ${cleanIp}` };
+      // 仅当启用私网网桥隔离且目标不在显式授权/当前靶机列表内时拉黑，杜绝合法 .1/.254 靶机或 --allow-private-gateways 目标被自拉黑
+      if (blockPrivateGateways && !isExplicitlyAuthorized) {
+        this.addForbiddenHost(cleanIp);
+        return { accepted: false, reason: `Rejected default route gateway ${cleanIp}` };
+      }
+      return { accepted: false, reason: "default_route_gateway_not_blacklisted" };
     }
-    // 合并调用方动态传入的邻槽禁区（siblingTargetIps）与持久化禁区，且不把瞬态邻槽 IP 永久固化进 forbidden_hosts
+    // 合并当前活跃靶机（保护 /16 下合法 .1/.254 靶机）与动态邻槽禁区，仅对 Layer 2 基础设施/网关违规落盘持久化，绝不把合法目标或越出 allowedHosts 的发现写死进 forbidden_hosts
     const transientForbidden = new Set((scopeCtx.extraForbidden ?? []).map((x) => x.trim().toLowerCase()));
+    const mergedOfflineAllowed = Array.from(new Set([...(scopeCtx.offlineAllowedHosts ?? []), ...this.getActiveTargets()]));
     const verdict = isForbiddenTarget(cleanIp, {
       ...scopeCtx,
+      offlineAllowedHosts: mergedOfflineAllowed,
       extraForbidden: Array.from(new Set([...(scopeCtx.extraForbidden ?? []), ...this.assets.forbidden_hosts])),
     });
     if (verdict.forbidden) {
-      if (!transientForbidden.has(cleanIp.toLowerCase())) this.addForbiddenHost(cleanIp);
+      if (verdict.layer === "env_constraint" && !isExplicitlyAuthorized && !transientForbidden.has(cleanIp.toLowerCase())) {
+        this.addForbiddenHost(cleanIp);
+      }
       return { accepted: false, reason: verdict.reason };
     }
 
@@ -419,13 +433,27 @@ export class ChallengeStateStore {
       return { accepted: false, reason: "broadcast_or_network_ip_ignored" };
     }
     if (!/^target_\d+$/i.test(cleanHost)) {
+      const entryHosts = new Set(
+        this.assets.targets.map((t) =>
+          t.addr.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0].toLowerCase(),
+        ),
+      );
+      const isExplicitlyAuthorized =
+        entryHosts.has(cleanHost.toLowerCase()) ||
+        (scopeCtx.allowedHosts ?? []).some(
+          (h) => h.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split("/")[0].split(":")[0].toLowerCase() === cleanHost.toLowerCase(),
+        );
       const transientForbidden = new Set((scopeCtx.extraForbidden ?? []).map((x) => x.trim().toLowerCase()));
+      const mergedOfflineAllowed = Array.from(new Set([...(scopeCtx.offlineAllowedHosts ?? []), ...this.getActiveTargets()]));
       const verdict = isForbiddenTarget(cleanHost, {
         ...scopeCtx,
+        offlineAllowedHosts: mergedOfflineAllowed,
         extraForbidden: Array.from(new Set([...(scopeCtx.extraForbidden ?? []), ...this.assets.forbidden_hosts])),
       });
       if (verdict.forbidden) {
-        if (!transientForbidden.has(cleanHost.toLowerCase())) this.addForbiddenHost(cleanHost);
+        if (verdict.layer === "env_constraint" && !isExplicitlyAuthorized && !transientForbidden.has(cleanHost.toLowerCase())) {
+          this.addForbiddenHost(cleanHost);
+        }
         return { accepted: false, reason: verdict.reason };
       }
     }

@@ -33,9 +33,40 @@ const CONTROL_PLANE_TOOLS = new Set([
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
-const HTML_DETECT_RE = /(?:<!doctype\s+html|<html\b|<form\b|<body\b)/i;
+const HTML_SHAPABLE_TOOLS = new Set(["bash", "pty"]);
 const INLINE_JS_SIGNAL_RE =
   /(?:fetch\s*\(|XMLHttpRequest|api\/|token|auth|eval\s*\(|innerHTML|document\.cookie|location\.|window\.)/i;
+
+/**
+ * 精准判定 bash/pty 响应是否真的是 HTML 文档（仅用于决定是否启用 HTML 语义骨架化）：
+ * - 绝不对 `read`/`grep`/`find`/`ls` 等文件检索工具触发，避免源码/配置文件中出现 `<html>`/`<form>` 被剥掉尖括号与行号；
+ * - 若带 HTTP 响应头，优先尊重 `Content-Type`（非 html 响应如 JSON/JS/纯文本直接跳过）；
+ * - 否则仅当正文开头 1KB 内确实出现文档级 HTML 声明（`<!doctype html` / `<html` / `<head...<body`）且非 JSON/grep 输出时才判定为 HTML。
+ */
+function isLikelyHtmlDocument(text: string): boolean {
+  let body = text;
+  if (/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/i.test(text.trimStart())) {
+    const splitMatch = /\r?\n\r?\n/.exec(text);
+    if (splitMatch && splitMatch.index > 0) {
+      const headers = text.slice(0, splitMatch.index);
+      const ctMatch = /^content-type\s*:\s*([^\r\n]+)/im.exec(headers);
+      if (ctMatch) {
+        const ct = ctMatch[1].toLowerCase();
+        if (!ct.includes("html") && !ct.includes("xhtml")) return false;
+        body = text.slice(splitMatch.index + splitMatch[0].length);
+        return /(?:<!doctype\s+html|<html\b|<body\b|<form\b|<head\b)/i.test(body.slice(0, 2048));
+      }
+      body = text.slice(splitMatch.index + splitMatch[0].length);
+    }
+  }
+  const head = body.trimStart().slice(0, 1024);
+  if (!head) return false;
+  // 排除 JSON 与 `path:line:` grep 结果，防止嵌套 HTML 字符串被误骨架化
+  if (head.startsWith("{") || head.startsWith("[")) return false;
+  if (/^[^\s:<>]{1,180}:\d+[:|-]/.test(head)) return false;
+  return /^(?:<!--[\s\S]{0,200}-->\s*)*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i.test(head) ||
+    /<head\b[\s\S]{0,512}<body\b/i.test(head);
+}
 
 function normalizeTerminalOutput(raw: string): string {
   const noAnsi = raw.replace(ANSI_RE, "");
@@ -188,7 +219,7 @@ export function shapeToolOutput(
     return { text: cleaned, shaped: cleaned !== rawText };
   }
 
-  if (HTML_DETECT_RE.test(cleaned)) {
+  if (HTML_SHAPABLE_TOOLS.has(toolName) && isLikelyHtmlDocument(cleaned)) {
     return { text: extractHtmlSemanticSkeleton(cleaned, archivedPath), shaped: true };
   }
 
@@ -334,14 +365,25 @@ export function analyzeShellSleepCommand(command: string): SleepCommandAnalysis 
   }
 
   let busyWaitLoop = false;
-  if (/\b(?:while|until)\b[\s\S]*\bdo\b[\s\S]*\bsleep\b/i.test(top) && maxSingleSleepSec >= 3) {
-    busyWaitLoop = true;
+  // 仅当 sleep 确实位于 while/until ... do ... (done) 循环体内部时才判定为忙等循环，绝不误伤循环 done 之后的无关短 sleep
+  const loopRe = /\b(?:while|until)\b[\s\S]*?\bdo\b((?:(?!\bdone\b)[\s\S])*?)(?:\bdone\b|$)/gi;
+  for (const lm of top.matchAll(loopRe)) {
+    const loopBody = lm[1] ?? "";
+    for (const sm of loopBody.matchAll(/(?:^|[;&|\n(){}\s])sleep\s+(\d+(?:\.\d+)?[smhd]?)(?=$|[\s;&|)])/gi)) {
+      if (parseSleepDurationSec(sm[1] ?? "") >= 3) {
+        busyWaitLoop = true;
+        break;
+      }
+    }
+    if (busyWaitLoop) break;
   }
-  const seqFor = /\bfor\b[\s\S]{0,80}\bseq\s+(?:(\d+)\s+)?(\d+)\b[\s\S]*\bdo\b[\s\S]*\bsleep\s+(\d+(?:\.\d+)?[smhd]?)/i.exec(top);
+  const seqFor = /\bfor\b[\s\S]{0,80}\bseq\s+(?:(\d+)\s+)?(\d+)\b[\s\S]*?\bdo\b((?:(?!\bdone\b)[\s\S])*?)(?:\bdone\b|$)/i.exec(top);
   if (seqFor) {
     const start = seqFor[1] ? Number(seqFor[1]) : 1;
     const end = Number(seqFor[2]);
-    const stepSleep = parseSleepDurationSec(seqFor[3] ?? "");
+    const body = seqFor[3] ?? "";
+    const stepMatch = /(?:^|[;&|\n(){}\s])sleep\s+(\d+(?:\.\d+)?[smhd]?)(?=$|[\s;&|)])/i.exec(body);
+    const stepSleep = stepMatch ? parseSleepDurationSec(stepMatch[1] ?? "") : 0;
     const iters = Math.max(0, end - start + 1);
     if (iters * stepSleep >= 25) busyWaitLoop = true;
   }
@@ -456,6 +498,8 @@ export default function outputAndPacing(pi: ExtensionAPI): void {
     }
     if (event.toolName !== "bash") return;
     const inp = event.input as Record<string, unknown>;
+    // 显式托管到后台的 bash(background=true) 不阻塞主槽位，直接豁免前台 sleep 轮询守卫（防止自相矛盾拦截）
+    if (inp.background === true) return;
     const command = typeof inp.command === "string" ? inp.command : "";
     if (!command) return;
     const check = sleepTracker.evaluateBash(command);
