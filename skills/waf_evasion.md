@@ -1,12 +1,14 @@
-# WAF & Adversarial Evasion SOP (D-CVE Ladder)
+---
+name: waf-evasion
+description: Defensive filter & WAF differential analysis — parser/transport/framing/origin discrepancy verification.
+---
+# WAF & Filter Differential Analysis Principles
 
-When encountering `403 Forbidden`, `406 Not Acceptable`, `Connection reset`, or ModSecurity/Coraza/Naxsi block pages, **NEVER repeat the same payload structure**. Walk the evasion ladder systematically:
-
-1. **Step 1 — Transport & Content-Type Pivot**:
-   - Move parameters across query string, form body, JSON (`application/json`), XML, `multipart/form-data`, HTTP Parameter Pollution (duplicate keys), or alternate HTTP methods (`POST`/`PUT`/`PATCH`).
-2. **Step 2 — Framing & Boundary Quirks**:
-   - Use raw Python sockets / `httpx` to test `Transfer-Encoding: chunked`, malformed multipart boundaries/filenames, oversized benign prefix padding (body inspection limit bypass), or charset variations (`UTF-16`, `IBM037`, `charset=utf-8` quirks).
-3. **Step 3 — Equivalent Syntax & Layered Encoding**:
-   - Replace blocked keywords/operators with backend-equivalent syntax (SQL comments `/*!50000...*/`, scientific notation, hex/char functions; shell `$IFS`, wildcards, base64 pipe, quotes `c''at`; double URL / Unicode / JSON `\uXXXX` escapes).
-4. **Step 4 — Origin / Alternate Path Bypass**:
-   - Check alternate routes, API versions (`/v1` vs `/v2`), trailing slashes/semicolons, or unproxied ports exposing the same backend without WAF rules.
+1. **Treat Blocks as Parser Boundaries**:
+   - When a defensive filter returns `403`/`406` or resets connections, never repeat the same payload—use minimal binary-search probes to isolate the exact trigger token or structural rule.
+2. **Test Transport & Parser Differentials**:
+   - Explore discrepancies between edge inspection and backend parsing: content-type pivoting (query/form/JSON/XML/multipart), parameter precedence/pollution, alternate HTTP methods, chunked framing, body-size inspection limits, and charset handling.
+3. **Use Backend-Equivalent Semantics**:
+   - Replace blocked tokens with valid backend-equivalent syntax, comments, or layered encodings rather than blind obfuscation.
+4. **Inspect Alternate Origins & Routes**:
+   - Check alternate API versions, path normalization variants, or secondary exposed endpoints reaching the same application logic under weaker filtering.

@@ -42,17 +42,41 @@ export function resolveSkillsDir(): string {
   return SKILLS_DIR;
 }
 
-/** 构造静态 1 行渐进披露参考卡片索引（零正则猜桶、全程静态保 KV-Cache） */
+/** 解析 Skill 卡片顶部轻量 YAML frontmatter（`name` / `description`）并剥离出正文 */
+function parseSkillFrontmatter(raw: string): { name?: string; description?: string; body: string } {
+  const m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/.exec(raw);
+  if (!m) return { body: raw.trim() };
+  let name: string | undefined;
+  let description: string | undefined;
+  for (const line of m[1].split(/\r?\n/)) {
+    const kv = /^\s*(name|description)\s*:\s*(.+?)\s*$/.exec(line);
+    if (!kv) continue;
+    const val = kv[2].replace(/^['"]|['"]$/g, "").trim();
+    if (kv[1] === "name") name = val;
+    else if (kv[1] === "description") description = val;
+  }
+  return { name, description, body: m[2].trim() };
+}
+
+/** 构造静态渐进披露技能目录（每卡 1 行场景引导 + 真实路径；零正则猜桶、全程静态保 KV-Cache） */
 export function buildOnDemandPlaybooksLine(): string {
   try {
     if (!fs.existsSync(SKILLS_DIR)) return "";
-    const names = fs
+    const files = fs
       .readdirSync(SKILLS_DIR)
       .filter((f) => f.endsWith(".md"))
-      .sort()
-      .map((f) => f.slice(0, -3));
-    if (names.length === 0) return "";
-    return `Optional domain playbooks (read on demand only if helpful): ${SKILLS_DIR}/{${names.join(",")}}.md`;
+      .sort();
+    if (files.length === 0) return "";
+    const lines = ["Optional domain playbooks (read on demand only if helpful):"];
+    for (const file of files) {
+      const fullPath = path.join(SKILLS_DIR, file);
+      const fallbackName = file.slice(0, -3).replace(/_/g, "-");
+      const parsed = parseSkillFrontmatter(fs.readFileSync(fullPath, "utf-8"));
+      const label = parsed.name || fallbackName;
+      const desc = parsed.description ? ` — ${parsed.description}` : "";
+      lines.push(`- ${label}${desc} (${fullPath})`);
+    }
+    return lines.join("\n");
   } catch {
     return "";
   }
@@ -67,7 +91,7 @@ export function loadDomainSop(
     return { path: filePath, content: "" };
   }
   const buf = fs.readFileSync(filePath);
-  const base = buf.toString("utf-8").trim();
+  const base = parseSkillFrontmatter(buf.toString("utf-8")).body;
   const content = includeFlagHygiene ? `${base}\n${FLAG_CAPTURE_HYGIENE}` : base;
   const bytes = Buffer.byteLength(content, "utf-8");
   if (bytes > MAX_SOP_BYTES) {

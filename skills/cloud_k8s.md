@@ -1,11 +1,14 @@
-# Cloud-Native & Container Escape SOP
+---
+name: cloud-k8s
+description: Cloud, container & Kubernetes security mindset — isolation boundaries, identity/RBAC paths, metadata & secrets.
+---
+# Cloud-Native & Container Security Principles
 
-1. **Container & Runtime Triage**:
-   - Check isolation boundaries immediately: `id`, `capsh --print`, `cat /proc/1/cgroup`, `mount`, `ls -la /var/run/docker.sock /run/containerd/containerd.sock`, `ls -la /dev` (privileged disk devices).
-   - Inspect `env` and mounted secret files (`/run/secrets/`, `/var/run/secrets/kubernetes.io/serviceaccount/`).
-2. **Kubernetes Enumeration**:
-   - When a ServiceAccount token exists, check permissions with `kubectl auth can-i --list` (or raw `curl -sk` to `$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`).
-   - Prioritize high-impact RBAC paths: `pods/create` (hostPath mount), `pods/exec`, `secrets/get`, `daemonsets`, `roles/clusterrolebindings` bind/escalate, `nodes/proxy`.
-3. **Serverless / Cloud API Checks**:
-   - Look for exposed internal control APIs, misconfigured IAM/STS tokens, SSRF into target-simulated metadata endpoints, or writable shared volumes.
-   - Never probe host infrastructure outside the challenge namespace.
+1. **Map Isolation & Runtime Boundaries First**:
+   - Assess current privileges, Linux capabilities, namespace/cgroup isolation, mounted filesystems, exposed container runtime sockets, environment variables, and injected secret volumes.
+2. **Trace Effective Identity & Transitive Permissions**:
+   - Inspect workload identities, service-account tokens, and cloud IAM credentials; look beyond direct admin roles to transitive privilege paths (workload creation/exec, secret reads, role escalation, host mounts).
+3. **Check Internal Control Planes & Metadata**:
+   - Evaluate reachable internal management APIs, trust-policy misconfigurations, writable shared volumes, and SSRF paths into authorized metadata or control services.
+4. **Honor Authorization Boundaries**:
+   - Stay strictly within explicitly authorized namespaces, accounts, and environments; never probe underlying host infrastructure outside scope.

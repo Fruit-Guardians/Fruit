@@ -117,7 +117,7 @@ test("Phase 0 contract: default System Prompt is domain-neutral & identical acro
   // Explicit operator override (`injectDomainSop: true`) still injects the requested SOP deterministically
   const explicitWeb = buildStaticSystemPrompt("web", { injectDomainSop: true });
   assert.ok(explicitWeb.includes("\n---\n"));
-  assert.match(explicitWeb, /Web & API Penetration SOP/);
+  assert.match(explicitWeb, /Web & API Security Assessment Principles/);
   assert.equal(sha16(explicitWeb), sha16(buildStaticSystemPrompt("web", { injectDomainSop: true })));
 });
 

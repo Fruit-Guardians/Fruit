@@ -1,12 +1,12 @@
-# Binary / Pwn / Reverse SOP (EnIGMA Loop)
+---
+name: binary-pwn
+description: Memory-safety & binary exploitation mindset — triage, dynamic state verification, local-before-remote PoC.
+---
+# Binary Exploitation & Memory-Safety Principles
 
-1. **Static Triage & C Decompilation**:
-   - Inspect binaries in `../ro/` with `file`, `checksec --file=...`, `ldd`, `seccomp-tools dump`.
-   - Use `rizin` with `rz-ghidra` for C pseudocode instead of raw assembly whenever possible:
-     `rizin -q -c "aaa; afl; pdg @main" ../ro/<bin>`
-   - Pinpoint memory corruption (stack/heap overflow, format string, UAF, OOB, integer overflow) and protections (NX, PIE, Canary, RELRO).
-2. **Dynamic Verification via `pty` (GDB + GEF)**:
-   - Never guess stack offsets or register layouts. Open a persistent `pty` session with `gdb -q ../ro/<bin>` to set breakpoints, feed cyclic patterns, confirm exact crash RIP/RSP offsets, and inspect libc/PIE leaks.
-3. **Local-First Exploit Verification**:
-   - Write a clean `pwntools` script (`exploit.py`) in your worker dir, verify shell/flag locally against the binary first, then switch to `remote(host, port)`.
-   - Use `ROPgadget` / `one_gadget` / `z3` for ROP chains and constraint solving.
+1. **Triage Protections & Logic Before Exploiting**:
+   - Inspect binaries and linked libraries in `../../ro/` to determine architecture, mitigations (NX, PIE, canary, RELRO, seccomp), and input surfaces; prefer decompiled pseudocode over raw assembly to locate memory-safety bugs (overflow, OOB, UAF, format string, integer flaws).
+2. **Measure Runtime State Empirically**:
+   - Never guess stack/heap offsets or register states—use an interactive debugger in a persistent `pty` session to verify exact crash conditions, memory layouts, and leak primitives.
+3. **Verify Locally Before Targeting Remote**:
+   - Build a clean, deterministic PoC in your writable workspace and confirm reliable impact against the local binary first, then adapt to remote transport, buffering, and library differences.

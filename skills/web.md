@@ -1,12 +1,14 @@
-# Web & API Penetration SOP
+---
+name: web
+description: Web & API security assessment mindset — attack-surface prioritization, auth/business-logic matrices, differential PoC verification.
+---
+# Web & API Security Assessment Principles
 
-1. **Fast-Path First (Avoid Slow Blind Scans)**:
-   - Inspect `../ro/` first if Preflight downloaded `.js.map` SourceMaps, `.git`, or source archives — use `grep`/`find`/`read` to locate auth, SQL, template, SSRF, or deserialization sinks immediately.
-   - Probe high-signal endpoints and headers with `curl` / Python `requests` before launching heavy fuzzers.
-2. **Auth & Business Logic Matrix**:
-   - Test unauthenticated access, HTTP verb/method tampering & path normalization, JWT `alg:none`/weak secret/kid injection, IDOR across two user sessions (compare Cookie/Bearer tokens), mass assignment, and race conditions.
-3. **Built-in Micro-Sensors (Prefer Over Hand-Rolled Scripts)**:
-   - Use `browse.py <url> [--cookie ...] [--js ...] [--screenshot out.png]` for SPA/DOM/alert/XHR inspection; `httpdiff.py --url-a ... --url-b ...` for response diffing; `oob.py start/poll` with the Briefing `callback_ip` for blind callbacks.
-4. **PoC-First Discipline**:
-   - Never guess a vulnerability from a single 500/403. Build a minimal reproducible Python script in your writable worker directory and verify concrete differential output (error, blind timing, OOB, or file read).
-   - Reuse `requests.Session()` with bounded concurrency (<=12 workers) to avoid ephemeral TCP port exhaustion; when a strong mechanism hypothesis fails on first syntax/encoding, test variants before marking it dead.
+1. **Prioritize High-Signal Surfaces Over Blind Fuzzing**:
+   - Inspect source, API schemas, SourceMaps, or client bundles in `../../ro/` first; map live routes, roles, and headers with lightweight targeted probes before launching broad scans.
+2. **Test Auth, Access Control & Business Logic**:
+   - Systematically evaluate unauthenticated access, cross-account IDOR/BOLA (compare distinct identities), HTTP method/path normalization quirks, token/session validation flaws, mass assignment, and state races.
+3. **Use Differential Observation**:
+   - Distinguish real backend behavior from generic errors using controlled A/B request diffs, headless browser DOM/XHR inspection for client-heavy apps, and out-of-band callbacks for blind SSRF/injection.
+4. **Verify With Minimal Reproducible PoCs**:
+   - Never extrapolate from a single 500 or 403—confirm impact with a clean repeatable script showing concrete differential evidence, reusing connections under bounded concurrency.

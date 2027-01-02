@@ -189,12 +189,22 @@ test("Crash Fallback Conclude salvages facts from trace.jsonl tail", async () =>
   }
 });
 
-test("Static invariants: 7 SOPs <= 1536B, shell scripts valid, evolve_from_trace & Python micro-sensor toolbox work E2E", async () => {
+test("Static invariants: real-world skills <= 1536B with frontmatter & zero CTF coupling, shell scripts valid, evolve_from_trace & Python micro-sensor toolbox work E2E", async () => {
   const domains = ["web", "binary_pwn", "reverse", "java_audit", "intranet_pivot", "cloud_k8s", "waf_evasion"] as const;
   for (const d of domains) {
     const sop = loadDomainSop(d);
     assert.ok(sop.content.length > 100);
     assert.ok(Buffer.byteLength(sop.content, "utf-8") <= 1536, `SOP ${d} exceeds 1536 bytes`);
+  }
+  const skillsDir = path.resolve("skills");
+  const skillFiles = fs.readdirSync(skillsDir).filter((f) => f.endsWith(".md")).sort();
+  assert.ok(skillFiles.includes("code_audit.md"), "Real-world code_audit skill must exist");
+  assert.ok(skillFiles.includes("crypto_protocol.md"), "Real-world crypto_protocol skill must exist");
+  for (const f of skillFiles) {
+    const raw = fs.readFileSync(path.join(skillsDir, f), "utf-8");
+    assert.ok(Buffer.byteLength(raw, "utf-8") <= 1536, `skills/${f} exceeds 1536 bytes`);
+    assert.match(raw, /^---\r?\nname:\s+[a-z0-9-]+\r?\ndescription:\s+.+\r?\n---/, `skills/${f} must have Agent Skills YAML frontmatter`);
+    assert.doesNotMatch(raw, /\bsubmit_flag\b|\bflag_count\b|TSecBench|\/api\/v1\/ranges|(?<![./])\.\.\/ro\//, `skills/${f} must stay real-world neutral without CTF terms or broken ../ro/ paths`);
   }
 
   execFileSync("bash", ["-n", path.resolve("docker/entrypoint.sh")]);
