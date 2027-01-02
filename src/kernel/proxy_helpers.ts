@@ -6,7 +6,7 @@
  */
 import type http from "node:http";
 import type { ReasoningLoopGuardOptions, RunawayToolInputOptions } from "./stream_guards.js";
-import type { DelegateRequest, DelegateResponse, LlmUsageRecord } from "./types.js";
+import type { DelegateRequest, DelegateResponse, LlmUsageRecord, PacingAndSyncResponse } from "./types.js";
 
 export const MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024;
 export const MAX_PROXY_RESPONSE_BYTES = 32 * 1024 * 1024;
@@ -515,4 +515,114 @@ export interface LlmProxyOptions {
   /** 可选：强制 `/v1/chat/completions` 校验已注册 Worker Token 或 L0 内部令牌（默认兼容单测，生产入口可显式开启） */
   requireV1Auth?: boolean;
   onFirstUsage?: (rawUsage: Record<string, unknown>) => void;
+}
+
+/**
+ * 执行单次请求的 L2 粘性水位观测掩码决策与消息折叠（从 `llm_proxy.ts` 抽离的纯状态机步骤）：
+ * - 对 executor / sniper / conclude：保留最近 8 条 tool 消息原貌；
+ * - 对持续在线 Lead 长会话：保留最近 6 条 tool 消息原貌，折叠更早大段切片并保留 `[Ref: ...]`；
+ * - Warm Conclude 冻结切点不推进，保护 Prefix Cache。
+ */
+export function applyStickyMaskingForSession(opts: {
+  parsed: Record<string, unknown>;
+  workerId: string;
+  role: LlmUsageRecord["role"];
+  modelName: string;
+  isCompactionReq: boolean;
+  explicitMaskWatermarkTokens?: number;
+  contextResetTokens?: number;
+  workerContextTokens: Map<string, number>;
+  workerMaskedCutIndex: Map<string, number>;
+  workerLastMaskWatermark: Map<string, number>;
+}): boolean {
+  const isLeadSession = isLeadWorkerId(opts.workerId);
+  if (
+    opts.isCompactionReq ||
+    !Array.isArray(opts.parsed.messages) ||
+    !(opts.role === "executor" || opts.role === "sniper" || opts.role === "conclude" || isLeadSession)
+  ) {
+    return false;
+  }
+  const msgs = opts.parsed.messages as Array<Record<string, unknown>>;
+  const currentCtx = opts.workerContextTokens.get(opts.workerId) ?? 0;
+  let cutIndex = opts.workerMaskedCutIndex.get(opts.workerId) ?? 0;
+  if (cutIndex > msgs.length) {
+    cutIndex = 0;
+    opts.workerMaskedCutIndex.delete(opts.workerId);
+    opts.workerLastMaskWatermark.delete(opts.workerId);
+  }
+  const lastWatermark = opts.workerLastMaskWatermark.get(opts.workerId) ?? 0;
+  const keepRecentTools = isLeadSession ? 6 : 8;
+  const effectiveWatermark = resolveObservationMaskWatermark(
+    opts.explicitMaskWatermarkTokens,
+    opts.contextResetTokens,
+    opts.modelName,
+  );
+  const nextThreshold = computeNextMaskThreshold(lastWatermark, effectiveWatermark);
+
+  if (
+    opts.role !== "conclude" &&
+    (opts.role === "executor" || opts.role === "sniper" || isLeadSession) &&
+    effectiveWatermark > 0 &&
+    currentCtx >= nextThreshold
+  ) {
+    const toolIndices: number[] = [];
+    for (let i = 0; i < msgs.length; i++) {
+      if (msgs[i]?.role === "tool") toolIndices.push(i);
+    }
+    if (toolIndices.length > keepRecentTools) {
+      const candidateCut = toolIndices[toolIndices.length - keepRecentTools];
+      if (candidateCut > cutIndex) {
+        cutIndex = candidateCut;
+        opts.workerMaskedCutIndex.set(opts.workerId, cutIndex);
+        opts.workerLastMaskWatermark.set(opts.workerId, currentCtx);
+      }
+    }
+  }
+
+  if (cutIndex > 0) {
+    const masked = applyObservationMasking(msgs, cutIndex, 600, { leadSession: isLeadSession });
+    if (masked.maskedCount > 0) {
+      opts.parsed.messages = masked.messages;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 构造 `/internal/pacing-and-sync` 响应负载（处理 `peek=1&bg_active=N` 只读后台保活心跳） */
+export function buildPacingAndSyncPayload(
+  worker: RegisteredWorkerContext,
+  urlPath: string,
+  ctxTokens: number,
+): PacingAndSyncResponse {
+  const qs = urlPath.includes("?") ? new URLSearchParams(urlPath.slice(urlPath.indexOf("?") + 1)) : null;
+  const isPeek = qs?.get("peek") === "1";
+  const bgActiveCount = Number(qs?.get("bg_active") ?? "0");
+  if (isPeek && Number.isFinite(bgActiveCount) && bgActiveCount > 0) {
+    worker.onBackgroundHeartbeat?.(Math.floor(bgActiveCount));
+  }
+  const liveDeadlineMs = worker.getDeadlineMs ? worker.getDeadlineMs() : worker.deadlineMs;
+  const remainingSec = Math.max(0, Math.floor((liveDeadlineMs - Date.now()) / 1000));
+  const mins = Math.floor(remainingSec / 60);
+  const secs = remainingSec % 60;
+  const ctxK = Math.round(ctxTokens / 1000);
+  const resetK = Math.round(worker.contextResetTokens / 1000);
+  const flagStatus = worker.getFlagStatus();
+  // peek=1 为后台作业等待循环的零副作用只读心跳：不推进 sync 游标，也不触发 Lead 轮次计数
+  const budgetSuffix = isPeek ? undefined : worker.getBudgetSuffix?.()?.trim();
+  const abortRequested = Boolean(worker.isAbortRequested?.());
+  const hasExternalWake = Boolean(worker.hasExternalWake?.());
+
+  return {
+    budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | Flags: ${flagStatus.collected}/${flagStatus.total}${budgetSuffix ? ` | ${budgetSuffix}` : ""}]`,
+    teamSyncLines: isPeek ? [] : worker.getTeamSync(),
+    contextTokens: ctxTokens,
+    // 上下文增长由 Pi 原生同会话压缩平滑接管，shouldConclude 仅响应真实时间预算耗尽或控制面显式 abort
+    shouldConclude: remainingSec <= 15 || abortRequested,
+    flagsCollected: flagStatus.collected,
+    flagCount: flagStatus.total,
+    completed: flagStatus.completed,
+    ...(hasExternalWake ? { hasExternalWake: true } : {}),
+  };
 }

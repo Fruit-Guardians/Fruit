@@ -2,9 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { AdaptiveMaxTokensController, type AdaptiveMaxTokensSummary } from "./adaptive_tokens.js";
 import { adaptChatPayloadForModel } from "./model_profile.js";
 import {
   applyObservationMasking,
+  applyStickyMaskingForSession,
+  buildPacingAndSyncPayload,
   buildProxyFailureRecord,
   buildUpstreamTargets,
   computeNextMaskThreshold,
@@ -38,7 +41,6 @@ import type {
   DelegateRequest,
   DelegateResponse,
   LlmUsageRecord,
-  PacingAndSyncResponse,
 } from "./types.js";
 
 export {
@@ -90,6 +92,7 @@ export class LocalLlmProxy {
   private loggedRawUsage = false;
   private totalUsage = { prompt: 0, cached: 0, completion: 0, requests: 0 };
   private llmHealth = { retries: 0, fallbacks: 0 };
+  private readonly adaptiveTokens = new AdaptiveMaxTokensController();
   private usageByChallenge = new Map<
     string,
     { prompt: number; cached: number; completion: number; requests: number }
@@ -291,8 +294,9 @@ export class LocalLlmProxy {
     return { ...this.totalUsage };
   }
 
-  getHealth(): { retries: number; fallbacks: number } {
-    return { ...this.llmHealth };
+  getHealth(): { retries: number; fallbacks: number; adaptiveMaxTokens?: AdaptiveMaxTokensSummary } {
+    const adaptive = this.adaptiveTokens.getActiveSummary();
+    return { ...this.llmHealth, ...(adaptive ? { adaptiveMaxTokens: adaptive } : {}) };
   }
 
   getChallengeUsage(challengeCode: string): { prompt: number; cached: number; completion: number; requests: number } {
@@ -361,36 +365,7 @@ export class LocalLlmProxy {
 
     const internalPath = urlPath.split("?")[0];
     if (internalPath === "/internal/pacing-and-sync" && req.method === "GET") {
-      const qs = urlPath.includes("?") ? new URLSearchParams(urlPath.slice(urlPath.indexOf("?") + 1)) : null;
-      const isPeek = qs?.get("peek") === "1";
-      const bgActiveCount = Number(qs?.get("bg_active") ?? "0");
-      if (isPeek && Number.isFinite(bgActiveCount) && bgActiveCount > 0) {
-        worker.onBackgroundHeartbeat?.(Math.floor(bgActiveCount));
-      }
-      const liveDeadlineMs = worker.getDeadlineMs ? worker.getDeadlineMs() : worker.deadlineMs;
-      const remainingSec = Math.max(0, Math.floor((liveDeadlineMs - Date.now()) / 1000));
-      const mins = Math.floor(remainingSec / 60);
-      const secs = remainingSec % 60;
-      const ctxTokens = this.workerContextTokens.get(worker.workerId) ?? 0;
-      const ctxK = Math.round(ctxTokens / 1000);
-      const resetK = Math.round(worker.contextResetTokens / 1000);
-      const flagStatus = worker.getFlagStatus();
-      // peek=1 为后台作业等待循环的零副作用只读心跳：不推进 sync 游标，也不触发 Lead 轮次计数
-      const budgetSuffix = isPeek ? undefined : worker.getBudgetSuffix?.()?.trim();
-      const abortRequested = Boolean(worker.isAbortRequested?.());
-      const hasExternalWake = Boolean(worker.hasExternalWake?.());
-
-      const payload: PacingAndSyncResponse = {
-        budgetLine: `[Budget: ${mins}m${String(secs).padStart(2, "0")}s left | Ctx: ${ctxK}k/${resetK}k | Flags: ${flagStatus.collected}/${flagStatus.total}${budgetSuffix ? ` | ${budgetSuffix}` : ""}]`,
-        teamSyncLines: isPeek ? [] : worker.getTeamSync(),
-        contextTokens: ctxTokens,
-        // 上下文增长由 Pi 原生同会话压缩平滑接管，shouldConclude 仅响应真实时间预算耗尽或控制面显式 abort
-        shouldConclude: remainingSec <= 15 || abortRequested,
-        flagsCollected: flagStatus.collected,
-        flagCount: flagStatus.total,
-        completed: flagStatus.completed,
-        ...(hasExternalWake ? { hasExternalWake: true } : {}),
-      };
+      const payload = buildPacingAndSyncPayload(worker, urlPath, this.workerContextTokens.get(worker.workerId) ?? 0);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
       return;
@@ -543,63 +518,22 @@ export class LocalLlmProxy {
           modified = true;
         }
 
-        // 粘性水位观测掩码（KV-Cache 友好）：
-        // - 对 executor / sniper / conclude：保留最近 8 条 tool 消息原貌；
-        // - 对持续在线 Lead 长会话（含 lead / lead-p1 / s1-p1-lead）：保留最近 6 条 tool 消息原貌，折叠更早大段切片并保留 [Ref: ...]。
-        const isLeadSession = isLeadWorkerId(workerId);
+        const regWorker = authedWorker ?? Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
         if (
-          !isCompactionReq &&
-          Array.isArray(parsed.messages) &&
-          (role === "executor" || role === "sniper" || role === "conclude" || isLeadSession)
-        ) {
-          const msgs = parsed.messages as Array<Record<string, unknown>>;
-          const currentCtx = this.workerContextTokens.get(workerId) ?? 0;
-          let cutIndex = this.workerMaskedCutIndex.get(workerId) ?? 0;
-          // 会话因 fork/重试变短时同步夹紧旧 cutIndex，避免把新消息全部误折
-          if (cutIndex > msgs.length) {
-            cutIndex = 0;
-            this.workerMaskedCutIndex.delete(workerId);
-            this.workerLastMaskWatermark.delete(workerId);
-          }
-          const lastWatermark = this.workerLastMaskWatermark.get(workerId) ?? 0;
-          const keepRecentTools = isLeadSession ? 6 : 8;
-          const regWorker = authedWorker ?? Array.from(this.workersByToken.values()).find((w) => w.workerId === workerId);
-          const effectiveWatermark = resolveObservationMaskWatermark(
-            this.explicitMaskWatermarkTokens,
-            regWorker?.contextResetTokens,
+          applyStickyMaskingForSession({
+            parsed,
+            workerId,
+            role,
             modelName,
-          );
-          // 严格台阶递增：在真实掩码基准 lastWatermark 上至少再净增一个大台阶（40k..120k）才推进切点，
-          // 且 Warm Conclude 绝不推进切点，期间冻结前缀保 KV-Cache
-          const nextThreshold = computeNextMaskThreshold(lastWatermark, effectiveWatermark);
-
-          if (
-            role !== "conclude" &&
-            (role === "executor" || role === "sniper" || isLeadSession) &&
-            effectiveWatermark > 0 &&
-            currentCtx >= nextThreshold
-          ) {
-            const toolIndices: number[] = [];
-            for (let i = 0; i < msgs.length; i++) {
-              if (msgs[i]?.role === "tool") toolIndices.push(i);
-            }
-            if (toolIndices.length > keepRecentTools) {
-              const candidateCut = toolIndices[toolIndices.length - keepRecentTools];
-              if (candidateCut > cutIndex) {
-                cutIndex = candidateCut;
-                this.workerMaskedCutIndex.set(workerId, cutIndex);
-                this.workerLastMaskWatermark.set(workerId, currentCtx);
-              }
-            }
-          }
-
-          if (cutIndex > 0) {
-            const masked = applyObservationMasking(msgs, cutIndex, 600, { leadSession: isLeadSession });
-            if (masked.maskedCount > 0) {
-              parsed.messages = masked.messages;
-              modified = true;
-            }
-          }
+            isCompactionReq,
+            explicitMaskWatermarkTokens: this.explicitMaskWatermarkTokens,
+            contextResetTokens: regWorker?.contextResetTokens,
+            workerContextTokens: this.workerContextTokens,
+            workerMaskedCutIndex: this.workerMaskedCutIndex,
+            workerLastMaskWatermark: this.workerLastMaskWatermark,
+          })
+        ) {
+          modified = true;
         }
 
         if (modified) {
@@ -680,7 +614,8 @@ export class LocalLlmProxy {
       if (target.isFallback) {
         this.llmHealth.fallbacks += 1;
       }
-      if (target.isFallback && target.overrideModel && req.headers["content-type"]?.includes("application/json")) {
+      const isJsonReq = Boolean(req.headers["content-type"]?.includes("application/json"));
+      if (target.isFallback && target.overrideModel && isJsonReq) {
         try {
           const parsedFb = JSON.parse(bodyToSend.toString("utf-8")) as Record<string, unknown>;
           adaptChatPayloadForModel(parsedFb, target.overrideModel, modelName);
@@ -691,6 +626,18 @@ export class LocalLlmProxy {
           // Keep original body
         }
       }
+
+      // 双向自适应 max_tokens：自动放宽推理模型天花板、按剩余窗口夹紧，并遵守该上游已学习的硬顶
+      const adaptivePrep = this.adaptiveTokens.applyToTargetBody(targetBody, {
+        baseUrl: target.baseUrl,
+        model: effectiveModel,
+        knownPromptTokens: this.workerContextTokens.get(workerId) ?? 0,
+        isJson: isJsonReq,
+      });
+      targetBody = adaptivePrep.body;
+      let sentMaxTokens = adaptivePrep.sentMaxTokens;
+      const maxTokensField = adaptivePrep.field;
+      let adaptiveClamps = 0;
 
       for (let attempt = 0; attempt < target.attempts; attempt++) {
         if (res.destroyed || res.writableEnded) return;
@@ -739,6 +686,39 @@ export class LocalLlmProxy {
         }
 
         lastStatus = upstreamRes.status;
+        // 上游返回 400/422 且明确指向 max_tokens/上下文越界时，学习真实硬顶并在代理层透明重发（零感知）
+        if ((upstreamRes.status === 400 || upstreamRes.status === 422) && sentMaxTokens && maxTokensField && adaptiveClamps < 2) {
+          const errBuf = await readBoundedResponseBuffer(upstreamRes, {
+            maxBytes: MAX_ERROR_BODY_BYTES,
+            timeoutMs: Math.min(15_000, this.streamIdleTimeoutMs),
+            externalAbort: headersAbort,
+          }).catch(() => Buffer.alloc(0));
+          const errText = errBuf.toString("utf-8");
+          res.off("close", onClientClose);
+          if (res.destroyed || res.writableEnded) return;
+          const clamped = this.adaptiveTokens.handleUpstreamClamp(
+            target.baseUrl,
+            effectiveModel,
+            targetBody,
+            maxTokensField,
+            sentMaxTokens,
+            errText,
+          );
+          if (clamped) {
+            targetBody = clamped.body;
+            sentMaxTokens = clamped.nextMaxTokens;
+            adaptiveClamps += 1;
+            reqGuards.add(`max_tokens_clamp:${clamped.nextMaxTokens}`);
+            attempt -= 1;
+            continue;
+          }
+          appendProxyFailureLog(upstreamRes.status, errText, effectiveModel, target.isFallback);
+          res.writeHead(upstreamRes.status, {
+            "Content-Type": upstreamRes.headers.get("content-type") ?? "application/json",
+          });
+          res.end(errBuf);
+          return;
+        }
         const isPermanentAuthOrQuota = upstreamRes.status === 401 || upstreamRes.status === 402;
         const retryable =
           isPermanentAuthOrQuota ||
@@ -901,6 +881,17 @@ export class LocalLlmProxy {
               const oldest = this.usageByChallenge.keys().next().value;
               if (oldest && oldest !== effectiveChallengeCode) this.usageByChallenge.delete(oldest);
             }
+          }
+
+          // 真实触顶截断（finish_reason=length）时按阶梯自动抬升后续轮次上限，避免深度推理反复被腰斩
+          if (upstreamRes.status === 200 && capturedFinishReason === "length" && sentMaxTokens) {
+            const bumpedCap = this.adaptiveTokens.recordLengthTruncation(
+              target.baseUrl,
+              effectiveModel,
+              sentMaxTokens,
+              usageVals.completion,
+            );
+            if (bumpedCap) reqGuards.add(`max_tokens_bump:${bumpedCap}`);
           }
 
           if (logOwner) {

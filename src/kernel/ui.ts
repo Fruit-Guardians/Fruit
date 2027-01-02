@@ -1,13 +1,59 @@
 /**
- * 零依赖终端渲染器（增强型 Inline 活体仪表盘，保留原生终端滚屏，不做全屏 TUI）：
- * - 交互式 TTY：上方流式沉淀高价值里程碑/终态事件，底部用 DEC Synchronized Output（`CSI ?2026h/l`）
- *   原子刷新双行战况总览 + 多车道槽位树（含领域标签、图谱微指标 F/M/C/H、真实命令摘要）；
+ * 零依赖终端渲染器（现代圆角卡片 Inline 活体仪表盘，保留原生终端滚屏，不做全屏 TUI）：
+ * - 交互式 TTY：上方流式沉淀去噪后的高价值里程碑/终态事件（18 列中间省略题号，告别同前缀撞脸），
+ *   底部用 DEC Synchronized Output（`CSI ?2026h/l`）原子刷新圆角卡片总览 + 多车道槽位树
+ *   （含领域色标、语义色温上下文水位、缓存命中率、自适应 `max_tokens` 指示、车道状态点与真实命令摘要）；
  * - 抗残影不变量：所有渲染行均经 ANSI 感知视觉宽度截断（兼容全角/CJK/Emoji），并监听 `resize` 事件，
  *   确保任意终端宽度下绝不发生意外折行导致光标回退错位（ghosting）；
- * - 非 TTY / Hosted / `--plain`：零 ANSI 转义符，输出严格单行清洗的事件流与多行缩进纯文本战况心跳。
+ * - 非 TTY / Hosted / `--plain`：零 ANSI 转义符，输出清晰单行事件流、缩进树形战况心跳与对齐终态成绩单。
  */
-import path from "node:path";
+import type { AdaptiveMaxTokensSummary } from "./adaptive_tokens.js";
 import type { ChallengeDomain, ChallengeRunSummary } from "./types.js";
+import {
+  ANSI,
+  buildBoxBottom,
+  buildBoxDivider,
+  buildBoxRow,
+  buildBoxTop,
+  compactEventMessage,
+  displayWidth,
+  domainAnsiColor,
+  extractHost,
+  formatDuration,
+  formatScopeCol,
+  formatTokens,
+  formatToolAction,
+  maskSecret,
+  middleTruncateToWidth,
+  nowClock,
+  padLeft,
+  padRight,
+  renderBareBar,
+  renderProgressBar,
+  sanitizeInlineText,
+  shortDomainTag,
+  shortPath,
+  shortWorkerLabel,
+  truncateAnsiToWidth,
+  truncateToWidth,
+} from "./ui_format.js";
+
+export {
+  compactEventMessage,
+  displayWidth,
+  formatDuration,
+  formatScopeCol,
+  formatTokens,
+  formatToolAction,
+  maskSecret,
+  middleTruncateToWidth,
+  renderProgressBar,
+  sanitizeInlineText,
+  shortDomainTag,
+  shortWorkerLabel,
+  truncateAnsiToWidth,
+  truncateToWidth,
+};
 
 export type LogLevel =
   | "INFO"
@@ -55,6 +101,7 @@ export interface LlmHealthSnapshot {
   retries: number;
   fallbacks: number;
   lastError?: string;
+  adaptiveMaxTokens?: AdaptiveMaxTokensSummary;
 }
 
 export interface BannerMeta {
@@ -71,6 +118,8 @@ export interface BannerMeta {
   upstreamBaseUrl: string;
   benchmarkBaseUrl: string;
   resumedCount?: number;
+  contextWindow?: number;
+  contextResetTokens?: number;
 }
 
 export interface TerminalUIOptions {
@@ -102,274 +151,8 @@ export interface DashboardRenderSnapshot {
   nowMs?: number;
 }
 
-const ANSI = {
-  reset: "\x1b[0m",
-  bold: "\x1b[1m",
-  dim: "\x1b[2m",
-  red: "\x1b[31m",
-  green: "\x1b[32m",
-  yellow: "\x1b[33m",
-  blue: "\x1b[34m",
-  magenta: "\x1b[35m",
-  cyan: "\x1b[36m",
-  gray: "\x1b[90m",
-};
-
 const SYNC_START = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
-// eslint-disable-next-line no-control-regex
-const ANSI_SEQ_RE = /\x1b\[[0-9;?]*[a-zA-Z]/g;
-
-/** 计算单个 Unicode 码点的终端列宽（CJK 全角与常见 Emoji 记为 2 列，其余记为 1 列） */
-function charCellWidth(cp: number): number {
-  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return 0;
-  if (cp === 0x200d || cp === 0xfe0e || cp === 0xfe0f) return 0;
-  if (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    (cp >= 0x2e80 && cp <= 0x9fff) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe10 && cp <= 0xfe6f) ||
-    (cp >= 0xff01 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f300 && cp <= 0x1faff) ||
-    (cp >= 0x20000 && cp <= 0x3fffd)
-  ) {
-    return 2;
-  }
-  return 1;
-}
-
-/** 计算字符串剥离 ANSI 后的终端视觉宽度 */
-export function displayWidth(str: string): number {
-  const plain = str.replace(ANSI_SEQ_RE, "");
-  let w = 0;
-  for (const ch of plain) {
-    w += charCellWidth(ch.codePointAt(0) ?? 0);
-  }
-  return w;
-}
-
-/** 将多行/控制字符压平为单行，并按终端视觉列宽安全截断 */
-export function sanitizeInlineText(raw: string, maxCols?: number): string {
-  // eslint-disable-next-line no-control-regex
-  const flat = raw.replace(ANSI_SEQ_RE, "").replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
-  if (!maxCols || maxCols <= 0) return flat;
-  return truncateToWidth(flat, maxCols);
-}
-
-/** 按终端列宽安全截断纯文本，超出时补单字符 `…` */
-export function truncateToWidth(str: string, maxCols: number): string {
-  if (maxCols <= 0) return "";
-  if (displayWidth(str) <= maxCols) return str;
-  if (maxCols === 1) return "…";
-  let out = "";
-  let w = 0;
-  for (const ch of str) {
-    const cw = charCellWidth(ch.codePointAt(0) ?? 0);
-    if (w + cw > maxCols - 1) break;
-    out += ch;
-    w += cw;
-  }
-  return `${out}…`;
-}
-
-/** ANSI 感知定宽裁剪：保证任意着色行绝不超过终端列宽，防止折行导致底部栏残影 */
-export function truncateAnsiToWidth(str: string, maxCols: number): string {
-  if (maxCols <= 0) return "";
-  if (displayWidth(str) <= maxCols) return str;
-  let out = "";
-  let w = 0;
-  let hasAnsi = false;
-  let i = 0;
-  const limit = Math.max(1, maxCols - 1);
-  while (i < str.length) {
-    if (str[i] === "\x1b" && str[i + 1] === "[") {
-      const m = /^\x1b\[[0-9;?]*[a-zA-Z]/.exec(str.slice(i));
-      if (m) {
-        out += m[0];
-        hasAnsi = true;
-        i += m[0].length;
-        continue;
-      }
-    }
-    const cp = str.codePointAt(i) ?? 0;
-    const ch = String.fromCodePoint(cp);
-    const cw = charCellWidth(cp);
-    if (w + cw > limit) break;
-    out += ch;
-    w += cw;
-    i += ch.length;
-  }
-  return hasAnsi ? `${out}…${ANSI.reset}` : `${out}…`;
-}
-
-export function formatDuration(totalSec: number): string {
-  const s = Math.max(0, Math.floor(totalSec));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  if (h > 0) return `${h}h${String(m).padStart(2, "0")}m`;
-  if (m > 0) return `${String(m).padStart(2, "0")}m${String(rem).padStart(2, "0")}s`;
-  return `${rem}s`;
-}
-
-export function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(Math.round(n));
-}
-
-export function maskSecret(raw?: string): string {
-  const s = (raw ?? "").trim();
-  if (!s) return "(unset)";
-  if (s.length <= 8) return "***";
-  return `${s.slice(0, 4)}...${s.slice(-4)}`;
-}
-
-export function renderProgressBar(
-  done: number,
-  total: number,
-  width = 16,
-  useColor = false,
-): string {
-  const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
-  const filled = Math.round(ratio * width);
-  const empty = Math.max(0, width - filled);
-  const barFilled = "█".repeat(filled);
-  const barEmpty = "░".repeat(empty);
-  if (!useColor) return `[${barFilled}${barEmpty}]`;
-  return `[${ANSI.green}${barFilled}${ANSI.gray}${barEmpty}${ANSI.reset}]`;
-}
-
-function renderBareBar(done: number, total: number, width: number, useColor: boolean): string {
-  const ratio = total > 0 ? Math.min(1, Math.max(0, done / total)) : 0;
-  const filled = Math.round(ratio * width);
-  const empty = Math.max(0, width - filled);
-  const barFilled = "█".repeat(filled);
-  const barEmpty = "░".repeat(empty);
-  return useColor ? `${ANSI.green}${barFilled}${ANSI.gray}${barEmpty}${ANSI.reset}` : `${barFilled}${barEmpty}`;
-}
-
-export function shortDomainTag(domain?: ChallengeDomain): string {
-  switch (domain) {
-    case "general":
-      return "gen";
-    case "binary_pwn":
-      return "pwn";
-    case "reverse":
-      return "rev";
-    case "java_audit":
-      return "java";
-    case "intranet_pivot":
-      return "pivot";
-    case "cloud_k8s":
-      return "cloud";
-    case "waf_evasion":
-      return "waf";
-    case "web":
-      return "web";
-    default:
-      return "gen";
-  }
-}
-
-export function shortWorkerLabel(workerId: string): string {
-  const stripped = workerId.replace(/^s\d+-p\d+-(?:w\d+-)?/, "");
-  return stripped || workerId;
-}
-
-/**
- * 将 Pi RPC `tool_execution_start` 原始参数提炼为单行可读动作摘要，
- * 自动折叠冗长工作区绝对路径（`.../ro/` -> `ro/`），避免仪表盘只显示干瘪的 `bash`。
- */
-export function formatToolAction(
-  toolName: string,
-  args?: Record<string, unknown>,
-  challengeDir?: string,
-): string {
-  const shortenPaths = (s: string): string => {
-    let out = s;
-    if (challengeDir) {
-      const escaped = challengeDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      out = out.replace(new RegExp(`${escaped}/workers/[^/\\s]+/?`, "g"), "./");
-      out = out.replace(new RegExp(`${escaped}/`, "g"), "");
-    }
-    return out;
-  };
-
-  if (!args || typeof args !== "object") return toolName;
-
-  if (toolName === "bash") {
-    const cmd = typeof args.command === "string" ? sanitizeInlineText(shortenPaths(args.command), 72) : "";
-    return cmd ? `bash: ${cmd}` : "bash";
-  }
-  if (toolName === "pty") {
-    const sess = typeof args.session === "string" && args.session ? args.session : "default";
-    const act = typeof args.action === "string" ? args.action : "run";
-    const body =
-      typeof args.input === "string" && args.input
-        ? args.input
-        : typeof args.cmd === "string" && args.cmd
-          ? args.cmd
-          : act;
-    return `pty(${sess}): ${sanitizeInlineText(shortenPaths(body), 60)}`;
-  }
-  if (toolName === "read" || toolName === "write" || toolName === "edit" || toolName === "ls") {
-    const p = typeof args.path === "string" ? sanitizeInlineText(shortenPaths(args.path), 64) : "";
-    return p ? `${toolName}: ${p}` : toolName;
-  }
-  if (toolName === "grep" || toolName === "find") {
-    const pattern = typeof args.pattern === "string" ? args.pattern : typeof args.query === "string" ? args.query : "";
-    const p = typeof args.path === "string" ? shortenPaths(args.path) : "";
-    const detail = sanitizeInlineText([pattern ? `"${pattern}"` : "", p].filter(Boolean).join(" "), 64);
-    return detail ? `${toolName}: ${detail}` : toolName;
-  }
-  if (toolName === "delegate") {
-    if (Array.isArray(args.tasks) && args.tasks.length > 0) {
-      const roles = args.tasks
-        .map((t) => (typeof t === "object" && t ? String((t as Record<string, unknown>).role ?? "") : ""))
-        .filter(Boolean)
-        .join("+");
-      return `↳ parallel(${args.tasks.length}): ${roles || "subagents"}`;
-    }
-    if (Array.isArray(args.chain) && args.chain.length > 0) {
-      return `↳ chain(${args.chain.length})`;
-    }
-    const role = typeof args.role === "string" ? args.role : "subagent";
-    const task = typeof args.task === "string" ? sanitizeInlineText(args.task, 58) : "";
-    return task ? `↳ ${role}: ${task}` : `↳ ${role}`;
-  }
-  if (toolName === "codemode") {
-    const code = typeof args.code === "string" ? sanitizeInlineText(args.code, 64) : "";
-    return code ? `codemode: ${code}` : "codemode";
-  }
-  return toolName;
-}
-
-function nowClock(): string {
-  const d = new Date();
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
-}
-
-function padRight(str: string, len: number): string {
-  const w = displayWidth(str);
-  if (w >= len) return truncateToWidth(str, len);
-  return str + " ".repeat(len - w);
-}
-
-function shortPath(p: string): string {
-  const rel = path.relative(process.cwd(), p);
-  return rel && !rel.startsWith("..") ? rel : p;
-}
-
-function extractHost(urlStr: string): string {
-  try {
-    return new URL(urlStr).host;
-  } catch {
-    return urlStr;
-  }
-}
 
 function formatGraphMini(stats?: GraphMiniStats): string {
   if (!stats) return "";
@@ -381,41 +164,75 @@ function formatGraphMini(stats?: GraphMiniStats): string {
 
 function formatCompactPhase(phase?: string): string {
   if (!phase) return "Run";
-  return phase.replace(/\s*\(K=(\d+)\)/, " K=$1");
+  return phase.replace(/\s*\(K=(\d+)\)/, " K=$1").replace(/\s*\((P\d+)\)/, " $1");
+}
+
+function ctxHeatColor(ctxTokens: number, resetTokens: number): string {
+  if (resetTokens <= 0) return ANSI.gray;
+  const ratio = ctxTokens / resetTokens;
+  if (ratio >= 0.85) return ANSI.red;
+  if (ratio >= 0.7) return ANSI.yellow;
+  return ANSI.gray;
+}
+
+function laneStatusGlyph(action: string, colorize: (code: string, text: string) => string): string {
+  const lower = action.toLowerCase();
+  if (lower.includes("waiting on bg_jobs") || lower.includes("bg_jobs")) {
+    return colorize(ANSI.cyan, "◌");
+  }
+  if (lower === "idle" || lower.startsWith("idle ") || lower.startsWith("team_wait")) {
+    return colorize(ANSI.gray, "○");
+  }
+  return colorize(ANSI.green, "●");
+}
+
+function formatAdaptiveMaxTokensBadge(
+  summary: AdaptiveMaxTokensSummary | undefined,
+  colorize: (code: string, text: string) => string,
+): string {
+  if (!summary || !summary.current) return "";
+  const k = `${Math.round(summary.current / 1024)}k`;
+  if (summary.adjusted === "up") return colorize(ANSI.cyan, `max_t ${k}↑`);
+  if (summary.adjusted === "down") return colorize(ANSI.yellow, `max_t ${k}↓`);
+  return colorize(ANSI.gray, `max_t ${k}`);
 }
 
 /**
  * 纯函数仪表盘渲染器：输入快照与终端列宽，输出严格定宽裁剪后的多行帧数组（零 I/O，便于单测）。
+ * - 宽屏（>= 64 列）渲染圆角卡片盒框（`╭─╮│├─┤╰─╯`）；窄屏自动退化为紧凑无框布局，保证绝不折行残影。
  */
 export function renderDashboardLines(snap: DashboardRenderSnapshot): string[] {
   const c = (code: string, text: string) => (snap.interactive ? `${code}${text}${ANSI.reset}` : text);
   const cols = Math.max(48, snap.cols);
-  const dividerWidth = Math.min(cols, 96);
-  const divider = c(ANSI.gray, "─".repeat(dividerWidth));
+  const useBox = cols >= 64;
+  const boxWidth = Math.min(cols, 108);
+  const border = (s: string) => c(ANSI.gray, s);
   const nowMs = snap.nowMs ?? Date.now();
 
   const solvedPct =
     snap.completedChallenges > 0
       ? ((snap.solvedChallenges / snap.completedChallenges) * 100).toFixed(1)
       : "0.0";
-  const bar = renderBareBar(snap.completedChallenges, snap.totalChallenges, 20, snap.interactive);
+  const barWidth = boxWidth >= 90 ? 18 : 14;
+  const bar = renderBareBar(snap.completedChallenges, snap.totalChallenges, barWidth, snap.interactive);
   const queuePart =
     snap.queuePrimary > 0 || snap.queuePass2 > 0
-      ? `  ·  Q: ${snap.queuePrimary} p1${snap.queuePass2 > 0 ? ` / ${snap.queuePass2} p2` : ""}`
+      ? ` · Q: ${snap.queuePrimary} p1${snap.queuePass2 > 0 ? ` / ${snap.queuePass2} p2` : ""}`
       : "";
-  const statusLine1 =
-    `  ${bar}  ${c(ANSI.bold, `${snap.completedChallenges}/${snap.totalChallenges}`)}` +
+  const titleLine =
+    `${bar}  ${c(ANSI.bold, `${snap.completedChallenges}/${snap.totalChallenges}`)}` +
     ` ${c(ANSI.gray, `(${solvedPct}% solved)`)}` +
-    `  ·  ${c(ANSI.green, `⚑ ${snap.capturedFlags}/${snap.totalFlags}`)}` +
+    ` · ${c(ANSI.green, `⚑ ${snap.capturedFlags}/${snap.totalFlags}`)}` +
     c(ANSI.gray, queuePart);
 
   const cachePct =
     snap.usage.prompt > 0 ? Math.round((snap.usage.cached / snap.usage.prompt) * 100) : 0;
+  const cacheColor = cachePct >= 80 ? ANSI.green : cachePct >= 50 ? ANSI.yellow : ANSI.gray;
   const totalTok = snap.usage.prompt + snap.usage.completion;
-  const budgetPart = snap.totalBudgetSec > 0 ? ` / ${formatDuration(snap.totalBudgetSec)}` : "";
+  const budgetPart = snap.totalBudgetSec > 0 ? `/${formatDuration(snap.totalBudgetSec)}` : "";
   const tokPart =
     totalTok > 0
-      ? `tok ${formatTokens(totalTok)}${cachePct > 0 ? ` (${cachePct}% cache)` : ""}`
+      ? `tok ${formatTokens(totalTok)}${cachePct > 0 ? ` ${c(cacheColor, `(${cachePct}% cache)`)}` : ""}`
       : "tok 0";
   const avgPart = snap.avgSolvedOrDoneSec > 0 ? `avg ${formatDuration(snap.avgSolvedOrDoneSec)}/task` : "avg -";
   const llmPart =
@@ -424,21 +241,40 @@ export function renderDashboardLines(snap: DashboardRenderSnapshot): string[] {
       : snap.llmHealth.retries > 0
         ? c(ANSI.yellow, `llm retry(${snap.llmHealth.retries})`)
         : c(ANSI.green, "llm ok");
-  const statusLine2 =
-    `  ⏱ ${formatDuration(snap.elapsedSec)}${c(ANSI.gray, budgetPart)}` +
-    `  ·  ${tokPart}` +
-    `  ·  ${c(ANSI.gray, avgPart)}` +
-    `  ·  ${llmPart}`;
+  const maxTokPart = formatAdaptiveMaxTokensBadge(snap.llmHealth.adaptiveMaxTokens, c);
+  const telemetryLine =
+    `⏱ ${formatDuration(snap.elapsedSec)}${c(ANSI.gray, budgetPart)}` +
+    ` · ${tokPart}` +
+    ` · ${c(ANSI.gray, avgPart)}` +
+    ` · ${llmPart}` +
+    (maxTokPart ? ` · ${maxTokPart}` : "");
 
-  const lines: string[] = [divider, statusLine1, statusLine2, divider];
+  const lines: string[] = useBox
+    ? [
+        buildBoxTop(titleLine, boxWidth, border),
+        buildBoxRow(telemetryLine, boxWidth, border),
+        buildBoxDivider(boxWidth, border),
+      ]
+    : [border("─".repeat(boxWidth)), `  ${titleLine}`, `  ${telemetryLine}`, border("─".repeat(boxWidth))];
+
+  const pushRow = (content: string): void => {
+    lines.push(useBox ? buildBoxRow(content, boxWidth, border) : `  ${content}`);
+  };
 
   const activeSlots = snap.slots
     .filter((s) => s.status === "active")
     .sort((a, b) => a.slotId - b.slotId);
 
   if (activeSlots.length === 0) {
-    lines.push(c(ANSI.gray, "  idle"));
+    pushRow(c(ANSI.gray, "idle"));
   } else {
+    // 槽位题号列宽按活跃题号动态收敛（6..18 列），既完整显示 PCHAL-2027-0150 又不浪费短题号空间
+    const codeColWidth = Math.min(
+      18,
+      Math.max(6, ...activeSlots.map((s) => displayWidth(s.challengeCode ?? "-"))),
+    );
+    const domainColWidth = Math.max(5, ...activeSlots.map((s) => displayWidth(`[${shortDomainTag(s.domain)}]`)));
+
     for (const s of activeSlots) {
       const slotElapsed = s.startedAtMs ? formatDuration((nowMs - s.startedAtMs) / 1000) : "0s";
       const domainTag = `[${shortDomainTag(s.domain)}]`;
@@ -451,40 +287,54 @@ export function renderDashboardLines(snap: DashboardRenderSnapshot): string[] {
       const ctxK = Math.round(maxLaneCtx / 1000);
       const resetK = Math.round(resetTokens / 1000);
       const isMultiFlag = (s.flagCount ?? 1) > 1;
-      const metricCol = isMultiFlag
-        ? c(ANSI.green, padRight(`⚑ ${s.flagsCollected ?? 0}/${s.flagCount}`, 12))
-        : c(ANSI.gray, padRight(`ctx ${ctxK}k/${resetK}k`, 12));
+      const metricPart = isMultiFlag
+        ? c(ANSI.green, `⚑ ${s.flagsCollected ?? 0}/${s.flagCount}`)
+        : c(ctxHeatColor(maxLaneCtx, resetTokens), `ctx ${ctxK}k/${resetK}k`);
       const graphStr = formatGraphMini(s.graphStats);
 
       const slotHeader =
-        `  ${c(ANSI.cyan, String(s.slotId))}  ` +
-        `${c(ANSI.bold, padRight(s.challengeCode ?? "-", 11))} ` +
-        `${c(ANSI.gray, padRight(domainTag, 8))} ` +
-        `${padRight(phaseStr, 11)} ` +
+        `${c(ANSI.cyan, `s${s.slotId}`)} ` +
+        `${c(ANSI.bold, formatScopeCol(s.challengeCode ?? "-", codeColWidth))} ` +
+        `${c(domainAnsiColor(s.domain), padRight(domainTag, domainColWidth))} ` +
+        `${padRight(phaseStr, 10)} ` +
         `${c(ANSI.gray, padRight(turnStr, 4))} ` +
-        `${c(ANSI.gray, padRight(slotElapsed, 7))} ` +
-        `${metricCol}` +
+        `${c(ANSI.gray, padRight(slotElapsed, 6))} ` +
+        `${metricPart}` +
         (graphStr ? `  ${c(ANSI.dim, graphStr)}` : "");
-      lines.push(slotHeader);
+      pushRow(slotHeader);
 
       if (lanes.length > 0) {
         const showTier = lanes.length > 1 || lanes.some((l) => l.tier === "sniper");
+        const laneTagWidth = Math.min(
+          16,
+          Math.max(
+            6,
+            ...lanes.map((l) => displayWidth(`${l.label}${showTier && l.tier ? ` [${l.tier}]` : ""}`)),
+          ),
+        );
         lanes.forEach((lane, idx) => {
           const branch = idx === lanes.length - 1 ? "└─" : "├─";
           const tierBadge = showTier && lane.tier ? ` [${lane.tier}]` : "";
-          const laneTag = padRight(`${lane.label}${tierBadge}`, 14);
+          const laneTag = padRight(`${lane.label}${tierBadge}`, laneTagWidth);
           const actionText = sanitizeInlineText(lane.action || "thinking");
+          const glyph = laneStatusGlyph(actionText, c);
+          const laneCtxPart =
+            lane.contextTokens && lane.contextTokens > 0
+              ? ` ${c(ctxHeatColor(lane.contextTokens, resetTokens), padLeft(`${Math.round(lane.contextTokens / 1000)}k`, 4))}`
+              : "";
           const isDelegateAction = actionText.startsWith("↳");
-          const renderedAction = isDelegateAction
-            ? c(ANSI.cyan, actionText)
-            : c(ANSI.dim, actionText);
-          lines.push(`     ${c(ANSI.gray, `${branch} ${laneTag}`)} ${renderedAction}`);
+          const renderedAction = isDelegateAction ? c(ANSI.cyan, actionText) : c(ANSI.dim, actionText);
+          pushRow(`   ${c(ANSI.gray, `${branch} ${laneTag}`)} ${glyph}${laneCtxPart}  ${renderedAction}`);
         });
       } else if (s.lastAction) {
         const fallbackAction = sanitizeInlineText(s.lastAction);
-        lines.push(`     ${c(ANSI.gray, "└─")} ${c(ANSI.gray, padRight("init", 14))} ${c(ANSI.dim, fallbackAction)}`);
+        pushRow(`   ${c(ANSI.gray, "└─ init")} ${c(ANSI.gray, "○")}  ${c(ANSI.dim, fallbackAction)}`);
       }
     }
+  }
+
+  if (useBox) {
+    lines.push(buildBoxBottom(boxWidth, border));
   }
 
   return lines.map((line) => truncateAnsiToWidth(line, cols));
@@ -642,10 +492,19 @@ export class TerminalUI {
       snap.queuePrimary > 0 || snap.queuePass2 > 0
         ? ` · Q:${snap.queuePrimary}p1${snap.queuePass2 > 0 ? `/${snap.queuePass2}p2` : ""}`
         : "";
-    const tokStr = totalTok > 0 ? ` · ${formatTokens(totalTok)} tok (${cachePct}%)` : "";
+    const tokStr = totalTok > 0 ? ` · ${formatTokens(totalTok)} tok (${cachePct}% cache)` : "";
+    const maxTokStr = snap.llmHealth.adaptiveMaxTokens
+      ? ` · max_t ${Math.round(snap.llmHealth.adaptiveMaxTokens.current / 1024)}k${
+          snap.llmHealth.adaptiveMaxTokens.adjusted === "up"
+            ? "↑"
+            : snap.llmHealth.adaptiveMaxTokens.adjusted === "down"
+              ? "↓"
+              : ""
+        }`
+      : "";
 
     const out: string[] = [
-      `[${nowClock()}] ── status · ${snap.completedChallenges}/${snap.totalChallenges} (${solvedPct}% solved) · ⚑ ${snap.capturedFlags}/${snap.totalFlags}${queueStr} · ${formatDuration(snap.elapsedSec)}${tokStr}`,
+      `[${nowClock()}] ── status · ${snap.completedChallenges}/${snap.totalChallenges} (${solvedPct}% solved) · ⚑ ${snap.capturedFlags}/${snap.totalFlags}${queueStr} · ${formatDuration(snap.elapsedSec)}${tokStr}${maxTokStr}`,
     ];
     const active = snap.slots
       .filter((s) => s.status === "active")
@@ -654,14 +513,24 @@ export class TerminalUI {
     for (const s of active) {
       const slotElapsed = s.startedAtMs ? formatDuration((nowMs - s.startedAtMs) / 1000) : "0s";
       const lanes = Object.values(s.lanes ?? {});
-      const laneDesc =
-        lanes.length > 0
-          ? lanes.map((l) => `${l.label}: ${sanitizeInlineText(l.action, 44)}`).join(" | ")
-          : sanitizeInlineText(s.lastAction ?? "", 50);
+      const maxCtx = lanes.reduce((acc, l) => Math.max(acc, l.contextTokens ?? 0), s.contextTokens ?? 0);
+      const resetK = Math.round((s.contextResetTokens ?? 500_000) / 1000);
+      const ctxPart = (s.flagCount ?? 1) > 1
+        ? `⚑ ${s.flagsCollected ?? 0}/${s.flagCount}`
+        : `ctx ${Math.round(maxCtx / 1000)}k/${resetK}k`;
       const graphStr = formatGraphMini(s.graphStats).replace(/^graph /, "");
       out.push(
-        `              s${s.slotId} ${padRight(s.challengeCode ?? "-", 11)} [${shortDomainTag(s.domain)}] ${padRight(formatCompactPhase(s.phase), 10)} T${s.turnCount ?? 0} ${slotElapsed}${graphStr ? ` ${graphStr}` : ""}${laneDesc ? ` · ${laneDesc}` : ""}`,
+        `              s${s.slotId} ${middleTruncateToWidth(s.challengeCode ?? "-", 18)} [${shortDomainTag(s.domain)}] ${formatCompactPhase(s.phase)} T${s.turnCount ?? 0} ${slotElapsed} ${ctxPart}${graphStr ? ` ${graphStr}` : ""}`,
       );
+      if (lanes.length > 0) {
+        lanes.forEach((l, idx) => {
+          const branch = idx === lanes.length - 1 ? "└─" : "├─";
+          const ctxTag = l.contextTokens && l.contextTokens > 0 ? ` [${Math.round(l.contextTokens / 1000)}k]` : "";
+          out.push(`                 ${branch} ${l.label}${ctxTag}: ${sanitizeInlineText(l.action, 76)}`);
+        });
+      } else if (s.lastAction) {
+        out.push(`                 └─ init: ${sanitizeInlineText(s.lastAction, 76)}`);
+      }
     }
     this.writeRaw(`${out.join("\n")}\n`);
   }
@@ -771,26 +640,45 @@ export class TerminalUI {
   }
 
   printBanner(meta: BannerMeta): void {
-    const parts1 = [
-      this.c(ANSI.bold, `Fruit v${meta.version}`),
+    const titleParts = [
+      this.c(`${ANSI.bold}${ANSI.cyan}`, `Fruit v${meta.version}`),
       `${meta.profile} (${meta.maxConcurrency} ${meta.maxConcurrency === 1 ? "slot" : "slots"})`,
-      meta.model,
+      this.c(ANSI.bold, meta.model),
+    ];
+    const metaParts = [
+      `target ${extractHost(meta.benchmarkBaseUrl)}`,
       shortPath(meta.runsDir),
     ];
-
-    const parts2 = [`target ${extractHost(meta.benchmarkBaseUrl)}`];
+    if (meta.contextWindow && meta.contextResetTokens) {
+      metaParts.push(`ctx ${Math.round(meta.contextResetTokens / 1000)}k/${Math.round(meta.contextWindow / 1000)}k`);
+    }
     if (meta.heterogeneousPlanner || (meta.plannerModel && meta.plannerModel !== meta.model)) {
-      parts2.push(`planner ${meta.plannerModel}`);
+      metaParts.push(this.c(ANSI.magenta, `planner ${meta.plannerModel}`));
     }
-    if (meta.visionModel) parts2.push(`vision ${meta.visionModel}`);
-    if (meta.hosted) parts2.push("Hosted");
-    if (meta.offline) parts2.push("Offline (no-internet)");
+    if (meta.visionModel) metaParts.push(`vision ${meta.visionModel}`);
+    if (meta.hosted) metaParts.push("Hosted");
+    if (meta.offline) metaParts.push(this.c(ANSI.yellow, "OFFLINE"));
     if (meta.resumedCount && meta.resumedCount > 0) {
-      parts2.push(`resume (-${meta.resumedCount} solved)`);
+      metaParts.push(`resume (-${meta.resumedCount} solved)`);
     }
 
-    const sep = this.c(ANSI.gray, "  ·  ");
-    const bannerText = `\n${parts1.join(sep)}\n${this.c(ANSI.gray, parts2.join("  ·  "))}\n\n`;
+    const sep = this.c(ANSI.gray, " · ");
+    const cols = this.currentCols();
+    if (this.interactive && cols >= 64) {
+      const boxW = Math.min(cols, 108);
+      const border = (s: string) => this.c(ANSI.gray, s);
+      const card = [
+        "",
+        buildBoxTop(titleParts.join(sep), boxW, border),
+        buildBoxRow(this.c(ANSI.gray, metaParts.join(" · ")), boxW, border),
+        buildBoxBottom(boxW, border),
+        "",
+      ].join("\n");
+      this.flushFrame(`${card}\n`);
+      return;
+    }
+
+    const bannerText = `\n${titleParts.join("  ·  ")}  ·  ${shortPath(meta.runsDir)}\n${metaParts.join("  ·  ")}\n\n`;
     this.flushFrame(bannerText);
   }
 
@@ -798,7 +686,7 @@ export class TerminalUI {
     const ts = nowClock();
     const symMap: Record<LogLevel, { sym: string; color: string }> = {
       INFO: { sym: "·", color: ANSI.gray },
-      START: { sym: "▸", color: ANSI.gray },
+      START: { sym: "▸", color: ANSI.cyan },
       FLAG: { sym: "⚑", color: `${ANSI.bold}${ANSI.green}` },
       DONE: { sym: "✓", color: ANSI.green },
       WARN: { sym: "✗", color: ANSI.yellow },
@@ -808,10 +696,11 @@ export class TerminalUI {
       MILESTONE: { sym: "◆", color: ANSI.cyan },
     };
     const { sym, color } = symMap[level];
-    const cleanMsg = sanitizeInlineText(message);
+    const cleanMsg = compactEventMessage(message);
+    const scopeCol = formatScopeCol(scope, 18);
     const line = this.interactive
-      ? `  ${this.c(ANSI.gray, ts)}  ${this.c(color, sym)} ${this.c(ANSI.bold, padRight(scope, 11))}  ${cleanMsg}\n`
-      : `[${ts}] ${sym} ${padRight(scope, 11)} ${cleanMsg}\n`;
+      ? `  ${this.c(ANSI.gray, ts)}  ${this.c(color, sym)} ${this.c(ANSI.bold, scopeCol)}  ${cleanMsg}\n`
+      : `[${ts}] ${sym} ${scopeCol} ${cleanMsg}\n`;
     this.flushFrame(line);
   }
 
@@ -846,11 +735,11 @@ export class TerminalUI {
     }
 
     const bar = renderProgressBar(capturedFlags, totalFlags, 16, this.interactive);
-    const rule = this.c(ANSI.gray, "─".repeat(76));
+    const rule = this.c(ANSI.gray, "─".repeat(82));
     const lines = [
       "",
       rule,
-      `${this.c(ANSI.bold, "Fruit Summary")}  ·  ${bar}  ${this.c(ANSI.green, `${capturedFlags}/${totalFlags} Flags (${scorePct}%)`)}  ·  Solved ${solvedChallenges}/${summaries.length} (${solvedPct}%)  ·  ${formatDuration(wallSec)}`,
+      `${this.c(`${ANSI.bold}${ANSI.cyan}`, "Fruit Summary")}  ·  ${bar}  ${this.c(ANSI.green, `${capturedFlags}/${totalFlags} Flags (${scorePct}%)`)}  ·  Solved ${solvedChallenges}/${summaries.length} (${solvedPct}%)  ·  ${formatDuration(wallSec)}`,
     ];
     if (domainStats.size > 0) {
       const domainLine = Array.from(domainStats.entries())
@@ -871,6 +760,29 @@ export class TerminalUI {
         .map(([k, v]) => `${k}:${v}`)
         .join("  ");
       lines.push(this.c(ANSI.yellow, `Failures  ${tagLine}`));
+    }
+    if (summaries.length > 0) {
+      lines.push("");
+      const maxRows = 30;
+      const shown = summaries.slice(0, maxRows);
+      for (const s of shown) {
+        const solved = s.accepted_flags >= s.flag_count && s.flag_count > 0;
+        const icon = solved ? this.c(ANSI.green, "✓") : this.c(ANSI.red, "✗");
+        const code = formatScopeCol(s.unique_code, 18);
+        const dom = this.c(domainAnsiColor(s.domain), padRight(shortDomainTag(s.domain), 5));
+        const flagCol = padLeft(`${s.accepted_flags}/${s.flag_count}`, 4);
+        const durCol = padLeft(formatDuration(s.elapsed_sec), 6);
+        const totTok = s.prompt_tokens + s.completion_tokens;
+        const tokCol = padLeft(formatTokens(totTok), 6);
+        const cacheCol =
+          s.prompt_tokens > 0 ? padLeft(`${Math.round((s.cached_tokens / s.prompt_tokens) * 100)}%`, 4) : "   -";
+        const tags = s.failure_tags.length > 0 ? this.c(ANSI.yellow, s.failure_tags.join(",")) : this.c(ANSI.gray, "-");
+        lines.push(`  ${icon}  ${this.c(ANSI.bold, code)}  ${dom}  ${flagCol}  ${durCol}  ${tokCol}  ${this.c(ANSI.gray, cacheCol)}  ${tags}`);
+      }
+      if (summaries.length > maxRows) {
+        lines.push(this.c(ANSI.gray, `  ... +${summaries.length - maxRows} more challenge(s) in summary.md`));
+      }
+      lines.push("");
     }
     lines.push(this.c(ANSI.gray, `Report    ${shortPath(summaryPath)}`), rule, "");
     this.writeRaw(lines.join("\n"));

@@ -22,11 +22,14 @@ import {
 } from "../src/kernel/report.js";
 import { ChallengeStateStore, partitionHotColdNodes } from "../src/kernel/state_store.js";
 import {
+  compactEventMessage,
   displayWidth,
   formatDuration,
+  formatScopeCol,
   formatTokens,
   formatToolAction,
   maskSecret,
+  middleTruncateToWidth,
   renderDashboardLines,
   renderProgressBar,
   sanitizeInlineText,
@@ -722,11 +725,15 @@ test("Inline live dashboard renders multi-lane trees, clamps width strictly with
       74,
     );
     const ttyOut = ttyChunks.join("");
+    // eslint-disable-next-line no-control-regex
+    const ttyPlain = ttyOut.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
     assert.ok(ttyOut.includes("\x1b[?2026h"), "TTY frame MUST use DEC 2026 sync start");
     assert.ok(ttyOut.includes("\x1b[?2026l"), "TTY frame MUST use DEC 2026 sync end");
+    assert.match(ttyPlain, /╭─ .*─╮/, "TTY rounded top border MUST close cleanly with ╮");
     assert.match(ttyOut, /llm retry\(2\)/);
     assert.match(ttyOut, /with-newline-stripped/);
     assert.match(ttyOut, /Domains\s+web 1\/1/);
+    assert.match(ttyPlain, /✓\s+f1-02\s+web\s+1\/1/);
   } finally {
     if (prevCi !== undefined) process.env.CI = prevCi;
     if (prevNoColor !== undefined) process.env.NO_COLOR = prevNoColor;
@@ -734,6 +741,67 @@ test("Inline live dashboard renders multi-lane trees, clamps width strictly with
     if (prevTerm !== undefined) process.env.TERM = prevTerm;
     else delete process.env.TERM;
   }
+
+  // 4. Modern CLI readability: middle-elide long codes, strip `cd ./ && ` boilerplate, compact 503 JSON, bg_jobs glyph & max_t badge
+  assert.equal(formatScopeCol("PCHAL-2027-0150", 18).trim(), "PCHAL-2027-0150");
+  assert.equal(middleTruncateToWidth("PCHAL-2026-932234", 12), "PCHA…-932234");
+  assert.equal(
+    formatToolAction("bash", { command: "cd /tmp/c/workers/lead && python3 sweep.py a 45" }, "/tmp/c"),
+    "bash: python3 sweep.py a 45",
+  );
+  assert.equal(
+    compactEventMessage(
+      'PCHAL-2027-0147: startChallenge(PCHAL-2027-0147) failed: HTTP 503 {"code":"rate_limit_exceeded","message":"{\\"error\\":{\\"code\\":\\"RATE_LIMIT_EXCEEDED\\"}}"}',
+    ),
+    "PCHAL-2027-0147: startChallenge(PCHAL-2027-0147) failed: HTTP 503 (rate_limit_exceeded)",
+  );
+  const modernLines = renderDashboardLines({
+    cols: 96,
+    interactive: true,
+    elapsedSec: 420,
+    totalBudgetSec: 3600,
+    completedChallenges: 1,
+    solvedChallenges: 1,
+    totalChallenges: 6,
+    capturedFlags: 1,
+    totalFlags: 6,
+    avgSolvedOrDoneSec: 45,
+    queuePrimary: 4,
+    queuePass2: 0,
+    usage: { prompt: 1_100_000, cached: 1_034_000, completion: 20_000, requests: 29 },
+    llmHealth: { retries: 0, fallbacks: 0, adaptiveMaxTokens: { current: 49_152, adjusted: "up" } },
+    nowMs,
+    slots: [
+      {
+        slotId: 1,
+        status: "active",
+        challengeCode: "PCHAL-2027-0109",
+        domain: "web",
+        phase: "Team (P1)",
+        turnCount: 29,
+        contextTokens: 41_000,
+        contextResetTokens: 204_000,
+        flagCount: 1,
+        flagsCollected: 0,
+        startedAtMs: nowMs - 358_000,
+        graphStats: { facts: 1, credentials: 0 },
+        lanes: {
+          "s1-p1-lead": { workerId: "s1-p1-lead", label: "lead", action: "bash: python3 sweep.py a 45", contextTokens: 41_000 },
+          "s1-p1-w1": { workerId: "s1-p1-w1", label: "w1", action: "waiting on bg_jobs (1 running)", contextTokens: 18_000 },
+        },
+      },
+    ],
+  });
+  for (const line of modernLines) {
+    assert.ok(displayWidth(line) <= 96, `Modern box line exceeded 96 cols (${displayWidth(line)}): ${line}`);
+  }
+  // eslint-disable-next-line no-control-regex
+  const modernPlain = modernLines.join("\n").replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+  assert.ok(modernPlain.startsWith("╭─ "), "Wide interactive dashboard MUST render rounded box frame");
+  assert.ok(modernPlain.split("\n")[0].endsWith("─╮"), "Top border MUST end cleanly with ─╮");
+  assert.ok(modernPlain.includes("PCHAL-2027-0109"), "Full 15-char challenge code MUST NOT truncate");
+  assert.ok(modernPlain.includes("max_t 48k↑"), "Adaptive max_tokens upward escalation badge MUST display");
+  assert.ok(modernPlain.includes("◌"), "bg_jobs waiting lane MUST display ◌ status glyph");
 });
 
 test("appendRunEvent and formatChallengeInspectReport aggregate LLM errors, guard counts, stderr crashes, and timeline while skipping message_update noise", () => {

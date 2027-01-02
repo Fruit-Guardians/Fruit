@@ -911,6 +911,8 @@ async function main(): Promise<void> {
     upstreamBaseUrl: proxy.getUpstreamBaseUrl(),
     benchmarkBaseUrl: client.baseUrl,
     resumedCount: skipCodes.size,
+    contextWindow: effectiveContextWindow,
+    contextResetTokens: profile.contextResetTokens,
   });
   ui.start();
 

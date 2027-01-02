@@ -10,6 +10,10 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import test from "node:test";
+import {
+  AdaptiveMaxTokensController,
+  parseUpstreamMaxTokensError,
+} from "../src/kernel/adaptive_tokens.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import {
   adaptChatPayloadForModel,
@@ -399,5 +403,151 @@ test("LocalLlmProxy: resolveModelForRole aligns heterogeneous Sniper models, ada
       new Promise<void>((r) => fallbackSrv.close(() => r())),
     ]);
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AdaptiveMaxTokensController & LocalLlmProxy: auto-lifts reasoning ceiling, learns 400 caps with transparent retry, and escalates on length truncation", async () => {
+  // 1. Pure error parser across vLLM, DashScope/DeepSeek, OpenAI, and generic 400 shapes
+  const vllmErr = parseUpstreamMaxTokensError(
+    "This model's maximum context length is 65536 tokens. However, you requested 82768 tokens (50000 in the messages, 32768 in the completion).",
+    32768,
+  );
+  assert.ok(vllmErr);
+  assert.equal(vllmErr.kind, "context_overflow");
+  assert.equal(vllmErr.maxContext, 65536);
+  assert.equal(vllmErr.suggestedMaxTokens, 15024);
+
+  const rangeErr = parseUpstreamMaxTokensError("Valid range of max_tokens is [1, 8192]", 32768);
+  assert.ok(rangeErr);
+  assert.equal(rangeErr.kind, "max_tokens_cap");
+  assert.equal(rangeErr.hardCap, 8192);
+  assert.equal(rangeErr.suggestedMaxTokens, 8192);
+
+  const openaiErr = parseUpstreamMaxTokensError("max_completion_tokens must be <= 16384", 32768);
+  assert.ok(openaiErr);
+  assert.equal(openaiErr.suggestedMaxTokens, 16384);
+
+  const genericErr = parseUpstreamMaxTokensError("Invalid parameter: max_tokens is too large for this deployment", 32768);
+  assert.ok(genericErr);
+  assert.equal(genericErr.kind, "generic_halve");
+  assert.equal(genericErr.suggestedMaxTokens, 16384);
+
+  // Prompt itself exceeds context -> do NOT retry pointlessly
+  assert.equal(
+    parseUpstreamMaxTokensError(
+      "maximum context length is 32768 tokens. However, you requested 40000 tokens (32500 in the messages, 7500 in the completion).",
+      7500,
+    ),
+    null,
+  );
+  assert.equal(parseUpstreamMaxTokensError("Invalid JSON in tool arguments", 16384), null);
+
+  // Explicit FRUIT_MAX_TOKENS locks upward escalation
+  const ctrl = new AdaptiveMaxTokensController();
+  const locked = ctrl.applyToTargetBody(
+    Buffer.from(JSON.stringify({ model: "qwen4-35b", max_tokens: 16384, messages: [] })),
+    { baseUrl: "http://example/v1", model: "qwen4-35b", isJson: true, env: { FRUIT_MAX_TOKENS: "16384" } },
+  );
+  assert.equal(locked.sentMaxTokens, 16384);
+  assert.equal(locked.adjusted, false);
+  assert.equal(ctrl.recordLengthTruncation("http://example/v1", "qwen4-35b", 16384, 16384, { FRUIT_MAX_TOKENS: "16384" }), undefined);
+
+  // 2. End-to-end LocalLlmProxy test:
+  //    - Reasoning model auto-lifts 16384 -> 32768, hits 400 cap [1, 24576], transparently retries with 24576, and caches 24576;
+  //    - Non-reasoning model starts at 16384, hits finish_reason="length", and auto-escalates next turn to 24576.
+  const seenMaxTokens: Array<{ model: string; maxTokens: number }> = [];
+  let coderHits = 0;
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { model: string; max_tokens: number };
+      seenMaxTokens.push({ model: body.model, maxTokens: body.max_tokens });
+      if (body.model === "qwen4-35b-a3b-uncensored" && body.max_tokens > 24576) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Valid range of max_tokens is [1, 24576]" } }));
+        return;
+      }
+      if (body.model === "qwen3-coder") {
+        coderHits += 1;
+        const trunc = coderHits === 1;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: `c-${coderHits}`,
+            object: "chat.completion",
+            choices: [{ index: 0, finish_reason: trunc ? "length" : "stop", message: { role: "assistant", content: "ok" } }],
+            usage: { prompt_tokens: 1000, completion_tokens: trunc ? body.max_tokens : 40 },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ok-1",
+          object: "chat.completion",
+          choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
+          usage: { prompt_tokens: 1000, completion_tokens: 40 },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+  const srvPort = (srv.address() as { port: number }).port;
+
+  const prevFruitMax = process.env.FRUIT_MAX_TOKENS;
+  delete process.env.FRUIT_MAX_TOKENS;
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${srvPort}/v1`,
+    apiKeys: ["k-test"],
+    retryBackoffMs: [],
+  });
+  await proxy.start();
+  try {
+    // Turn 1: reasoning model lifted 16384 -> 32768 -> 400 -> transparent retry at 24576 -> 200
+    const r1 = await fetch(`http://127.0.0.1:${proxy.getPort()}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w1" },
+      body: JSON.stringify({ model: "qwen4-35b-a3b-uncensored", stream: false, max_tokens: 16384, messages: [{ role: "user", content: "a" }] }),
+    });
+    assert.equal(r1.status, 200);
+    assert.deepEqual(seenMaxTokens.slice(0, 2), [
+      { model: "qwen4-35b-a3b-uncensored", maxTokens: 32768 },
+      { model: "qwen4-35b-a3b-uncensored", maxTokens: 24576 },
+    ]);
+    assert.deepEqual(proxy.getHealth().adaptiveMaxTokens, { current: 24576, adjusted: "down" });
+
+    // Turn 2: cached hard cap 24576 -> single direct 200 without hitting 400 again
+    const r2 = await fetch(`http://127.0.0.1:${proxy.getPort()}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w1" },
+      body: JSON.stringify({ model: "qwen4-35b-a3b-uncensored", stream: false, max_tokens: 16384, messages: [{ role: "user", content: "b" }] }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(seenMaxTokens.length, 3);
+    assert.equal(seenMaxTokens[2].maxTokens, 24576);
+
+    // Turn 3 & 4: non-reasoning model starts at 16384, truncates (finish_reason=length), next turn auto-bumps to 24576
+    const r3 = await fetch(`http://127.0.0.1:${proxy.getPort()}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w2" },
+      body: JSON.stringify({ model: "qwen3-coder", stream: false, max_tokens: 16384, messages: [{ role: "user", content: "c" }] }),
+    });
+    assert.equal(r3.status, 200);
+    assert.deepEqual(proxy.getHealth().adaptiveMaxTokens, { current: 24576, adjusted: "up" });
+
+    const r4 = await fetch(`http://127.0.0.1:${proxy.getPort()}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w2" },
+      body: JSON.stringify({ model: "qwen3-coder", stream: false, max_tokens: 16384, messages: [{ role: "user", content: "d" }] }),
+    });
+    assert.equal(r4.status, 200);
+    assert.equal(seenMaxTokens[3].maxTokens, 16384);
+    assert.equal(seenMaxTokens[4].maxTokens, 24576);
+  } finally {
+    if (prevFruitMax !== undefined) process.env.FRUIT_MAX_TOKENS = prevFruitMax;
+    await proxy.stop();
+    await new Promise<void>((r) => srv.close(() => r()));
   }
 });
