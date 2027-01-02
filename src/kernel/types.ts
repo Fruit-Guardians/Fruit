@@ -146,6 +146,16 @@ export interface ArtifactRefAsset {
   ts: number;
 }
 
+export interface OobEndpointAsset {
+  /** 控制面托管的常驻回调根 URL（如 `http://10.254.0.94:41235/`） */
+  url: string;
+  /** 相对于 `challengeDir` 的回调日志路径（默认 `artifacts/oob.jsonl`） */
+  log_path: string;
+  /** 相对于各 Worker `cwd` 的静态文件托管目录（默认 `oob`） */
+  serve_dir: string;
+  epoch: number;
+}
+
 export interface AssetRegistry {
   unique_code: string;
   instance_epoch: number;
@@ -161,6 +171,7 @@ export interface AssetRegistry {
   attempts?: AttemptAsset[];
   pocs: string[];
   artifact_refs?: ArtifactRefAsset[];
+  oob?: OobEndpointAsset;
   sync_log: TeamSyncEvent[];
 }
 
@@ -330,6 +341,8 @@ export interface PreflightResult {
   /** 仅存在明确领域 SOP 时填写；"general" 时为 undefined */
   sopFile?: string;
   downloadedFiles: string[];
+  /** 预检零发包路由探测得到的本机可达回调 IP（供控制面托管 OOB 监听器使用） */
+  callbackIp?: string;
 }
 
 export type FailureClass = "access_denied" | "unmet_precondition" | "no_observable_effect" | "input_rejected" | "verified_mitigated";

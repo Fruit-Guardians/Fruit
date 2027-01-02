@@ -977,7 +977,6 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
   const emptyDir = makeTempDir("fruit-empty-tools-");
   try {
     const emptyCaps = probeToolCapabilities({ toolsDir: emptyDir });
-    assert.equal(emptyCaps.sensors["oob.py"].available, false);
     assert.equal(emptyCaps.sensors["httpdiff.py"].available, false);
     assert.equal(emptyCaps.sensors["browse.py"].available, false);
 
@@ -994,14 +993,13 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     toolsDir: "/opt/tools",
     pythonVersion: "Python 3.15.0",
     sensors: {
-      "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
       "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
       "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: true, runner: "python3.14" },
     },
     availableBins: ["ffuf", "gdb", "r2", "jq"],
     availablePyLibs: ["requests", "jwt"],
   }).join(" | ");
-  assert.match(webBrief, /oob\.py/);
+  assert.match(webBrief, /httpdiff\.py/);
   assert.match(webBrief, /python3\.14 \/opt\/tools\/browse\.py/);
   assert.match(webBrief, /cli=ffuf,jq,gdb,r2/);
 
@@ -1010,7 +1008,6 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     toolsDir: "/opt/tools",
     pythonVersion: "Python 3.15.0",
     sensors: {
-      "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
       "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
       "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: false, detail: "missing" },
     },
@@ -1086,7 +1083,6 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
       toolsDir: "/opt/tools",
       pythonVersion: "Python 3.12.0",
       sensors: {
-        "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
         "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
         "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: true, runner: "python3" },
       },
@@ -1096,7 +1092,7 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     },
     { hasNetworkTargets: false },
   ).join(" | ");
-  assert.equal(staticReverseBrief.includes("oob.py"), false, "Static reverse must omit network micro-sensors");
+  assert.equal(staticReverseBrief.includes("httpdiff.py"), false, "Static reverse must omit network micro-sensors");
   assert.equal(staticReverseBrief.includes("ffuf"), false, "Reverse briefing must omit web scanners");
   assert.equal(staticReverseBrief.includes("wordlists="), false, "Static reverse must omit web wordlists");
   assert.match(staticReverseBrief, /cli=rizin,objdump,strings,jadx/);
@@ -1107,7 +1103,6 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
       toolsDir: "/opt/tools",
       pythonVersion: "Python 3.12.0",
       sensors: {
-        "oob.py": { name: "oob.py", path: "/opt/tools/oob.py", available: true, runner: "python3" },
         "httpdiff.py": { name: "httpdiff.py", path: "/opt/tools/httpdiff.py", available: true, runner: "python3" },
         "browse.py": { name: "browse.py", path: "/opt/tools/browse.py", available: false },
       },
@@ -1116,7 +1111,7 @@ test("Tool capability prober truthfully filters unavailable sensors by domain an
     },
     { hasNetworkTargets: false },
   ).join(" | ");
-  assert.equal(staticGeneralBrief.includes("oob.py"), false, "Static general must omit network sensors");
+  assert.equal(staticGeneralBrief.includes("httpdiff.py"), false, "Static general must omit network sensors");
   assert.equal(staticGeneralBrief.includes("sqlmap"), false, "Static general must omit network scanners");
   assert.match(staticGeneralBrief, /cli=tshark,7z,exiftool,sage/);
 });

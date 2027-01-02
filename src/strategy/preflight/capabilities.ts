@@ -14,7 +14,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 
 export interface SensorCapability {
-  name: "oob.py" | "httpdiff.py" | "browse.py";
+  name: "httpdiff.py" | "browse.py";
   path: string;
   available: boolean;
   runner?: string;
@@ -24,7 +24,7 @@ export interface SensorCapability {
 export interface ToolCapabilities {
   toolsDir: string;
   pythonVersion: string | null;
-  sensors: Record<"oob.py" | "httpdiff.py" | "browse.py", SensorCapability>;
+  sensors: Record<"httpdiff.py" | "browse.py", SensorCapability>;
   availableBins: string[];
   availablePyLibs: string[];
   wordlistDirs?: string[];
@@ -106,7 +106,7 @@ function isExecutableInPath(bin: string): boolean {
 }
 
 function resolveToolsDir(): string {
-  if (fs.existsSync("/opt/tools/oob.py")) return "/opt/tools";
+  if (fs.existsSync("/opt/tools/httpdiff.py")) return "/opt/tools";
   return path.join(REPO_ROOT, "tools");
 }
 
@@ -194,17 +194,9 @@ export function probeToolCapabilities(options: { forceRefresh?: boolean; toolsDi
   const pythonVersion = probePythonVersion();
   const hasPython3 = Boolean(pythonVersion);
 
-  const oobPath = path.join(toolsDir, "oob.py");
   const httpdiffPath = path.join(toolsDir, "httpdiff.py");
   const browsePath = path.join(toolsDir, "browse.py");
 
-  const oob: SensorCapability = {
-    name: "oob.py",
-    path: oobPath,
-    available: hasPython3 && fs.existsSync(oobPath),
-    runner: hasPython3 ? "python3" : undefined,
-    detail: hasPython3 ? (fs.existsSync(oobPath) ? "stdlib" : "script missing") : "python3 missing",
-  };
   const httpdiff: SensorCapability = {
     name: "httpdiff.py",
     path: httpdiffPath,
@@ -229,7 +221,6 @@ export function probeToolCapabilities(options: { forceRefresh?: boolean; toolsDi
     toolsDir,
     pythonVersion,
     sensors: {
-      "oob.py": oob,
       "httpdiff.py": httpdiff,
       "browse.py": browse,
     },

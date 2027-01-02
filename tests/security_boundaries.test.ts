@@ -134,7 +134,7 @@ test("Phase 2 Layer 1: cross-run isolation blocks old-run/sibling paths, symlink
     );
     assert.equal(hasCrossRunIsolationViolation("cat ../../ro/app.py", currentChallenge, currentWorker, currentRun), false);
     assert.equal(hasCrossRunIsolationViolation("curl -s http://10.0.0.5/runs/team-2/assets.json", currentChallenge, currentWorker, currentRun), false);
-    assert.equal(hasCrossRunIsolationViolation("cat /home/orange/fruit/tools/oob.py", currentChallenge, currentWorker, currentRun), false);
+    assert.equal(hasCrossRunIsolationViolation("cat /home/orange/fruit/tools/httpdiff.py", currentChallenge, currentWorker, currentRun), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -689,7 +689,7 @@ test("Hardening regression: host $HOME read/write isolation, client-IP spoof hea
     const home = os.homedir();
     const hostSecretPath = path.join(home, ".ssh", "id_rsa");
     const hostTemplatesPath = path.join(home, "nuclei-templates", "sample.yaml");
-    const toolsReadPath = path.resolve("tools", "oob.py");
+    const toolsReadPath = path.resolve("tools", "httpdiff.py");
     const skillsReadPath = path.resolve("skills", "web.md");
     assert.equal(isHostHomeEscapedPath(hostSecretPath, chDir, wDir, { allowToolsDir: true }), true);
     assert.equal(isHostHomeEscapedPath(hostTemplatesPath, chDir, wDir, { allowToolsDir: true }), true);

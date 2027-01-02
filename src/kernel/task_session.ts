@@ -38,6 +38,7 @@ import {
   type EscalationTriggerReason,
 } from "./model_escalation.js";
 import { resolveModelReasoningProfile, resolveThinkingLevel } from "./model_profile.js";
+import { startManagedOobForSession, type ManagedOobServer } from "./oob_server.js";
 import { PiRpcWorker } from "./pi_runner.js";
 import { resolveEffectiveContextResetTokens } from "./proxy_helpers.js";
 import { listSharedPtySessions } from "./pty_tool.js";
@@ -163,6 +164,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
 
   const allFlagsCaptured = () => isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
   let verifiedFindingsCount = 0;
+  let oobServer: ManagedOobServer | null = null;
 
   try {
     if (pass === 1 && isFlagMode) {
@@ -271,6 +273,14 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
       };
 
       effectiveDomain = opts.domainOverride ?? preflight.domain;
+      // 启动单题托管 HTTP OOB 回调接收器（Fail-Open；零新增 Tool Schema，彻底规避 bwrap --unshare-pid 杀后台监听）
+      oobServer = await startManagedOobForSession({
+        challengeDir,
+        artifactsDir: store.artifactsDir,
+        preflight,
+        epoch: store.getAssets().instance_epoch,
+        setOobEndpoint: (ep) => store.setOobEndpoint(ep),
+      });
       opts.ui?.updateSlot(slotId, {
         domain: effectiveDomain,
         phase: pass === 1 ? "Bootstrap" : "Pass 2",
@@ -907,6 +917,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
     }
   } finally {
     clearInterval(budgetTimer);
+    await oobServer?.close().catch(() => {});
     opts.externalAbortSignal?.removeEventListener("abort", onExternalAbort);
     for (const h of registeredOfflineHosts) {
       opts.offlineTargetRegistry?.removeAllowedHost(h);

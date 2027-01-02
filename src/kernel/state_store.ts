@@ -988,6 +988,8 @@ export class ChallengeStateStore {
     fs.appendFileSync(this.tracePath, `${JSON.stringify({ ts: Date.now(), ...record })}\n`);
   }
 
+  setOobEndpoint(endpoint: AssetRegistry["oob"]): void { this.assets.oob = endpoint; this.saveAssets(); }
+
   private saveAssets(): void {
     atomicWriteFileSync(this.assetsPath, JSON.stringify(this.assets, null, 2));
   }

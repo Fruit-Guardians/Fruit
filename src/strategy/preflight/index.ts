@@ -735,6 +735,7 @@ export async function runPreflight(
       domain,
       briefing,
       downloadedFiles,
+      ...(localCallbackIp ? { callbackIp: localCallbackIp } : {}),
     };
   } finally {
     preflightTimeout.dispose();
