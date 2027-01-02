@@ -659,12 +659,20 @@ export class PiRpcWorker {
     if (record.type === "turn_end") {
       this.turnCount += 1;
       if (this.turnBudgetLimit) {
-        // 触达轮次上限前 1 轮注入软收尾指令，让队友产出完整 4 锚点汇报，避免硬 abort 丢成空白报告
-        if (this.turnBudgetLimit >= 3 && this.turnCount === this.turnBudgetLimit - 1 && !this.wrapUpSteered) {
+        // 仅在当轮确实调用了工具（尚未自然停下）时才注入收尾 steer，避免向已自然结算的空闲 Worker 污染下一次唤醒/Conclude；
+        // 且仅对非 Lead 成员发送队友 4-anchor 汇报提示，Lead 触达轮次上限后交由 team.ts 干净接力至下一段。
+        if (
+          this.turnBudgetLimit >= 3 &&
+          this.turnCount === this.turnBudgetLimit - 1 &&
+          this.lastAssistantHadToolCalls &&
+          !this.wrapUpSteered
+        ) {
           this.wrapUpSteered = true;
-          void this.steer(
-            "[TURN BUDGET] 1 final turn remaining. Stop calling tools and output your concise final 4-anchor report (Verdict, Exact Anchors, Artifacts, Unresolved / Next) now.",
-          ).catch(() => undefined);
+          const wrapMsg =
+            this.options.collabRole === "lead"
+              ? "[TURN BUDGET] 1 turn remaining in this segment before clean relay. Finish your active verification or submit/record any proven result now."
+              : "[TURN BUDGET] 1 final turn remaining. Stop calling tools and output your concise final 4-anchor report (Verdict, Exact Anchors, Artifacts, Unresolved / Next) now.";
+          void this.steer(wrapMsg).catch(() => undefined);
         } else if (
           this.turnCount > this.turnBudgetLimit ||
           (this.turnCount >= this.turnBudgetLimit && this.lastAssistantHadToolCalls)
@@ -737,6 +745,8 @@ export class PiRpcWorker {
     this.abortRequested = false;
     this.hitMaxTurns = false;
     this.lastAssistantStopReason = "";
+    this.lastAssistantHadToolCalls = false;
+    this.lastAssistantOutputTokens = 0;
     this.lastMessageText = "";
     const prevAssistantText = this.lastAssistantText;
     this.lastAssistantText = "";

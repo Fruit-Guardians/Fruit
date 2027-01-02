@@ -9,7 +9,9 @@ import type { RunEventKind } from "./report.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import {
   ANNOUNCED_NEXT_STEP_NUDGE,
+  extractFruitGuardReason,
   isAnnouncedNextStep,
+  isFruitGuardAbortMessage,
   MAX_ANNOUNCED_CONTINUES,
 } from "./stream_guards.js";
 import type { Challenge, ChallengeDomain, ProfileConfig, ProgressVerdict, ReasonDecision, StrategyHooks } from "./types.js";
@@ -32,8 +34,9 @@ export function classifyWarmConcludeOutcome(
 }
 
 /**
- * 「宣布下一步但忘调工具」确定性续推（上限 MAX_ANNOUNCED_CONTINUES=3 次）：
- * 仅在自然 stop、无 tool_call、未触发 abort 且文本匹配计划声明时自动注入轻推，防模型半途停摆。
+ * Worker 回合执行与确定性续推（deep / waves 共用）：
+ * - 动态绑定截止时间回调（多旗续期与宿主机休眠补偿实时生效，绝不用静态超时反杀胜利局）；
+ * - 统一处理 L0 流护栏中止（`[Fruit Guard: ...]`）、`stopReason="length"` 截断与「口头预告下一步但未调工具」三类可恢复早停。
  */
 export async function runWorkerWithAnnouncedContinue(opts: {
   worker: PiRpcWorker;
@@ -46,27 +49,58 @@ export async function runWorkerWithAnnouncedContinue(opts: {
 }): Promise<void> {
   const { worker, challenge: ch, store } = opts;
   let msg = opts.initialMessage;
-  for (let cont = 0; cont <= MAX_ANNOUNCED_CONTINUES; cont++) {
-    await worker.promptAndWait(msg, opts.computePromptBudgetMs());
+  let announcedContinues = 0;
+  let guardRetries = 0;
+  let lengthRetries = 0;
+  const getDynamicDeadline = () => Date.now() + opts.computePromptBudgetMs();
+
+  for (let step = 0; step < 8; step++) {
+    await worker.promptAndWait(msg, getDynamicDeadline);
     if (
-      cont >= MAX_ANNOUNCED_CONTINUES ||
       (ch.flag_count > 0 && store.acceptedFlagCount() >= ch.flag_count) ||
       !worker.isRunning() ||
       worker.wasAbortRequested() ||
       opts.getDeadlineMs() - Date.now() <= 30_000 ||
-      worker.didLastMessageCallTools() ||
-      worker.getLastStopReason() !== "stop" ||
-      !isAnnouncedNextStep(worker.getLastMessageText())
+      worker.didLastMessageCallTools()
     ) {
       break;
     }
-    opts.log(
-      "INFO",
-      ch.unique_code,
-      `[AUTO-CONTINUE] ${worker.workerId} announced next step without tool call (${cont + 1}/${MAX_ANNOUNCED_CONTINUES}) -> nudging`,
-      { kind: "guard", data: { guard: "auto_continue", worker: worker.workerId, attempt: cont + 1, max: MAX_ANNOUNCED_CONTINUES } },
-    );
-    msg = ANNOUNCED_NEXT_STEP_NUDGE;
+    const lastText = worker.getLastMessageText();
+    const stopReason = worker.getLastStopReason();
+
+    if (isFruitGuardAbortMessage(lastText) && guardRetries < 1) {
+      guardRetries += 1;
+      const guardReason = extractFruitGuardReason(lastText);
+      opts.log("WARN", ch.unique_code, `[GUARD-CONTINUE] ${worker.workerId} hit ${guardReason} -> retrying once`, {
+        kind: "guard",
+        data: { guard: "guard_abort_continue", worker: worker.workerId, reason: guardReason },
+      });
+      msg = `[GUARD RECOVERY] Your previous turn was stopped by an L0 stream guard (${guardReason}). Stop repeating reasoning; run 1 short concrete tool call or <=25-line script to verify your smallest hypothesis now.`;
+      continue;
+    }
+    if (stopReason === "length" && lengthRetries < 2) {
+      lengthRetries += 1;
+      opts.log("INFO", ch.unique_code, `[LENGTH-CONTINUE] ${worker.workerId} hit max_tokens (${lengthRetries}/2) -> continuing`, {
+        kind: "guard",
+        data: { guard: "length_continue", worker: worker.workerId, attempt: lengthRetries },
+      });
+      msg = lastText.trim()
+        ? "Your previous output hit max_tokens mid-response. Continue directly without repeating prior text or issue your next tool call now."
+        : "[THINKING BUDGET EXHAUSTED] You spent max_tokens inside internal thinking with 0 visible output. Stop mental calculation and run a <=25-line script or concrete tool call immediately.";
+      continue;
+    }
+    if (stopReason === "stop" && announcedContinues < MAX_ANNOUNCED_CONTINUES && isAnnouncedNextStep(lastText)) {
+      announcedContinues += 1;
+      opts.log(
+        "INFO",
+        ch.unique_code,
+        `[AUTO-CONTINUE] ${worker.workerId} announced next step without tool call (${announcedContinues}/${MAX_ANNOUNCED_CONTINUES}) -> nudging`,
+        { kind: "guard", data: { guard: "auto_continue", worker: worker.workerId, attempt: announcedContinues, max: MAX_ANNOUNCED_CONTINUES } },
+      );
+      msg = ANNOUNCED_NEXT_STEP_NUDGE;
+      continue;
+    }
+    break;
   }
 }
 

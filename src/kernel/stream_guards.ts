@@ -638,9 +638,11 @@ export function extractLeakedToolCalls(
   }
 
   // 3. Qwen3-Coder XML & Qwen2.5/3/4 JSON <tool_call> blocks
-  if (calls.length === 0 && /[<＜]\s*tool_call\s*[>＞]/i.test(text)) {
+  //    先屏蔽 Markdown 围栏代码块（```...```）中的示例引用，防止审计报告或提示词注入分析里引用的 `<tool_call>` 被误当真调用执行
+  const textWithoutFences = text.replace(/```[\s\S]*?```/g, (m) => " ".repeat(m.length));
+  if (calls.length === 0 && /[<＜]\s*tool_call\s*[>＞]/i.test(textWithoutFences)) {
     const matchedBlocks: string[] = [];
-    for (const bm of text.matchAll(QWEN_TOOL_CALL_RE)) {
+    for (const bm of textWithoutFences.matchAll(QWEN_TOOL_CALL_RE)) {
       const fullBlock = bm[0];
       const inner = bm[1];
       let blockCalls = 0;
@@ -824,8 +826,9 @@ export class RunawayToolInputGuard {
       this.buffers.set(index, entry);
     }
     entry.text += delta;
-    if (entry.text.length > this.windowChars * 2) {
-      entry.text = entry.text.slice(-this.windowChars);
+    const maxRetain = Math.max(this.windowChars * 4, 65_536);
+    if (entry.text.length > maxRetain * 2) {
+      entry.text = entry.text.slice(-maxRetain);
     }
     entry.unchecked += delta.length;
     if (entry.text.length < this.windowChars || entry.unchecked < this.checkEveryChars) {
@@ -833,7 +836,19 @@ export class RunawayToolInputGuard {
     }
     entry.unchecked = 0;
     const raw = detectRepeatingUnit(entry.text, this.windowChars, this.maxPeriodChars);
-    return raw ? readableUnit(raw) : null;
+    if (!raw) return null;
+    // 合法二进制/PWN 载荷（如 Base64 零页 `AAAA...`、NOP sled `\\x90...`、十六进制填充）天然具有短周期，
+    // 自动放宽至 4x 窗口（64KB）再判定脱缰，避免误杀正常 exploit 生成同时仍兜底真死循环
+    const isBinaryOrPaddingUnit =
+      /^(?:[A-Za-z0-9+/=]|\\n|\\r)+$/.test(raw) ||
+      /^(?:\\+x[0-9a-f]{2})+$/i.test(raw);
+    if (isBinaryOrPaddingUnit && this.windowChars < 65_536) {
+      const binaryWindow = Math.max(this.windowChars * 4, 65_536);
+      if (entry.text.length < binaryWindow) return null;
+      const confirmed = detectRepeatingUnit(entry.text, binaryWindow, this.maxPeriodChars);
+      return confirmed ? readableUnit(confirmed) : null;
+    }
+    return readableUnit(raw);
   }
 }
 
@@ -847,10 +862,10 @@ export const ANNOUNCED_NEXT_STEP_NUDGE =
   "Your message ended by announcing your next step, but you made no tool call, so that step never ran. Execute it now with your tools; if you have exhausted all leads, summarize your findings in one sentence without announcing further actions.";
 
 const CN_ACT_RE =
-  /^(?:我|让我)(?:这就|马上|立刻|立即|现在|先|来|去|开始|接着|继续)|^让我|^(?:这就|马上|立刻|立即|接下来)(?:我)?(?:去|来|开始|动手|处理|测试|检查|查看|验证|尝试|探测|分析)|^正在|^稍等/;
+  /^(?:我|让我)(?:这就|马上|立刻|立即|现在|先|来|去|开始|接着|继续)|^让我|^(?:这就|马上|立刻|立即|接下来)(?:我)?(?:去|来|开始|动手|处理|测试|检查|查看|验证|尝试|探测|分析)/;
 const EN_ACT_RE =
   /^(?:let me|let's|i'll|i will|i'm going to|i am going to|going to|next,?\s+i(?:'ll| will))(?: now| first| go| quickly)? (?:check|look|run|start|begin|investigate|fix|update|read|search|open|try|take|dig|inspect|review|test|write|create|add|implement|find|see|explore|examine|debug|verify|edit|modify|probe|scan|exploit|fetch|curl|decode|dump|analy[sz]e)\b/;
-const SIGN_OFF_PHRASES = ["先到这", "先这样", "先停", "盯着", "等你", "让我知道", "nothing left", "no further"];
+const SIGN_OFF_PHRASES = ["先到这", "先这样", "先停", "盯着", "等你", "等待", "稍等", "让我知道", "nothing left", "no further", "once it finishes", "when it finishes"];
 const CONDITIONAL_RE = /如果|要是|的话|是否|要不要|if |whether|would you|should i|want me/;
 
 function extractLastSentence(text: string): { sentence: string; clause: string } {
@@ -870,25 +885,28 @@ function extractLastSentence(text: string): { sentence: string; clause: string }
 }
 
 export function isAnnouncedNextStep(text: string): boolean {
-  const cleaned = (text ?? "").replace(/[\s*_`]+$/, "");
+  const rawTrimmed = (text ?? "").trimEnd();
+  if (!rawTrimmed) return false;
+  if (rawTrimmed.endsWith("?") || rawTrimmed.endsWith("？")) return false;
+  const cleaned = rawTrimmed.replace(/[\s*_`]+$/, "");
   if (!cleaned) return false;
-  if (cleaned.endsWith(":") || cleaned.endsWith("：")) return true;
-  if (cleaned.endsWith("?") || cleaned.endsWith("？")) return false;
   const { sentence, clause } = extractLastSentence(cleaned);
   if (!clause || CONDITIONAL_RE.test(sentence) || SIGN_OFF_PHRASES.some((s) => sentence.includes(s))) {
     return false;
   }
-  return sentence
-    .split(/[，,；;]/)
-    .map((c) => c.replace(/^[\s*_`>#-]+/, ""))
-    .some((c) => CN_ACT_RE.test(c) || EN_ACT_RE.test(c));
+  // 仅当原文确实以非 Markdown 粗体/空标题的真实冒号结尾且不是 IPv6 `::` 时才按预告放行（避免 `**Unresolved / Next:**` 误触）
+  if ((rawTrimmed.endsWith(":") && !rawTrimmed.endsWith("::")) || rawTrimmed.endsWith("：")) {
+    return true;
+  }
+  return CN_ACT_RE.test(clause) || EN_ACT_RE.test(clause);
 }
 
 // ---------------------------------------------------------------------------
 // 5. L0 流护栏中止帧识别（Issue #2：区分护栏截断与 Agent 主动完工，防止 team.ts 提前结束 Pass）
 // ---------------------------------------------------------------------------
 
-const FRUIT_GUARD_ABORT_RE = /\[Fruit Guard:\s*([^\]]+)\]/;
+// 锚定在消息末尾，避免 Lead 在正常汇总中引用队友的 `[Fruit Guard: ...]` 文本被误判成 Lead 自身触发护栏
+const FRUIT_GUARD_ABORT_RE = /(?:^|\n\n)\[Fruit Guard:\s*([^\]]+)\]\s*$/;
 
 export function isFruitGuardAbortMessage(text: string | undefined | null): boolean {
   return Boolean(text && FRUIT_GUARD_ABORT_RE.test(text));

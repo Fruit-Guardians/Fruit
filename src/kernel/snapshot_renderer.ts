@@ -428,13 +428,17 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
+  const isBlockingAnomalyNode = (n: { title?: unknown; tags?: unknown }): boolean =>
+    String(n.title ?? "").startsWith("[BLOCKING") ||
+    (Array.isArray(n.tags) && n.tags.includes("blocking_anomaly"));
+
   const blockingAnomalies = Object.values(g.nodes)
     .filter(
       (n) =>
         n.status !== "dead" &&
         n.status !== "refuted" &&
         n.status !== "superseded" &&
-        (n.type === "finding" || String(n.title ?? "").startsWith("[BLOCKING") || (n.tags ?? []).includes("blocking_anomaly")),
+        isBlockingAnomalyNode(n),
     )
     .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
   if (blockingAnomalies.length) {
@@ -480,9 +484,10 @@ export function renderChallengeSnapshot(input: SnapshotRenderInput): string {
     }
   }
 
-  if (!assetsOnly && packet.findings?.length) {
+  const realFindings = (packet.findings ?? []).filter((n) => !isBlockingAnomalyNode(n));
+  if (!assetsOnly && realFindings.length) {
     lines.push(`\n## Findings & Vulns`);
-    for (const n of packet.findings.slice(0, 12)) {
+    for (const n of realFindings.slice(0, 12)) {
       lines.push(`- [${n.id}] (${n.confidence ?? "suspected"}) ${n.title}`);
     }
   }

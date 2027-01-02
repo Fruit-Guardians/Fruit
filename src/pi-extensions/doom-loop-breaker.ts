@@ -53,14 +53,16 @@ export class DoomLoopTracker {
   }
 
   recordToolCall(toolName: string, rawInput: string, toolCallId?: string): void {
-    if (toolName === "write" || toolName === "edit") {
+    // 任何非 bash/pty 有效工具调用（write/edit/read/grep/find/ls/team_*/delegate/submit_flag/record_finding）均打断逐字死循环计数，
+    // 避免代码审计期间相隔 20 轮的 4 次相同健康检查被误判为死循环
+    if (toolName !== "bash" && toolName !== "pty") {
+      if (toolCallId) this.pendingByCallId.delete(toolCallId);
       this.pendingCmdHash = null;
-      this.pendingByCallId.clear();
       this.lastPairSig = null;
       this.consecutiveExactRepeats = 0;
       return;
     }
-    if ((toolName !== "bash" && toolName !== "pty") || !rawInput.trim()) {
+    if (!rawInput.trim()) {
       if (toolCallId) this.pendingByCallId.delete(toolCallId);
       this.pendingCmdHash = null;
       return;

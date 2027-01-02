@@ -1,3 +1,4 @@
+import { scanJsonlFile } from "../kernel/jsonl_stream.js";
 import type { PiRpcWorker } from "../kernel/pi_runner.js";
 import type { ChallengeStateStore } from "../kernel/state_store.js";
 import type { ConcludeReport } from "../kernel/types.js";
@@ -11,7 +12,7 @@ Based strictly on what you directly observed in this session, output ONLY a sing
   "credentials": [{ "kind": "password|token|jwt|ssh_key|cookie", "principal": "user", "secret": "value", "scope": "target/service" }],
   "internal_hosts": [{ "ip": "172.x.x.x", "source": "how discovered", "ports": [8080] }],
   "pivots": [{ "host": "172.x.x.x", "access": "unauth|user|root|pivot_only", "via": "direct|socks5://127.0.0.1:10808", "pty_session": "shared pty name if open", "reachable_subnets": ["192.168.10.0/24"], "flags_claimed": 1, "note": "role/service" }],
-  "dead_ends": [{ "title": "specific tried method ruled out", "detail": "why ruled out", "evidence_artifact": "artifact path or response proof", "excluded_scope": "exact payloads/params/encodings/conditions tested — NEVER claim an entire endpoint/vulnerability class is dead from partial trials", "failure_class": "access_denied|unmet_precondition|no_observable_effect|input_rejected", "target_scope": "affected service/host/endpoint/component identifier" }],
+  "dead_ends": [{ "title": "specific tried method ruled out", "detail": "why ruled out", "evidence_artifact": "artifact path or response proof", "excluded_scope": "exact payloads/params/encodings/conditions tested — NEVER claim an entire endpoint/vulnerability class is dead from partial trials", "failure_class": "access_denied|unmet_precondition|no_observable_effect|input_rejected|verified_mitigated", "target_scope": "affected service/host/endpoint/component identifier" }],
   "blocking_anomalies": [{ "title": "unexplained expected-vs-observed discrepancy", "detail": "why this blocks progress", "expected": "expected behavior", "observed": "observed behavior", "evidence_artifact": "artifact path or response proof" }],
   "open_leads": [{ "title": "promising next angle", "detail": "concrete next step" }],
   "artifact_refs": ["path/to/reusable_script_or_disasm — optional 1-line objective purpose (e.g. client script, disassembly)"]
@@ -19,7 +20,7 @@ Based strictly on what you directly observed in this session, output ONLY a sing
 Rules:
 - Every confirmed_fact and dead_end MUST include a real evidence_artifact (file path or verbatim response digest). Claims without evidence will be automatically downgraded to hypotheses.
 - Every dead_end MUST include excluded_scope describing the exact tested payloads/parameters/encoding/conditions; missing or over-broad scope will be auto-downgraded to an open hypothesis instead of poisoning the graph.
-- Every dead_end MUST include failure_class (one of access_denied, unmet_precondition, no_observable_effect, input_rejected) and target_scope (the affected service/host/endpoint/component identifier), never inferred from wording quirks.
+- Every dead_end MUST include failure_class (one of access_denied, unmet_precondition, no_observable_effect, input_rejected, verified_mitigated) and target_scope (the affected service/host/endpoint/component identifier), never inferred from wording quirks.
 - Use blocking_anomalies ONLY for mechanism-level blockers that satisfy ALL three: (1) a prerequisite action or bypass is observably in effect (processed/written, boundary passed, or valid input accepted); (2) downstream did not produce the expected effect matching that prerequisite (empty result, state not applied, or still rejected by a downstream check); (3) which layer (decoding, routing, state binding, validation, or downstream service) causes the discrepancy is not yet localized. Ordinary 404/403, missing credentials, or normal dictionary misses are NOT blocking_anomalies; record them as regular dead_ends with excluded_scope.
 - Only list verified live hosts (with open ports/services or foothold) in internal_hosts/pivots; never list Docker bridge default gateways (.1 or .254), unresponsive scan IPs, or anonymous/pre-auth captcha cookies.`;
 
@@ -277,6 +278,10 @@ export async function runWarmConclude(
     await worker.waitForIdleAfterAbort(2_500);
     if (!ready()) return null;
   }
+  // 若 Worker 刚触达 maxTurns，先放宽 2 轮额度，防止温热 Conclude 请求一发出去又被 turnBudgetLimit 再次 abort
+  if (typeof worker.extendTurnBudget === "function") {
+    worker.extendTurnBudget(2);
+  }
   const isQuickClose = reason.startsWith("lead_stop:") || reason.startsWith("team_close:");
   const effectiveTimeoutMs = timeoutMs ?? (isQuickClose ? WARM_CONCLUDE_STOP_TIMEOUT_MS : WARM_CONCLUDE_TIMEOUT_MS);
   const reply = await worker.promptAndWait(CONCLUDE_INSTRUCTION, effectiveTimeoutMs);
@@ -299,9 +304,60 @@ export async function runWarmConclude(
 }
 
 /**
+ * 从多 Worker 共享的 `trace.jsonl` 按 `workerId` 精准抽取该 Worker 最近的结构化步骤尾部，
+ * 避免并发团队/波次模式下盲切文件末尾 4KB 抓到其他队友的碎片 JSON。
+ */
+function extractWorkerScopedTraceTail(tracePath: string, workerId: string, maxChars = 10_000): string {
+  const blocks: string[] = [];
+  let totalChars = 0;
+  try {
+    scanJsonlFile<Record<string, unknown>>(
+      tracePath,
+      (rec) => {
+        if (rec.workerId !== workerId) return;
+        const t = String(rec.type ?? "");
+        let line = "";
+        if (t === "tool_execution_start") {
+          line = `[CALL ${String(rec.toolName ?? rec.name ?? "tool")}] ${JSON.stringify(rec.args ?? {}).slice(0, 320)}`;
+        } else if (t === "message_end") {
+          const msg = rec.message as Record<string, unknown> | undefined;
+          if (Array.isArray(msg?.content)) {
+            const txt = msg.content
+              .filter((b): b is { type: string; text: string } => typeof b === "object" && b !== null && (b as Record<string, unknown>).type === "text")
+              .map((b) => b.text)
+              .join("\n")
+              .trim()
+              .slice(0, 900);
+            if (txt) {
+              line = msg.role === "toolResult"
+                ? `[RESULT ${String(msg.toolName ?? "tool")}] ${txt}`
+                : msg.role === "assistant"
+                  ? `[ASSISTANT] ${txt}`
+                  : "";
+            }
+          }
+        }
+        if (line) {
+          blocks.push(line);
+          totalChars += line.length + 1;
+          while (totalChars > maxChars && blocks.length > 1) {
+            totalChars -= (blocks.shift()!.length + 1);
+          }
+        }
+      },
+      { preFilter: (raw) => raw.includes(workerId), followSymlinks: true },
+    );
+  } catch {
+    // Fall back below if file unreadable
+  }
+  if (blocks.length > 0) return blocks.join("\n");
+  return readTailText(tracePath, 16_384).slice(-4096);
+}
+
+/**
  * 崩溃/空回退兜底总结（Fallback Conclude）：
  * 当 Pi Worker 异常退出、OOM 或温热 Conclude 未能产出有效 JSON 时触发，
- * 截取 `trace.jsonl` 尾部直接调用 L0 本地代理抢救已观测事实与凭据，防止探索成果归零。
+ * 按 `workerId` 精准抽取该 Worker 的结构化轨迹尾部抢救已观测事实与凭据，防止探索成果归零或串队友。
  */
 export async function runFallbackConclude(
   proxyPort: number,
@@ -312,7 +368,7 @@ export async function runFallbackConclude(
   crashReason: string,
   proxyAuthToken?: string,
 ): Promise<ConcludeReport | null> {
-  const traceTail = readTailText(store.tracePath, 16_384).slice(-4096);
+  const traceTail = extractWorkerScopedTraceTail(store.tracePath, workerId, 10_000);
 
   let res: Response;
   try {

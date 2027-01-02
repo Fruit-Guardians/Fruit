@@ -205,17 +205,84 @@ function verifyKillArgs(argsText: string, opts: ProcessKillOptions, safePidVars?
   return { forbidden: false };
 }
 
+/** 剥离纯字面 heredoc 正文与非内联 shell 引号字面量，防止 `grep "pkill"` / `cat <<'EOF' Kill switch` / `mysql -e "KILL 123"` 触发 kill 守卫误杀 */
+function stripNonExecLiteralsForKillCheck(command: string): string {
+  const lines = command.split(/\r?\n/);
+  const kept: string[] = [];
+  let pending: { marker: string; quoted: boolean; buf: string[] } | null = null;
+  for (const line of lines) {
+    if (pending) {
+      if (line.trim() === pending.marker) {
+        const body = pending.buf.join("\n");
+        if (!pending.quoted && (body.includes("$(") || body.includes("`"))) kept.push(...pending.buf);
+        kept.push(line);
+        pending = null;
+      } else {
+        pending.buf.push(line);
+      }
+      continue;
+    }
+    kept.push(line);
+    const m = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1(?:\s|$|>|;|&&|\|\|)/.exec(line);
+    if (m) pending = { marker: m[2], quoted: Boolean(m[1]), buf: [] };
+  }
+  if (pending) kept.push(...pending.buf);
+
+  const src = kept.join("\n");
+  const inlineShellRe = /(?:^|[;&|\n(){}\s])(?:\/(?:usr\/)?bin\/)?(?:ba|z|da|a)?sh\s+-[a-zA-Z]*c\s*$/;
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      let j = i + 1;
+      let inner = "";
+      while (j < src.length) {
+        if (q === '"' && src[j] === "\\" && j + 1 < src.length) { inner += src[j + 1]; j += 2; continue; }
+        if (src[j] === q) break;
+        inner += src[j];
+        j += 1;
+      }
+      const closed = j < src.length && src[j] === q;
+      if (closed && inlineShellRe.test(out.slice(-48))) {
+        out += ` ${inner} `;
+      } else if (closed && q === '"' && (inner.includes("$(") || inner.includes("`"))) {
+        out += ` ${inner} `;
+      } else {
+        out += " ";
+      }
+      i = closed ? j + 1 : src.length;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 /**
  * 检查命令是否越过 Worker 进程边界：
  * - 在独立 PID namespace 中：天然隔离，放行自身 `pkill/kill`；
- * - 降级模式：禁 `pkill/killall/xargs kill/fuser -k`，`kill` 仅允许当前 shell job、`$!`/`$$`
- *   或经 `/proc` 验证属于本 Worker 的数字 PID。
+ * - 降级模式：先剥离 heredoc/引号字面量与纯只读检索命令，再禁 `pkill/killall/xargs kill/fuser -k`，
+ *   `kill`（严格区分大小写，不误杀英文 `Kill` / SQL `KILL`）仅允许当前 shell job、`$!`/`$$` 或本 Worker 子树 PID。
  */
 export function checkProcessKillCommand(command: string, opts: ProcessKillOptions): ProcessKillVerdict {
   if (!command) return { forbidden: false };
   if (opts.namespaceIsolated) return { forbidden: false };
 
-  const cleaned = command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " ");
+  const cleaned = stripNonExecLiteralsForKillCheck(command.replace(/https?:\/\/[^\s"'`<>|;&)]+/gi, " "));
+  // 纯本地只读管道（如 `grep -rn "pkill" ../../ro/`）绝不执行 kill，直接放行
+  if (
+    !/[;&`]|(?:\$\()|>>?/.test(cleaned) &&
+    cleaned
+      .split("|")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .every((seg) => /^(?:grep|egrep|fgrep|rg|cat|head|tail|sed|awk|less|wc|find|cut|sort|uniq|tr|jq|strings)\b/.test(seg))
+  ) {
+    return { forbidden: false };
+  }
   if (/\b(?:pkill|killall)\b/.test(cleaned)) {
     return { forbidden: true, reason: "pkill/killall is forbidden without PID namespace isolation" };
   }
@@ -231,7 +298,8 @@ export function checkProcessKillCommand(command: string, opts: ProcessKillOption
   const cleanedForKillScan = cleaned
     .replace(/(?:^|\s)(?:\d+)?>&\d+(?=\s|$|[;&|)])/g, " ")
     .replace(/(?:^|\s)&>>?\s*[^\s;&|`$()]+/g, " ");
-  const killCmdRe = /(?:^|[;&|(){}\n]|\bdo\b|\bthen\b|\belse\b|\|\||&&)\s*(?:sudo\s+)?kill\b([^\n;&|)]*)/gi;
+  // Unix `kill` 命令严格小写，避免匹配文档/SQL 中的 `Kill` / `KILL`
+  const killCmdRe = /(?:^|[;&|(){}\n]|\bdo\b|\bthen\b|\belse\b|\|\||&&)\s*(?:sudo\s+)?kill\b([^\n;&|)]*)/g;
   let m: RegExpExecArray | null;
   while ((m = killCmdRe.exec(cleanedForKillScan))) {
     const verdict = verifyKillArgs(m[1] ?? "", opts, safePidVars);

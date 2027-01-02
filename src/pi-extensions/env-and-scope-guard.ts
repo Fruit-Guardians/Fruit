@@ -50,6 +50,11 @@ import {
 export default function envAndScopeGuard(pi: ExtensionAPI): void {
   const cfg = loadWorkerConfig();
   const readPathByCallId = new Map<string, string>();
+  // 记录以远端交互会话或调试器启动的 PTY 会话名（如 ssh/nc/gdb/mysql）：对其 `action="send"` 跳过宿主机本地 simCwd 与本地 PID 校验，
+  // 防止在远端反弹 shell 里执行 `cd ../../..`、`cat /proc/1/environ` 或在 GDB 里执行 `kill inferiors 1` 被宿主机规则误杀。
+  const nonLocalPtySessions = new Set<string>();
+  const NON_LOCAL_PTY_CMD_RE =
+    /^\s*(?:(?:env\s+(?:[A-Za-z_]\w*=\S+\s+)*)?(?:ssh|sshpass|nc|ncat|netcat|socat|telnet|gdb|pwndbg|gef|lldb|r2|rizin|mysql|psql|redis-cli|mongosh|ftp|sftp|smbclient|evil-winrm|rlwrap)\b)/i;
   const compactionBreaker = new CompactionCircuitBreaker();
   const bashCwd = cfg?.workerDir ?? process.cwd();
   const bgManager = !cfg?.readOnly ? new BackgroundJobManager({ workerDir: bashCwd }) : null;
@@ -511,21 +516,29 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     }
 
     let commandToInspect = "";
+    let isNonLocalPtySend = false;
 
     if (isToolCallEventType("bash", event)) {
       commandToInspect = event.input.command ?? "";
     } else if (event.toolName === "pty") {
       const inp = event.input as Record<string, unknown>;
+      const sessKey = `${String(inp.scope ?? "worker")}:${String(inp.session ?? "default")}`;
       if (inp.action === "open" && typeof inp.cmd === "string") {
         commandToInspect = inp.cmd;
+        if (NON_LOCAL_PTY_CMD_RE.test(inp.cmd)) nonLocalPtySessions.add(sessKey);
+        else nonLocalPtySessions.delete(sessKey);
+      } else if (inp.action === "close") {
+        nonLocalPtySessions.delete(sessKey);
       } else if (inp.action === "send" && typeof inp.input === "string") {
         commandToInspect = inp.input;
+        isNonLocalPtySend = nonLocalPtySessions.has(sessKey);
       }
     }
 
     if (!commandToInspect) return;
 
     if (
+      !isNonLocalPtySend &&
       hasCrossRunIsolationViolation(commandToInspect, cfg.challengeDir, cfg.workerDir, cfg.runDir)
     ) {
       void callInternal(cfg, "/internal/asset", "POST", {
@@ -542,10 +555,12 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
     const offlineAllowedHosts = (cfg.allowedTargets ?? [])
       .map((t) => extractNormalizedHost(t))
       .filter(Boolean);
-    const processKillVerdict = checkProcessKillCommand(commandToInspect, {
-      namespaceIsolated: Boolean(cfg.processNamespaceIsolated),
-      processTag: cfg.processTag,
-    });
+    const processKillVerdict = isNonLocalPtySend
+      ? { forbidden: false }
+      : checkProcessKillCommand(commandToInspect, {
+          namespaceIsolated: Boolean(cfg.processNamespaceIsolated),
+          processTag: cfg.processTag,
+        });
     if (processKillVerdict.forbidden) {
       void callInternal(cfg, "/internal/asset", "POST", {
         kind: "telemetry_guard",

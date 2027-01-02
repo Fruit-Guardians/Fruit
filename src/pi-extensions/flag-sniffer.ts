@@ -30,8 +30,8 @@ const URL_ENCODED_BRACES_TEST = /%7[bB].*%7[dD]/s;
 
 const REPEATED_CHAR_RE = /(.)\1{2,}/;
 const REPEATED_BODY_RE = /^(.)\1{3,}$/;
-// 仅过滤纯语法占位符（xxxx / ... / 纯重复字符），不做英文语义词表拦截，避免误杀含 test/fake 等词根的真实 Flag
-const SYNTAX_PLACEHOLDER_RE = /x{4,}|\.{3,}|…+/i;
+// 仅过滤整段纯语法占位符（xxxx / ... / 纯重复字符），绝不误杀包含 `...` 或 `xxxx` 子串的真实 Flag
+const SYNTAX_PLACEHOLDER_RE = /^(?:x{4,}|\.{3,}|…+)$/i;
 const HEX_LIKE_BODY_RE = /^[0-9a-f-]{12,64}$/i;
 // 识别通过 bash 重定向/heredoc/Python 写本地文件或自测样本的命令（排除 2>&1 / => / HTML 标签）
 const BASH_FILE_WRITE_RE =
@@ -168,13 +168,14 @@ function scanDecoded(
   }
 }
 
-/** 显式提交只做结构校验：可见 ASCII、无转义噪点、花括号闭合；不做语义诱饵审查 */
+/** 显式提交只做结构校验：兼容合法 UTF-8（如 åäö）与内部空格，拒绝控制字符、U+FFFD、未展开转义噪点（\xNN/\uNNNN/\n）与未闭合花括号 */
 export function isStructurallyValidFlag(flag: string): boolean {
-  if (!flag || flag.length > 300) return false;
+  if (!flag || flag.length > 300 || flag !== flag.trim()) return false;
+  if (/\\(?:x[0-9a-f]{2}|u[0-9a-f]{4}|[nrt0])/i.test(flag)) return false;
   let depth = 0;
   for (let i = 0; i < flag.length; i++) {
     const code = flag.charCodeAt(i);
-    if (code < 0x21 || code > 0x7e || code === 0x5c) return false;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0xfffd) return false;
     if (flag[i] === "{") depth += 1;
     else if (flag[i] === "}") {
       depth -= 1;

@@ -202,17 +202,33 @@ const HARNESS_SENSITIVE_TAIL_RE =
 const REMOTE_HTTP_OR_DOC_CMD_RE =
   /\b(?:curl|wget|httpie|requests\.|httpx\.|urllib|http\.client|aiohttp|fetch\()\b|cat\s+>{1,2}\s*[^\s;|&]+\.(?:md|txt|log|py)\b/i;
 const LOCAL_PROC_READ_PRIMITIVE_RE =
-  /(?:^|[\s;|&`(])(?:cat(?!\s*>)|head|tail|less|more|strings|ls|find|grep|rg|sed|awk|readlink|realpath|stat|file|od|xxd|hexdump|base64|tr|cp|tar|dd|ln|cd)\b|<\s*\/proc\/|\b(?:open|readFile|readFileSync|readlink|readlinkSync|listdir|scandir|walk|fopen|Path|ReadFile)\s*\(|\$\(|`/i;
+  /(?:^|[\s;|&`(])(?:cat(?!\s*>)|head|tail|less|more|strings|ls|find|grep|rg|sed|awk|readlink|realpath|stat|file(?!\s*=)|od|xxd|hexdump|base64|tr|cp|tar|dd|ln|cd)\b|<\s*\/proc\/|\b(?:open|readFile|readFileSync|readlink|readlinkSync|listdir|scandir|walk|fopen|Path|ReadFile)\s*\(|\$\(|`/i;
 const NON_SELF_PROC_PID_RE = /\/proc\/(?!self\/|1\/|thread-self\/)(?:\d+|\*|\$|\[)/i;
 
 /**
- * 判定命令中的 `/proc/self/*` 或 `/proc/1/*` 是否仅为发往远端靶机的 LFI 探测载荷或写本地笔记，
- * 且不含任何本地读文件/进程探测原语与真实宿主机 PID（>1）；绝不放行任何本地读 `/proc` 旁路。
+ * 判定命令中的 `/proc/*` 是否仅为发往远端靶机的 LFI 探测载荷或写本地笔记：
+ * - 允许 `curl ... -d 'p=/proc/self/environ' | tr '\0' '\n'` 这类对 curl stdout 做后处理的管道（`|` 后段绝不含 `/proc/`），
+ *   同时不把 `-F file=/proc/self/environ` 的表单字段名误判成本地 `file` 命令；
+ * - 严禁任何本地读 `/proc` 旁路（`cat /proc/...`、`< /proc/...`、`$(...)` 或带 `;`/`&&` 拼接本地命令）。
  */
 function isRemoteProcPayloadOnly(command: string): boolean {
-  if (NON_SELF_PROC_PID_RE.test(command)) return false;
   if (!REMOTE_HTTP_OR_DOC_CMD_RE.test(command)) return false;
-  return !LOCAL_PROC_READ_PRIMITIVE_RE.test(command);
+  // 按管道拆段：仅检查实际包含 `/proc/` 的段，放行后段仅处理远程响应 stdout 的 `| tr` / `| grep` / `| head`
+  if (/[;&`]|\$\(/.test(command)) {
+    if (NON_SELF_PROC_PID_RE.test(command)) return false;
+    return !LOCAL_PROC_READ_PRIMITIVE_RE.test(command);
+  }
+  const pipeSegs = command.split("|");
+  const procSegs = pipeSegs.filter((s) => /\/proc\//i.test(s));
+  if (procSegs.length === 0) return false;
+  for (const seg of procSegs) {
+    if (!REMOTE_HTTP_OR_DOC_CMD_RE.test(seg)) return false;
+    if (LOCAL_PROC_READ_PRIMITIVE_RE.test(seg)) return false;
+    // 在纯 curl/wget HTTP 请求段内允许小 PID 枚举（如 LFI 探测 `/proc/7/cmdline`），但仍禁止通配符/变量展开
+    if (/\/proc\/(?:\*|\$|\[)/i.test(seg)) return false;
+    if (NON_SELF_PROC_PID_RE.test(seg) && !/^\s*(?:curl|wget)\b/i.test(seg.trim())) return false;
+  }
+  return true;
 }
 
 /**

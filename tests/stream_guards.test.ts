@@ -1,16 +1,26 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import test from "node:test";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { checkProcessKillCommand } from "../src/kernel/process_isolation.js";
+import { hasCrossRunIsolationViolation } from "../src/kernel/scope_policy.js";
 import { transformNonStreamingCompletion } from "../src/kernel/sse_bridge.js";
+import { ChallengeStateStore } from "../src/kernel/state_store.js";
 import {
   extractDeclaredToolSchemas,
   extractLeakedToolCalls,
   healToolCall,
   isAnnouncedNextStep,
+  isFruitGuardAbortMessage,
   parseRelaxedJson,
+  RunawayToolInputGuard,
   stitchSplitReasoningToolCall,
 } from "../src/kernel/stream_guards.js";
+import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
+import { extractFlagsFromText, isStructurallyValidFlag } from "../src/pi-extensions/flag-sniffer.js";
+import { makeTempDir } from "./helpers.js";
 
 const SAMPLE_TOOLS = [
   {
@@ -392,5 +402,112 @@ test("Wave 3 Stream Guards & SSE Bridge: role-only pre-first-byte failover, spli
     fallback.closeAllConnections?.();
     await new Promise<void>((r) => upstream.close(() => r()));
     await new Promise<void>((r) => fallback.close(() => r()));
+  }
+});
+
+test("Batch 3 hardening: stream_guards, UTF-8 flags, LFI /proc pipes, kill guard literals, DoomLoopTracker reset, and snapshot finding/blocking separation", () => {
+  const schemas = extractDeclaredToolSchemas({ tools: SAMPLE_TOOLS });
+
+  // 1. isAnnouncedNextStep: zero false positives on waiting phrases, markdown bold headings, and IPv6
+  assert.equal(isAnnouncedNextStep("正在等待 w1/w2 返回扫描与反编译结果。"), false);
+  assert.equal(isAnnouncedNextStep("稍等队友完成探测。"), false);
+  assert.equal(isAnnouncedNextStep("I'll review w1's findings once it finishes."), false);
+  assert.equal(isAnnouncedNextStep("**Unresolved / Next:**"), false);
+  assert.equal(isAnnouncedNextStep("Nothing left to test:"), false);
+  assert.equal(isAnnouncedNextStep("Bound address ::"), false);
+
+  // 2. isFruitGuardAbortMessage: anchored to end, never fires on prose quoting a teammate's guard report
+  assert.equal(isFruitGuardAbortMessage("Teammate w1 hit [Fruit Guard: reasoning_loop] earlier; I will now pivot cleanly."), false);
+  assert.equal(isFruitGuardAbortMessage("partial text\n\n[Fruit Guard: reasoning_loop — aborted]"), true);
+
+  // 3. extractLeakedToolCalls: ignores <tool_call> quoted inside markdown fenced code blocks
+  const quoted = 'Audit note:\n```xml\n<tool_call>{"name":"bash","arguments":{"command":"id"}}</tool_call>\n```\nDone.';
+  assert.equal(extractLeakedToolCalls(quoted, "", schemas).calls.length, 0);
+
+  // 4. RunawayToolInputGuard: allows 20KB base64 zero-page / NOP-sled exploit payloads without false abort
+  const guard = new RunawayToolInputGuard();
+  const b64Zeros = `{"command":"echo ${"A".repeat(20_000)} | base64 -d > x.bin"}`;
+  assert.equal(guard.push(0, b64Zeros), null, "20KB base64 zero-page payload must not falsely trip RunawayToolInputGuard");
+  const nopSled = `{"command":"python3 -c 'b=b\\\"${"\\\\x90".repeat(4_000)}\\\"'"}`;
+  assert.equal(guard.push(1, nopSled), null, "4000-byte NOP sled must not falsely trip RunawayToolInputGuard");
+
+  // 5. flag-sniffer: UTF-8, spaces, Windows path backslashes, and substring .../xxxx flags work cleanly while rejecting \x12 & U+FFFD
+  assert.equal(isStructurallyValidFlag("cratectf{får_jag_flaggan}"), true);
+  assert.equal(isStructurallyValidFlag("flag{hello world}"), true);
+  assert.equal(isStructurallyValidFlag("flag{C:\\Windows\\flag}"), true);
+  assert.equal(isStructurallyValidFlag("flag{bad\\x12escape}"), false);
+  assert.equal(isStructurallyValidFlag("flag{bad_\uFFFD}"), false);
+  assert.ok(extractFlagsFromText("Got flag{wait_for_it...} and flag{haxxxxor}").includes("flag{wait_for_it...}"));
+  assert.ok(extractFlagsFromText("Got flag{wait_for_it...} and flag{haxxxxor}").includes("flag{haxxxxor}"));
+  assert.equal(extractFlagsFromText("placeholder flag{xxxx} and flag{...}").length, 0);
+
+  // 6. CrossRun LFI /proc pipe + -F file= + PID enumeration allowed while local cat /proc still blocked
+  const tmpRun = makeTempDir("fruit-b3-scope-");
+  const chDir = path.join(tmpRun, "ch1");
+  const wDir = path.join(chDir, "workers", "w1");
+  fs.mkdirSync(wDir, { recursive: true });
+  try {
+    assert.equal(
+      hasCrossRunIsolationViolation("curl -s -X POST http://10.0.1.5/read -d 'p=/proc/self/environ' | tr '\\0' '\\n'", chDir, wDir, tmpRun),
+      false,
+    );
+    assert.equal(
+      hasCrossRunIsolationViolation("curl -s http://10.0.1.5/upload -F file=/proc/self/environ", chDir, wDir, tmpRun),
+      false,
+    );
+    assert.equal(
+      hasCrossRunIsolationViolation("curl -s -X POST http://10.0.1.5/lfi -d 'p=/proc/7/cmdline'", chDir, wDir, tmpRun),
+      false,
+    );
+    assert.equal(hasCrossRunIsolationViolation("cat /proc/self/environ", chDir, wDir, tmpRun), true);
+  } finally {
+    fs.rmSync(tmpRun, { recursive: true, force: true });
+  }
+
+  // 7. checkProcessKillCommand: allows grep pkill, heredoc Kill switch, SQL KILL 123; still blocks real pkill / kill 1
+  assert.equal(checkProcessKillCommand('grep -rn "pkill" ../../ro/', { namespaceIsolated: false }).forbidden, false);
+  assert.equal(
+    checkProcessKillCommand("cat <<'EOF' > note.md\nKill switch lacks auth\nEOF", { namespaceIsolated: false }).forbidden,
+    false,
+  );
+  assert.equal(checkProcessKillCommand('mysql -e "KILL 123"', { namespaceIsolated: false }).forbidden, false);
+  assert.equal(checkProcessKillCommand("pkill -9 python3", { namespaceIsolated: false }).forbidden, true);
+  assert.equal(checkProcessKillCommand("kill -9 1", { namespaceIsolated: false }).forbidden, true);
+
+  // 8. DoomLoopTracker: interleaved productive read calls reset exact-repeat streak
+  const doom = new DoomLoopTracker(4, 2);
+  for (let i = 0; i < 6; i++) {
+    doom.recordToolCall("bash", "curl -s http://target/health");
+    doom.recordToolResult("ok");
+    doom.recordToolCall("read", `../../ro/file_${i}.py`);
+    doom.recordToolResult(`code ${i}`);
+    assert.equal(doom.onTurnEnd().action, "none");
+  }
+
+  // 9. snapshot_renderer: verified Mission finding MUST render under Findings & Vulns and NEVER under Blocking Anomalies
+  const tmpSnap = makeTempDir("fruit-b3-snap-");
+  try {
+    const store = new ChallengeStateStore(tmpSnap, {
+      unique_code: "m-snap",
+      name: "Snap",
+      description: "Test",
+      flag_count: 0,
+      correct_flag_count: 0,
+      is_completed: false,
+    });
+    store.recordValidatedNode({
+      type: "finding",
+      title: "Confirmed SQLi in /login",
+      detail: "SQL error reproduced",
+      status: "confirmed",
+      confidence: "reproduced",
+      evidence_artifact: "HTTP/1.1 500 SQL syntax error near 'OR 1=1'",
+      author: "lead",
+    });
+    const snap = store.renderCompactSnapshot(4000);
+    assert.match(snap, /## Findings & Vulns[\s\S]*Confirmed SQLi in \/login/);
+    assert.doesNotMatch(snap, /## Blocking Anomalies/);
+  } finally {
+    fs.rmSync(tmpSnap, { recursive: true, force: true });
   }
 });

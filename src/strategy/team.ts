@@ -636,7 +636,12 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           const lastLeadText = leadWorker.getLastMessageText();
           const lastLeadStop = typeof leadWorker.getLastStopReason === "function" ? leadWorker.getLastStopReason() : "";
           const didLeadCallTools = leadWorker.didLastMessageCallTools();
-          if (didLeadCallTools || (lastLeadStop !== "length" && !isFruitGuardAbortMessage(lastLeadText))) {
+          // 正常工具调用回合清零瞬态流护栏/截断重试计数，避免跨 20 分钟的两起孤立抖动累计拆毁整段热 Lead
+          if (didLeadCallTools) {
+            guardAbortContinues = 0;
+            partialLengthContinues = 0;
+            zeroThinkingContinues = 0;
+          } else if (lastLeadStop !== "length" && !isFruitGuardAbortMessage(lastLeadText)) {
             zeroThinkingContinues = 0;
           }
 
@@ -701,15 +706,35 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
             }
           }
 
-          // 1. 口头预告下一步却未调工具时，在原热会话自动续推
+          // 1. 口头预告下一步却未调工具时，在原热会话自动续推；
+          //    注意：只要仍有在途队友或待消费事件，优先让位给零 Token 反应式 AUTO-WAKE，绝不把「正在等待 w1/w2 返回」误催成多余动作。
           if (
             !didLeadCallTools &&
+            lastLeadStop === "stop" &&
+            !runtime.hasRunningMembers() &&
+            !runtime.hasPendingLeadUpdates() &&
             announcedContinues < 3 &&
             isAnnouncedNextStep(lastLeadText) &&
             ctx.getDeadlineMs() - Date.now() > 45_000
           ) {
             announcedContinues += 1;
             nextMessage = "Proceed immediately with the concrete next action using your tools.";
+            continue;
+          }
+
+          // 1b. 若后台异步 Trigger B Critic 建议卡刚好在 Lead 收尾无队友运行时送达，原地唤醒递送一次，避免整份二视角体检白丢
+          if (
+            pendingLeadTeamSyncNotices.length > 0 &&
+            !runtime.hasRunningMembers() &&
+            !runtime.hasPendingLeadUpdates() &&
+            ctx.getDeadlineMs() - Date.now() > 45_000
+          ) {
+            const delivered = pendingLeadTeamSyncNotices.splice(0);
+            nextMessage = [
+              ...delivered,
+              "",
+              "An asynchronous independent Critic brief arrived just as you paused. Review its advisory angles—pursue any promising untested lead or confirm your final conclusion.",
+            ].join("\n");
             continue;
           }
 
@@ -814,6 +839,11 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         }
 
         const hitCtxReset = ctx.consumeContextResetFlag();
+        const hitLeadMaxTurns = typeof leadWorker.didHitMaxTurns === "function" && leadWorker.didHitMaxTurns();
+        if (hitLeadMaxTurns && !forceSegmentRelay) {
+          forceSegmentRelay = true;
+          relayTriggerLabel = "lead_max_turns";
+        }
         if (ctx.externalAbortSignal?.aborted) {
           exitReason = "cancelled";
           break;
@@ -829,6 +859,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           break;
         }
 
+        // 在 Conclude 消耗时间前快照剩余预算，防止正常完工后因 Conclude 耗时 15s 把干净收尾误判成 timeout
+        const remainingBeforeConclude = ctx.getDeadlineMs() - Date.now();
         ctx.onUiPhase("Conclude", `team lead seg ${seg + 1} summary`);
         await ctx.concludeWorker(leadWorker, leadId, hitCtxReset ? `team_lead_seg${seg + 1}_ctx_reset` : `team_lead_seg${seg + 1}_complete`);
         lastArtifactPath =
@@ -853,7 +885,10 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
           continue;
         }
 
-        exitReason = remainingAfter <= MIN_REMAINING_RELAY_MS ? "timeout" : "completed";
+        const endedByBudget =
+          remainingBeforeConclude <= MIN_REMAINING_RELAY_MS ||
+          (Boolean(leadTurnError) && remainingBeforeConclude <= BUDGET_WRAP_UP_WINDOW_MS);
+        exitReason = endedByBudget ? "timeout" : "completed";
         break;
       } finally {
         await ctx.cleanupWorker(leadWorker);
