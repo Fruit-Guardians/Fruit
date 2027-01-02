@@ -394,6 +394,14 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                   peakCtxTokens = Math.max(peakCtxTokens, ctxTok);
                   opts.ui?.updateSlot(slotId, { turnCount: slotTurnCount, contextTokens: ctxTok });
                   syncSlotGraphStats();
+                } else if (rec.type === "agent_end") {
+                  opts.ui?.upsertSlotLane(slotId, {
+                    workerId,
+                    label: laneLabel,
+                    tier: laneTier,
+                    action: "idle",
+                    contextTokens: opts.proxy.getWorkerContextTokens(workerId),
+                  });
                 }
               }
             : undefined,
@@ -496,7 +504,18 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           ...(workerOpts?.inheritMaskFromWorkerId ? { inheritMaskFromWorkerId: workerOpts.inheritMaskFromWorkerId } : {}),
           isAbortRequested: () => worker.wasAbortRequested(),
           ...(workerOpts?.hasExternalWake ? { hasExternalWake: workerOpts.hasExternalWake } : {}),
-          ...(workerOpts?.onBackgroundHeartbeat ? { onBackgroundHeartbeat: workerOpts.onBackgroundHeartbeat } : {}),
+          onBackgroundHeartbeat: (activeBgJobs: number) => {
+            workerOpts?.onBackgroundHeartbeat?.(activeBgJobs);
+            if (!isSubagent) {
+              opts.ui?.upsertSlotLane(slotId, {
+                workerId,
+                label: laneLabel,
+                tier: laneTier,
+                action: `waiting on bg_jobs (${activeBgJobs} running)`,
+                contextTokens: opts.proxy.getWorkerContextTokens(workerId),
+              });
+            }
+          },
           onFlag,
           onAsset: async (payload) => {
             if (opts.onCustomAsset) {
