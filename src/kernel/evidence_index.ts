@@ -305,12 +305,17 @@ export function buildChallengeFileIndex(
       : "## Available Challenge Files (Inspect Freely via read_file / grep_files / list_dir)",
   ];
 
-  // 1. 核心状态与图谱文件（执行期 Team Lead 隐藏 trace.jsonl/llm_proxy.jsonl；Pass 2 洁净重置同步隐藏 Pass 1 图谱叙事）
+  // 1. 核心状态与图谱文件：
+  //    - 执行期 Worker/Lead（workerView）物理禁止访问 `.pinwhy/`、`trace.jsonl`、`llm_proxy.jsonl`，绝不在索引里诱导其读取（避免首轮撞 Layer 1 拦截）；
+  //    - Pass 2 洁净重置同步隐藏 Pass 1 图谱叙事，仅保留客观 assets.json；
+  //    - 仅 L0 内部判断 Agent（无 workerView）按需可见图谱与轨迹文件。
   const coreFiles = isCleanPass
     ? ["assets.json"]
-    : options.excludeInternalLogs
-      ? ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl"]
-      : ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl", "trace.jsonl", "llm_proxy.jsonl"];
+    : workerBase
+      ? ["assets.json", "artifacts/pinwhy_snapshot.md"]
+      : options.excludeInternalLogs
+        ? ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl"]
+        : ["assets.json", "artifacts/pinwhy_snapshot.md", ".pinwhy/events.jsonl", "trace.jsonl", "llm_proxy.jsonl"];
   const coreLines: string[] = [];
   for (const rel of coreFiles) {
     const abs = path.join(root, rel);

@@ -750,6 +750,10 @@ test("Inline live dashboard renders multi-lane trees, clamps width strictly with
     "bash: python3 sweep.py a 45",
   );
   assert.equal(
+    formatToolAction("bash", { command: "cd /tmp/c && ls -la" }, "/tmp/c"),
+    "bash: ls -la",
+  );
+  assert.equal(
     compactEventMessage(
       'PCHAL-2027-0147: startChallenge(PCHAL-2027-0147) failed: HTTP 503 {"code":"rate_limit_exceeded","message":"{\\"error\\":{\\"code\\":\\"RATE_LIMIT_EXCEEDED\\"}}"}',
     ),

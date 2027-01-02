@@ -259,8 +259,12 @@ export default function envAndScopeGuard(pi: ExtensionAPI): void {
       name: "bash",
       label: "bash",
       description: `Execute a bash command in the current working directory. Returns stdout and stderr. Commands exceeding the foreground wait (default ${DEFAULT_BASH_FG_TIMEOUT_SEC}s, max ${MAX_BASH_FG_TIMEOUT_SEC}s; except explicit short probes with timeout < ${SHORT_PROBE_KILL_THRESHOLD_SEC}s) automatically continue in the background instead of being killed, streaming full output to bg_jobs/bg_<N>.log and notifying you via [BG JOB DONE] when finished. Set background=true to start long-running solvers/fuzzers/scans in the background immediately.`,
-      promptSnippet: baseBashTool.promptSnippet,
-      promptGuidelines: baseBashTool.promptGuidelines,
+      promptSnippet:
+        "Execute shell commands (supports background=true for managed long-running jobs with automatic [BG JOB WAKEUP]; prefer background=true over nohup & + sleep loops)",
+      promptGuidelines: [
+        ...(baseBashTool.promptGuidelines ?? []),
+        "For long-running solvers, scans, or servers, use bash(background=true) instead of manual `nohup ... &` + `sleep` polling; managed background jobs stream to bg_jobs/bg_<N>.log, auto-wake you via [BG JOB WAKEUP], and clean up automatically.",
+      ],
       parameters: bashWithBgSchema,
       async execute(_toolCallId, params, signal, _onUpdate, ctx) {
         const baseEnv: NodeJS.ProcessEnv = { ...process.env };

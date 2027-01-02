@@ -313,6 +313,7 @@ export function formatToolAction(
       const escaped = challengeDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       out = out.replace(new RegExp(`${escaped}/workers/[^/\\s]+/?`, "g"), "./");
       out = out.replace(new RegExp(`${escaped}/`, "g"), "");
+      out = out.replace(new RegExp(`${escaped}(?=[\\s;&|]|$)`, "g"), ".");
     }
     return out;
   };

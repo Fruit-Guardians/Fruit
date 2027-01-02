@@ -350,18 +350,34 @@ export function safeExtractArchive(archivePath: string, destDir: string): string
   return safeExtractArchiveDetailed(archivePath, destDir).entries;
 }
 
-export async function safeDownload(url: string, destDir: string, signal: AbortSignal): Promise<string | null> {
+export async function safeDownload(
+  url: string,
+  destDir: string,
+  signal: AbortSignal,
+  opts?: { rejectHtmlWebpage?: boolean },
+): Promise<string | null> {
   try {
     const res = await fetch(url, { signal, redirect: "follow" });
     if (!res.ok) return null;
     const contentLength = Number(res.headers.get("content-length") ?? 0);
     if (contentLength > MAX_DOWNLOAD_BYTES) return null;
 
+    const urlObj = new URL(url);
+    const contentDisp = res.headers.get("content-disposition") ?? "";
+    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    // 题面描述里误命中的普通 HTML 网页（非 Content-Disposition 附件且路径非 .html）绝不落盘污染 ro/
+    if (
+      opts?.rejectHtmlWebpage &&
+      ct.includes("text/html") &&
+      !/attachment/i.test(contentDisp) &&
+      !/\.html?$/i.test(urlObj.pathname)
+    ) {
+      return null;
+    }
+
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.byteLength === 0 || buf.byteLength > MAX_DOWNLOAD_BYTES) return null;
 
-    const urlObj = new URL(url);
-    const contentDisp = res.headers.get("content-disposition") ?? "";
     const dispMatch =
       /filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\r\n]+)/i.exec(contentDisp) ??
       /filename\s*=\s*"?([^";\r\n]+)"?/i.exec(contentDisp);
@@ -375,7 +391,6 @@ export async function safeDownload(url: string, destDir: string, signal: AbortSi
       dispName = path.basename(dispName).replace(/[^a-zA-Z0-9._-]/g, "_");
     }
     const rawBase = path.basename(urlObj.pathname).replace(/[^a-zA-Z0-9._-]/g, "_");
-    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
     const fallbackName = ct.includes("android.package-archive")
       ? "download.apk"
       : ct.includes("zip")

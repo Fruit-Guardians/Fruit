@@ -14,6 +14,7 @@ import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
 import { inferDomain } from "../../kernel/mission_accounting.js";
+import { isInternalOrPrivateHost } from "../../kernel/scope_policy.js";
 import type { ChallengeStateStore } from "../../kernel/state_store.js";
 import type { Challenge, ChallengeDomain, PreflightResult, StartResult } from "../../kernel/types.js";
 import {
@@ -35,7 +36,11 @@ const MAX_BRIEFING_BYTES = 1800;
 const MAX_BRIEFING_DESC_CHARS = 600;
 
 const ATTACHMENT_EXT_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar|jar|war|apk|ipa|wasm|elf|bin|py|pkl|js\.map)$/i;
-const ATTACHMENT_PATH_RE = /(?:\/attachment[^"'\s<>]*|\/source[^"'\s<>]*|\/app\.zip|\/chall[^"'\s<>]*)/i;
+// 精准匹配附件下载路径（避免把 `github.com/.../challenge-creation/...` 这类题面出处仓库页误识别为 `/chall` 附件）
+const ATTACHMENT_PATH_RE =
+  /(?:\/attachments?\/|\/files\/[^"'\s<>]*\/download|\/downloads?\/[^"'\s<>]+|\/source\.(?:zip|tar\.gz|tgz|7z)|\/app\.zip|\/chall(?:enge)?\.(?:zip|tar\.gz|tgz|tar\.xz|7z|rar|bin|elf|py|c|jar|apk))/i;
+const REPO_WEB_BROWSE_HOSTS = new Set(["github.com", "gitlab.com", "bitbucket.org", "gitee.com", "codeberg.org"]);
+const REPO_WEB_BROWSE_PATH_RE = /\/(?:tree|blob|commits?|issues?|pulls?|wiki|releases\/tag)\//i;
 const EXTRACTABLE_ARCHIVE_RE = /\.(?:zip|tar\.gz|tgz|tar\.xz|txz|xz|7z|rar)$/i;
 
 export interface PreflightProbeOptions {
@@ -45,6 +50,36 @@ export interface PreflightProbeOptions {
   tcpRetryDelayMs?: number;
   /** 单次 TCP 建连超时毫秒（默认 1500ms） */
   tcpConnectTimeoutMs?: number;
+  /** 离线评测模式：严禁 Preflight 外连公网抓取题面中的外部 URL，仅放行本地桥接/私网/当前靶机附件 */
+  offline?: boolean;
+  /** 当前评测平台/本地桥接主机名，用于离线模式下放行合法附件代理链接 */
+  benchmarkHost?: string;
+}
+
+/**
+ * 校验 Preflight 候选附件 URL 是否允许下载：
+ * 1. 永远拒绝把 GitHub/GitLab 仓库浏览网页（`/tree/`、`/blob/` 等题面出处链接）当二进制附件下进 `ro/`；
+ * 2. 离线模式下严格限制只允许回环/私网地址、当前活跃靶机主机与显式评测平台主机，杜绝 L0 绕过离线边界外连公网。
+ */
+export function isAllowedPreflightDownloadUrl(
+  rawUrl: string,
+  opts: { offline?: boolean; allowedHosts?: string[] } = {},
+): boolean {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  const host = u.hostname.toLowerCase();
+  if (REPO_WEB_BROWSE_HOSTS.has(host) && (REPO_WEB_BROWSE_PATH_RE.test(u.pathname) || !ATTACHMENT_EXT_RE.test(u.pathname))) {
+    return false;
+  }
+  if (opts.offline && !isInternalOrPrivateHost(host, opts.allowedHosts)) {
+    return false;
+  }
+  return true;
 }
 
 /** 创建自动 `.unref()` 且可显式清理的超时控制器，避免残留定时器阻塞测试或短进程退出 */
@@ -523,12 +558,24 @@ export async function runPreflight(
   let reachableTargets = 0;
 
   try {
-    // 1. 仅从题面显式声明中收集待物化附件链接（不再正则爬取目标首页）
-    const candidateDownloadUrls = new Set<string>();
+    const allowedDownloadHosts: string[] = [];
+    for (const addr of started.container_addr) {
+      const hp = parseHostPort(addr);
+      if (hp?.host) allowedDownloadHosts.push(hp.host);
+    }
+    if (probeOpts?.benchmarkHost) {
+      allowedDownloadHosts.push(probeOpts.benchmarkHost.replace(/:\d+$/, ""));
+    }
+
+    // 1. 仅从题面显式声明中收集合法附件链接（跳过出处仓库网页；离线模式下严禁外连公网 URL）
+    const candidateDownloadUrls = new Map<string, { fromDescription: boolean }>();
     const descUrls = ch.description.match(/https?:\/\/[^\s"'<>)]+/gi) ?? [];
     for (const u of descUrls) {
-      if (ATTACHMENT_EXT_RE.test(u) || ATTACHMENT_PATH_RE.test(u)) {
-        candidateDownloadUrls.add(u);
+      if (
+        (ATTACHMENT_EXT_RE.test(u) || ATTACHMENT_PATH_RE.test(u)) &&
+        isAllowedPreflightDownloadUrl(u, { offline: probeOpts?.offline, allowedHosts: allowedDownloadHosts })
+      ) {
+        candidateDownloadUrls.set(u, { fromDescription: true });
       }
     }
 
@@ -543,7 +590,11 @@ export async function runPreflight(
       if (out.isHttp) hasHttpService = true;
       if (out.detectedWaf) detectedWaf = true;
       if (out.detectedJava) detectedJava = true;
-      for (const attUrl of out.discoveredAttachments) candidateDownloadUrls.add(attUrl);
+      for (const attUrl of out.discoveredAttachments) {
+        if (isAllowedPreflightDownloadUrl(attUrl, { offline: probeOpts?.offline, allowedHosts: allowedDownloadHosts })) {
+          candidateDownloadUrls.set(attUrl, { fromDescription: false });
+        }
+      }
       for (const scriptUrl of out.discoveredScripts) candidateScripts.add(scriptUrl);
     }
 
@@ -555,13 +606,15 @@ export async function runPreflight(
           .map((scriptUrl) => discoverExplicitSourceMapUrl(scriptUrl, signal)),
       );
       for (const mapUrl of mapUrls) {
-        if (mapUrl) candidateDownloadUrls.add(mapUrl);
+        if (mapUrl && isAllowedPreflightDownloadUrl(mapUrl, { offline: probeOpts?.offline, allowedHosts: allowedDownloadHosts })) {
+          candidateDownloadUrls.set(mapUrl, { fromDescription: false });
+        }
       }
     }
 
     // 3. 物化题面与首页明文声明的客观制品至只读目录 ro/，执行防穿越、编码容错与非交互安全展开
-    for (const url of Array.from(candidateDownloadUrls).slice(0, 6)) {
-      const saved = await safeDownload(url, store.roDir, signal);
+    for (const [url, meta] of Array.from(candidateDownloadUrls.entries()).slice(0, 6)) {
+      const saved = await safeDownload(url, store.roDir, signal, { rejectHtmlWebpage: meta.fromDescription });
       if (!saved) continue;
       downloadedFiles.push(saved);
       const kind = inspectLocalFile(saved);

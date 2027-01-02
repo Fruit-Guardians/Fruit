@@ -32,7 +32,10 @@ export function createDefaultStrategyHooks(options: {
   return {
     buildSystemPrompt: (domain) => buildStaticSystemPrompt(domain, { offline: options.offline }),
     preflight: async (ch: Challenge, started: StartResult, store: ChallengeStateStore) =>
-      runPreflight(ch, started, store),
+      runPreflight(ch, started, store, {
+        offline: options.offline,
+        benchmarkHost: options.benchmarkHost,
+      }),
     warmConclude: async (worker, store, reason, timeoutMs) =>
       runWarmConclude(
         worker,

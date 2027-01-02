@@ -1039,3 +1039,123 @@ test("v7 security edge fixes: kill FD redirections and remote HTTP .py scripts r
     fs.rmSync(runDir, { recursive: true, force: true });
   }
 });
+
+test("evidence_gate regression: verifies workers/<author>/ artifacts and domain-neutral observations without weakening hallucination guard", () => {
+  const chDir = makeTempDir("fruit-evgate-domain-");
+  const wDir = path.join(chDir, "workers", "s1-p1-lead");
+  fs.mkdirSync(wDir, { recursive: true });
+  fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
+  fs.mkdirSync(path.join(chDir, ".pinwhy"), { recursive: true });
+  fs.mkdirSync(path.join(chDir, ".control"), { recursive: true });
+  fs.writeFileSync(path.join(wDir, "bf4_24.log"), "done 86400 seeds in 309s hits=11\n", "utf-8");
+  fs.writeFileSync(path.join(wDir, "rec.jsonl"), '{"i":0,"n":276}\n', "utf-8");
+  fs.writeFileSync(path.join(chDir, "ro", "notefactory"), "raw binary\n", "utf-8");
+  fs.writeFileSync(path.join(chDir, ".pinwhy", "events.jsonl"), "{}\n", "utf-8");
+  fs.writeFileSync(path.join(chDir, ".control", "w1.json"), "{}", "utf-8");
+
+  try {
+    // 1. Real files inside workers/<author>/ and ro/ referenced inside descriptive evidence MUST pass
+    const workerLogFact = sanitizeBoardWrite(
+      {
+        type: "fact",
+        title: "Recovery collector gathered 12 games",
+        status: "confirmed",
+        author: "s1-p1-lead",
+        evidence_artifact: "rec.jsonl 12+ lines collected",
+      },
+      chDir,
+    );
+    assert.equal(workerLogFact.downgraded, false, "Existing workers/<author>/rec.jsonl must pass evidence_gate");
+
+    const deadEndWorkerLog = sanitizeBoardWrite(
+      {
+        type: "hypothesis",
+        title: "Startup int-time seed exhausted",
+        status: "dead",
+        author: "s1-p1-lead",
+        excluded_scope: "24h startup int seeds rr4",
+        failure_class: "no_observable_effect",
+        target_scope: "target_0:9997",
+        evidence_artifact: "bf4_24.log: 'done 86400 seeds in 309s hits=11'",
+      },
+      chDir,
+    );
+    assert.equal(deadEndWorkerLog.downgraded, false, "Existing workers/<author>/bf4_24.log dead-end must not be downgraded");
+
+    const roRef = sanitizeBoardWrite(
+      {
+        type: "fact",
+        title: "Read-only artifact inspected",
+        status: "confirmed",
+        author: "s1-p1-lead",
+        evidence_artifact: "ro/notefactory inspected",
+      },
+      chDir,
+    );
+    assert.equal(roRef.downgraded, false, "Existing ro/notefactory file must pass evidence_gate");
+
+    // 2. Domain-neutral inline observations (plural `outputs`, key=val metrics, quoted raw output) MUST pass even without disk file
+    const pluralOutputsFact = sanitizeBoardWrite(
+      {
+        type: "fact",
+        title: "Protocol lockstep verified",
+        status: "confirmed",
+        author: "s1-p1-lead",
+        evidence_artifact: "probe2.py outputs: 'Wrong note! You lost!' after sending key",
+      },
+      chDir,
+    );
+    assert.equal(pluralOutputsFact.downgraded, false, "Plural `outputs` with quoted observation must not be downgraded");
+
+    const kvMetricFact = sanitizeBoardWrite(
+      {
+        type: "fact",
+        title: "GF(2) solver reached full rank",
+        status: "confirmed",
+        author: "s1-p1-lead",
+        evidence_artifact: "solver run: rows=20800 full rank=19968 elapsed=4.3s",
+      },
+      chDir,
+    );
+    assert.equal(kvMetricFact.downgraded, false, "Domain-neutral key=value metrics must pass evidence_gate");
+
+    // 3. Internal harness files and vague/placeholder claims MUST remain strictly downgraded
+    const internalPinwhy = sanitizeBoardWrite(
+      {
+        type: "fact",
+        title: "Fake internal file ref",
+        status: "confirmed",
+        author: "s1-p1-lead",
+        evidence_artifact: ".pinwhy/events.jsonl",
+      },
+      chDir,
+    );
+    assert.equal(internalPinwhy.downgraded, true, "Harness-internal .pinwhy/events.jsonl must NEVER qualify as valid evidence");
+
+    const internalControl = sanitizeBoardWrite(
+      {
+        type: "fact",
+        title: "Fake control file ref",
+        status: "confirmed",
+        author: "s1-p1-lead",
+        evidence_artifact: ".control/w1.json",
+      },
+      chDir,
+    );
+    assert.equal(internalControl.downgraded, true, "Harness-internal .control/w1.json must NEVER qualify as valid evidence");
+
+    const vagueClaim = sanitizeBoardWrite(
+      {
+        type: "fact",
+        title: "Auth bypass suspected",
+        status: "confirmed",
+        author: "s1-p1-lead",
+        evidence_artifact: "probably vulnerable to auth bypass based on code smell",
+      },
+      chDir,
+    );
+    assert.equal(vagueClaim.downgraded, true, "Vague hand-wavy claim without concrete proof must remain downgraded");
+  } finally {
+    fs.rmSync(chDir, { recursive: true, force: true });
+  }
+});

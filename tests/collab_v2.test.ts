@@ -2325,8 +2325,10 @@ test("buildChallengeFileIndex workerView aligns paths relative to workerDir and 
     const workerDir = path.join(chDir, "workers", "s1-p1-lead");
     fs.mkdirSync(path.join(chDir, "ro"), { recursive: true });
     fs.mkdirSync(path.join(chDir, "artifacts"), { recursive: true });
+    fs.mkdirSync(path.join(chDir, ".pinwhy"), { recursive: true });
     fs.mkdirSync(workerDir, { recursive: true });
     fs.writeFileSync(path.join(chDir, "assets.json"), "{}", "utf-8");
+    fs.writeFileSync(path.join(chDir, ".pinwhy", "events.jsonl"), "{}\n", "utf-8");
     fs.writeFileSync(path.join(chDir, "ro", "chall.c"), "int main(){return 0;}\n", "utf-8");
     fs.writeFileSync(path.join(chDir, "artifacts", "preflight.log"), "Domain: binary_pwn\n", "utf-8");
 
@@ -2336,6 +2338,7 @@ test("buildChallengeFileIndex workerView aligns paths relative to workerDir and 
     });
     assert.match(workerIdx, /Paths relative to your cwd; inspect via read \/ grep \/ find \/ ls/);
     assert.doesNotMatch(workerIdx, /read_file/);
+    assert.doesNotMatch(workerIdx, /\.pinwhy/, "workerView MUST NOT advertise Layer-1-blocked .pinwhy/ files");
     assert.match(workerIdx, /`\.\.\/\.\.\/assets\.json`/);
     assert.match(workerIdx, /`\.\.\/\.\.\/ro\/chall\.c`/);
     assert.match(workerIdx, /`\.\.\/\.\.\/artifacts\/preflight\.log`/);
@@ -2343,6 +2346,7 @@ test("buildChallengeFileIndex workerView aligns paths relative to workerDir and 
     // Reasoner view (no workerView) keeps original challengeDir-relative contract
     const reasonerIdx = buildChallengeFileIndex(chDir);
     assert.match(reasonerIdx, /read_file \/ grep_files \/ list_dir/);
+    assert.match(reasonerIdx, /`\.pinwhy\/events\.jsonl`/);
     assert.match(reasonerIdx, /`ro\/chall\.c`/);
 
     // Report summary renders Teammates | Parallel header for team orchestration

@@ -678,7 +678,7 @@ export class TerminalUI {
       return;
     }
 
-    const bannerText = `\n${titleParts.join("  ·  ")}  ·  ${shortPath(meta.runsDir)}\n${metaParts.join("  ·  ")}\n\n`;
+    const bannerText = `\n${titleParts.join("  ·  ")}\n${metaParts.join("  ·  ")}\n\n`;
     this.flushFrame(bannerText);
   }
 

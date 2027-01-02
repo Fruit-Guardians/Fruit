@@ -21,7 +21,11 @@ import {
   runFallbackConclude,
   runPreflight,
 } from "../src/strategy/index.js";
-import { safeExtractArchive, safeExtractArchiveDetailed } from "../src/strategy/preflight/index.js";
+import {
+  isAllowedPreflightDownloadUrl,
+  safeExtractArchive,
+  safeExtractArchiveDetailed,
+} from "../src/strategy/preflight/index.js";
 import { replay } from "../vendor/pinwhy-core/lib/core.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
@@ -111,6 +115,26 @@ test("Preflight performs objective readiness, passively materializes declared & 
     assert.ok(Buffer.byteLength(res.briefing, "utf-8") <= 1800);
     assert.equal(res.domain, "web");
     assert.equal(res.sopFile, undefined, "Neutral progressive-disclosure mode must not auto-bind a single guessed SOP");
+
+    // Offline & repo-webpage guards in Preflight:
+    assert.equal(
+      isAllowedPreflightDownloadUrl(
+        "https://github.com/caprinux/challenge-creation/tree/444bc0/nus/2024/notefactory",
+        { offline: false },
+      ),
+      false,
+      "GitHub repo browse HTML URLs must NEVER be downloaded into ro/",
+    );
+    assert.equal(
+      isAllowedPreflightDownloadUrl("https://evil.example.com/archive.zip", { offline: true, allowedHosts: ["127.0.0.1"] }),
+      false,
+      "Offline preflight must block external public attachment URLs",
+    );
+    assert.equal(
+      isAllowedPreflightDownloadUrl(`http://127.0.0.1:${port}/attachment/abc/chall.zip`, { offline: true }),
+      true,
+      "Offline preflight must allow local bridge/loopback attachment URLs",
+    );
   } finally {
     await new Promise<void>((r) => targetSrv.close(() => r()));
     fs.rmSync(dir, { recursive: true, force: true });
