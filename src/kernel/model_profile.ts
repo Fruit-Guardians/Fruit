@@ -335,6 +335,29 @@ export function adaptChatPayloadForModel(
 }
 
 /**
+ * 跨模型族原地切换（Pi RPC `set_model`）历史消息兼容清洗：
+ * 当会话从支持多轮 `reasoning_content` 的模型（如 DeepSeek/Qwen）切到不支持该字段的模型（如 GPT-5/Claude）时，
+ * 在代理出口剥离历史 assistant 消息上的 `reasoning_content`，杜绝上游 HTTP 400 协议错。
+ */
+export function sanitizeCrossFamilyHistoryForModel(
+  parsed: Record<string, unknown>,
+  targetModelId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!Array.isArray(parsed.messages)) return false;
+  const prof = resolveModelReasoningProfile(targetModelId, env);
+  if (prof.compat.requiresReasoningContentOnAssistantMessages) return false;
+  let modified = false;
+  for (const m of parsed.messages) {
+    if (m && typeof m === "object" && (m as Record<string, unknown>).role === "assistant" && "reasoning_content" in m) {
+      delete (m as Record<string, unknown>).reasoning_content;
+      modified = true;
+    }
+  }
+  return modified;
+}
+
+/**
  * 为单个 Worker 生成隔离的 `models.json` 与 `settings.json`：
  * - `baseUrl` 强指向 L0 本地 127.0.0.1 代理，`apiKey` 仅为会话绑定令牌或占位符 `local-proxy`；
  * - 按 `resolveModelReasoningProfile` 为所有推理模型族正确声明 `reasoning` 与 `compat`（不再硬编码 `isDeepSeek`）；
@@ -349,16 +372,35 @@ export function writeIsolatedModelsJson(
   laneIndex?: number,
   proxyAuthToken?: string,
   targetCompactTokens?: number,
+  extraModelIds?: string[],
 ): void {
   fs.mkdirSync(agentDir, { recursive: true });
-  const profile = resolveModelReasoningProfile(modelId, process.env);
-
-  // 上下文窗口与单轮输出上限统一由 proxy_helpers 单一事实源推导，避免按模型名砍半 max_tokens
-  const contextWindow = resolveEffectiveContextWindow(modelId, process.env);
-  const maxTokens = resolveEffectiveMaxTokens(contextWindow, process.env);
-
   const envModelVision = (process.env.FRUIT_MODEL_VISION ?? "").trim().toLowerCase();
   const supportsImageInput = envModelVision === "true" || envModelVision === "1";
+
+  const buildModelEntry = (id: string) => {
+    const p = resolveModelReasoningProfile(id, process.env);
+    const cw = resolveEffectiveContextWindow(id, process.env);
+    const mt = resolveEffectiveMaxTokens(cw, process.env);
+    return {
+      id,
+      name: `Model (${id})`,
+      contextWindow: cw,
+      maxTokens: mt,
+      input: supportsImageInput ? ["text", "image"] : ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      reasoning: p.reasoning,
+      compat: p.compat,
+    };
+  };
+
+  const uniqueIds = [modelId];
+  for (const extra of extraModelIds ?? []) {
+    const trimmed = extra?.trim();
+    if (trimmed && !uniqueIds.includes(trimmed)) uniqueIds.push(trimmed);
+  }
+  const primaryEntry = buildModelEntry(modelId);
+  const modelsList = [primaryEntry, ...uniqueIds.slice(1).map((id) => buildModelEntry(id))];
 
   const modelsConfig = {
     providers: {
@@ -372,23 +414,7 @@ export function writeIsolatedModelsJson(
           "x-fruit-role": role,
           ...(laneIndex !== undefined ? { "x-fruit-lane-index": String(laneIndex) } : {}),
         },
-        models: [
-          {
-            id: modelId,
-            name: `Model (${modelId})`,
-            contextWindow,
-            maxTokens,
-            input: supportsImageInput ? ["text", "image"] : ["text"],
-            cost: {
-              input: 0,
-              output: 0,
-              cacheRead: 0,
-              cacheWrite: 0,
-            },
-            reasoning: profile.reasoning,
-            compat: profile.compat,
-          },
-        ],
+        models: modelsList,
       },
     },
   };
@@ -403,8 +429,8 @@ export function writeIsolatedModelsJson(
     process.env,
   );
   const compaction = resolvePiCompactionSettings({
-    contextWindow,
-    maxTokens,
+    contextWindow: primaryEntry.contextWindow,
+    maxTokens: primaryEntry.maxTokens,
     targetCompactTokens: effectiveTarget,
   });
   fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ compaction }, null, 2), {

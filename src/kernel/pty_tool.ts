@@ -382,8 +382,10 @@ export default function registerPtyTool(pi: ExtensionAPI): void {
     },
   });
 
-  // 硬不变量：单个 Worker 退出时仅销毁其私有 worker-scoped PTY，绝不破坏跨波次复用的 shared PTY
-  pi.on("session_shutdown", () => {
+  // 硬不变量：单个 Worker 退出时仅销毁其私有 worker-scoped PTY，绝不破坏跨波次复用的 shared PTY；
+  // 原地会话树回溯/切换（reason="fork"|"resume"）发生在同一存活进程内，保留活 PTY 供回溯后继续复用。
+  pi.on("session_shutdown", (event) => {
+    if (event?.reason === "fork" || event?.reason === "resume") return;
     killPtyServer(challengeCode, workerId);
   });
 }

@@ -23,6 +23,7 @@ import {
 } from "../kernel/compaction_policy.js";
 import { buildWorkerCommandEnv, extractNormalizedHost } from "../kernel/offline_guard.js";
 import { checkProcessKillCommand } from "../kernel/process_isolation.js";
+import { setProcessOomScoreAdj } from "../kernel/resource_limits.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
@@ -48,6 +49,8 @@ import {
  * 4. `tool_result` 提示词注入隔离与零轮询后台通知：包裹不可信的靶机命令输出体，将 L0 可信尾部状态行与纯元数据 `[BG JOB DONE]` / `[BG JOBS]` 留在边界标签之外。
  */
 export default function envAndScopeGuard(pi: ExtensionAPI): void {
+  // Linux 下将 Worker Pi 自身 oom_score_adj 设为 +300（L0 维持 0，bash 子命令为 +800），保障全局内存紧张时优先保护控制面
+  setProcessOomScoreAdj(300);
   const cfg = loadWorkerConfig();
   const readPathByCallId = new Map<string, string>();
   // 记录以远端交互会话或调试器启动的 PTY 会话名（如 ssh/nc/gdb/mysql）：对其 `action="send"` 跳过宿主机本地 simCwd 与本地 PID 校验，

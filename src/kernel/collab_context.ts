@@ -16,6 +16,7 @@ import {
 import { judgeReadFileRef } from "./evidence_index.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 import { listSharedPtySessions } from "./pty_tool.js";
+import type { SessionCheckpointTracker } from "./session_tree.js";
 import { extractFruitGuardReason, isFruitGuardAbortMessage } from "./stream_guards.js";
 import type { ChallengeStateStore } from "./state_store.js";
 import type { Challenge, PreflightResult } from "./types.js";
@@ -93,10 +94,13 @@ export interface CollabRuntimeOptions {
   /** 单次 team_close 端到端硬预算（默认 22000ms，严控在 30s+ IPC 超时以内） */
   closeBudgetMs?: number;
   pass2ForceSniper?: boolean;
+  /** Lead 实际使用的静态 System Prompt，供 Lead 同态分叉分支逐字节继承保 Token-0 KV-Cache */
+  leadSystemPrompt?: string;
   /** 可选外部控制面中止信号（触发时立即唤醒阻塞的 team_wait 并阻断新派生） */
   externalAbortSignal?: AbortSignal;
   getDeadlineMs: () => number;
   getWorkerContextTokens: (workerId: string) => number;
+  resetWorkerMaskState?: (workerId: string) => void;
   spawnWorker: (
     workerId: string,
     opts: {
@@ -114,6 +118,9 @@ export interface CollabRuntimeOptions {
       collabRole: "member";
       collabMode: CollabMode;
       readOnly?: boolean;
+      forkHomomorphicTools?: boolean;
+      forkSourceCwd?: string;
+      systemPromptOverride?: string;
       onCollab: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity: (toolName: string, action: string) => void;
     },
@@ -274,7 +281,7 @@ export interface CollabForkSpec {
 export function prepareCleanForkSnapshot(
   sourceSessionFile: string,
   destSnapshotPath: string,
-): { ok: true; path: string; entriesKept: number; entriesTrimmed: number } | { ok: false; error: string } {
+): { ok: true; path: string; entriesKept: number; entriesTrimmed: number; sourceCwd?: string } | { ok: false; error: string } {
   if (!sourceSessionFile || !fs.existsSync(sourceSessionFile)) {
     return { ok: false, error: `Source session file not found: ${sourceSessionFile || "(empty)"}` };
   }
@@ -358,11 +365,13 @@ export function prepareCleanForkSnapshot(
   fs.mkdirSync(path.dirname(destSnapshotPath), { recursive: true });
   const kept = parsed.slice(0, endIdx);
   fs.writeFileSync(destSnapshotPath, `${kept.map((p) => p.raw).join("\n")}\n`, { mode: 0o600 });
+  const rawCwd = typeof parsed[0].obj.cwd === "string" ? parsed[0].obj.cwd.trim() : "";
   return {
     ok: true,
     path: destSnapshotPath,
     entriesKept: kept.length,
     entriesTrimmed: parsed.length - kept.length,
+    ...(rawCwd ? { sourceCwd: rawCwd } : {}),
   };
 }
 
@@ -503,6 +512,10 @@ export interface ManagedTeamMember {
   title: string;
   mode: CollabMode;
   readOnly?: boolean;
+  /** 是否自 Lead 同态分叉派生（链式分叉与 LRU 热恢复均继承该标记以保持前缀缓存一致） */
+  forkHomomorphicTools?: boolean;
+  /** 分叉源会话头记录的 `<cwd>`（供链式分叉与 LRU 热恢复持续对齐 Token-0 前缀缓存） */
+  forkSourceCwd?: string;
   tier: "fast" | "sniper";
   status: CollabMemberStatus;
   worker?: PiRpcWorker;
@@ -537,6 +550,8 @@ export interface ManagedTeamMember {
   closingPromise: Promise<void> | null;
   pendingWakeMessages: string[];
   activeTurnPromise: Promise<void> | null;
+  /** Phase 3：空闲态基线检查点追踪器（用于污染回合后的受控会话树回溯） */
+  checkpointTracker?: SessionCheckpointTracker;
 }
 
 export function toCollabMemberSnapshot(
@@ -727,16 +742,20 @@ export function buildForkBranchPrompt(opts: {
   task: string;
   boundaries?: string;
   taskId?: string;
+  forkHomomorphicTools?: boolean;
 }): string {
+  const toolRule = opts.forkHomomorphicTools
+    ? "Do NOT repeat work already completed in the inherited context above. You are now a Depth=1 forked teammate (NOT Lead): use `team_message(to='lead', ...)` (and `team_tasks` for list/update) to coordinate, and do NOT call `team_spawn`, `team_fork`, `team_wait`, or `team_close`. Execute your assigned branch and end with a concise 4-anchor report: (1) Verdict, (2) Exact Anchors (`path:start-end` or reproducible cmd + verbatim output), (3) Artifacts, (4) Unresolved / Next."
+    : "Do NOT repeat work already completed in the inherited context above. As a teammate you have `send_message` (and `team_tasks` in team mode), NOT `team_spawn`/`team_fork`. Execute your assigned branch and end with a concise 4-anchor report: (1) Verdict, (2) Exact Anchors (`path:start-end` or reproducible cmd + verbatim output), (3) Artifacts, (4) Unresolved / Next.";
   return [
     `[CONTEXT FORK] You are teammate '${opts.workerId}' (mode=${opts.mode}), forked directly from '${opts.sourceId}' with full prior context preserved.`,
-    `Your new isolated writable workspace is: ${opts.workerDir}`,
+    `Your new isolated writable workspace (effective cwd for all bash/file/pty tools; supersedes any earlier <cwd> in system metadata) is: ${opts.workerDir}`,
     ...(opts.boundaries?.trim() ? [`Scope boundaries (DO NOT overlap): ${opts.boundaries.trim()}`] : []),
     ...(opts.taskId ? [`Assigned Task ID: ${opts.taskId}`] : []),
     "",
     `## Forked Branch Mission: ${opts.title}`,
     opts.task,
     "",
-    "Do NOT repeat work already completed in the inherited context above. As a teammate you have `send_message` (and `team_tasks` in team mode), NOT `team_spawn`/`team_fork`. Execute your assigned branch and end with a concise 4-anchor report: (1) Verdict, (2) Exact Anchors (`path:start-end` or reproducible cmd + verbatim output), (3) Artifacts, (4) Unresolved / Next.",
+    toolRule,
   ].join("\n");
 }

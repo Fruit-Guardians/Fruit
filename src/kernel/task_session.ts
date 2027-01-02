@@ -30,6 +30,14 @@ import {
   type StoppableWorker,
 } from "./lifecycle.js";
 import { computeFailureTags, inferDomain } from "./mission_accounting.js";
+import {
+  applyInPlaceDeescalationOnTurnEnd,
+  applyInPlaceEscalation,
+  InPlaceEscalationController,
+  type EscalationAuditEvent,
+  type EscalationTriggerReason,
+} from "./model_escalation.js";
+import { resolveModelReasoningProfile, resolveThinkingLevel } from "./model_profile.js";
 import { PiRpcWorker } from "./pi_runner.js";
 import { resolveEffectiveContextResetTokens } from "./proxy_helpers.js";
 import { listSharedPtySessions } from "./pty_tool.js";
@@ -330,11 +338,68 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           typeof opts.proxy.resolveModelForRole === "function"
             ? opts.proxy.resolveModelForRole(workerRole, opts.profile.model, workerOpts?.laneIndex ?? 0)
             : opts.profile.model;
+        const escalationModelId =
+          !isSubagent && workerRole === "executor" && typeof opts.proxy.getEscalationModel === "function"
+            ? opts.proxy.getEscalationModel(effectiveModelId, workerOpts?.laneIndex ?? 0)
+            : undefined;
         const effectiveContextResetTokens = resolveEffectiveContextResetTokens(
           opts.profile.contextResetTokens,
           effectiveModelId,
           process.env,
         );
+        const primaryProfile = resolveModelReasoningProfile(effectiveModelId, process.env);
+        const primaryThinking = resolveThinkingLevel(effectiveModelId);
+        const escalationCtrl = !isSubagent
+          ? new InPlaceEscalationController({
+              primaryModelId: effectiveModelId,
+              escalationModelId,
+              primaryThinkingLevel: primaryThinking,
+              primarySupportsReasoning: primaryProfile.reasoning,
+              escalationThinkingLevel: escalationModelId
+                ? (resolveThinkingLevel(escalationModelId) ?? "high")
+                : "high",
+            })
+          : null;
+        let lastFlagCountAtWorkerTurn = store.acceptedFlagCount();
+        const emitEscalationAudit = (ev: EscalationAuditEvent) => {
+          if (ev.type === "escalated") {
+            emitLog(
+              "INFO",
+              ch.unique_code,
+              `[ESCALATE] ${shortWorkerLabel(workerId)} in-place ${ev.mode} -> ${ev.modelId ?? ev.thinkingLevel} (${ev.turns}t, reason=${ev.reason})`,
+              {
+                kind: "guard",
+                data: {
+                  ...(opts.attemptIdentity ?? {}),
+                  guard: "in_place_escalation",
+                  worker: workerId,
+                  mode: ev.mode,
+                  model: ev.modelId ?? effectiveModelId,
+                  thinking: ev.thinkingLevel,
+                  turns: ev.turns,
+                  reason: ev.reason,
+                  attempt: ev.attempt,
+                  pass,
+                },
+              },
+            );
+          } else {
+            emitRecordEvent(
+              "INFO",
+              ch.unique_code,
+              `[ESCALATE] ${shortWorkerLabel(workerId)} restored (${ev.why})`,
+              "guard",
+              {
+                ...(opts.attemptIdentity ?? {}),
+                guard: "in_place_deescalation",
+                worker: workerId,
+                mode: ev.mode,
+                why: ev.why,
+                pass,
+              },
+            );
+          }
+        };
 
         const worker = new PiRpcWorker({
           workerId,
@@ -346,6 +411,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           artifactsDir: store.artifactsDir,
           proxyPort: opts.proxy.getPort(),
           modelId: effectiveModelId,
+          ...(escalationModelId ? { extraModels: [escalationModelId] } : {}),
           role: workerRole,
           laneIndex: workerOpts?.laneIndex,
           enableCodemode: Boolean(opts.profile.enableCodemode),
@@ -369,6 +435,8 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           collabRole: workerOpts?.collabRole,
           collabMode: workerOpts?.collabMode,
           ...(workerOpts?.readOnly ? { readOnly: true } : {}),
+          ...(workerOpts?.forkHomomorphicTools ? { forkHomomorphicTools: true } : {}),
+          ...(workerOpts?.forkSourceCwd ? { forkSourceCwd: workerOpts.forkSourceCwd } : {}),
           maxTurns: workerOpts?.maxTurns,
           contextResetTokens: effectiveContextResetTokens,
           piBinary: opts.piBinary,
@@ -395,6 +463,12 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
                   peakCtxTokens = Math.max(peakCtxTokens, ctxTok);
                   opts.ui?.updateSlot(slotId, { turnCount: slotTurnCount, contextTokens: ctxTok });
                   syncSlotGraphStats();
+                  if (escalationCtrl) {
+                    const nowFlags = store.acceptedFlagCount();
+                    const progressed = nowFlags > lastFlagCountAtWorkerTurn;
+                    lastFlagCountAtWorkerTurn = nowFlags;
+                    void applyInPlaceDeescalationOnTurnEnd(worker, escalationCtrl, progressed, emitEscalationAudit);
+                  }
                 } else if (rec.type === "agent_end") {
                   opts.ui?.upsertSlotLane(slotId, {
                     workerId,
@@ -424,6 +498,18 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             }
           },
         });
+
+        if (escalationCtrl && workerOpts?.onBindEscalation) {
+          workerOpts.onBindEscalation((reason: EscalationTriggerReason) =>
+            applyInPlaceEscalation(
+              worker,
+              escalationCtrl,
+              reason,
+              budget.getDeadlineMs() - Date.now(),
+              emitEscalationAudit,
+            ),
+          );
+        }
 
         const handleDelegate =
           !isSubagent && workerOpts?.collabRole !== "lead" && workerOpts?.collabRole !== "member"
@@ -481,6 +567,15 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
             if (kind === "guard" && data?.guard === "doom_steer") {
               const detail = String(data.detail ?? "exact_loop");
               activeCollabHooks?.onExternalEvent("worker_loop_alert", `${workerId} hit verbatim loop (${detail})`, workerId);
+              if (escalationCtrl && !allFlagsCaptured()) {
+                void applyInPlaceEscalation(
+                  worker,
+                  escalationCtrl,
+                  "doom_steer",
+                  budget.getDeadlineMs() - Date.now(),
+                  emitEscalationAudit,
+                );
+              }
             }
           },
           onFlagsUpdated: (collected) => {
@@ -728,6 +823,7 @@ export async function runTaskSession(opts: TaskSessionOptions): Promise<TaskSess
           getDeadlineMs: () => budget.getDeadlineMs(),
           consumeContextResetFlag,
           getWorkerContextTokens: (wid) => opts.proxy.getWorkerContextTokens(wid),
+          resetWorkerMaskState: (wid) => opts.proxy.resetWorkerMaskState(wid),
           spawnWorker: (wid, wOpts) => spawnAndRegisterWorker(wid, wOpts),
           concludeWorker: concludeWithFallback,
           cleanupWorker,

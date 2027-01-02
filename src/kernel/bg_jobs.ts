@@ -15,6 +15,14 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os, { constants as osConstants } from "node:os";
 import path from "node:path";
+import {
+  formatExit137MemoryHint,
+  formatMemoryLimitBanner,
+  resolveBashCommandMaxRssMb,
+  startProcessGroupRssGuard,
+  wrapCommandWithOomScoreAdj,
+  type ProcessGroupRssGuardHandle,
+} from "./resource_limits.js";
 
 export const DEFAULT_BASH_FG_TIMEOUT_SEC = 45;
 export const MAX_BASH_FG_TIMEOUT_SEC = 180;
@@ -45,6 +53,10 @@ export interface BackgroundJobManagerOptions {
   shortProbeKillThresholdSec?: number;
   /** 后台作业可选 TTL（秒）；默认 `0` 表示不设固定秒数上限，随 Worker 会话生命周期结束统一回收 */
   bgTtlSec?: number;
+  /** 单条命令进程组物理 RSS 上限（MB）；默认随宿主内存自动推导，`0` 关闭 */
+  maxCommandRssMb?: number;
+  /** RSS 看门狗采样间隔（毫秒，默认 750ms） */
+  rssPollIntervalMs?: number;
   shellConfig?: ShellLaunchConfig;
 }
 
@@ -71,7 +83,8 @@ export interface BackgroundJobSnapshot {
   bytesWritten: number;
   linesWritten: number;
   logTruncated: boolean;
-  status: "running" | "exited" | "killed_ttl" | "killed_shutdown";
+  status: "running" | "exited" | "killed_ttl" | "killed_oom" | "killed_shutdown";
+  oomObservedMb?: number;
 }
 
 export type BgExecResult =
@@ -117,6 +130,7 @@ interface ActiveBgJob {
   child: ChildProcess;
   logFd: number | null;
   ttlTimer?: ReturnType<typeof setTimeout>;
+  rssGuard?: ProcessGroupRssGuardHandle;
   postExitTimer?: ReturnType<typeof setTimeout>;
   settled: boolean;
   exited: boolean;
@@ -293,6 +307,8 @@ export class BackgroundJobManager {
   private readonly maxFgTimeoutSec: number;
   private readonly shortProbeKillThresholdSec: number;
   private readonly bgTtlSec: number;
+  private readonly maxCommandRssMb: number;
+  private readonly rssPollIntervalMs: number;
   private readonly shellConfig: ShellLaunchConfig;
 
   private nextJobSeq = 0;
@@ -311,6 +327,8 @@ export class BackgroundJobManager {
     this.maxFgTimeoutSec = Math.max(this.defaultFgTimeoutSec, opts.maxFgTimeoutSec ?? MAX_BASH_FG_TIMEOUT_SEC);
     this.shortProbeKillThresholdSec = opts.shortProbeKillThresholdSec ?? SHORT_PROBE_KILL_THRESHOLD_SEC;
     this.bgTtlSec = opts.bgTtlSec ?? resolveBgJobTtlSec();
+    this.maxCommandRssMb = opts.maxCommandRssMb ?? resolveBashCommandMaxRssMb();
+    this.rssPollIntervalMs = Math.max(100, opts.rssPollIntervalMs ?? 750);
     this.shellConfig = opts.shellConfig ?? resolveDefaultShellConfig();
   }
 
@@ -505,6 +523,7 @@ export class BackgroundJobManager {
       if (job.settled) return;
       job.settled = true;
       if (job.ttlTimer) { clearTimeout(job.ttlTimer); job.ttlTimer = undefined; }
+      if (job.rssGuard) { job.rssGuard.stop(); job.rssGuard = undefined; }
       if (job.postExitTimer) { clearTimeout(job.postExitTimer); job.postExitTimer = undefined; }
       params.child.stdout?.removeListener("data", onData);
       params.child.stderr?.removeListener("data", onData);
@@ -531,12 +550,17 @@ export class BackgroundJobManager {
         this.completedNotices.push(
           `[BG JOB KILLED (TTL ${this.bgTtlSec}s)] ${jobId} (pid=${pid}, ${elapsedStr}, ${sizeStr}/${snapshot.linesWritten}L${truncSuffix}) -> read ${logRelPath}`,
         );
+      } else if (snapshot.status === "killed_oom") {
+        this.completedNotices.push(
+          `[BG JOB KILLED (OOM >${this.maxCommandRssMb}MB RSS, observed ${snapshot.oomObservedMb ?? "?"}MB)] ${jobId} (pid=${pid}, ${elapsedStr}, ${sizeStr}/${snapshot.linesWritten}L${truncSuffix}) -> read ${logRelPath}`,
+        );
       } else {
         snapshot.status = "exited";
         const resolved = resolveExitCode(job.exitCode, job.signalCode);
         const sigPart = job.signalCode ? `/${job.signalCode}` : "";
+        const oomTag = resolved === 137 && this.maxCommandRssMb > 0 ? ", possible OOM" : "";
         this.completedNotices.push(
-          `[BG JOB DONE] ${jobId} (pid=${pid}, exit=${resolved}${sigPart}, ${elapsedStr}, ${sizeStr}/${snapshot.linesWritten}L${truncSuffix}) -> read ${logRelPath}`,
+          `[BG JOB DONE] ${jobId} (pid=${pid}, exit=${resolved}${sigPart}${oomTag}, ${elapsedStr}, ${sizeStr}/${snapshot.linesWritten}L${truncSuffix}) -> read ${logRelPath}`,
         );
       }
       this.notifyCompletionWaiters();
@@ -585,6 +609,23 @@ export class BackgroundJobManager {
       job.ttlTimer.unref();
     }
 
+    if (this.maxCommandRssMb > 0 && pid > 1) {
+      job.rssGuard = startProcessGroupRssGuard({
+        pid,
+        maxRssMb: this.maxCommandRssMb,
+        intervalMs: this.rssPollIntervalMs,
+        onExceeded: (observedMb, limitMb) => {
+          if (job.settled) return;
+          snapshot.status = "killed_oom";
+          snapshot.oomObservedMb = observedMb;
+          if (job.logFd !== null && !snapshot.logTruncated) {
+            try { fs.writeSync(job.logFd, `\n\n${formatMemoryLimitBanner(observedMb, limitMb)}\n`); } catch { /* ignore */ }
+          }
+          killProcessGroupWithEscalation(pid);
+        },
+      });
+    }
+
     this.activeJobs.set(jobId, job);
     if (job.exited) {
       maybeFinalize();
@@ -600,12 +641,14 @@ export class BackgroundJobManager {
       throw new Error(`Working directory does not exist: ${opts.cwd}\nCannot execute bash commands.`);
     }
 
+    const launchCommand = wrapCommandWithOomScoreAdj(opts.command, this.shellConfig.shell, 800);
+
     if (opts.background === true) {
       if (this.activeJobs.size >= this.maxConcurrentBgJobs) {
         return { kind: "bg_limit_exceeded", maxConcurrent: this.maxConcurrentBgJobs, activeJobs: this.getActiveJobs(), output: "" };
       }
       const startedAtMs = Date.now();
-      const child = spawn(this.shellConfig.shell, [...this.shellConfig.args, opts.command], {
+      const child = spawn(this.shellConfig.shell, [...this.shellConfig.args, launchCommand], {
         cwd: opts.cwd,
         detached: process.platform !== "win32",
         env: opts.env,
@@ -640,7 +683,7 @@ export class BackgroundJobManager {
     const fgWaitSec = explicitTimeoutSec !== undefined ? Math.min(explicitTimeoutSec, this.maxFgTimeoutSec) : this.defaultFgTimeoutSec;
 
     const startedAtMs = Date.now();
-    const child = spawn(this.shellConfig.shell, [...this.shellConfig.args, opts.command], {
+    const child = spawn(this.shellConfig.shell, [...this.shellConfig.args, launchCommand], {
       cwd: opts.cwd,
       detached: process.platform !== "win32",
       env: opts.env,
@@ -694,8 +737,20 @@ export class BackgroundJobManager {
       let stderrEnded = child.stderr === null;
       let fgTimer: ReturnType<typeof setTimeout> | undefined;
       let postExitTimer: ReturnType<typeof setTimeout> | undefined;
+      let fgOomKilled: { observedMb: number; limitMb: number } | null = null;
+      const fgRssGuard = startProcessGroupRssGuard({
+        pid: childPid,
+        maxRssMb: this.maxCommandRssMb,
+        intervalMs: this.rssPollIntervalMs,
+        onExceeded: (observedMb, limitMb) => {
+          if (settled || exited) return;
+          fgOomKilled = { observedMb, limitMb };
+          killProcessGroupWithEscalation(childPid);
+        },
+      });
 
       const detachFg = (): void => {
+        fgRssGuard.stop();
         if (fgTimer) { clearTimeout(fgTimer); fgTimer = undefined; }
         if (postExitTimer) { clearTimeout(postExitTimer); postExitTimer = undefined; }
         if (childPid > 1) this.activeForegroundPids.delete(childPid);
@@ -733,14 +788,22 @@ export class BackgroundJobManager {
           return;
         }
         const wallTimeSeconds = Math.round((Date.now() - startedAtMs) / 100) / 10;
-        const resolvedCode = resolveExitCode(exitCode, signalCode);
+        const resolvedCode = fgOomKilled ? 137 : resolveExitCode(exitCode, signalCode);
         const tailText = Buffer.concat(fgTailChunks).toString("utf-8");
         const effectiveLines = totalBytes > 0 ? Math.max(1, totalLines + (tailText.endsWith("\n") ? 0 : 1)) : 0;
         const formatted = formatBoundedForegroundOutput(tailText, effectiveLines, spillPath);
+        const memNote = fgOomKilled
+          ? formatMemoryLimitBanner(fgOomKilled.observedMb, fgOomKilled.limitMb)
+          : formatExit137MemoryHint(resolvedCode, signalCode, this.maxCommandRssMb);
+        const finalOutput = memNote
+          ? formatted.output.trim()
+            ? `${formatted.output.trimEnd()}\n\n${memNote}`
+            : memNote
+          : formatted.output;
         resolve({
           kind: "completed",
           exitCode: resolvedCode,
-          output: formatted.output,
+          output: finalOutput,
           truncated: formatted.truncated,
           totalLines: effectiveLines,
           outputLines: formatted.outputLines,

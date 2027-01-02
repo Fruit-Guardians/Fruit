@@ -21,6 +21,7 @@ import {
   type PiThinkingLevel,
 } from "./model_profile.js";
 import { killPtyServer } from "./pty_tool.js";
+import { resolveWorkerMaxMemoryMb, supportsSystemdUserScope } from "./resource_limits.js";
 import type { EnvironmentConstraints } from "./scope_policy.js";
 import type { ChallengeDomain, LlmUsageRecord, WorkerConfigFile } from "./types.js";
 import { stripSensitiveEnv } from "./utils.js";
@@ -69,6 +70,8 @@ export interface PiWorkerSpawnOptions {
   enableCodemode?: boolean;
   laneIndex?: number;
   maxTurns?: number;
+  /** 可选额外注册到隔离 models.json 的白名单模型 ID（供 L0 受控原地 set_model 升档，仅来自 L0 可信配置） */
+  extraModels?: string[];
   /** 可选目标同会话压缩水位（映射至 Pi settings.json compaction.reserveTokens，缺省随物理窗口自动推导） */
   contextResetTokens?: number;
   /** 可选覆盖 Pi CLI `--thinking` 推理深度档位（默认由 FRUIT_THINKING_LEVEL / DeepSeek->"high" 决定） */
@@ -85,6 +88,10 @@ export interface PiWorkerSpawnOptions {
   collabMode?: "team" | "clean";
   /** 物理只读调研成员：仅挂载 read/grep/find/ls + send_message，剥离 write/edit/bash/pty/codemode 防并发踩踏 */
   readOnly?: boolean;
+  /** Lead 同态分叉标记：与 Lead 共享静态工具 Schema 吃满 Token-0 KV-Cache（仍加载 team-member 且物理锁死 Depth=1） */
+  forkHomomorphicTools?: boolean;
+  /** 分叉源会话头 `<cwd>`（仅用于保持系统提示词 `<cwd>` 与父会话逐字节一致保 KV-Cache） */
+  forkSourceCwd?: string;
   piBinary?: string;
   onEvent?: (event: Record<string, unknown>) => void;
   onExit?: (code: number | null, signal: NodeJS.Signals | null, intentional: boolean) => void;
@@ -167,6 +174,7 @@ export function resolveWorkerRuntimeSpec(opts: {
   collabRole?: "lead" | "member";
   collabMode?: "team" | "clean";
   readOnly?: boolean;
+  forkHomomorphicTools?: boolean;
 }): WorkerRuntimeSpec {
   const mode = opts.mode ?? "benchmark";
   const isCollabMember = opts.collabRole === "member";
@@ -220,7 +228,10 @@ export function resolveWorkerRuntimeSpec(opts: {
 
   const baseTools = ["read", "write", "edit", "bash", "grep", "find", "ls", "pty", objectiveTool];
   if (allowDelegate) baseTools.push("delegate");
-  if (isCollabLead) {
+  const isHomomorphicMember = Boolean(
+    isCollabMember && !isReadOnlyMember && opts.collabMode !== "clean" && opts.forkHomomorphicTools,
+  );
+  if (isCollabLead || isHomomorphicMember) {
     baseTools.push("team_spawn", "team_fork", "team_message", "team_wait", "team_close", "team_tasks");
   } else if (isCollabMember) {
     baseTools.push("send_message");
@@ -268,6 +279,8 @@ export class PiRpcWorker {
   private turnBudgetLimit?: number;
   private wrapUpSteered = false;
   private sessionFile?: string;
+  private currentModelId: string;
+  private currentThinkingLevel?: PiThinkingLevel;
   private processTag = "";
   private pidIsolated = false;
   private mayHaveSpawnedDocker = false;
@@ -278,6 +291,8 @@ export class PiRpcWorker {
     this.turnBudgetLimit = options.maxTurns;
     this.workerId = options.workerId;
     this.challengeCode = options.challengeCode;
+    this.currentModelId = options.modelId;
+    this.currentThinkingLevel = resolveThinkingLevel(options.modelId, options.thinkingLevel);
     this.workerToken = crypto.randomBytes(24).toString("hex");
     this.tracePath = path.join(options.challengeDir, "trace.jsonl");
     this.agentDir = path.join(options.workerDir, ".pi-agent");
@@ -303,6 +318,8 @@ export class PiRpcWorker {
   }
 
   getSessionFile(): string | undefined { return this.sessionFile; }
+  getCurrentModelId(): string { return this.currentModelId; }
+  getCurrentThinkingLevel(): PiThinkingLevel | undefined { return this.currentThinkingLevel; }
   getWorkerDir(): string { return this.options.workerDir; }
   didLastMessageCallTools(): boolean { return this.lastAssistantHadToolCalls; }
   wasAbortRequested(): boolean { return this.abortRequested; }
@@ -353,6 +370,7 @@ export class PiRpcWorker {
       this.options.laneIndex,
       this.workerToken,
       this.options.contextResetTokens,
+      this.options.extraModels,
     );
 
     const workerCfg: WorkerConfigFile = {
@@ -379,6 +397,12 @@ export class PiRpcWorker {
       ...(this.options.collabRole ? { collabRole: this.options.collabRole } : {}),
       ...(this.options.collabMode ? { collabMode: this.options.collabMode } : {}),
       ...(this.options.readOnly ? { readOnly: true } : {}),
+      ...(this.options.collabRole === "member" && !this.options.readOnly && this.options.collabMode !== "clean" && this.options.forkHomomorphicTools
+        ? { forkHomomorphicTools: true }
+        : {}),
+      ...(this.options.collabRole === "member" && !this.options.readOnly && this.options.collabMode !== "clean" && this.options.forkSourceCwd
+        ? { forkSourceCwd: this.options.forkSourceCwd }
+        : {}),
       ...(processTag ? { processTag } : {}),
       ...(pidIsolated ? { processNamespaceIsolated: true } : {}),
       maxTurns: this.options.maxTurns,
@@ -392,6 +416,7 @@ export class PiRpcWorker {
       collabRole: this.options.collabRole,
       collabMode: this.options.collabMode,
       readOnly: this.options.readOnly,
+      forkHomomorphicTools: this.options.forkHomomorphicTools,
     });
 
     const thinkingLevel = resolveThinkingLevel(this.options.modelId, this.options.thinkingLevel);
@@ -454,29 +479,24 @@ export class PiRpcWorker {
         : "127.0.0.1,localhost";
     childEnv.NO_PROXY = mergedNoProxy;
     childEnv.no_proxy = mergedNoProxy;
-    const gitCeiling = buildGitCeilingDirectories(
-      this.options.challengeDir,
-      this.options.workerDir,
-      childEnv.GIT_CEILING_DIRECTORIES,
-    );
-    if (gitCeiling) {
-      childEnv.GIT_CEILING_DIRECTORIES = gitCeiling;
-    }
+    const gitCeiling = buildGitCeilingDirectories(this.options.challengeDir, this.options.workerDir, childEnv.GIT_CEILING_DIRECTORIES);
+    if (gitCeiling) childEnv.GIT_CEILING_DIRECTORIES = gitCeiling;
 
     const { command: piCmd, prefixArgs } = resolvePiSpawnTarget(this.options.piBinary);
-    // 优先经 Linux user+PID namespace 隔离启动；POSIX 下始终 detached 自成进程组，shutdown 按 -pid 整树清理防孤儿残留
-    const isolationLaunch = buildWorkerIsolationLaunch(piCmd, [...prefixArgs, ...args], pidIsolated);
+    // 优先叠加 systemd cgroup v2 物理内存上限（OOMPolicy=continue）+ Linux user+PID namespace；POSIX 下自成进程组防孤儿
+    const isolationLaunch = buildWorkerIsolationLaunch(piCmd, [...prefixArgs, ...args], pidIsolated, {
+      enabled: supportsSystemdUserScope(),
+      maxMemoryMb: resolveWorkerMaxMemoryMb(),
+    });
     this.child = spawn(isolationLaunch.command, isolationLaunch.args, {
       cwd: this.options.workerDir,
       env: childEnv,
       stdio: ["pipe", "pipe", "pipe"],
-      detached: isolationLaunch.isolated || process.platform !== "win32",
+      detached: isolationLaunch.isolated || Boolean(isolationLaunch.cgroupIsolated) || process.platform !== "win32",
     });
 
     // 防御子进程关闭瞬间并发写入触发 EPIPE / ERR_STREAM_WRITE_AFTER_END 未捕获 error 事件导致主进程崩溃
-    this.child.stdin?.on("error", () => {
-      // Handled deterministically via sendCommand / exit cleanup
-    });
+    this.child.stdin?.on("error", () => {});
 
     this.child.stdout?.on("data", (chunk: Buffer) => {
       this.lastHeartbeat = Date.now();
@@ -838,6 +858,74 @@ export class PiRpcWorker {
     }
   }
 
+  /** L0 受控原地切换物理模型（基于 Pi 1.12 RPC set_model，严格限于隔离 models.json 预置的白名单模型） */
+  async setModel(modelId: string, provider = "fruit-proxy"): Promise<boolean> {
+    if (!this.canAcceptCommands()) return false;
+    try {
+      await this.sendCommand({ type: "set_model", provider, modelId }, 10_000);
+      this.currentModelId = modelId;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** L0 受控原地切换思考深度（基于 Pi 1.12 RPC set_thinking_level，同模型 100% 保持 KV-Cache） */
+  async setThinkingLevel(level: PiThinkingLevel): Promise<boolean> {
+    if (!this.canAcceptCommands()) return false;
+    try {
+      await this.sendCommand({ type: "set_thinking_level", level }, 10_000);
+      this.currentThinkingLevel = level;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 读取当前会话树的持久化条目列表（供空闲态基线锚点与受控会话树回溯使用） */
+  async getSessionEntries(since?: string): Promise<{ entries: Array<Record<string, unknown>>; leafId: string | null } | null> {
+    if (!this.canAcceptCommands()) return null;
+    try {
+      const data = await this.sendCommand(since ? { type: "get_entries", since } : { type: "get_entries" }, 10_000);
+      return {
+        entries: Array.isArray(data.entries) ? (data.entries as Array<Record<string, unknown>>) : [],
+        leafId: typeof data.leafId === "string" ? data.leafId : null,
+      };
+    } catch { return null; }
+  }
+
+  /** 在空闲态通过 Pi 1.12 原生 RPC `fork(entryId)` 或 `switch_session` 原地回溯会话分支（不启新进程、保留旧分支审计） */
+  async forkSessionAt(entryId: string): Promise<{ ok: boolean; cancelled?: boolean; text?: string; error?: string }> {
+    if (!this.canAcceptCommands()) return { ok: false, error: "worker_not_accepting_commands" };
+    try {
+      const st = await this.sendCommand({ type: "get_state" }, 5_000);
+      if (st.isStreaming === true || st.isCompacting === true) return { ok: false, error: "session_busy" };
+      const res = await this.sendCommand({ type: "fork", entryId }, 15_000);
+      const cancelled = Boolean(res.cancelled);
+      if (!cancelled) {
+        const after = await this.sendCommand({ type: "get_state" }, 5_000).catch(() => null);
+        if (after && typeof after.sessionFile === "string" && after.sessionFile) this.sessionFile = after.sessionFile;
+      }
+      return { ok: !cancelled, cancelled, ...(typeof res.text === "string" ? { text: res.text } : {}) };
+    } catch (err) { return { ok: false, error: err instanceof Error ? err.message : String(err) }; }
+  }
+
+  /** 在空闲态通过 Pi 1.12 原生 RPC `switch_session` 切换至裁剪后的干净检查点会话文件 */
+  async switchSession(sessionPath: string): Promise<{ ok: boolean; cancelled?: boolean; error?: string }> {
+    if (!this.canAcceptCommands()) return { ok: false, error: "worker_not_accepting_commands" };
+    try {
+      const st = await this.sendCommand({ type: "get_state" }, 5_000);
+      if (st.isStreaming === true || st.isCompacting === true) return { ok: false, error: "session_busy" };
+      const res = await this.sendCommand({ type: "switch_session", sessionPath }, 15_000);
+      const cancelled = Boolean(res.cancelled);
+      if (!cancelled) {
+        const after = await this.sendCommand({ type: "get_state" }, 5_000).catch(() => null);
+        this.sessionFile = after && typeof after.sessionFile === "string" && after.sessionFile ? after.sessionFile : sessionPath;
+      }
+      return { ok: !cancelled, cancelled };
+    } catch (err) { return { ok: false, error: err instanceof Error ? err.message : String(err) }; }
+  }
+
   /**
    * 仅在 `abort()` 之后供 warmConclude 调用：短暂轮询 Pi RPC 状态直至上一轮流式输出完全结算为空闲态，
    * 避免 abort 尚未落地就发总结指令导致撞上 `stop=aborted, outTok=0` 竞态。
@@ -894,12 +982,9 @@ export class PiRpcWorker {
       killTree("SIGTERM");
       const timer = setTimeout(() => { if (!this.exited) killTree("SIGKILL"); }, graceMs);
       timer.unref();
-      await exitPromise;
-      clearTimeout(timer);
+      await exitPromise; clearTimeout(timer);
       this.stdoutBuf = Buffer.alloc(0);
-      try { child.stdin?.destroy(); } catch { /* ignore */ }
-      try { child.stdout?.destroy(); } catch { /* ignore */ }
-      try { child.stderr?.destroy(); } catch { /* ignore */ }
+      try { child.stdin?.destroy(); child.stdout?.destroy(); child.stderr?.destroy(); } catch { /* ignore */ }
       await finishCleanup();
     })();
     return this.shutdownPromise;

@@ -226,6 +226,10 @@ export interface WorkerConfigFile {
   collabMode?: "team" | "clean";
   /** 物理只读调研成员标志（仅暴露 read/grep/find/ls + send_message，禁用 bash/write/edit/pty/codemode，零副作用并发审计） */
   readOnly?: boolean;
+  /** Lead 同态分叉标志：仅从 Lead 派生的 team_fork 分支启用，与 Lead 对齐静态工具 Schema 保 Token-0 KV-Cache（扩展层+L0 双层锁死 Depth=1） */
+  forkHomomorphicTools?: boolean;
+  /** 分叉源会话头记录的 `<cwd>`（仅用于对齐系统提示词 `<cwd>` 段保 Token-0 KV-Cache；工具实际执行目录仍严格为本 Worker 的 `workerDir`） */
+  forkSourceCwd?: string;
   /** Worker 专属进程标记（所有子进程继承，用于兜底校验进程归属） */
   processTag?: string;
   /** 是否已在独立 Linux user+PID namespace 中运行 */
@@ -561,6 +565,8 @@ export interface TeamSessionContext {
   getDeadlineMs: () => number;
   consumeContextResetFlag: () => boolean;
   getWorkerContextTokens: (workerId: string) => number;
+  /** 可选：会话树原地回溯后清零该 Worker 的 L2 粘性掩码切点 */
+  resetWorkerMaskState?: (workerId: string) => void;
   spawnWorker: (
     workerId: string,
     opts?: {
@@ -581,11 +587,15 @@ export interface TeamSessionContext {
       collabRole?: "lead" | "member";
       collabMode?: "team" | "clean";
       readOnly?: boolean;
+      forkHomomorphicTools?: boolean;
+      forkSourceCwd?: string;
       systemPromptOverride?: string;
       getBudgetSuffix?: () => string;
       getExtraTeamSync?: () => string[];
       /** 可选：为同会话压缩重注当前活跃团队池与共享任务板快照（仅 Lead 传入） */
       getCompactionTeamContext?: () => string;
+      /** 可选：接收 L0 绑定的受控原地升档触发器（仅 Lead 停滞体检使用） */
+      onBindEscalation?: (trigger: (reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>) => void;
       onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
       onToolActivity?: (toolName: string, action: string) => void;
     },

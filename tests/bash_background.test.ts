@@ -15,6 +15,16 @@ import {
   resolveBgJobTtlSec,
   resolveDefaultFgTimeoutSec,
 } from "../src/kernel/bg_jobs.js";
+import { buildWorkerIsolationLaunch } from "../src/kernel/process_isolation.js";
+import {
+  buildCgroupScopedLaunch,
+  formatExit137MemoryHint,
+  formatMemoryLimitBanner,
+  resolveBashCommandMaxRssMb,
+  resolveWorkerMaxMemoryMb,
+  startProcessGroupRssGuard,
+  wrapCommandWithOomScoreAdj,
+} from "../src/kernel/resource_limits.js";
 import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import { PiRpcWorker } from "../src/kernel/pi_runner.js";
 import { ChallengeStateStore } from "../src/kernel/state_store.js";
@@ -683,6 +693,80 @@ test("REAL Pi 1.11.0 RPC E2E (ADR-0019): agent_before_settle reactively wakes id
     if (worker) await worker.shutdown();
     await proxy.stop();
     await mockLlm.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("OOM Guard: adaptive memory caps, systemd cgroup v2 scope wrapping (OOMPolicy=continue), oom_score_adj wrapper, and exit 137 hints", () => {
+  const fifteenGb = 15 * 1024 * 1024 * 1024;
+  assert.equal(resolveWorkerMaxMemoryMb({}, fifteenGb), 4608);
+  assert.equal(resolveBashCommandMaxRssMb({}, fifteenGb), 4096);
+  assert.equal(resolveWorkerMaxMemoryMb({}, 64 * 1024 * 1024 * 1024), 6144);
+  assert.equal(resolveWorkerMaxMemoryMb({}, 4 * 1024 * 1024 * 1024), 2048);
+
+  assert.equal(resolveWorkerMaxMemoryMb({ FRUIT_WORKER_MAX_MEM_MB: "0" }, fifteenGb), 0);
+  assert.equal(resolveBashCommandMaxRssMb({ FRUIT_WORKER_MAX_MEM_MB: "0" }, fifteenGb), 0);
+  assert.equal(resolveBashCommandMaxRssMb({ FRUIT_BASH_MAX_MEM_MB: "128" }, fifteenGb), 128);
+  assert.equal(resolveBashCommandMaxRssMb({ FRUIT_BASH_MAX_MEM_MB: "off" }, fifteenGb), 0);
+
+  const scoped = buildWorkerIsolationLaunch("pi", ["--mode", "rpc"], true, { enabled: true, maxMemoryMb: 4096 });
+  assert.equal(scoped.command, "systemd-run");
+  assert.equal(scoped.isolated, true);
+  assert.equal(scoped.cgroupIsolated, true);
+  assert.ok(scoped.args.includes("MemoryMax=4096M"));
+  assert.ok(scoped.args.includes("OOMPolicy=continue"));
+  assert.ok(scoped.args.includes("unshare"));
+  assert.ok(scoped.args.includes("pi"));
+
+  const cg = buildCgroupScopedLaunch("node", ["app.js"], { maxMemoryMb: 2048 });
+  assert.ok(cg.args.includes("MemoryMax=2048M"));
+  assert.ok(cg.args.includes("MemorySwapMax=256M"));
+  assert.ok(cg.args.includes("TasksMax=512"));
+
+  assert.equal(wrapCommandWithOomScoreAdj("echo hi", "powershell.exe", 800), "echo hi");
+  assert.match(formatMemoryLimitBanner(4500, 4096), /MEMORY LIMIT EXCEEDED.*4096MB.*4500MB/);
+  assert.match(formatExit137MemoryHint(137, null, 4096) ?? "", /137\/SIGKILL/);
+  assert.equal(formatExit137MemoryHint(1, null, 4096), null);
+
+  let fired = "";
+  const guard = startProcessGroupRssGuard({
+    pid: 12345,
+    maxRssMb: 100,
+    intervalMs: 100,
+    measureFn: () => 150 * 1024 * 1024,
+    onExceeded: (obs, lim) => { fired = `${obs}/${lim}`; },
+  });
+  return new Promise<void>((resolve) => {
+    setTimeout(() => {
+      guard.stop();
+      assert.equal(fired, "150/100");
+      resolve();
+    }, 180);
+  });
+});
+
+test("OOM Guard E2E: BackgroundJobManager actively terminates a runaway foreground command exceeding physical RSS cap and emits [MEMORY LIMIT EXCEEDED]", async () => {
+  const dir = makeTempDir("fruit-oom-rss-e2e-");
+  const mgr = new BackgroundJobManager({
+    workerDir: dir,
+    defaultFgTimeoutSec: 15,
+    maxCommandRssMb: 64,
+    rssPollIntervalMs: 120,
+  });
+  try {
+    const res = await mgr.runCommand({
+      command: `node -e "const b = Buffer.alloc(140 * 1024 * 1024, 0x41); console.log('ALLOCATED', b.length); setTimeout(() => console.log('SHOULD_NOT_REACH'), 8000);"`,
+      cwd: dir,
+      env: process.env,
+    });
+    assert.equal(res.kind, "completed");
+    if (res.kind === "completed") {
+      assert.equal(res.exitCode, 137);
+      assert.match(res.output, /\[MEMORY LIMIT EXCEEDED\]/);
+      assert.doesNotMatch(res.output, /SHOULD_NOT_REACH/);
+    }
+  } finally {
+    await mgr.killAll();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

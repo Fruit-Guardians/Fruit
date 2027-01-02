@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { AdaptiveMaxTokensController, type AdaptiveMaxTokensSummary } from "./adaptive_tokens.js";
-import { adaptChatPayloadForModel } from "./model_profile.js";
+import { adaptChatPayloadForModel, sanitizeCrossFamilyHistoryForModel } from "./model_profile.js";
 import {
   applyObservationMasking,
   applyStickyMaskingForSession,
@@ -268,8 +268,19 @@ export class LocalLlmProxy {
     return this.workerContextTokens.get(workerId) ?? 0;
   }
 
-  getSniperModelCount(): number {
-    return this.sniperModels.length;
+  getSniperModelCount(): number { return this.sniperModels.length; }
+
+  /** 返回 L0 允许用于原地升档的强模型 ID（仅当配置了与主模型不同的强模型时返回） */
+  getEscalationModel(primaryModelId: string, laneIndex = 0): string | undefined {
+    const lane = Math.max(0, Math.floor(laneIndex || 0));
+    const cand = (this.sniperModels.length > 0 ? this.sniperModels[lane % this.sniperModels.length] : this.plannerModel)?.trim();
+    return cand && cand !== primaryModelId.trim() ? cand : undefined;
+  }
+
+  /** 强白名单校验：仅允许经 L0 配置登记的强模型走 plannerBaseUrl/plannerApiKey，严禁 Worker 伪造模型名越权路由 */
+  private isConfiguredStrongModel(modelId: string): boolean {
+    const t = modelId.trim();
+    return Boolean(t && (this.sniperModels.includes(t) || this.plannerModel === t || this.advisorModel === t));
   }
 
   /**
@@ -475,7 +486,7 @@ export class LocalLlmProxy {
     const workerId = authedWorker ? authedWorker.workerId : String(req.headers["x-fruit-worker-id"] ?? "unknown");
     const rawRole = String(req.headers["x-fruit-role"] ?? "executor") as LlmUsageRecord["role"];
     const isCompactionReq = req.headers["x-fruit-compaction"] === "1";
-    const role = (isCompactionReq ? "conclude" : rawRole) as LlmUsageRecord["role"];
+    let role = (isCompactionReq ? "conclude" : rawRole) as LlmUsageRecord["role"];
     const headerChallengeCode = authedWorker
       ? authedWorker.challengeCode
       : String(req.headers["x-fruit-challenge-code"] ?? "").trim();
@@ -486,7 +497,7 @@ export class LocalLlmProxy {
     let declaredTools = new Map<string, DeclaredToolSchema>();
 
     // 必须基于原始 rawRole 判定强推理上游：Sniper 触发原生同会话 Compaction 时同样要走 plannerBaseUrl/plannerApiKey，绝不把强模型名错发给普通上游
-    const isStrongRole = rawRole === "reasoner" || rawRole === "advisor" || rawRole === "sniper";
+    let isStrongRole = rawRole === "reasoner" || rawRole === "advisor" || rawRole === "sniper";
 
     if (rawBody.length > 0 && req.headers["content-type"]?.includes("application/json")) {
       try {
@@ -512,7 +523,12 @@ export class LocalLlmProxy {
           parsed.model = overrideModel;
           modelName = overrideModel;
           modified = true;
+        } else if (!isStrongRole && rawRole === "executor" && this.isConfiguredStrongModel(modelName)) {
+          // L0 受控原地升档（Pi RPC set_model）：严格校验模型属于 L0 白名单，自动切至强模型通道并记入 sniper 遥测
+          isStrongRole = true;
+          if (!isCompactionReq) role = "sniper";
         }
+        if (sanitizeCrossFamilyHistoryForModel(parsed, modelName)) modified = true;
         if (isStream && !parsed.stream_options) {
           parsed.stream_options = { include_usage: true };
           modified = true;
@@ -814,17 +830,11 @@ export class LocalLlmProxy {
           if (sse.preFirstByteIdleTimeout || sse.preFirstByteEmptyStream) {
             const isIdle = sse.preFirstByteIdleTimeout;
             lastStatus = isIdle ? 504 : 502;
-            lastErrorText = JSON.stringify({
-              error: isIdle ? "stream_idle_timeout_before_first_byte" : "empty_upstream_stream_before_first_byte",
-            });
-            if (target.keys === this.apiKeys) {
-              this.keyCursor = (keyIdx + 1) % this.apiKeys.length;
-            }
+            lastErrorText = JSON.stringify({ error: isIdle ? "stream_idle_timeout_before_first_byte" : "empty_upstream_stream_before_first_byte" });
+            if (target.keys === this.apiKeys) this.keyCursor = (keyIdx + 1) % this.apiKeys.length;
             if (attempt < target.attempts - 1) {
-              this.llmHealth.retries += 1;
-              reqRetries += 1;
-              const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];
-              await sleep(backoff);
+              this.llmHealth.retries += 1; reqRetries += 1;
+              await sleep(this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)]);
               if (res.destroyed || res.writableEnded) return;
               continue;
             }
@@ -866,10 +876,8 @@ export class LocalLlmProxy {
 
           const usageVals = capturedUsage ?? { prompt: 0, cached: 0, completion: 0 };
           if (capturedUsage) {
-            this.totalUsage.prompt += usageVals.prompt;
-            this.totalUsage.cached += usageVals.cached;
-            this.totalUsage.completion += usageVals.completion;
-            this.totalUsage.requests += 1;
+            this.totalUsage.prompt += usageVals.prompt; this.totalUsage.cached += usageVals.cached;
+            this.totalUsage.completion += usageVals.completion; this.totalUsage.requests += 1;
           }
 
           // 严格隔离「精确归属 Worker（exactWorker）」与「题目日志归属者（logOwner）」（参见 docs/postmortems/002）：
@@ -879,16 +887,9 @@ export class LocalLlmProxy {
 
           const effectiveChallengeCode = headerChallengeCode || logOwner?.challengeCode;
           if (effectiveChallengeCode && capturedUsage) {
-            const chUsage = this.usageByChallenge.get(effectiveChallengeCode) ?? {
-              prompt: 0,
-              cached: 0,
-              completion: 0,
-              requests: 0,
-            };
-            chUsage.prompt += usageVals.prompt;
-            chUsage.cached += usageVals.cached;
-            chUsage.completion += usageVals.completion;
-            chUsage.requests += 1;
+            const chUsage = this.usageByChallenge.get(effectiveChallengeCode) ?? { prompt: 0, cached: 0, completion: 0, requests: 0 };
+            chUsage.prompt += usageVals.prompt; chUsage.cached += usageVals.cached;
+            chUsage.completion += usageVals.completion; chUsage.requests += 1;
             this.usageByChallenge.set(effectiveChallengeCode, chUsage);
             if (this.usageByChallenge.size > 500) {
               const oldest = this.usageByChallenge.keys().next().value;

@@ -25,6 +25,7 @@
 | [0017](0017-non-destructive-bash-backgrounding.md) | 非破坏性前台转后台 `bash` 执行原语与零轮询结果送达 | Accepted | `src/kernel/bg_jobs.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/pi-extensions/common.ts` |
 | [0018](0018-objective-pass2-artifact-handoff.md) | Pass 2 客观可复用产物指针与交接卡反锚定去内联 | Accepted | `src/kernel/state_store.ts`, `src/kernel/evidence_index.ts`, `src/strategy/conclude.ts`, `src/strategy/team.ts`, `src/strategy/deep.ts` |
 | [0019](0019-reactive-bg-wakeup-model-profiles-and-fork-cache.md) | 后台 `bash` 反应式唤醒、通用推理模型画像、Fork L2 缓存继承与 PTY 控制键 | Accepted | `src/kernel/bg_jobs.ts`, `src/pi-extensions/env-and-scope-guard.ts`, `src/kernel/model_profile.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/pty_tool.ts` |
+| [0020](0020-homomorphic-fork-cache-escalation-and-rewind.md) | 同态 Fork 前缀缓存、L0 受控原地升档与空闲态会话树回溯 | Accepted | `src/pi-extensions/team-tool-schemas.ts`, `src/kernel/model_escalation.ts`, `src/kernel/session_tree.ts`, `src/kernel/pi_runner.ts`, `src/kernel/llm_proxy.ts`, `src/kernel/collab_runtime.ts` |
 
 ---
 

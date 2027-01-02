@@ -14,11 +14,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { buildCgroupScopedLaunch } from "./resource_limits.js";
 
 export interface WorkerIsolationLaunch {
   command: string;
   args: string[];
   isolated: boolean;
+  cgroupIsolated?: boolean;
+  maxMemoryMb?: number;
 }
 
 export interface ProcessKillOptions {
@@ -61,19 +64,34 @@ export function supportsPidNamespace(): boolean {
 }
 
 /**
- * 构造 Worker 启动命令。启用时通过 `unshare --user --map-current-user --pid --fork --mount-proc` 启动，
- * 并附加 `--kill-child`，确保 unshare 父进程异常退出时不会遗留内部 Pi 子进程。
+ * 构造 Worker 启动命令：
+ * 1. 若支持 Linux user+PID namespace，先经 `unshare --user --map-current-user --pid --fork --mount-proc --kill-child` 隔离进程视图；
+ * 2. 若支持 systemd user cgroup v2 scope，再在外层套 `systemd-run --user --scope` 施加物理 `MemoryMax` + `OOMPolicy=continue`，
+ *    确保单个失控子命令 OOM 仅杀该子进程，绝不拖死 Worker、tmux 或 L0 控制面。
  */
 export function buildWorkerIsolationLaunch(
   binary: string,
   args: string[],
   usePidNamespace: boolean,
+  cgroupOpts?: { enabled: boolean; maxMemoryMb: number },
 ): WorkerIsolationLaunch {
-  if (!usePidNamespace) return { command: binary, args, isolated: false };
+  let command = binary;
+  let finalArgs = args;
+  if (usePidNamespace) {
+    command = "unshare";
+    finalArgs = ["--user", "--map-current-user", "--pid", "--fork", "--mount-proc", "--kill-child", binary, ...args];
+  }
+  const cgroupEnabled = Boolean(cgroupOpts?.enabled && cgroupOpts.maxMemoryMb > 0);
+  if (cgroupEnabled) {
+    const wrapped = buildCgroupScopedLaunch(command, finalArgs, { maxMemoryMb: cgroupOpts!.maxMemoryMb });
+    command = wrapped.command;
+    finalArgs = wrapped.args;
+  }
   return {
-    command: "unshare",
-    args: ["--user", "--map-current-user", "--pid", "--fork", "--mount-proc", "--kill-child", binary, ...args],
-    isolated: true,
+    command,
+    args: finalArgs,
+    isolated: usePidNamespace,
+    ...(cgroupEnabled ? { cgroupIsolated: true, maxMemoryMb: cgroupOpts!.maxMemoryMb } : {}),
   };
 }
 

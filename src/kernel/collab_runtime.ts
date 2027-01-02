@@ -25,6 +25,7 @@ import { isFlagGoalComplete } from "./utils.js";
 import { CollabMailbox, formatTeamInboxBlock, type CollabMessageKind, type CollabMessageRecord, type CollabMode } from "./collab_mailbox.js";
 import { SharedTaskBoard, type CollabTaskRecord } from "./collab_tasks.js";
 import { countSafeFileLines, exportWorkerTraceArtifact } from "./evidence_index.js";
+import { captureWorkerBaselineCheckpoint, maybeRewindPollutedIdleWorker, SessionCheckpointTracker } from "./session_tree.js";
 import type { PiRpcWorker } from "./pi_runner.js";
 
 export {
@@ -261,11 +262,13 @@ export class CollabRuntime {
       collabRole: "member" as const,
       collabMode: member.mode,
       ...(member.readOnly ? { readOnly: true } : {}),
+      ...(member.forkHomomorphicTools ? { forkHomomorphicTools: true, ...(this.opts.leadSystemPrompt ? { systemPromptOverride: this.opts.leadSystemPrompt } : {}) } : {}),
+      ...(member.forkSourceCwd ? { forkSourceCwd: member.forkSourceCwd } : {}),
       onCollab: (subPath: string, body: Record<string, unknown>) => this.handleInternalRequest(member.workerId, subPath, body),
       onToolActivity: (toolName: string, action: string) => {
         member.lastAction = action.slice(0, 110);
         this.touchMember(member);
-        if (toolName !== "send_message" && toolName !== "team_tasks") this.mailbox.recordConcreteWork(member.workerId);
+        if (toolName !== "send_message" && toolName !== "team_message" && toolName !== "team_tasks") this.mailbox.recordConcreteWork(member.workerId);
       },
     };
   }
@@ -290,7 +293,18 @@ export class CollabRuntime {
         }
         return;
       }
-      let currentPrompt: string | undefined = promptMessage;
+      let currentPrompt: string | undefined = await maybeRewindPollutedIdleWorker({
+        worker: w, tracker: member.checkpointTracker, lastTurnOutcome: member.lastTurnOutcome, lastReport: member.lastReport,
+        challenge: this.opts.challenge, store: this.opts.store, workerDir: member.workerDir, sessionDir: member.sessionDir,
+        incomingPrompt: promptMessage, resetMaskState: this.opts.resetWorkerMaskState,
+        onRewound: (rw) => {
+          member.sessionFile = rw.newSessionFile ?? member.sessionFile;
+          this.opts.onCollabEventLog?.("session_rewind", {
+            worker_id: member.workerId, entries_kept: rw.entriesKept, entries_discarded: rw.entriesDiscarded,
+            workspace_delta: rw.workspaceDeltaCount ?? 0,
+          });
+        },
+      });
       const recovery = { guardRetries: 0, partialLengthRetries: 0, zeroThinkingRetries: 0 };
       while (currentPrompt !== undefined) {
         const msgToSend = currentPrompt;
@@ -345,6 +359,9 @@ export class CollabRuntime {
             continue;
           }
 
+          if (settlement.turnOutcome === "completed" && member.checkpointTracker) {
+            await captureWorkerBaselineCheckpoint(w, member.checkpointTracker, member.workerDir, "baseline");
+          }
           // 写入规范信箱记录并绑定 message_seq + 真实 turn_outcome + 无损截断指针
           const posted = this.mailbox.postMessage({
             from: member.workerId, to: "lead", kind: "idle_report", content: settlement.inlineReport,
@@ -442,11 +459,7 @@ export class CollabRuntime {
   /** 原子校验容量、预留槽位并注册新成员占位（`spawnMembers` 与 `forkMember` 统一准入点） */
   private admitNewMemberSlot(opts: {
     title: string;
-    mode: CollabMode;
-    tier: "fast" | "sniper";
-    readOnly?: boolean;
-    parentWorkerId?: string;
-    taskId?: string;
+    mode: CollabMode; tier: "fast" | "sniper"; readOnly?: boolean; forkHomomorphicTools?: boolean; parentWorkerId?: string; taskId?: string;
   }): Promise<{ ok: true; member: ManagedTeamMember; seq: number } | { ok: false; error: string }> {
     return this.withCapacityLock(async () => {
       if (this.shuttingDown || this.opts.externalAbortSignal?.aborted) return { ok: false, error: "Runtime is shutting down." };
@@ -493,10 +506,11 @@ export class CollabRuntime {
         const member: ManagedTeamMember = {
           workerId, runtimeWorkerId, title: opts.title, mode: opts.mode, tier: opts.tier,
           ...(opts.readOnly ? { readOnly: true } : {}),
+          ...(opts.forkHomomorphicTools ? { forkHomomorphicTools: true } : {}),
           status: "running", workerDir, sessionDir, parentWorkerId: opts.parentWorkerId,
           currentTaskId: opts.taskId, startedAtMs: now, lastActiveAtMs: now, lastActiveSeq: ++this.activitySeq,
           turns: 0, closeRequested: false, closing: false, closingPromise: null,
-          pendingWakeMessages: [], activeTurnPromise: null,
+          pendingWakeMessages: [], activeTurnPromise: null, checkpointTracker: new SessionCheckpointTracker(),
         };
         this.members.set(workerId, member);
         this.runtimeIdToAlias.set(runtimeWorkerId, workerId);
@@ -661,17 +675,19 @@ export class CollabRuntime {
     if (!sourceSession) return { ok: false, error: `Source '${sourceRaw}' has no persisted session file available to fork.` };
 
     const tier: "fast" | "sniper" = this.opts.pass2ForceSniper || spec.tier === "sniper" ? "sniper" : "fast";
-    const admitted = await this.admitNewMemberSlot({ title, mode: "team", tier, parentWorkerId: sourceId, taskId: spec.task_id });
+    // 自 Lead 派生（或链式派生自 Lead-forked 队友）启用同态前缀契约，保住首轮 90%+ Token-0 KV-Cache
+    const forkHomomorphicTools = sourceId === "lead" || Boolean(this.members.get(sourceId)?.forkHomomorphicTools);
+    const admitted = await this.admitNewMemberSlot({ title, mode: "team", tier, forkHomomorphicTools, parentWorkerId: sourceId, taskId: spec.task_id });
     if (!admitted.ok) return { ok: false, error: admitted.error };
 
     const { member, seq } = admitted;
     const snap = prepareCleanForkSnapshot(sourceSession, path.join(member.workerDir, ".fork-source.jsonl"));
     if (!snap.ok) {
-      member.status = "error";
-      this.usedSpawnQuota = Math.max(0, this.usedSpawnQuota - 1);
-      this.flushPendingWakeQueue();
-      return { ok: false, error: snap.error };
+      member.status = "error"; this.usedSpawnQuota = Math.max(0, this.usedSpawnQuota - 1);
+      this.flushPendingWakeQueue(); return { ok: false, error: snap.error };
     }
+    // 继承最早根源的 `<cwd>`（链式分叉时沿用父成员的 forkSourceCwd，否则取快照头 cwd），确保 messages[0] 逐字节一致
+    member.forkSourceCwd = this.members.get(sourceId)?.forkSourceCwd ?? snap.sourceCwd;
     const parentRuntimeWorkerId =
       sourceId === "lead" ? (this.leadWorker?.workerId ?? this.leadPrincipal) : this.members.get(sourceId)?.runtimeWorkerId;
     const launched = await this.launchAdmittedMember({
@@ -679,7 +695,7 @@ export class CollabRuntime {
       forkFromSessionPath: snap.path, inheritMaskFromWorkerId: parentRuntimeWorkerId, isFork: true,
       initialPrompt: buildForkBranchPrompt({
         workerId: member.workerId, sourceId, mode: "team", workerDir: member.workerDir,
-        title, task, boundaries: spec.boundaries, taskId: member.currentTaskId,
+        title, task, boundaries: spec.boundaries, taskId: member.currentTaskId, forkHomomorphicTools,
       }),
     });
     if (!launched.ok) return { ok: false, error: launched.error };
@@ -829,11 +845,7 @@ export class CollabRuntime {
    * `timeout_ms` 仅供内部反应式调度器传入细粒度心跳检测切片；外部 `team_wait` 工具沿用 `timeout_sec`（5..240s）。
    */
   async waitEvents(opts?: {
-    mode?: "any" | "all";
-    timeout_sec?: number;
-    timeout_ms?: number;
-    worker_ids?: string[];
-    max_chars?: number;
+    mode?: "any" | "all"; timeout_sec?: number; timeout_ms?: number; worker_ids?: string[]; max_chars?: number;
   }): Promise<WaitEventsResponse> {
     const mode = opts?.mode === "all" ? "all" : "any";
     const filterIds = opts?.worker_ids?.length ? new Set(opts.worker_ids) : null;
@@ -844,19 +856,12 @@ export class CollabRuntime {
 
     const finish = (wokeBy: WaitWakeReason) =>
       buildWaitEventsResponse({
-        wokeBy,
-        runningMembers: this.runningMembers(),
-        challengeDir: this.opts.challengeDir,
-        artifactsDir: this.opts.store.artifactsDir,
-        tracePath: this.opts.store.tracePath,
-        getMembers: () => this.listMemberSnapshots(),
-        tasks: this.taskBoard.listTasks(),
-        acceptedFlags: this.opts.store.acceptedFlagCount(),
-        flagCount: this.opts.challenge.flag_count,
-        deadlineMs: this.opts.getDeadlineMs(),
-        maxChars: Math.max(4_000, opts?.max_chars ?? DEFAULT_WAIT_MAX_CHARS),
-        events: this.events,
-        mailbox: this.mailbox,
+        wokeBy, runningMembers: this.runningMembers(), challengeDir: this.opts.challengeDir,
+        artifactsDir: this.opts.store.artifactsDir, tracePath: this.opts.store.tracePath,
+        getMembers: () => this.listMemberSnapshots(), tasks: this.taskBoard.listTasks(),
+        acceptedFlags: this.opts.store.acceptedFlagCount(), flagCount: this.opts.challenge.flag_count,
+        deadlineMs: this.opts.getDeadlineMs(), maxChars: Math.max(4_000, opts?.max_chars ?? DEFAULT_WAIT_MAX_CHARS),
+        events: this.events, mailbox: this.mailbox,
       });
 
     if (isSolved()) return finish("all_flags_captured");
@@ -865,10 +870,9 @@ export class CollabRuntime {
     if (!hasRunningTargets()) return finish(this.hasPendingLeadUpdates() ? "events" : "no_running_workers");
 
     const remMs = Math.max(opts?.timeout_ms !== undefined ? 50 : 2_000, this.opts.getDeadlineMs() - Date.now() - 10_000);
-    const reqMs =
-      opts?.timeout_ms !== undefined
-        ? Math.max(50, Math.min(240_000, opts.timeout_ms))
-        : Math.max(5_000, Math.min(240_000, (opts?.timeout_sec ?? 90) * 1000));
+    const reqMs = opts?.timeout_ms !== undefined
+      ? Math.max(50, Math.min(240_000, opts.timeout_ms))
+      : Math.max(5_000, Math.min(240_000, (opts?.timeout_sec ?? 90) * 1000));
     const wokeReason = await this.events.wait({
       mode, waitMs: Math.min(reqMs, remMs), isSolved, hasRunningTargets,
       hasUnreadLeadMail: () => this.mailbox.hasUnread("lead"),
@@ -878,10 +882,7 @@ export class CollabRuntime {
   }
 
   private async finalizeWorkerCleanup(
-    member: ManagedTeamMember,
-    worker: PiRpcWorker | undefined,
-    timeoutMs: number,
-    manageClosingFlag = true,
+    member: ManagedTeamMember, worker: PiRpcWorker | undefined, timeoutMs: number, manageClosingFlag = true,
   ): Promise<CollabMemberStatus> {
     // 串行化单成员的所有物理清理路径（error 回调 / closeMember / shutdownAll），严禁对同一 Worker 并发双调 cleanupWorker
     if (manageClosingFlag && member.closingPromise) {
@@ -925,11 +926,8 @@ export class CollabRuntime {
       return { ok: true, worker_id: workerId, status: "closed", artifact_path: member.artifactPath, message: `Worker '${workerId}' is already closed.` };
     }
     const wasRunning = member.status === "running";
-    member.closeRequested = true;
-    member.closeReason = reason.slice(0, 120);
-    member.closeError = undefined;
-    member.status = "closing";
-    member.closing = true;
+    member.closeRequested = true; member.closeReason = reason.slice(0, 120);
+    member.closeError = undefined; member.status = "closing"; member.closing = true;
     const deadlineMs = Date.now() + this.closeBudgetMs;
     const remainingMs = () => Math.max(10, deadlineMs - Date.now());
     const doClose = async (): Promise<void> => {
@@ -942,19 +940,15 @@ export class CollabRuntime {
         await this.finalizeWorkerCleanup(member, w, remainingMs(), false);
       } finally {
         this.refreshArtifacts(member);
-        member.closing = false;
-        member.closingPromise = null;
+        member.closing = false; member.closingPromise = null;
         this.opts.onCollabEventLog?.("team_close", {
           worker_id: workerId, reason: member.closeReason, status: member.status,
-          ...(member.closeError ? { close_error: member.closeError } : {}),
-          artifact_path: member.artifactPath ?? null,
+          ...(member.closeError ? { close_error: member.closeError } : {}), artifact_path: member.artifactPath ?? null,
         });
-        this.flushPendingWakeQueue();
-        this.events.notifyAll();
+        this.flushPendingWakeQueue(); this.events.notifyAll();
       }
     };
-    const p = doClose();
-    member.closingPromise = p;
+    const p = doClose(); member.closingPromise = p;
     await p;
     return buildCloseMemberResponse(member, reason, true);
   }

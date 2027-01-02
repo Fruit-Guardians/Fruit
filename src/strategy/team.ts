@@ -296,6 +296,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
   const { challenge: ch, challengeDir, store, preflight, slotId, pass } = ctx;
   const isFlagMode = ch.flag_count > 0;
   const allFlagsCaptured = () => isFlagGoalComplete(store.acceptedFlagCount(), ch.flag_count);
+  const leadSystemPrompt =
+    ctx.leadSystemPromptOverride ?? buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline });
   const runtime = new CollabRuntime({
     challenge: ch,
     challengeDir,
@@ -306,9 +308,11 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
     maxActiveWorkers: ctx.maxActiveWorkers,
     maxWarmWorkers: ctx.maxWarmWorkers,
     pass2ForceSniper: ctx.pass2ForceSniper,
+    leadSystemPrompt,
     externalAbortSignal: ctx.externalAbortSignal,
     getDeadlineMs: ctx.getDeadlineMs,
     getWorkerContextTokens: ctx.getWorkerContextTokens,
+    resetWorkerMaskState: ctx.resetWorkerMaskState,
     spawnWorker: (wid, wOpts) => ctx.spawnWorker(wid, wOpts),
     cleanupWorker: (w) => ctx.cleanupWorker(w),
     onWorkerErrorTag: ctx.onWorkerErrorTag,
@@ -449,6 +453,7 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         ctx.teamLeadTier === "sniper" || (pass === 2 && ctx.pass2ForceSniper) ? "sniper" : "executor";
       let leadToolTicks = 0;
       let lastOutcomeTick = 0;
+      let triggerLeadEscalation: ((reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>) | null = null;
       // 纯客观成果节律基线：仅响应外部验收 Flag 或 Agent 显式登记的 verified finding，不再依赖脆弱的正则里程碑
       let lastOutcomeMark = store.acceptedFlagCount() + recordedFindingsCount;
       const leadWorker = await ctx.spawnWorker(leadId, {
@@ -459,8 +464,8 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
         collabRole: "lead",
         collabMode: "team",
         hasExternalWake: () => runtime.hasPendingLeadUpdates() || pendingLeadTeamSyncNotices.length > 0,
-        systemPromptOverride:
-          ctx.leadSystemPromptOverride ?? buildTeamLeadSystemPrompt(preflight.domain, { offline: ctx.offline }),
+        systemPromptOverride: leadSystemPrompt,
+        onBindEscalation: (fn) => { triggerLeadEscalation = fn; },
         getExtraTeamSync: () => pendingLeadTeamSyncNotices.splice(0),
         getCompactionTeamContext: () =>
           formatRelayTeamRosterBlock(runtime.listMemberSnapshots(), runtime.taskBoard.listTasks()),
@@ -532,6 +537,10 @@ export async function runTeamOrchestrator(ctx: TeamSessionContext): Promise<Team
                     // Ignore archival failure
                   }
                   pendingLeadTeamSyncNotices.push(formatCriticTeamSyncNotice(cRes.briefMarkdown, relArtifact));
+                  // 稀疏 Critic 语义判定需要第二视角破局时，在原 Lead 会话原地授予有界强模型/深思考窗口（不启新进程、不丢上下文）
+                  if (triggerLeadEscalation && !passAbortController.signal.aborted && !allFlagsCaptured()) {
+                    void triggerLeadEscalation("critic_needs_second_opinion");
+                  }
                   ctx.recordEvent("INFO", ch.unique_code, "team:critic_brief", "team", {
                     pass,
                     action: "critic_brief",

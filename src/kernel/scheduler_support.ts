@@ -97,6 +97,10 @@ export interface SpawnWorkerOpts {
   collabRole?: "lead" | "member";
   collabMode?: "team" | "clean";
   readOnly?: boolean;
+  /** Lead 同态分叉标记：保持与 Lead 字节级一致的静态工具 Schema 以继承 Token-0 KV-Cache（Depth=1 仍物理锁死） */
+  forkHomomorphicTools?: boolean;
+  /** 分叉源会话头 `<cwd>`（用于同态保缓存，绝不改变工具实际隔离 cwd） */
+  forkSourceCwd?: string;
   onCollab?: (subPath: string, body: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onToolActivity?: (toolName: string, action: string) => void;
   maxTurns?: number;
@@ -108,6 +112,8 @@ export interface SpawnWorkerOpts {
   getExtraTeamSync?: () => string[];
   /** 可选：为同会话压缩重注当前活跃团队池与共享任务板快照（仅 Lead 传入） */
   getCompactionTeamContext?: () => string;
+  /** 可选：接收 L0 绑定的受控原地升档触发器（供 Lead 在稀疏 Critic 判停滞时触发有界升档，不暴露给 Worker 模型） */
+  onBindEscalation?: (trigger: (reason: "critic_needs_second_opinion" | "manual_lead") => Promise<boolean>) => void;
 }
 
 export interface TaskSessionSharedRegistries {
