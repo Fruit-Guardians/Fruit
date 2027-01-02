@@ -42,7 +42,9 @@ import { KernelWatchdog } from "../src/kernel/watchdog.js";
 import { buildStage1InitialPrompt, buildWaveExplorerPrompt } from "../src/kernel/wave_context.js";
 import flagSniffer from "../src/pi-extensions/flag-sniffer.js";
 import subagentDelegate from "../src/pi-extensions/subagent-delegate.js";
-import { buildStaticSystemPrompt } from "../src/strategy/pacing.js";
+import { buildMissionSystemPrompt, buildMissionTeamLeadSystemPrompt } from "../src/strategy/mission_prompt.js";
+import { buildStaticSystemPrompt, buildTeamLeadSystemPrompt } from "../src/strategy/pacing.js";
+import { buildTeamLeadInitialPrompt } from "../src/strategy/team.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockTSecServer } from "./mock-arena/server.js";
 
@@ -108,10 +110,65 @@ test("Phase 0 contract: default System Prompt is domain-neutral & identical acro
     const prompt = buildStaticSystemPrompt(domain);
     assert.equal(sha16(prompt), neutralHash, `Default prompt must be domain-neutral and cache-identical for domain=${domain}`);
     assert.ok(!prompt.includes("\n---\n"), `Default prompt for ${domain} must NOT force-inject a guessed domain SOP`);
-    assert.match(prompt, /Optional domain playbooks \(read on demand only if helpful\):/);
+    assert.match(prompt, /<role>[\s\S]*<\/role>/);
+    assert.match(prompt, /<operating_principles>[\s\S]*<\/operating_principles>/);
+    assert.match(prompt, /<boundaries>[\s\S]*<\/boundaries>/);
+    assert.match(prompt, /<skills>[\s\S]*Domain methodology guides[\s\S]*<\/skills>/);
+    assert.doesNotMatch(prompt, /<collaboration>/, "Base worker prompt must not include Lead collaboration section");
+    assert.match(prompt, /bash\(background=true\)/, "System prompt must explicitly document bash(background=true) because Pi skips extension toolGuidelines under --system-prompt");
+    assert.match(prompt, /\[BG JOB WAKEUP\]/);
     assert.match(prompt, /\.\.\/\.\.\/ro\//, "System prompt must use exact ../../ro/ relative path from workers/<wid>/");
     assert.equal(prompt.includes(" ../ro/"), false, "System prompt must not emit broken ../ro/ path");
     assert.ok(!/\b20\d{2}-\d{2}-\d{2}T/.test(prompt), `${domain} prompt must not embed ISO timestamps`);
+  }
+
+  // Team Lead & Mission prompts preserve semantic sections, single-source collaboration rules, offline placement, and real-world neutrality
+  const benchLead = buildTeamLeadSystemPrompt("general", { offline: true });
+  assert.match(benchLead, /<collaboration>[\s\S]*<\/collaboration>/);
+  assert.match(benchLead, /<boundaries>[\s\S]*OFFLINE SANDBOX MODE[\s\S]*<\/boundaries>/);
+  assert.match(benchLead, /bash\(background=true\)/);
+
+  const missionBase = buildMissionSystemPrompt("general", { offline: true });
+  const missionLead = buildMissionTeamLeadSystemPrompt("general", { offline: true });
+  for (const mp of [missionBase, missionLead]) {
+    assert.match(mp, /<role>[\s\S]*<\/role>/);
+    assert.match(mp, /<operating_principles>[\s\S]*non-destructive[\s\S]*<\/operating_principles>/i);
+    assert.match(mp, /<boundaries>[\s\S]*OFFLINE SANDBOX MODE[\s\S]*<\/boundaries>/);
+    assert.match(mp, /<skills>[\s\S]*Domain methodology guides[\s\S]*<\/skills>/);
+    assert.match(mp, /bash\(background=true\)/);
+    assert.doesNotMatch(mp, /\bsubmit_flag\b|TSecBench|\bflag_count\b/i, "Mission system prompts must remain free of CTF/benchmark coupling");
+  }
+  assert.doesNotMatch(missionBase, /<collaboration>/);
+  assert.match(missionLead, /<collaboration>[\s\S]*<\/collaboration>/);
+
+  // Lead initial user prompt must NOT duplicate the static Team Lead Operating Model already defined in <collaboration>
+  const tmpLead = makeTempDir("fruit-p0-lead-dedup-");
+  try {
+    const ch: Challenge = {
+      unique_code: "demo-dedup",
+      name: "Demo Dedup",
+      description: "Test",
+      flag_count: 1,
+      correct_flag_count: 0,
+      is_completed: false,
+    };
+    const store = new ChallengeStateStore(tmpLead, ch);
+    store.registerContainerEpoch(["10.0.0.10:8080"], false);
+    const { prompt: leadInit } = buildTeamLeadInitialPrompt({
+      challenge: ch,
+      challengeDir: tmpLead,
+      store,
+      preflight: { domain: "general", briefing: "Targets: 10.0.0.10:8080", downloadedFiles: [], reconSummary: "" },
+      workerDir: path.join(tmpLead, "workers", "lead"),
+      pass: 1,
+      segment: 0,
+      maxActiveWorkers: 3,
+      maxWarmWorkers: 5,
+      isContextResetRelay: false,
+    });
+    assert.doesNotMatch(leadInit, /Team Lead Operating Model/i, "Lead initial prompt must not duplicate static System Prompt collaboration rules");
+  } finally {
+    fs.rmSync(tmpLead, { recursive: true, force: true });
   }
 
   // Explicit operator override (`injectDomainSop: true`) still injects the requested SOP deterministically

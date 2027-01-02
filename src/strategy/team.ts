@@ -83,10 +83,10 @@ export interface TeamLeadPromptOptions {
 }
 
 /**
- * 组装全能型 Pi Lead 的初始提示词：
- * - Pass 1 首段：客观预检 + 工作区文件索引 + Collab V2 全能团队协作契约；
+ * 组装全能型 Pi Lead 的初始提示词（单一事实源原则：静态行为与协作规约仅存于 System Prompt，此处仅承载客观任务上下文）：
+ * - Pass 1 首段：客观预检简报 + 工作区文件索引；
  * - Pass 2 首段：纯净视角重置，刻意剥离 Pass 1 主观假设与死胡同叙事，仅提供客观已验账本、当前 Epoch 基建与可选 `artifacts/` 指针；
- * - 650k 上下文接力段：挂载精炼已确认事实快照与上一段轨迹指针实现无损续航。
+ * - 650k 上下文接力段：挂载精炼已确认事实快照、在途队友池/任务板与上一段轨迹指针实现无损续航。
  */
 export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
   prompt: string;
@@ -276,23 +276,14 @@ export function buildTeamLeadInitialPrompt(opts: TeamLeadPromptOptions): {
     }
   }
 
+  // 团队协作行为规约已由静态 System Prompt `<collaboration>` 单处承载，此处不再重复灌入 ~350 tokens 规则段
   lines.push(
     "",
     fileIndex,
     "",
-    "## Team Lead Operating Model (Collab V2)",
     isOpenAssessment
-      ? "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `record_finding`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`)."
-      : "- You have FULL direct execution tools (`bash`, `read`, `write`, `edit`, `grep`, `find`, `pty`, `codemode`, `submit_flag`) AND persistent Team Orchestration tools (`team_spawn`, `team_fork`, `team_message`, `team_wait`, `team_close`, `team_tasks`).",
-    "- **Work directly when a task is single-threaded and fast**: do initial recon, inspect key source files, or verify a direct lead yourself with zero telephone-game overhead.",
-    "- **Fork warm context after baseline/breakthroughs (`team_fork(source='self', ...)`)**: once you have mapped the target or achieved a key breakthrough (auth, admin, WAF bypass, sink), prefer `team_fork` (single object or batch `branches: [...]`) to branch `'team'` teammates that inherit your completed context directly (zero cold-start re-recon, shared `team_message(to='all')` broadcasts work cleanly).",
-    "- **Orthogonal batch fan-out (`team_spawn`)**: for initial multi-module codebase/log/config audits (`mode='clean', read_only=true`, strictly `read/grep/find/ls + send_message`), or when stuck and needing a fresh-eyes challenger without prior assumptions (`mode='clean'`), fan out in one `team_spawn` call with explicit non-overlapping `boundaries`. **Shared-target discipline**: when a live target has rate limits (429) or shared mutable state (passwords/sessions), designate 1 active traffic/mutation owner at a time while peers do local analysis or read-only checks.",
-    "- **Reactive auto-wake (no polling loops)**: after spawning/forking teammates, either work on your own orthogonal slice (unread messages arrive automatically as `<team_inbox>` on tool results) or simply finish your turn — do NOT poll `team_wait` in empty loops; the runtime automatically wakes you on the first arrival (report, message, error, or genuine stall) while healthy siblings keep running.",
-    "- **Incremental Verify-Before-Trust & warm reuse**: as each branch returns its 4-anchor report (`Verdict`, `Exact Anchors`, `Artifacts`, `Unresolved / Next`), spot-check cited `path:start-end` slices or commands directly with 1–2 tool calls before accepting or discarding them while remaining siblings keep running. Follow up on the SAME warm `idle` teammate via `team_message`, or retire it with `team_close`.",
-    "- **Shared DAG task board (`team_tasks`)**: track multi-part work and `blocked_by` dependencies; mark independent batch tasks `claimable=true` only when teammates should self-claim the next unblocked item automatically.",
-    isOpenAssessment
-      ? "- **First-hand verification**: record every empirically verified finding via `record_finding(...)` with concrete evidence; if no vulnerability exists, conclude honestly."
-      : "- **External acceptance authority**: verify and submit every candidate flag via `submit_flag` immediately.",
+      ? "Begin the authorized security assessment from the targets and files above."
+      : "Begin investigation from the targets and files above.",
   );
 
   return { prompt: lines.join("\n"), isolatePeerWorkers: isCleanReset };

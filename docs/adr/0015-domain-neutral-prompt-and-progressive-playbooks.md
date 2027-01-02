@@ -19,7 +19,7 @@
 
 1. **中性通用 System Prompt + 渐进披露 `skills/` 参考卡片（Progressive Disclosure）**：
    - `buildStaticSystemPrompt` / `buildTeamLeadSystemPrompt` / `buildMissionSystemPrompt` / `buildMissionTeamLeadSystemPrompt` 默认保持**领域中性**，不再由正则猜测强灌单张 SOP；
-   - 在静态 System Prompt 末尾附带 1 行静态索引（`Optional domain playbooks (read on demand only if helpful): <skillsDir>/{...}.md`），并在 `scope_cross_run.ts` 的只读白名单中放行 `skills/` 读取（同时继续严禁写入）；
+   - 在静态 System Prompt 末尾附带静态 `<skills>` 渐进披露索引（由各 `skills/*.md` 顶部 YAML frontmatter 自动生成每卡 1 行场景引导与真实路径），并在 `scope_cross_run.ts` 的只读白名单中放行 `skills/` 读取（同时继续严禁写入）；
    - 仅当人类操作者显式指定领域（如 `mission --domain <non-general>` 传入 `injectDomainSop: true`）时，才主动注入对应 SOP 卡片；
    - 额外收益：同一运行内跨不同题型/目标的 System Prompt 前缀完全一致，进一步提升跨任务 Prefix Cache 复用潜力。
 2. **工具通告严格按物理现实而非正则猜桶（`capabilities.ts`）**：
@@ -31,7 +31,7 @@
 ## 放弃的备选（Alternatives Considered）
 
 1. **继续给 `inferDomain()` 叠更复杂的多层正则规则**：仍无法覆盖真实世界多域复合目标，且正则误判仍会毒化全程 System Prompt；放弃。
-2. **直接把全部 7 张 `skills/*.md` 全部拼进 System Prompt**：浪费 ~9KB 固定输入 Token 且引入大量无关噪声；放弃，改为按需渐进披露。
+2. **直接把全部 `skills/*.md` 全部拼进 System Prompt**：浪费固定输入 Token 且引入大量无关噪声；放弃，改为按需渐进披露。
 
 ## 后果与演进边界（Consequences）
 
