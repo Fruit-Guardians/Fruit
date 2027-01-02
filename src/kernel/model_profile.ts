@@ -44,6 +44,7 @@ const VALID_THINKING_FORMATS = new Set<string>([
 
 export interface ModelCompatConfig {
   thinkingFormat?: PiThinkingFormat;
+  maxTokensField?: "max_tokens" | "max_completion_tokens";
   requiresReasoningContentOnAssistantMessages?: boolean;
   supportsReasoningEffort?: boolean;
   supportsDeveloperRole: false;
@@ -67,6 +68,9 @@ function parseOptionalBool(raw?: string): boolean | undefined {
 function detectFamilyReasoningProfile(modelId: string): ModelReasoningProfile {
   const m = modelId.trim().toLowerCase();
   const baseCompat = {
+    maxTokensField: "max_tokens" as const,
+    requiresReasoningContentOnAssistantMessages: false,
+    supportsReasoningEffort: false,
     supportsDeveloperRole: false as const,
     supportsStore: false as const,
     supportsMidConvoSystemMessages: false as const,
@@ -77,9 +81,10 @@ function detectFamilyReasoningProfile(modelId: string): ModelReasoningProfile {
       reasoning: true,
       defaultThinkingLevel: "high",
       compat: {
+        ...baseCompat,
         thinkingFormat: "deepseek",
         requiresReasoningContentOnAssistantMessages: true,
-        ...baseCompat,
+        supportsReasoningEffort: false,
       },
     };
   }
@@ -94,10 +99,10 @@ function detectFamilyReasoningProfile(modelId: string): ModelReasoningProfile {
       reasoning: true,
       defaultThinkingLevel: "high",
       compat: {
+        ...baseCompat,
         thinkingFormat: "qwen",
         requiresReasoningContentOnAssistantMessages: true,
         supportsReasoningEffort: true,
-        ...baseCompat,
       },
     };
   }
@@ -108,10 +113,10 @@ function detectFamilyReasoningProfile(modelId: string): ModelReasoningProfile {
       reasoning: true,
       defaultThinkingLevel: "high",
       compat: {
+        ...baseCompat,
         thinkingFormat: "zai",
         requiresReasoningContentOnAssistantMessages: true,
         supportsReasoningEffort: true,
-        ...baseCompat,
       },
     };
   }
@@ -122,27 +127,41 @@ function detectFamilyReasoningProfile(modelId: string): ModelReasoningProfile {
       reasoning: true,
       defaultThinkingLevel: "high",
       compat: {
+        ...baseCompat,
         thinkingFormat: "openai",
         requiresReasoningContentOnAssistantMessages: true,
         supportsReasoningEffort: true,
-        ...baseCompat,
       },
     };
   }
 
-  // OpenAI 推理系（o1/o3/o4、gpt-5/6、codex）、Claude 3.7+/4+、Gemini 2.5+/3+/4+ 与显式 thinking/reasoner 命名模型
+  // OpenAI 推理系（o1/o3/o4、gpt-5/6、codex）：强制使用 max_completion_tokens 且绝不向 assistant 历史注入 reasoning_content
+  if (/(?:^|[/-])(?:o1|o3|o4)(?:\b|[-_.])|gpt[-_.]?[56]|codex/.test(m)) {
+    return {
+      reasoning: true,
+      defaultThinkingLevel: "high",
+      compat: {
+        ...baseCompat,
+        thinkingFormat: "openai",
+        maxTokensField: "max_completion_tokens",
+        requiresReasoningContentOnAssistantMessages: false,
+        supportsReasoningEffort: true,
+      },
+    };
+  }
+
+  // Claude 3.7+/4+、Gemini 2.5+/3+/4+ 与显式 thinking/reasoner 命名模型
   if (
-    /(?:^|[/-])(?:o1|o3|o4)(?:\b|[-_.])|gpt[-_.]?[56]|codex|claude-(?:3[.-]7|4|sonnet-4|opus-4)|gemini-(?:2\.5|3|4)|(?:^|[-_/])(?:thinking|reasoner)(?:\b|[-_.])/.test(
-      m,
-    )
+    /claude-(?:3[.-]7|4|sonnet-4|opus-4)|gemini-(?:2\.5|3|4)|(?:^|[-_/])(?:thinking|reasoner)(?:\b|[-_.])/.test(m)
   ) {
     return {
       reasoning: true,
       defaultThinkingLevel: "high",
       compat: {
-        thinkingFormat: "openai",
-        supportsReasoningEffort: true,
         ...baseCompat,
+        thinkingFormat: "openai",
+        requiresReasoningContentOnAssistantMessages: false,
+        supportsReasoningEffort: true,
       },
     };
   }
@@ -166,6 +185,9 @@ export function resolveModelReasoningProfile(
   const explicitNonOffLevel = VALID_THINKING_LEVELS.has(rawLevel) && rawLevel !== "off";
 
   const baseCompat = {
+    maxTokensField: "max_tokens" as const,
+    requiresReasoningContentOnAssistantMessages: false,
+    supportsReasoningEffort: false,
     supportsDeveloperRole: false as const,
     supportsStore: false as const,
     supportsMidConvoSystemMessages: false as const,
@@ -183,12 +205,9 @@ export function resolveModelReasoningProfile(
   const compat: ModelCompatConfig = { ...detected.compat };
   if (explicitFormat) {
     compat.thinkingFormat = explicitFormat;
-    if (explicitFormat === "deepseek" || explicitFormat === "qwen" || explicitFormat === "zai") {
-      compat.requiresReasoningContentOnAssistantMessages = true;
-    }
-    if (explicitFormat !== "deepseek" && explicitFormat !== "qwen-chat-template") {
-      compat.supportsReasoningEffort = true;
-    }
+    compat.requiresReasoningContentOnAssistantMessages =
+      explicitFormat === "deepseek" || explicitFormat === "qwen" || explicitFormat === "zai";
+    compat.supportsReasoningEffort = explicitFormat !== "deepseek" && explicitFormat !== "qwen-chat-template";
   } else if (!detected.reasoning) {
     // 未知/自定义模型通过环境变量显式开启推理时，默认采用标准 OpenAI `reasoning_effort`
     compat.thinkingFormat = "openai";
@@ -239,8 +258,27 @@ export function adaptChatPayloadForModel(
   const sameFamily =
     source !== undefined &&
     source.reasoning === target.reasoning &&
-    source.compat.thinkingFormat === target.compat.thinkingFormat;
+    source.compat.thinkingFormat === target.compat.thinkingFormat &&
+    source.compat.maxTokensField === target.compat.maxTokensField &&
+    source.compat.requiresReasoningContentOnAssistantMessages === target.compat.requiresReasoningContentOnAssistantMessages;
   if (sameFamily) return parsed;
+
+  // 跨模型族故障转移时同步适配 max_tokens <-> max_completion_tokens 字段并清理不兼容的历史 reasoning_content
+  const wantField = target.compat.maxTokensField ?? "max_tokens";
+  if (wantField === "max_completion_tokens" && parsed.max_tokens !== undefined) {
+    if (parsed.max_completion_tokens === undefined) parsed.max_completion_tokens = parsed.max_tokens;
+    delete parsed.max_tokens;
+  } else if (wantField === "max_tokens" && parsed.max_completion_tokens !== undefined) {
+    if (parsed.max_tokens === undefined) parsed.max_tokens = parsed.max_completion_tokens;
+    delete parsed.max_completion_tokens;
+  }
+  if (!target.compat.requiresReasoningContentOnAssistantMessages && Array.isArray(parsed.messages)) {
+    for (const m of parsed.messages) {
+      if (m && typeof m === "object" && (m as Record<string, unknown>).role === "assistant") {
+        delete (m as Record<string, unknown>).reasoning_content;
+      }
+    }
+  }
 
   const hadThinking =
     parsed.thinking !== undefined ||
@@ -324,7 +362,8 @@ export function writeIsolatedModelsJson(
 
   const modelsConfig = {
     providers: {
-      deepseek: {
+      // 中性 provider 名称（配合显式 compat 字段），彻底消除 Pi `detectCompat(provider==="deepseek")` 对 OpenAI/Claude/Gemini 的强行覆盖
+      "fruit-proxy": {
         baseUrl: `http://127.0.0.1:${proxyPort}/v1`,
         api: "openai-completions",
         apiKey: proxyAuthToken || "local-proxy",

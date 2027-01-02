@@ -473,10 +473,9 @@ export class LocalLlmProxy {
     const rawBody = await readRequestBody(req);
     if (res.destroyed || res.writableEnded) return;
     const workerId = authedWorker ? authedWorker.workerId : String(req.headers["x-fruit-worker-id"] ?? "unknown");
+    const rawRole = String(req.headers["x-fruit-role"] ?? "executor") as LlmUsageRecord["role"];
     const isCompactionReq = req.headers["x-fruit-compaction"] === "1";
-    const role = (isCompactionReq
-      ? "conclude"
-      : String(req.headers["x-fruit-role"] ?? "executor")) as LlmUsageRecord["role"];
+    const role = (isCompactionReq ? "conclude" : rawRole) as LlmUsageRecord["role"];
     const headerChallengeCode = authedWorker
       ? authedWorker.challengeCode
       : String(req.headers["x-fruit-challenge-code"] ?? "").trim();
@@ -486,7 +485,8 @@ export class LocalLlmProxy {
     let isStream = false;
     let declaredTools = new Map<string, DeclaredToolSchema>();
 
-    const isStrongRole = role === "reasoner" || role === "advisor" || role === "sniper";
+    // 必须基于原始 rawRole 判定强推理上游：Sniper 触发原生同会话 Compaction 时同样要走 plannerBaseUrl/plannerApiKey，绝不把强模型名错发给普通上游
+    const isStrongRole = rawRole === "reasoner" || rawRole === "advisor" || rawRole === "sniper";
 
     if (rawBody.length > 0 && req.headers["content-type"]?.includes("application/json")) {
       try {
@@ -501,11 +501,11 @@ export class LocalLlmProxy {
             ? this.sniperModels[laneIdx % this.sniperModels.length]
             : undefined;
         const overrideModel =
-          role === "advisor"
+          rawRole === "advisor"
             ? this.advisorModel
-            : role === "sniper"
+            : rawRole === "sniper"
               ? sniperModelForLane
-              : role === "reasoner"
+              : rawRole === "reasoner"
                 ? this.plannerModel
                 : undefined;
         if (overrideModel) {
@@ -627,17 +627,24 @@ export class LocalLlmProxy {
         }
       }
 
-      // 双向自适应 max_tokens：自动放宽推理模型天花板、按剩余窗口夹紧，并遵守该上游已学习的硬顶
+      // 双向自适应 max_tokens：自动放宽推理模型天花板、按剩余窗口夹紧，并遵守该上游已学习的硬顶；
+      // Compaction 请求体已由 Pi 预折叠，必须传 knownPromptTokens=0 避免用压缩前满窗 token 数把摘要 max_tokens 压死到 1024
       const adaptivePrep = this.adaptiveTokens.applyToTargetBody(targetBody, {
         baseUrl: target.baseUrl,
         model: effectiveModel,
-        knownPromptTokens: this.workerContextTokens.get(workerId) ?? 0,
+        knownPromptTokens: isCompactionReq ? 0 : (this.workerContextTokens.get(workerId) ?? 0),
         isJson: isJsonReq,
       });
       targetBody = adaptivePrep.body;
       let sentMaxTokens = adaptivePrep.sentMaxTokens;
       const maxTokensField = adaptivePrep.field;
       let adaptiveClamps = 0;
+      let timeoutRetries = 0;
+      // 强推理角色（sniper/reasoner/advisor）首字节隐藏思考耗时更长，生产默认超时（>=60s）自动放宽至 240s 且首字节超时最多重试 1 次（防 4x 放大空耗 8 分钟）
+      const effectiveHeadersTimeoutMs =
+        isStrongRole && this.upstreamHeadersTimeoutMs >= 60_000
+          ? Math.max(this.upstreamHeadersTimeoutMs, 240_000)
+          : this.upstreamHeadersTimeoutMs;
 
       for (let attempt = 0; attempt < target.attempts; attempt++) {
         if (res.destroyed || res.writableEnded) return;
@@ -658,7 +665,11 @@ export class LocalLlmProxy {
           if (!res.writableEnded) headersAbort.abort();
         };
         res.once("close", onClientClose);
-        const headersTimer = setTimeout(() => headersAbort.abort(), this.upstreamHeadersTimeoutMs);
+        let headersTimedOut = false;
+        const headersTimer = setTimeout(() => {
+          headersTimedOut = true;
+          headersAbort.abort();
+        }, effectiveHeadersTimeoutMs);
         headersTimer.unref();
         try {
           upstreamRes = await fetch(targetUrl, {
@@ -674,7 +685,9 @@ export class LocalLlmProxy {
           if (res.destroyed || res.writableEnded) return;
           lastStatus = 502;
           lastErrorText = JSON.stringify({ error: err instanceof Error ? err.message : String(err) });
-          if (attempt < target.attempts - 1) {
+          const allowTimeoutRetry = !headersTimedOut || this.upstreamHeadersTimeoutMs < 60_000 || timeoutRetries < 1;
+          if (headersTimedOut) timeoutRetries += 1;
+          if (attempt < target.attempts - 1 && allowTimeoutRetry) {
             this.llmHealth.retries += 1;
             reqRetries += 1;
             const backoff = this.retryBackoffMs[Math.min(attempt, this.retryBackoffMs.length - 1)];

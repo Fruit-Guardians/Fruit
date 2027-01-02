@@ -368,15 +368,13 @@ export default function registerPtyTool(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const p = params as PtyActionParams;
       const targetSocket = p.scope === "shared" ? sharedSocket : workerSocket;
-      // 同步应用洁净室与离线代理环境变量，避免交互式 PTY 会话绕过 --offline 约束；
-      // `scope="shared"` 属于整题共享生命周期：剥离单 Worker 的 `FRUIT_PROCESS_TAG` 并在 `challengeDir` 启动，
-      // 确保单 Worker 退出回收脱管子进程时绝不误杀跨波次共享隧道。
+      // `scope="shared"` 属于整题共享生命周期：剥离单 Worker 的 `FRUIT_PROCESS_TAG` 避免单 Worker 退出误杀共享隧道，
+      // 但保持 cwd = ctx.cwd（workerDir），使 `../../ro/...`、`./poc.py` 与 `env-and-scope-guard` 的 `simCwd` 完全对齐。
       const ptyEnv = buildWorkerCommandEnv(process.env, cfg);
       if (p.scope === "shared") {
         delete ptyEnv.FRUIT_PROCESS_TAG;
       }
-      const ptyCwd = p.scope === "shared" && cfg?.challengeDir ? cfg.challengeDir : ctx.cwd;
-      const output = await executePtyAction(targetSocket, ptyCwd, p, ptyEnv);
+      const output = await executePtyAction(targetSocket, ctx.cwd, p, ptyEnv);
       return {
         content: [{ type: "text", text: output }],
         details: { session: p.session ?? "", scope: p.scope ?? "worker", action: p.action },

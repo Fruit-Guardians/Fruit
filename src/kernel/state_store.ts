@@ -689,7 +689,7 @@ export class ChallengeStateStore {
       relation?: string;
       author?: string;
     },
-  ): { node: PinwhyNode; downgraded: boolean } {
+  ): { node: PinwhyNode; downgraded: boolean; downgradedReason?: string } {
     const author = input.author ?? "kernel";
     const clean = sanitizeBoardWrite({ ...input, author }, this.challengeDir);
     const accepted = this.acceptedFlagCount();
@@ -724,7 +724,11 @@ export class ChallengeStateStore {
     if (clean.downgraded) {
       this.downgradedNodeCount += 1;
     }
-    return { node: res.node, downgraded: clean.downgraded };
+    return {
+      node: res.node,
+      downgraded: clean.downgraded,
+      ...(clean.downgradedReason ? { downgradedReason: clean.downgradedReason } : {}),
+    };
   }
 
   /**

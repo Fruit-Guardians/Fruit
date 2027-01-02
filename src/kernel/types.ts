@@ -324,7 +324,7 @@ export interface PreflightResult {
   downloadedFiles: string[];
 }
 
-export type FailureClass = "access_denied" | "unmet_precondition" | "no_observable_effect" | "input_rejected";
+export type FailureClass = "access_denied" | "unmet_precondition" | "no_observable_effect" | "input_rejected" | "verified_mitigated";
 
 export interface ConcludeReport {
   confirmed_facts: Array<{ title: string; detail: string; evidence_artifact: string }>;

@@ -26,25 +26,40 @@ function resolveChallengeRoot(challengeDir: string): string {
 }
 
 /**
- * 校验路径严格落在 `challengeDir` 内且绝不进入 `.control/`（含 workerToken 凭据）。
+ * 校验路径严格落在 `challengeDir` 内且绝不进入 `.control/`（含 workerToken 凭据）：
+ * 同时兼容 `baseDir`（如 `workers/<wid>/` 下的 `../../ro/...` 或 `poc.py`）与 `challengeDir` 相对路径，消除双向基准错位。
  */
 export function resolveSafeChallengePath(
   challengeDir: string,
   relOrAbsPath: string,
+  baseDir?: string,
 ): { absPath: string; relPath: string } | null {
   const root = resolveChallengeRoot(challengeDir);
   const cleaned = (relOrAbsPath || ".").trim() || ".";
-  const lexical = path.isAbsolute(cleaned) ? path.resolve(cleaned) : path.resolve(root, cleaned);
-  let real: string;
-  try {
-    real = fs.realpathSync(lexical);
-  } catch {
-    return null;
+  const candidates: string[] = [];
+  if (path.isAbsolute(cleaned)) {
+    candidates.push(path.resolve(cleaned));
+  } else {
+    if (baseDir) candidates.push(path.resolve(baseDir, cleaned));
+    candidates.push(path.resolve(root, cleaned));
+    // 兼容未传 baseDir 时来自 workers/<wid>/ 视角的 `../../ro/...` / `../../artifacts/...` 路径
+    if (cleaned.startsWith("../../") && cleaned.length > 6) {
+      candidates.push(path.resolve(root, cleaned.slice(6)));
+    }
   }
-  if (real !== root && !real.startsWith(root + path.sep)) return null;
-  const rel = path.relative(root, real) || ".";
-  if (rel === ".control" || rel.startsWith(`.control${path.sep}`)) return null;
-  return { absPath: real, relPath: rel };
+  for (const lexical of candidates) {
+    let real: string;
+    try {
+      real = fs.realpathSync(lexical);
+    } catch {
+      continue;
+    }
+    if (real !== root && !real.startsWith(root + path.sep)) continue;
+    const rel = path.relative(root, real) || ".";
+    if (rel === ".control" || rel.startsWith(`.control${path.sep}`)) continue;
+    return { absPath: real, relPath: rel };
+  }
+  return null;
 }
 
 /**
@@ -66,10 +81,16 @@ export function exportWorkerTraceArtifact(opts: {
     const fileName = `exec_${safeLabel}_${safeWid}.md`;
     const fullPath = path.join(opts.artifactsDir, fileName);
 
-    const entries: string[] = [];
+    // 头尾保留策略（Head 12KB + Rolling Tail 64KB）：既保留开局侦察上下文，也确保第 30~200 轮的关键利用突破绝不被截断丢失
+    const headEntries: string[] = [];
+    const tailEntries: string[] = [];
     let toolCalls = 0;
-    let totalBytes = 0;
-    const MAX_ARCHIVE_BYTES = 48_000;
+    let headBytes = 0;
+    let tailBytes = 0;
+    let omittedBlocks = 0;
+    let headFull = false;
+    const HEAD_CAP_BYTES = 12_000;
+    const TAIL_CAP_BYTES = 64_000;
 
     scanJsonlFile<Record<string, unknown>>(
       opts.tracePath,
@@ -107,16 +128,32 @@ export function exportWorkerTraceArtifact(opts: {
           }
         }
         if (block) {
-          if (totalBytes + block.length > MAX_ARCHIVE_BYTES) {
-            entries.push("_(truncated older/excess output at 48KB archive cap; see raw trace.jsonl if needed)_");
-            return false;
+          if (!headFull && headBytes + block.length <= HEAD_CAP_BYTES) {
+            headEntries.push(block);
+            headBytes += block.length;
+          } else {
+            headFull = true;
+            tailEntries.push(block);
+            tailBytes += block.length;
+            while (tailBytes > TAIL_CAP_BYTES && tailEntries.length > 1) {
+              const dropped = tailEntries.shift()!;
+              tailBytes -= dropped.length;
+              omittedBlocks += 1;
+            }
           }
-          entries.push(block);
-          totalBytes += block.length;
         }
       },
       { preFilter: (raw) => raw.includes(opts.workerId), followSymlinks: true },
     );
+
+    const entries =
+      omittedBlocks > 0
+        ? [
+            ...headEntries,
+            `_(omitted ${omittedBlocks} middle trace block(s); showing head 12KB + latest 64KB of ${toolCalls} total tool calls)_`,
+            ...tailEntries,
+          ]
+        : [...headEntries, ...tailEntries];
 
     const doc = [
       `# Execution Record: ${opts.workerId} (${opts.label})`,
@@ -239,9 +276,23 @@ function formatMeta(absPath: string): string {
   return lines >= 0 ? `${kb}, ${lines}L` : kb;
 }
 
-function walkRelFiles(rootDir: string, subDir: string, maxFiles: number, depthLimit = 3): string[] {
+const SECURITY_RELEVANT_DOTFILES = new Set([
+  ".github",
+  ".gitlab-ci.yml",
+  ".htaccess",
+  ".htpasswd",
+  ".npmrc",
+  ".dockerignore",
+  ".env",
+  ".env.example",
+  ".env.local",
+  ".env.production",
+]);
+
+function walkRelFiles(rootDir: string, subDir: string, maxFiles: number, depthLimit = 6): string[] {
   const base = path.join(rootDir, subDir);
   if (!fs.existsSync(base)) return [];
+  const allowSecDotfiles = subDir === "ro" || subDir.startsWith(`ro${path.sep}`);
   const out: string[] = [];
   const walk = (cur: string, depth: number) => {
     if (out.length >= maxFiles || depth > depthLimit) return;
@@ -253,7 +304,11 @@ function walkRelFiles(rootDir: string, subDir: string, maxFiles: number, depthLi
     }
     for (const item of items) {
       if (out.length >= maxFiles) return;
-      if (item.name.startsWith(".") || item.name === "node_modules" || item.name === ".pi-agent") continue;
+      if (item.name === "node_modules" || item.name === ".pi-agent" || item.name === ".git") continue;
+      if (item.name.startsWith(".")) {
+        const keep = allowSecDotfiles && (SECURITY_RELEVANT_DOTFILES.has(item.name) || item.name.startsWith(".env"));
+        if (!keep) continue;
+      }
       const full = path.join(cur, item.name);
       if (item.isDirectory()) {
         walk(full, depth + 1);
@@ -341,12 +396,14 @@ export function buildChallengeFileIndex(
     }
   }
 
-  // 3. ro/ 原始只读题目附件
-  const roFiles = walkRelFiles(root, "ro", 30, 3);
+  // 3. ro/ 原始只读题目附件/代码库（提高深度至 8 层以覆盖 `ro/<repo>/src/main/java/...` 与 monorepo，超 40 项显式标注截断提示）
+  const roFiles = walkRelFiles(root, "ro", 41, 8);
   if (roFiles.length) {
+    const shown = roFiles.slice(0, 40);
     sections.push(
       `### Original Read-Only Inputs (\`${displayRel("ro")}/\`)`,
-      ...roFiles.map((rel) => `- \`${displayRel(rel)}\` (${formatMeta(path.join(root, rel))})`),
+      ...shown.map((rel) => `- \`${displayRel(rel)}\` (${formatMeta(path.join(root, rel))})`),
+      ...(roFiles.length > 40 ? [`- _(more files under \`${displayRel("ro")}/\` — use \`find\`/\`grep\` to inspect)_`] : []),
     );
   }
 
@@ -407,8 +464,9 @@ export function judgeReadFile(
   relPath: string,
   startLine?: number,
   endLine?: number,
+  baseDir?: string,
 ): string {
-  const safe = resolveSafeChallengePath(challengeDir, relPath);
+  const safe = resolveSafeChallengePath(challengeDir, relPath, baseDir);
   if (!safe) return `Error: path not found, outside challenge directory, or forbidden: ${relPath}`;
   try {
     const st = fs.statSync(safe.absPath);
@@ -435,6 +493,7 @@ export function judgeReadFileRef(
   challengeDir: string,
   refSpec: string,
   defaultMaxLines = 100,
+  baseDir?: string,
 ): string {
   const trimmed = String(refSpec ?? "").trim();
   if (!trimmed) return "Error: empty file reference.";
@@ -443,9 +502,9 @@ export function judgeReadFileRef(
     const [, rawPath, sStr, eStr] = rangeMatch;
     const s = Math.max(1, Number(sStr));
     const e = eStr ? Math.min(s + 199, Math.max(s, Number(eStr))) : s + defaultMaxLines - 1;
-    return judgeReadFile(challengeDir, rawPath, s, e);
+    return judgeReadFile(challengeDir, rawPath, s, e, baseDir);
   }
-  const safe = resolveSafeChallengePath(challengeDir, trimmed);
+  const safe = resolveSafeChallengePath(challengeDir, trimmed, baseDir);
   if (!safe) return `Error: path not found, outside challenge directory, or forbidden: ${trimmed}`;
   const isTraceOrLog = /(?:^|\/)(?:exec_|live_)[^/]+\.md$|\.(?:log|jsonl)$/i.test(safe.relPath);
   if (isTraceOrLog) {
@@ -489,7 +548,7 @@ export function judgeGrepFiles(challengeDir: string, pattern: string, relTarget 
       files.push(safe.relPath);
     } else if (st.isDirectory()) {
       const sub = safe.relPath === "." ? "" : safe.relPath;
-      files.push(...walkRelFiles(root, sub, 80, 3));
+      files.push(...walkRelFiles(root, sub, 500, 10));
     }
   } catch {
     return `Error scanning ${safe.relPath}`;

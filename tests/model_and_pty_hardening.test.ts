@@ -14,13 +14,17 @@ import {
   AdaptiveMaxTokensController,
   parseUpstreamMaxTokensError,
 } from "../src/kernel/adaptive_tokens.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+import { isHarnessInternalRef } from "../src/kernel/collab_mailbox.js";
+import { sanitizeBoardWrite } from "../src/kernel/evidence_gate.js";
+import { buildChallengeFileIndex, exportWorkerTraceArtifact, judgeReadFileRef } from "../src/kernel/evidence_index.js";
+import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
 import {
   adaptChatPayloadForModel,
   resolveModelReasoningProfile,
   resolveThinkingLevel,
   writeIsolatedModelsJson,
 } from "../src/kernel/model_profile.js";
+import { resolveEffectiveContextWindow } from "../src/kernel/proxy_helpers.js";
 import { executePtyAction, killPtyServer, tmuxSocketName } from "../src/kernel/pty_tool.js";
 import { makeTempDir } from "./helpers.js";
 
@@ -64,6 +68,9 @@ test("resolveModelReasoningProfile supports multi-family reasoning models and en
   assert.equal(qwenCoder.reasoning, false);
   assert.equal(qwenCoder.defaultThinkingLevel, undefined);
   assert.deepEqual(qwenCoder.compat, {
+    maxTokensField: "max_tokens",
+    requiresReasoningContentOnAssistantMessages: false,
+    supportsReasoningEffort: false,
     supportsDeveloperRole: false,
     supportsStore: false,
     supportsMidConvoSystemMessages: false,
@@ -91,11 +98,11 @@ test("resolveModelReasoningProfile supports multi-family reasoning models and en
   try {
     writeIsolatedModelsJson(tmp, 43210, "qwen4-35b-a3b-uncensored", "w1", "executor");
     const parsed = JSON.parse(fs.readFileSync(path.join(tmp, "models.json"), "utf-8")) as {
-      providers: { deepseek: { models: Array<{ reasoning: boolean; compat: Record<string, unknown> }> } };
+      providers: { "fruit-proxy": { models: Array<{ reasoning: boolean; compat: Record<string, unknown> }> } };
     };
-    assert.equal(parsed.providers.deepseek.models[0].reasoning, true);
-    assert.equal(parsed.providers.deepseek.models[0].compat.thinkingFormat, "qwen");
-    assert.equal(parsed.providers.deepseek.models[0].compat.requiresReasoningContentOnAssistantMessages, true);
+    assert.equal(parsed.providers["fruit-proxy"].models[0].reasoning, true);
+    assert.equal(parsed.providers["fruit-proxy"].models[0].compat.thinkingFormat, "qwen");
+    assert.equal(parsed.providers["fruit-proxy"].models[0].compat.requiresReasoningContentOnAssistantMessages, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -161,7 +168,7 @@ test("LocalLlmProxy: forked teammate inherits parent L2 sticky mask cutIndex and
       baseHistory.push({
         role: "tool",
         tool_call_id: `call_${i}`,
-        content: `TOOL_BODY_${i}_` + "X".repeat(1200),
+        content: `TOOL_BODY_${i}_` + "X".repeat(1200) + `\narchived at /tmp/step_${i}.log`,
       });
     }
 
@@ -549,5 +556,240 @@ test("AdaptiveMaxTokensController & LocalLlmProxy: auto-lifts reasoning ceiling,
     if (prevFruitMax !== undefined) process.env.FRUIT_MAX_TOKENS = prevFruitMax;
     await proxy.stop();
     await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test("Batch 2 hardening: compaction Sniper routing + non-1024 clamping, archive-only L2 masking, adaptive_tokens non-poisoning, cross-family failover, evidence_gate & unified paths", async () => {
+  // 1. Official 128k DeepSeek IDs vs 1M DeepSeek v4
+  assert.equal(resolveEffectiveContextWindow("deepseek-reasoner", {}), 131_072);
+  assert.equal(resolveEffectiveContextWindow("deepseek-chat", {}), 131_072);
+  assert.equal(resolveEffectiveContextWindow("deepseek-v4.1-flash", {}), 1_000_000);
+
+  // 2. adaptive_tokens: never halve downward on "greater than thinking.budget_tokens", never latch permanent hardCap on generic_halve, and ignore base64 image bytes
+  assert.equal(
+    parseUpstreamMaxTokensError("Invalid max_tokens: max_tokens must be greater than thinking.budget_tokens (16384)", 16384),
+    null,
+  );
+  const genericHalve = parseUpstreamMaxTokensError("Invalid parameter: max_tokens is too large", 32768);
+  assert.ok(genericHalve);
+  assert.equal(genericHalve.kind, "generic_halve");
+  assert.equal(genericHalve.hardCap, undefined, "generic_halve must NOT latch a permanent global hardCap");
+
+  const ctrl = new AdaptiveMaxTokensController();
+  const hugeImgPayload = Buffer.from(
+    JSON.stringify({
+      model: "qwen4-35b",
+      max_tokens: 16384,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Analyze screenshot" },
+            { type: "image_url", image_url: { url: `data:image/png;base64,${"A".repeat(1_500_000)}` } },
+          ],
+        },
+      ],
+    }),
+  );
+  const imgPrep = ctrl.applyToTargetBody(hugeImgPayload, {
+    baseUrl: "http://example/v1",
+    model: "qwen4-35b",
+    isJson: true,
+    env: {},
+  });
+  assert.ok((imgPrep.sentMaxTokens ?? 0) >= 16384, "Base64 image bytes must NOT clamp max_tokens down to 1024");
+
+  // 3. Cross-family failover adapts max_tokens <-> max_completion_tokens and strips reasoning_content for OpenAI models
+  const fbPayload: Record<string, unknown> = {
+    model: "deepseek-v4.1-flash",
+    max_tokens: 16384,
+    thinking: { type: "enabled" },
+    messages: [{ role: "assistant", content: "ok", reasoning_content: "secret thought" }],
+  };
+  adaptChatPayloadForModel(fbPayload, "o3-mini", "deepseek-v4.1-flash", {});
+  assert.equal(fbPayload.max_tokens, undefined);
+  assert.equal(fbPayload.max_completion_tokens, 16384);
+  assert.equal((fbPayload.messages as Array<Record<string, unknown>>)[0].reasoning_content, undefined);
+
+  // 4. L2 observation masking MUST NOT blindly erase unarchived tool outputs
+  const unarchived = applyObservationMasking(
+    [{ role: "tool", content: "def vulnerable_auth():\n" + "x = 1\n".repeat(300) }],
+    1,
+    600,
+    { leadSession: true },
+  );
+  assert.equal(unarchived.maskedCount, 0, "Unarchived tool outputs without disk pointer must never be masked");
+
+  // 5. Sniper Compaction routes to plannerBaseUrl AND does NOT clamp max_tokens using pre-compaction workerContextTokens
+  let plannerCompactionHits = 0;
+  let mainHits = 0;
+  let compactionMaxTokens = 0;
+  const mainSrv = http.createServer((_req, res) => {
+    mainHits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "main" } }], usage: { prompt_tokens: 258_000, completion_tokens: 10 } }));
+  });
+  const plannerSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf-8")) as { max_tokens?: number };
+      if (req.headers["x-fruit-compaction"] === "1" || body.max_tokens) {
+        plannerCompactionHits += 1;
+        compactionMaxTokens = body.max_tokens ?? 0;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: "compacted" } }], usage: { prompt_tokens: 12_000, completion_tokens: 200 } }));
+    });
+  });
+  await Promise.all([
+    new Promise<void>((r) => mainSrv.listen(0, "127.0.0.1", () => r())),
+    new Promise<void>((r) => plannerSrv.listen(0, "127.0.0.1", () => r())),
+  ]);
+  const mainPort = (mainSrv.address() as { port: number }).port;
+  const plannerPort = (plannerSrv.address() as { port: number }).port;
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${mainPort}/v1`,
+    apiKeys: ["k-main"],
+    plannerBaseUrl: `http://127.0.0.1:${plannerPort}/v1`,
+    plannerApiKey: "k-planner",
+    hosted: false,
+  });
+  await proxy.start();
+  try {
+    // Seed high pre-compaction context usage on worker w-sniper
+    await fetch(`http://127.0.0.1:${proxy.getPort()}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fruit-worker-id": "w-sniper", "x-fruit-role": "executor" },
+      body: JSON.stringify({ model: "qwen4-35b", stream: false, max_tokens: 8192, messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(mainHits, 1);
+
+    // Now send Sniper compaction request -> MUST route to plannerSrv and preserve full max_tokens (NOT clamped to 1024)
+    const compRes = await fetch(`http://127.0.0.1:${proxy.getPort()}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-fruit-worker-id": "w-sniper",
+        "x-fruit-role": "sniper",
+        "x-fruit-compaction": "1",
+      },
+      body: JSON.stringify({ model: "qwen4-35b", stream: false, max_tokens: 8192, messages: [{ role: "user", content: "summarize" }] }),
+    });
+    assert.equal(compRes.status, 200);
+    assert.equal(plannerCompactionHits, 1, "Sniper compaction MUST route to plannerBaseUrl");
+    assert.ok(compactionMaxTokens >= 8192, `Compaction max_tokens must not be starved by pre-compaction context (got ${compactionMaxTokens})`);
+  } finally {
+    await proxy.stop();
+    await Promise.all([
+      new Promise<void>((r) => mainSrv.close(() => r())),
+      new Promise<void>((r) => plannerSrv.close(() => r())),
+    ]);
+  }
+
+  // 6. Unified path resolution, evidence_gate real-world proofs, verified_mitigated, deep repo + dotfile visibility, and head+tail trace export
+  const tmpCh = makeTempDir("fruit-b2-paths-");
+  try {
+    const deepFile = path.join(tmpCh, "ro", "repo", "src", "main", "java", "com", "app", "Auth.java");
+    fs.mkdirSync(path.dirname(deepFile), { recursive: true });
+    fs.writeFileSync(deepFile, "class Auth { boolean ok() { return true; } }\n", "utf-8");
+    const ghWf = path.join(tmpCh, "ro", ".github", "workflows", "ci.yml");
+    fs.mkdirSync(path.dirname(ghWf), { recursive: true });
+    fs.writeFileSync(ghWf, "name: CI\n", "utf-8");
+    const workerDir = path.join(tmpCh, "workers", "lead");
+    fs.mkdirSync(workerDir, { recursive: true });
+    fs.writeFileSync(path.join(workerDir, "poc.py"), "print('poc')\n", "utf-8");
+
+    // Worker-relative ../../ro/... works cleanly in isHarnessInternalRef, judgeReadFileRef, and evidence_gate
+    assert.equal(isHarnessInternalRef(tmpCh, "../../ro/repo/src/main/java/com/app/Auth.java:1-5"), false);
+    assert.match(judgeReadFileRef(tmpCh, "../../ro/repo/src/main/java/com/app/Auth.java:1-5"), /class Auth/);
+    assert.match(judgeReadFileRef(tmpCh, "poc.py", 20, workerDir), /print\('poc'\)/);
+
+    const fileIdx = buildChallengeFileIndex(tmpCh, { workerView: { workerDir } });
+    assert.ok(fileIdx.includes("Auth.java"), "Deep repo files (>depth 3) must appear in file index");
+    assert.ok(fileIdx.includes(".github/workflows/ci.yml"), "Security-relevant dotfiles under ro/ must appear in file index");
+
+    // evidence_gate: real SIGTERM/killed-by finding with file artifact, ../../ro/...:line, concise uid=0(root), and verified_mitigated dead end
+    const sigtermFinding = sanitizeBoardWrite(
+      {
+        type: "finding",
+        title: "Remote DoS: server killed by OOM after SIGTERM handler leak",
+        detail: "Verified crash via poc.py",
+        status: "confirmed",
+        confidence: "reproduced",
+        author: "lead",
+        evidence_artifact: "poc.py",
+      },
+      tmpCh,
+    );
+    assert.equal(sigtermFinding.downgraded, false, "Real finding mentioning SIGTERM/killed-by with workspace artifact must NOT be downgraded");
+
+    const workerRelFinding = sanitizeBoardWrite(
+      {
+        type: "finding",
+        title: "Auth logic flaw",
+        status: "confirmed",
+        confidence: "static-confirmed",
+        author: "lead",
+        evidence_artifact: "../../ro/repo/src/main/java/com/app/Auth.java:1-1",
+      },
+      tmpCh,
+    );
+    assert.equal(workerRelFinding.downgraded, false);
+
+    const shortProof = sanitizeBoardWrite(
+      { type: "fact", title: "Root RCE", status: "confirmed", author: "lead", evidence_artifact: "uid=0(root)" },
+      tmpCh,
+    );
+    assert.equal(shortProof.downgraded, false, "Concise canonical proof uid=0(root) must pass evidence gate");
+
+    const mitigatedDeadEnd = sanitizeBoardWrite(
+      {
+        type: "hypothesis",
+        title: "SQLi on /users",
+        status: "dead",
+        author: "lead",
+        evidence_artifact: "../../ro/repo/src/main/java/com/app/Auth.java:1-1",
+        excluded_scope: "parameterized PreparedStatement on /users",
+        failure_class: "verified_mitigated",
+        target_scope: "ro/repo/Auth.java",
+      },
+      tmpCh,
+    );
+    assert.equal(mitigatedDeadEnd.downgraded, false);
+    assert.equal(mitigatedDeadEnd.failure_class, "verified_mitigated");
+
+    // Head+Tail trace export retains BOTH Step 1 recon AND late-turn breakthrough Step 120!
+    const tracePath = path.join(tmpCh, "trace.jsonl");
+    const traceLines: string[] = [];
+    for (let i = 1; i <= 120; i++) {
+      traceLines.push(JSON.stringify({ workerId: "w1", type: "tool_execution_start", toolName: "bash", args: { command: `step_${i}` } }));
+      traceLines.push(
+        JSON.stringify({
+          workerId: "w1",
+          type: "message_end",
+          message: {
+            role: "toolResult",
+            toolName: "bash",
+            content: [{ type: "text", text: i === 120 ? "FINAL_BREAKTHROUGH_STEP_120" : `payload_${i}_${"Z".repeat(900)}` }],
+          },
+        }),
+      );
+    }
+    fs.writeFileSync(tracePath, `${traceLines.join("\n")}\n`, "utf-8");
+    const artRel = exportWorkerTraceArtifact({
+      challengeDir: tmpCh,
+      artifactsDir: path.join(tmpCh, "artifacts"),
+      tracePath,
+      workerId: "w1",
+      label: "team",
+    });
+    assert.ok(artRel);
+    const artText = fs.readFileSync(path.join(tmpCh, artRel!), "utf-8");
+    assert.ok(artText.includes("Step 1 —"), "Head recon step must be preserved");
+    assert.ok(artText.includes("FINAL_BREAKTHROUGH_STEP_120"), "Late-turn breakthrough step 120 must be preserved in tail");
+    assert.equal(artText.includes("see raw trace.jsonl"), false, "Worker-facing trace artifact must not point to Layer-1-blocked trace.jsonl");
+  } finally {
+    fs.rmSync(tmpCh, { recursive: true, force: true });
   }
 });

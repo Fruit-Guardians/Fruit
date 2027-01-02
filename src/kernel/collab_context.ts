@@ -409,8 +409,8 @@ export function buildTeammateInitialPrompt(opts: {
   if (spec.focus_files?.length) {
     const excerpts: string[] = [];
     for (const rel of spec.focus_files.slice(0, 6)) {
-      if (isHarnessInternalRef(challengeDir, rel)) continue;
-      const content = judgeReadFileRef(challengeDir, rel, 100);
+      if (isHarnessInternalRef(challengeDir, rel, workerDir)) continue;
+      const content = judgeReadFileRef(challengeDir, rel, 100, workerDir);
       if (!content.startsWith("Error:")) excerpts.push(content);
     }
     if (excerpts.length > 0) {

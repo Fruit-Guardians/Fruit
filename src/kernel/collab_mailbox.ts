@@ -74,14 +74,34 @@ const MAX_MESSAGE_CHARS = 3_200;
  * 涵盖 `.control/`、`.pinwhy/`、`mailbox.jsonl`、`trace.jsonl`、`llm_proxy.jsonl`、`.pi-sessions/` 与 `.pi-agent/`，
  * 同时放行工作区内的普通客观产物（如 `ro/` 或 Lead 反编译的 `workers/<lead>/main.asm`），消除队友读监狱误杀。
  */
-export function isHarnessInternalRef(challengeDir: string, rawRef: string): boolean {
+export function isHarnessInternalRef(challengeDir: string, rawRef: string, baseDir?: string): boolean {
   const trimmed = rawRef.trim();
   if (!trimmed) return true;
   const filePart = trimmed.replace(/:\d+(?:-\d+)?$/, "").trim();
   if (!filePart) return true;
   const realRoot = resolveNearestRealPath(challengeDir);
-  const candidateAbs = path.isAbsolute(filePart) ? filePart : path.resolve(realRoot, filePart);
-  const canonicalTarget = resolveNearestRealPath(candidateAbs);
+  // 与 `resolveSafeChallengePath` 严格采用相同解析顺序，优先命中真实存在的候选路径，杜绝符号链接错位绕过
+  const candidates: string[] = [];
+  if (path.isAbsolute(filePart)) {
+    candidates.push(filePart);
+  } else {
+    if (baseDir) candidates.push(path.resolve(baseDir, filePart));
+    candidates.push(path.resolve(realRoot, filePart));
+    if (filePart.startsWith("../../") && filePart.length > 6) {
+      candidates.push(path.resolve(realRoot, filePart.slice(6)));
+    }
+  }
+  let chosen = candidates[0];
+  for (const c of candidates) {
+    try {
+      fs.lstatSync(c);
+      chosen = c;
+      break;
+    } catch {
+      // Try next candidate
+    }
+  }
+  const canonicalTarget = resolveNearestRealPath(chosen);
   const rel = path.relative(realRoot, canonicalTarget);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return true;
   const posixRel = rel.split(path.sep).join("/");
@@ -489,12 +509,16 @@ export function formatTeamInboxBlock(
     }
     if (m.attachments?.length) {
       let included = 0;
+      const senderDir =
+        m.from && m.from !== "lead" && !m.from.includes("/") && !m.from.includes("..")
+          ? path.join(challengeDir, "workers", m.from)
+          : undefined;
       for (const ref of m.attachments) {
         if (included >= 3) break;
-        if (isHarnessInternalRef(challengeDir, ref)) {
+        if (isHarnessInternalRef(challengeDir, ref, senderDir)) {
           continue;
         }
-        const excerpt = judgeReadFileRef(challengeDir, ref, 60);
+        const excerpt = judgeReadFileRef(challengeDir, ref, 60, senderDir);
         if (!excerpt.startsWith("Error:")) {
           lines.push(excerpt);
           included += 1;

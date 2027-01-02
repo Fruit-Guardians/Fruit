@@ -431,7 +431,7 @@ export class PiRpcWorker {
       "--agent-dir",
       this.agentDir,
       "--provider",
-      "deepseek",
+      "fruit-proxy",
       "--model",
       this.options.modelId,
       ...(thinkingLevel ? ["--thinking", thinkingLevel] : []),

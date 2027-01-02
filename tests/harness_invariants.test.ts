@@ -1321,17 +1321,17 @@ test("P1-25: Lead observation masking folds historical uid/root slices with [Ref
 
     writeIsolatedModelsJson(tmpAgentDir, 9999, "opencode/deepseek-v4.1-flash", "w1", "executor");
     const dsCfg = JSON.parse(fs.readFileSync(path.join(tmpAgentDir, "models.json"), "utf-8")) as {
-      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
+      providers: { "fruit-proxy": { models: Array<{ contextWindow: number; maxTokens: number }> } };
     };
-    assert.equal(dsCfg.providers.deepseek.models[0].contextWindow, 1_000_000);
-    assert.equal(dsCfg.providers.deepseek.models[0].maxTokens, 16_384);
+    assert.equal(dsCfg.providers["fruit-proxy"].models[0].contextWindow, 1_000_000);
+    assert.equal(dsCfg.providers["fruit-proxy"].models[0].maxTokens, 16_384);
 
     writeIsolatedModelsJson(tmpAgentDir, 9999, "qwen4-35b", "w2", "executor");
     const qwenCfg = JSON.parse(fs.readFileSync(path.join(tmpAgentDir, "models.json"), "utf-8")) as {
-      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
+      providers: { "fruit-proxy": { models: Array<{ contextWindow: number; maxTokens: number }> } };
     };
-    assert.equal(qwenCfg.providers.deepseek.models[0].contextWindow, 262_144);
-    assert.equal(qwenCfg.providers.deepseek.models[0].maxTokens, 16_384);
+    assert.equal(qwenCfg.providers["fruit-proxy"].models[0].contextWindow, 262_144);
+    assert.equal(qwenCfg.providers["fruit-proxy"].models[0].maxTokens, 16_384);
   } finally {
     if (prevModel !== undefined) process.env.DEEPSEEK_MODEL = prevModel;
     if (prevReset !== undefined) process.env.FRUIT_CONTEXT_RESET_TOKENS = prevReset;
@@ -1803,20 +1803,20 @@ test("P1-32: Unified model token budget & window-scaled contextReset/masking inv
 
     writeIsolatedModelsJson(tmpDir, 9999, qwen262.model, "w-qwen", "executor");
     const qwenModels = JSON.parse(fs.readFileSync(path.join(tmpDir, "models.json"), "utf-8")) as {
-      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
+      providers: { "fruit-proxy": { models: Array<{ contextWindow: number; maxTokens: number }> } };
     };
-    assert.equal(qwenModels.providers.deepseek.models[0].contextWindow, 262_144);
-    assert.equal(qwenModels.providers.deepseek.models[0].maxTokens, 16_384);
+    assert.equal(qwenModels.providers["fruit-proxy"].models[0].contextWindow, 262_144);
+    assert.equal(qwenModels.providers["fruit-proxy"].models[0].maxTokens, 16_384);
 
     process.env.FRUIT_CONTEXT_WINDOW = "131072";
     const qwen128 = loadProfile("balanced");
     assert.equal(qwen128.contextResetTokens, 102_236);
     writeIsolatedModelsJson(tmpDir, 9999, qwen128.model, "w-qwen-128", "executor");
     const qwen128Models = JSON.parse(fs.readFileSync(path.join(tmpDir, "models.json"), "utf-8")) as {
-      providers: { deepseek: { models: Array<{ contextWindow: number; maxTokens: number }> } };
+      providers: { "fruit-proxy": { models: Array<{ contextWindow: number; maxTokens: number }> } };
     };
-    assert.equal(qwen128Models.providers.deepseek.models[0].contextWindow, 131_072);
-    assert.equal(qwen128Models.providers.deepseek.models[0].maxTokens, 16_384);
+    assert.equal(qwen128Models.providers["fruit-proxy"].models[0].contextWindow, 131_072);
+    assert.equal(qwen128Models.providers["fruit-proxy"].models[0].maxTokens, 16_384);
   } finally {
     for (const [k, v] of Object.entries(saved)) {
       if (v === undefined) delete process.env[k];

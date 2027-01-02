@@ -438,7 +438,7 @@ export async function runSecurityMission(
           reproduction,
           evidence_artifact: evidenceArtifact,
           downgraded: res.downgraded,
-          downgradedReason: res.downgraded ? "missing valid evidence_artifact" : undefined,
+          downgradedReason: res.downgraded ? (res.downgradedReason ?? "missing valid evidence_artifact") : undefined,
           source: workerId,
           ts: Date.now(),
         };

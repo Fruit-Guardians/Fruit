@@ -227,11 +227,8 @@ export class CollabRuntime {
 
   private flushPendingWakeQueue(): void {
     while (this.pendingWakeQueue.length > 0 && this.effectiveActiveCount() < this.maxActiveWorkers) {
-      const nextId = this.pendingWakeQueue.shift()!;
-      const m = this.members.get(nextId);
-      if (m && m.status === "idle" && m.worker?.isRunning() && !m.closeRequested && !m.closing && !this.shuttingDown) {
-        this.wakeMemberWithInbox(m);
-      }
+      const m = this.members.get(this.pendingWakeQueue.shift()!);
+      if (m && m.status === "idle" && m.worker?.isRunning() && !m.closeRequested && !m.closing && !this.shuttingDown) this.wakeMemberWithInbox(m);
     }
   }
 
@@ -305,19 +302,18 @@ export class CollabRuntime {
           member.turns = Math.max(member.turns, (member.priorTurns ?? 0) + w.getTurnCount());
           this.touchMember(member);
           this.refreshArtifacts(member);
-          const rawReply = reply || w.getLastAssistantText() || "";
+          const lastMsgText = typeof w.getLastMessageText === "function" ? w.getLastMessageText() : reply;
+          const stopReason = typeof w.getLastStopReason === "function" ? w.getLastStopReason() : "";
+          // 用当轮真实 lastMessageText 判定 thinking_exhausted/guard_aborted/empty，避免 Turn 1 旧开场白掩盖尾轮零输出截断
+          const rawReply = lastMsgText || (stopReason === "length" ? "" : (reply || w.getLastAssistantText() || ""));
           const settlement = buildIdleSettlementPayload({
-            workerId: member.workerId, runtimeWorkerId: member.runtimeWorkerId, title: member.title, turns: member.turns,
-            rawReply,
+            workerId: member.workerId, runtimeWorkerId: member.runtimeWorkerId, title: member.title, turns: member.turns, rawReply, stopReason,
             hitMaxTurns: typeof w.didHitMaxTurns === "function" ? w.didHitMaxTurns() : false,
-            stopReason: typeof w.getLastStopReason === "function" ? w.getLastStopReason() : "",
             abortRequested: typeof w.wasAbortRequested === "function" ? w.wasAbortRequested() : false,
             challengeDir: this.opts.challengeDir, artifactsDir: this.opts.store.artifactsDir, reportSeq: ++this.reportSeq,
           });
-          member.lastTurnOutcome = settlement.turnOutcome;
-          member.lastReport = settlement.inlineReport;
-          member.lastReportTruncated = settlement.truncated;
-          member.lastReportPath = settlement.fullReportPath;
+          member.lastTurnOutcome = settlement.turnOutcome; member.lastReport = settlement.inlineReport;
+          member.lastReportTruncated = settlement.truncated; member.lastReportPath = settlement.fullReportPath;
           if (this.shuttingDown || member.closeRequested || !w.isRunning()) break;
 
           // Issue #2/#5：命中流护栏中止或 length 截断时先执行有界原地纠偏，避免静默落入假完成态
@@ -399,6 +395,12 @@ export class CollabRuntime {
       if (member.closeRequested && member.status === "running" && !member.closing) {
         member.status = w.isRunning() ? "close_unconfirmed" : "closed";
         this.events.notifyAll();
+      } else if (!this.shuttingDown && !member.closeRequested && member.status === "running" && !w.isRunning()) {
+        // 进程在 promptAndWait 返回窗口意外退出：立即清理并转为 error，杜绝幽灵 running 拖死 Lead AUTO-WAKE
+        await this.finalizeWorkerCleanup(member, w, this.closeBudgetMs);
+        member.status = "error";
+        this.flushPendingWakeQueue();
+        this.events.push({ kind: "worker_error", worker_id: member.workerId, summary: `${member.workerId} (${member.title}) exited unexpectedly`, artifact_path: member.artifactPath });
       }
     };
 

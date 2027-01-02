@@ -14,8 +14,9 @@ export const MAX_ERROR_BODY_BYTES = 256 * 1024;
 
 /** 通用默认单轮输出上限（16k）：对所有模型一视同仁，避免思考型模型在 8192 半途被掐断 */
 export const DEFAULT_MAX_OUTPUT_TOKENS = 16_384;
-/** DeepSeek 系列已知支持 1M 上下文；未知模型默认按保守的 262k 推导（可用 FRUIT_CONTEXT_WINDOW 显式声明） */
+/** DeepSeek v4/flash 已知支持 1M 上下文；官方 DeepSeek v3/R1/chat/reasoner 为 128k；其余未知模型保守按 262k 推导（可用 FRUIT_CONTEXT_WINDOW 显式声明） */
 export const DEFAULT_DEEPSEEK_CONTEXT_WINDOW = 1_000_000;
+export const DEFAULT_DEEPSEEK_128K_WINDOW = 131_072;
 export const DEFAULT_GENERIC_CONTEXT_WINDOW = 262_144;
 export const MIN_CONTEXT_WINDOW = 32_768;
 export const MIN_MAX_OUTPUT_TOKENS = 1024;
@@ -42,8 +43,16 @@ export function resolveEffectiveContextWindow(
   if (Number.isFinite(envContextWindow) && envContextWindow >= MIN_CONTEXT_WINDOW) {
     return Math.floor(envContextWindow);
   }
-  const isDeepSeek = modelId.toLowerCase().includes("deepseek");
-  const baseWindow = isDeepSeek ? DEFAULT_DEEPSEEK_CONTEXT_WINDOW : DEFAULT_GENERIC_CONTEXT_WINDOW;
+  const lowerModel = modelId.toLowerCase();
+  const isDeepSeek128k =
+    lowerModel.includes("deepseek") &&
+    /(?:deepseek[-_.]?(?:chat|reasoner|r1|v3)(?:\b|[-_.]))/.test(lowerModel);
+  const isDeepSeek1M = lowerModel.includes("deepseek") && !isDeepSeek128k;
+  const baseWindow = isDeepSeek1M
+    ? DEFAULT_DEEPSEEK_CONTEXT_WINDOW
+    : isDeepSeek128k
+      ? DEFAULT_DEEPSEEK_128K_WINDOW
+      : DEFAULT_GENERIC_CONTEXT_WINDOW;
   const envResetTokens = Number(env.FRUIT_CONTEXT_RESET_TOKENS ?? "");
   const minWindow =
     Number.isFinite(envResetTokens) && envResetTokens > 0 ? Math.ceil(envResetTokens * 1.2) : 0;
@@ -313,10 +322,16 @@ function buildMaskedPlaceholder(content: string): string {
   return [`[masked-observation: ${content.length} chars omitted${archivePart}]`, ...teamSyncLines].join("\n");
 }
 
+/** 判断文本是否携带无损磁盘归档指针（`archived at ...` 或 `[Ref: ...]`）；无指针的历史工具输出绝不可被 L2 掩码裸抹致盲 */
+function hasLosslessArchivePointer(content: string): boolean {
+  return ARCHIVED_PATH_RE.test(content) || SLICE_REF_RE.test(content);
+}
+
 /**
  * 确定性观测掩码（Observation Masking）：
  * 同时兼容字符串与数组分片形式的 `role: "tool"` 消息（保留非 text 如图片块），
- * 将 `idx < cutIndexExclusive` 的历史冗长工具返回折为单行归档指针且不破 KV-Cache 前缀。
+ * 仅对携带无损磁盘指针（`archived at ...` / `[Ref: ...]`）的历史冗长工具返回折叠为归档指针，
+ * 绝不裸抹未落盘的源码读取、反汇编或 `team_wait`/`delegate` 控制面报告，防止 Agent 致盲。
  */
 export function applyObservationMasking(
   messages: Array<Record<string, unknown>>,
@@ -337,7 +352,12 @@ export function applyObservationMasking(
     if (idx >= limit || msg.role !== "tool") return msg;
     if (typeof msg.content === "string") {
       const content = msg.content;
-      if (content.length < minCharsToMask || content.startsWith("[masked-observation:") || keepSignalRe.test(content)) {
+      if (
+        content.length < minCharsToMask ||
+        content.startsWith("[masked-observation:") ||
+        !hasLosslessArchivePointer(content) ||
+        keepSignalRe.test(content)
+      ) {
         return msg;
       }
       const placeholder = buildMaskedPlaceholder(content);
@@ -355,7 +375,12 @@ export function applyObservationMasking(
           typeof (part as Record<string, unknown>).text === "string"
         ) {
           const text = (part as { text: string }).text;
-          if (text.length >= minCharsToMask && !text.startsWith("[masked-observation:") && !keepSignalRe.test(text)) {
+          if (
+            text.length >= minCharsToMask &&
+            !text.startsWith("[masked-observation:") &&
+            hasLosslessArchivePointer(text) &&
+            !keepSignalRe.test(text)
+          ) {
             const placeholder = buildMaskedPlaceholder(text);
             partMasked = true;
             savedChars += Math.max(0, text.length - placeholder.length);
@@ -519,9 +544,9 @@ export interface LlmProxyOptions {
 
 /**
  * 执行单次请求的 L2 粘性水位观测掩码决策与消息折叠（从 `llm_proxy.ts` 抽离的纯状态机步骤）：
- * - 对 executor / sniper / conclude：保留最近 8 条 tool 消息原貌；
- * - 对持续在线 Lead 长会话：保留最近 6 条 tool 消息原貌，折叠更早大段切片并保留 `[Ref: ...]`；
- * - Warm Conclude 冻结切点不推进，保护 Prefix Cache。
+ * - 默认退位交给 Pi 原生同会话 Compaction（避免 70% 水位提前击穿 Prefix KV-Cache 并饿死 Pi 结构化摘要）；
+ * - 仅当调用方显式配置 `FRUIT_MASK_WATERMARK_TOKENS > 0`（或显式传 `explicitMaskWatermarkTokens > 0`）时才启用，
+ *   且只折叠带有无损磁盘指针的旧工具结果；Warm Conclude 冻结切点不推进。
  */
 export function applyStickyMaskingForSession(opts: {
   parsed: Record<string, unknown>;
@@ -535,6 +560,9 @@ export function applyStickyMaskingForSession(opts: {
   workerMaskedCutIndex: Map<string, number>;
   workerLastMaskWatermark: Map<string, number>;
 }): boolean {
+  if (opts.explicitMaskWatermarkTokens === undefined || opts.explicitMaskWatermarkTokens <= 0) {
+    return false;
+  }
   const isLeadSession = isLeadWorkerId(opts.workerId);
   if (
     opts.isCompactionReq ||

@@ -253,16 +253,18 @@ test("Phase 0 historical baseline: writeIsolatedModelsJson emits exact request p
     const dsDir = path.join(tmp, "ds");
     writeIsolatedModelsJson(dsDir, 41234, "deepseek-flash", "s1-p1-w1", "worker", 0);
     const dsCfg = JSON.parse(fs.readFileSync(path.join(dsDir, "models.json"), "utf-8"));
-    assert.equal(dsCfg.providers.deepseek.baseUrl, "http://127.0.0.1:41234/v1");
-    assert.equal(dsCfg.providers.deepseek.apiKey, "local-proxy");
-    assert.deepEqual(dsCfg.providers.deepseek.headers, {
+    assert.equal(dsCfg.providers["fruit-proxy"].baseUrl, "http://127.0.0.1:41234/v1");
+    assert.equal(dsCfg.providers["fruit-proxy"].apiKey, "local-proxy");
+    assert.deepEqual(dsCfg.providers["fruit-proxy"].headers, {
       "x-fruit-worker-id": "s1-p1-w1",
       "x-fruit-role": "worker",
       "x-fruit-lane-index": "0",
     });
-    assert.deepEqual(dsCfg.providers.deepseek.models[0].compat, {
+    assert.deepEqual(dsCfg.providers["fruit-proxy"].models[0].compat, {
+      maxTokensField: "max_tokens",
       thinkingFormat: "deepseek",
       requiresReasoningContentOnAssistantMessages: true,
+      supportsReasoningEffort: false,
       supportsDeveloperRole: false,
       supportsStore: false,
       supportsMidConvoSystemMessages: false,
@@ -271,15 +273,26 @@ test("Phase 0 historical baseline: writeIsolatedModelsJson emits exact request p
     const genDir = path.join(tmp, "gen");
     writeIsolatedModelsJson(genDir, 41234, "qwen3-coder", "s1-p1-w2", "subagent");
     const genCfg = JSON.parse(fs.readFileSync(path.join(genDir, "models.json"), "utf-8"));
-    assert.deepEqual(genCfg.providers.deepseek.headers, {
+    assert.deepEqual(genCfg.providers["fruit-proxy"].headers, {
       "x-fruit-worker-id": "s1-p1-w2",
       "x-fruit-role": "subagent",
     });
-    assert.deepEqual(genCfg.providers.deepseek.models[0].compat, {
+    assert.deepEqual(genCfg.providers["fruit-proxy"].models[0].compat, {
+      maxTokensField: "max_tokens",
+      requiresReasoningContentOnAssistantMessages: false,
+      supportsReasoningEffort: false,
       supportsDeveloperRole: false,
       supportsStore: false,
       supportsMidConvoSystemMessages: false,
     });
+
+    // OpenAI reasoning models (o3/gpt-5/codex) emit explicit max_completion_tokens and never inject reasoning_content
+    const oaiDir = path.join(tmp, "oai");
+    writeIsolatedModelsJson(oaiDir, 41234, "o3-mini", "s1-p1-w3", "sniper");
+    const oaiCfg = JSON.parse(fs.readFileSync(path.join(oaiDir, "models.json"), "utf-8"));
+    assert.equal(oaiCfg.providers["fruit-proxy"].models[0].compat.maxTokensField, "max_completion_tokens");
+    assert.equal(oaiCfg.providers["fruit-proxy"].models[0].compat.requiresReasoningContentOnAssistantMessages, false);
+    assert.equal(oaiCfg.providers["fruit-proxy"].models[0].compat.supportsReasoningEffort, true);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

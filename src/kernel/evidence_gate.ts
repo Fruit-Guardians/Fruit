@@ -14,6 +14,7 @@ const VALID_FAILURE_CLASSES: readonly FailureClass[] = [
   "unmet_precondition",
   "no_observable_effect",
   "input_rejected",
+  "verified_mitigated",
 ];
 
 export function normalizeFailureClass(value: unknown): FailureClass | undefined {
@@ -49,9 +50,11 @@ export interface SanitizedBoardWrite {
   downgradedReason?: string;
 }
 
-// 过滤 Worker 被外力终止、流式截断或 trace/usage 遥测产生的框架元噪声，绝不允许将其当作靶机事实或死胡同写入 Pinwhy
+// 过滤 Fruit Harness 自身运行期元噪声（进程被外力终止、流截断、Token 遥测等）；
+// 精确匹配框架诊断短语（如 `worker died with exit code 143`），刻意避免裸匹配通用 OS/应用词汇（`SIGTERM`/`killed by`/`message_update`），
+// 防止误杀真实 DoS、信号处理或 WebSocket 漏洞报告。
 const FRAMEWORK_META_NOISE_RE =
-  /\b(?:exit\s*(?:code\s*=?\s*)?143|sigterm|worker\s+died|terminated\s+by\s+external|killed\s+by|stream\s+was\s+truncated|mid-token|usage\/cost\s+accounting|empty-conclude|worker\s+trace|telemetry\s+meta-noise|message_update|agent_settled)\b/i;
+  /\b(?:worker\s+(?:died|exited)\s+(?:with\s+exit\s+code\s*=?\s*143|on\b)|exit\s+code\s*=?\s*143\b[^\n]{0,24}\bsigterm|terminated\s+by\s+external|stream\s+was\s+truncated|mid-token|usage\/cost\s+accounting|empty-conclude|worker\s+trace\b|telemetry\s+meta-noise|message_update\s+spam|agent_settled)\b/i;
 
 /**
  * 判定一段文本是否为 Harness 自身运行期元噪声（进程中断、流截断、Token 遥测等），
@@ -71,9 +74,13 @@ export function isFrameworkMetaNoise(text: string): boolean {
 const CONCRETE_EVIDENCE_MARKER_RE =
   /(?:http\s|http\/\d|status\s*[=:]?\s*\d{3}|\b(?:200|201|204|301|302|401|403|404|405|500)\b|flag\{|0x[0-9a-f]{2,}|0b[01]{4,}|\b[a-z][a-z0-9_]{0,20}=[^\s,;)'"]{1,40}|'[^'\n]{6,200}'|"[^"\n]{6,200}"|\bline\s+\d+|\b[a-z0-9._-]+\.[a-z0-9]{1,5}:\d+\b|\boutputs?\b|\b(?:response|banner|error|exception|traceback|stdout|stderr|sql|port|cookie|jwt|header|body|redirect|token|session|table|column|bytes|hash|md5|sha|offset|addr|rop|gadget|canary|libc|cipher|rsa|aes|xor|prng|seed)\b|artifacts\/|"[\w-]+"\s*:|\/[a-z0-9._-]+\/[a-z0-9._-]+)/i;
 
-/** 从描述性证据文本中提取真实相对路径或裸文件名引用（如 `bf4_24.log: '...'`、`ro/notefactory`、`probe2.py`） */
+/** 强字面一手实测特征：即使短于 16 字符（如 `uid=0(root)`、`HTTP/1.1 200 OK`、`Dockerfile:12`、`root:x:0:0:root`）也属于无可争议的一手证据 */
+const STRONG_SHORT_EVIDENCE_RE =
+  /^(?:uid=\d+\([^)\n]+\)|root:[^:\n]*:0:0:|HTTP\/\d(?:\.\d)?\s+\d{3}\b|flag\{[^}\n]{3,}\}|(?:[a-zA-Z0-9._/-]+(?:\/|\.)[a-zA-Z0-9._-]+|Dockerfile|Makefile|Jenkinsfile|Procfile):\d+(?:-\d+)?)$/i;
+
+/** 从描述性证据文本中提取真实相对路径或裸文件名引用（含 worker 视角 `../../ro/...`、带 `:start-end` 行号与现代语言/配置后缀） */
 const REFERENCED_FILE_TOKEN_RE =
-  /(?:^|[\s"'(\[,;])((?:(?:ro|artifacts|workers)\/[a-zA-Z0-9._/-]+)|(?:[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,80}\.(?:log|txt|json|jsonl|md|py|sh|js|ts|c|cpp|go|rs|java|php|rb|html|xml|yaml|yml|toml|conf|cfg|ini|csv|out|err|pcap|pcapng|bin|elf|so|jar|war|zip|gz|tar|png|jpg|pdf|sql|db|sqlite|dmp|core|asm|s|h)))(?=$|[\s"'`)\],;:/])/gi;
+  /(?:^|[\s"'(\[,;])((?:(?:\.\.\/)*(?:ro|artifacts|workers)\/[a-zA-Z0-9._/-]+(?::\d+(?:-\d+)?)?)|(?:(?:\.\.\/)+[a-zA-Z0-9._/-]+(?::\d+(?:-\d+)?)?)|(?:(?:Dockerfile|Makefile|Jenkinsfile|Procfile)(?::\d+(?:-\d+)?)?)|(?:[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,80}\.(?:log|txt|json|jsonl|md|py|sh|js|mjs|cjs|ts|tsx|jsx|vue|c|cpp|cc|h|hpp|go|rs|java|kt|cs|swift|php|rb|html|xml|yaml|yml|toml|conf|cfg|ini|env|csv|out|err|pcap|pcapng|bin|elf|so|jar|war|zip|gz|tar|png|jpg|pdf|sql|db|sqlite|dmp|core|asm|s|tf|sol|jsp|graphql|proto)(?::\d+(?:-\d+)?)?))(?=$|[\s"'`)\],;])/gi;
 
 const TRUSTED_PLATFORM_AUTHORS = new Set(["kernel", "consolidator", "preflight"]);
 
@@ -109,26 +116,36 @@ function extractReferencedFileTokens(ev: string): string[] {
 }
 
 function candidateFileExists(token: string, realRoot: string, author?: string): boolean {
-  const clean = token.trim();
+  // 先剥离末尾 `:line` / `:start-end` 行号锚点（如 `../../ro/app.py:12-40`、`Dockerfile:12`）
+  const clean = token.trim().replace(/:\d+(?:-\d+)?$/, "").trim();
   if (!clean) return false;
   const direct = path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(realRoot, clean);
   if ((direct === realRoot || direct.startsWith(realRoot + path.sep)) && isValidRegularEvidenceFile(direct, realRoot)) {
     return true;
   }
 
-  const isBareName = !clean.includes("/") && !clean.includes("\\") && !clean.includes("..");
   const safeAuthor = author && !author.includes("/") && !author.includes("\\") && !author.includes("..") ? author : "";
 
-  // 优先检查作者自己的工作区（workers/<author>/）与 ro/ 只读目录（支持相对子路径与裸文件名）
-  if (!path.isAbsolute(clean) && !clean.includes("..")) {
+  // 支持 worker 视角相对路径（如 `../../ro/app.py`、`../w1/poc.py`、`poc.py`），一律按 realpathSync 严格限制在 realRoot 内
+  if (!path.isAbsolute(clean)) {
     if (safeAuthor) {
       const inAuthorDir = path.resolve(realRoot, "workers", safeAuthor, clean);
       if (isValidRegularEvidenceFile(inAuthorDir, realRoot)) return true;
     }
-    const inRo = path.resolve(realRoot, "ro", clean);
-    if (isValidRegularEvidenceFile(inRo, realRoot)) return true;
+    if (clean.startsWith("../../")) {
+      const stripped = clean.slice(6);
+      if (stripped) {
+        const fromRoot = path.resolve(realRoot, stripped);
+        if (isValidRegularEvidenceFile(fromRoot, realRoot)) return true;
+      }
+    }
+    if (!clean.includes("..")) {
+      const inRo = path.resolve(realRoot, "ro", clean);
+      if (isValidRegularEvidenceFile(inRo, realRoot)) return true;
+    }
   }
 
+  const isBareName = !clean.includes("/") && !clean.includes("\\") && !clean.includes("..");
   // 裸文件名按只读方式扫描 artifacts/（含子目录）与 workers/<wid>/，确保真实存在的实验脚本/日志绝不被冤杀
   if (isBareName) {
     for (const parentName of ["artifacts", "workers"] as const) {
@@ -173,10 +190,13 @@ export function hasValidEvidenceArtifact(
   author?: string,
 ): boolean {
   const ev = evidence.trim();
-  if (ev.length === 0 || isFrameworkMetaNoise(`${title} ${detail ?? ""} ${ev}`)) return false;
+  if (ev.length === 0) return false;
+  // 优先核验真实存在的工作区文件（非内部账本）：只要指向磁盘真实证据文件，不因标题偶发词汇被元噪声正则误杀
   if (artifactExistsInChallenge(ev, challengeDir, author)) return true;
+  if (isFrameworkMetaNoise(`${title} ${detail ?? ""} ${ev}`)) return false;
   const trustedPlatformAuthor = !author || TRUSTED_PLATFORM_AUTHORS.has(author);
   if (trustedPlatformAuthor && ev.startsWith("platform:") && ev.length > "platform:".length) return true;
+  if (STRONG_SHORT_EVIDENCE_RE.test(ev)) return true;
   return (
     ev.length >= 16 &&
     !/^(none|n\/a|null|unknown|todo|guess)$/i.test(ev) &&

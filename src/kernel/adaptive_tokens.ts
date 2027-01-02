@@ -119,6 +119,14 @@ export function parseUpstreamMaxTokensError(
     /\b(?:max_tokens|max_completion_tokens|max_output_tokens|output[_\s]tokens)\b/i.test(text);
   if (!mentionsMaxTokens) return null;
 
+  // 排除「下限过小」类错误（如 `max_tokens must be greater than thinking.budget_tokens (16384)`），绝不可反向砍半或锁死全局上限
+  if (/\b(?:greater than|at least|minimum|too small|budget_tokens|thinking\.budget)\b/i.test(text)) {
+    return null;
+  }
+  // 若报错语境关联当前请求的 prompt/context/input/remaining，仅可作单次退避，绝不可固化成跨题目的全局静态 hardCap
+  // 注意：绝不匹配单数 `message`（几乎所有 OpenAI JSON 报错都含 `"error":{"message":"..."}` 键！）
+  const mentionsRequestContext = /\b(?:context|prompt|input[_\s]tokens?|in the messages|your messages|remaining)\b/i.test(text);
+
   const capRegexes = [
     // DeepSeek / DashScope: "Valid range of max_tokens is [1, 8192]"
     /\[\s*\d+\s*,\s*(\d{3,7})\s*\]/g,
@@ -144,25 +152,48 @@ export function parseUpstreamMaxTokensError(
   }
   if (bestCap !== null) {
     return {
-      kind: "max_tokens_cap",
-      hardCap: bestCap,
+      kind: mentionsRequestContext ? "context_overflow" : "max_tokens_cap",
+      ...(mentionsRequestContext ? {} : { hardCap: bestCap }),
       suggestedMaxTokens: bestCap,
     };
   }
 
-  // 3. 通用 max_tokens 超限提示但未给出具体上限数字：折半安全降档
-  if (/\b(?:too large|exceed|exceeds|exceeded|maximum|limit|range|greater than|invalid|must be)\b/i.test(text)) {
+  // 3. 通用 max_tokens 超限提示但未给出具体上限数字：仅作本次请求折半退避，绝不永久锁死全局 hardMaxOutput
+  if (/\b(?:too large|exceed|exceeds|exceeded|maximum|limit|range|invalid|must be)\b/i.test(text)) {
     const halved = Math.max(MIN_MAX_OUTPUT_TOKENS, Math.floor(sentMaxTokens / 2));
     if (halved < sentMaxTokens) {
       return {
         kind: "generic_halve",
-        hardCap: halved,
         suggestedMaxTokens: halved,
       };
     }
   }
 
   return null;
+}
+
+/** 估算请求体纯文本 token 下界：剥离 `data:image/...;base64,...` 大块图片字节并按固定视觉开销估算，避免视觉会话被压死到 max_tokens=1024 */
+function estimateBodyPromptTokens(rawBody: Buffer, parsed: Record<string, unknown>): number {
+  const rawStr = rawBody.toString("utf-8");
+  if (!rawStr.includes("data:image/")) {
+    return Math.floor(rawBody.byteLength / 5);
+  }
+  let imageCount = 0;
+  let imageDataBytes = 0;
+  const msgs = Array.isArray(parsed.messages) ? parsed.messages : [];
+  for (const m of msgs) {
+    const content = (m as { content?: unknown })?.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      const imgUrl = (part as { type?: string; image_url?: { url?: string } })?.image_url?.url;
+      if (typeof imgUrl === "string" && imgUrl.startsWith("data:image/")) {
+        imageCount += 1;
+        imageDataBytes += imgUrl.length;
+      }
+    }
+  }
+  const textBytes = Math.max(0, rawBody.byteLength - imageDataBytes);
+  return Math.floor(textBytes / 5) + imageCount * 1_500;
 }
 
 export class AdaptiveMaxTokensController {
@@ -263,16 +294,16 @@ export class AdaptiveMaxTokensController {
       desired = Math.min(desired, state.hardMaxOutput);
     }
 
-    // 动态剩余窗口夹紧：结合上轮实测 prompt_tokens 与当前字节长度下界，防长对话尾声撞 400
+    // 动态剩余窗口夹紧：结合上轮实测 prompt_tokens 与剔除 base64 图片后的文本字节估算，防长对话尾声撞 400
     const knownPrompt = Math.max(0, Math.floor(opts.knownPromptTokens ?? 0));
-    const conservativeByteEst = Math.floor(rawBody.byteLength / 5);
+    const conservativeByteEst = estimateBodyPromptTokens(rawBody, parsed);
     const approxPrompt = Math.max(knownPrompt, conservativeByteEst);
     if (effectiveWindow > 0 && approxPrompt + desired + CONTEXT_REMAINING_SAFETY_MARGIN > effectiveWindow) {
-      const remainingCap = Math.max(
-        MIN_MAX_OUTPUT_TOKENS,
-        effectiveWindow - approxPrompt - CONTEXT_REMAINING_SAFETY_MARGIN,
-      );
-      desired = Math.min(desired, remainingCap);
+      const remaining = effectiveWindow - approxPrompt - CONTEXT_REMAINING_SAFETY_MARGIN;
+      // 若剩余空间已跌破最低可用输出下限（说明 prompt 本身逼近窗口顶），不再静默压死到 1024 掩盖溢出，交由上游 400 触发 Pi 原生 overflow Compaction
+      if (remaining >= MIN_MAX_OUTPUT_TOKENS) {
+        desired = Math.min(desired, remaining);
+      }
     }
 
     desired = Math.max(MIN_MAX_OUTPUT_TOKENS, Math.floor(desired));
@@ -374,6 +405,11 @@ export class AdaptiveMaxTokensController {
     state.lastAdjustment = "up";
     this.activeKey = key;
     return state.escalatedMaxOutput;
+  }
+
+  /** 返回某 `(baseUrl, model)` 已学习到的真实上下文窗口（若发生过上下文溢出学习），供外层观测与对齐 */
+  getLearnedContextWindow(baseUrl: string, model: string): number | undefined {
+    return this.states.get(this.makeKey(baseUrl, model))?.learnedContextWindow;
   }
 
   /** 返回最近活跃模型的自适应上限摘要，供终端状态栏轻量展示 */

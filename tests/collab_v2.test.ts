@@ -2259,7 +2259,13 @@ test("C2-22: Dynamic observation masking watermark scales with worker contextRes
   const upPort = (upstream.address() as AddressInfo).port;
   const chDir = makeTempDir("fruit-c2-wm-");
 
-  const proxy = new LocalLlmProxy({ upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`, apiKeys: ["k"], hosted: false });
+  // Default proxy leaves L2 masking disabled (deferring to Pi native compaction); explicit observationMaskWatermarkTokens enables archive-only L2 masking
+  const proxy = new LocalLlmProxy({
+    upstreamBaseUrl: `http://127.0.0.1:${upPort}/v1`,
+    apiKeys: ["k"],
+    observationMaskWatermarkTokens: 455_000,
+    hosted: false,
+  });
   try {
     const proxyPort = await proxy.start();
     proxy.registerWorker({
@@ -2279,7 +2285,7 @@ test("C2-22: Dynamic observation masking watermark scales with worker contextRes
     const toolMsgs = Array.from({ length: 10 }, (_, i) => ({
       role: "tool",
       tool_call_id: `tc-${i}`,
-      content: `TOOL_OUT_${i}_` + "x".repeat(800),
+      content: `TOOL_OUT_${i}_` + "x".repeat(800) + `\narchived at /tmp/step_${i}.log`,
     }));
     const sendOnce = async () => {
       const r = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
