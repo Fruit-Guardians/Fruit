@@ -12,7 +12,7 @@ import {
   patchNode,
   replay,
   type PinwhyNode,
-} from "../../../vendor/pinwhy-core/lib/core.js";
+} from "../../../src/vendor/pinwhy-core/lib/core.js";
 import { ingestTaskTerminalToPinwhy } from "../state/live_memory.js";
 import type { ChallengeStateStore } from "../state/state_store.js";
 

@@ -26,7 +26,7 @@ import {
   safeExtractArchive,
   safeExtractArchiveDetailed,
 } from "../src/strategy/preflight/index.js";
-import { replay } from "../vendor/pinwhy-core/lib/core.js";
+import { replay } from "../src/vendor/pinwhy-core/lib/core.js";
 import { makeTempDir, makeTestProfile } from "./helpers.js";
 import { MockLlmServer, MockTSecServer } from "./mock-arena/server.js";
 

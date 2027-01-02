@@ -8,7 +8,7 @@
  * 输出完全由磁盘上的 assets.json、attempts.jsonl 与 Pinwhy 死胡同节点确定性派生，
  * 不引用 checkpoint、Open Leads、Findings 或 Lead 复盘文，避免 Pass 2 被旧叙事再次锚定。
  */
-import { replay } from "../../../vendor/pinwhy-core/lib/core.js";
+import { replay } from "../../../src/vendor/pinwhy-core/lib/core.js";
 import { readCoverageBuckets, formatStatusSummary, type CoverageBucket } from "./attempt_coverage.js";
 import type { AssetRegistry, AttemptAsset } from "../core/types.js";
 

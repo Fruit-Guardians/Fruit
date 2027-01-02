@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { replay } from "../vendor/pinwhy-core/lib/core.js";
+import { replay } from "../src/vendor/pinwhy-core/lib/core.js";
 import { sanitizeBoardWrite } from "../src/kernel/state/evidence_gate.js";
 import { computeCapabilityProfile, computeReopenTier } from "../src/kernel/state/dead_end_revival.js";
 import { ChallengeStateStore } from "../src/kernel/state/state_store.js";

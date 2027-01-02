@@ -6,7 +6,7 @@
  *   `failure_class` / `target_scope` 相关时按层级有界复活（每层最多 3 条）。
  */
 import crypto from "node:crypto";
-import { patchNode, replay } from "../../../vendor/pinwhy-core/lib/core.js";
+import { patchNode, replay } from "../../../src/vendor/pinwhy-core/lib/core.js";
 import { hasValidEvidenceArtifact, normalizeFailureClass } from "./evidence_gate.js";
 import type { AssetRegistry, FailureClass } from "../core/types.js";
 

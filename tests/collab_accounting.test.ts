@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { addNode, ensure, replay } from "../vendor/pinwhy-core/lib/core.js";
+import { addNode, ensure, replay } from "../src/vendor/pinwhy-core/lib/core.js";
 import { buildRunDiagnostics, writeRunSummary } from "../src/kernel/observability/report.js";
 import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
 import { DualTrackScheduler } from "../src/kernel/runtime/scheduler.js";

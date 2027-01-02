@@ -29,7 +29,7 @@
 
 | 组件 | 目录 | 定位与隔离 |
 | :--- | :--- | :--- |
-| **Fruit** | `src/`、`src/skills/`、`config/`、`vendor/pinwhy-core/` | 无头自主攻防引擎 & CLI，近零依赖，适配本地打榜、自主实战（`mission`）与 Hosted 容器部署 |
+| **Fruit** | `src/`、`src/skills/`、`config/`、`src/vendor/pinwhy-core/` | 无头自主攻防引擎 & CLI，近零依赖，适配本地打榜、自主实战（`mission`）与 Hosted 容器部署 |
 | **Fruit Studio** | `studio/` | 物理隔离的可视化伴生台（实时监控、轨迹回放、Pinwhy 图谱、A/B Diff、受管启动器）；严禁 `import src/*`，Hosted 打包时彻底排除 |
 
 `src/` 五层单向依赖（下层绝不反向 import 上层）：

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { PinwhyNode } from "../../../vendor/pinwhy-core/lib/core.js";
+import type { PinwhyNode } from "../../../src/vendor/pinwhy-core/lib/core.js";
 import { formatStatusSummary, readCoverageBuckets } from "./attempt_coverage.js";
 import { projectActivePinwhy } from "./pinwhy_projection.js";
 import type { SharedPtyInfo } from "../runtime/pty_tool.js";

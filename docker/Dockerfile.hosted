@@ -101,7 +101,6 @@ COPY --chown=fruit:fruit package.json package-lock.json tsconfig.json ./
 RUN npm ci --include=dev && npm cache clean --force
 
 COPY --chown=fruit:fruit src ./src
-COPY --chown=fruit:fruit vendor/pinwhy-core ./vendor/pinwhy-core
 COPY --chown=fruit:fruit config ./config
 COPY --chown=fruit:fruit src/tools /opt/tools
 COPY --chown=fruit:fruit docker/entrypoint.sh /app/entrypoint.sh

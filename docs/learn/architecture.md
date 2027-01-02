@@ -31,7 +31,7 @@ flowchart TD
 
 执行与编排共享的所有持久化状态，全部由 L0 经 `ChallengeStateStore`（`src/kernel/state/state_store.ts`）**独占写入**，形成双投影单一事实源（详见 [ADR-0004](../adr/0004-single-source-of-truth-and-evidence-gate.md)）：
 
-- **认知因果图谱（Pinwhy，`.pinwhy/events.jsonl`）**：零依赖离线事件溯源图谱（`vendor/pinwhy-core/`），原生承载 `goal`、`fact`、`hypothesis`、`intent`、`finding` 节点与 `derived-from` 边，并支持 `consolidateGraph()` 幂等去重；
+- **认知因果图谱（Pinwhy，`.pinwhy/events.jsonl`）**：零依赖离线事件溯源图谱（`src/vendor/pinwhy-core/`），原生承载 `goal`、`fact`、`hypothesis`、`intent`、`finding` 节点与 `derived-from` 边，并支持 `consolidateGraph()` 幂等去重；
 - **结构化硬资产（`AssetRegistry`，`assets.json`）**：确定性持久化靶机 `instance_epoch` 逻辑别名、服务、端点、去噪凭据（自动剔除匿名/验证码/过期 Cookie）、已验证内网主机、单调权限递进的 `pivots` 立足点、里程碑与 Flag；
 - **一手原始证据目录（`artifacts/`）**：存放 Worker 超长输出归档、运行中实时尾部日志（`live_<wid>.md`）、结束后导出的一手执行轨迹（`exec_live_<wid>.md`）与压缩图谱快照（`pinwhy_snapshot.md`）。
 

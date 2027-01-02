@@ -5,7 +5,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { replay as replayPinwhy } from "../../../vendor/pinwhy-core/lib/core.js";
+import { replay as replayPinwhy } from "../../../src/vendor/pinwhy-core/lib/core.js";
 import {
   buildRunDiagnostics,
   formatRunDiagnosticsMarkdown,

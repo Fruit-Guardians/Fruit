@@ -53,7 +53,7 @@ import {
   verifyCliBinIdentity,
 } from "../src/strategy/preflight/capabilities.js";
 import { resolveInitialDomain } from "../src/strategy/preflight/index.js";
-import { replay as replayGraph } from "../vendor/pinwhy-core/lib/core.js";
+import { replay as replayGraph } from "../src/vendor/pinwhy-core/lib/core.js";
 import { makeTempDir } from "./helpers.js";
 
 test("Pinwhy evidence gate, native intent lifecycle, TEAM SYNC, and gateway/scope invariants", () => {

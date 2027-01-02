@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { replay } from "../vendor/pinwhy-core/lib/core.js";
+import { replay } from "../src/vendor/pinwhy-core/lib/core.js";
 import { buildTeammateInitialPrompt } from "../src/kernel/collab/collab_context.js";
 import { SharedTaskBoard } from "../src/kernel/collab/collab_tasks.js";
 import {

@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { replay as replayPinwhy } from "../vendor/pinwhy-core/lib/core.js";
+import { replay as replayPinwhy } from "../src/vendor/pinwhy-core/lib/core.js";
 import { createWorkerIpcCallbacks } from "../src/kernel/collab/challenge_ipc.js";
 import { computeChallengeProgress, mergeCumulativeChallengeSummary } from "../src/kernel/accounting/mission_accounting.js";
 import { extractIntentContextSpec } from "../src/kernel/runtime/wave_context.js";

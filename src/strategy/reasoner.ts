@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { patchNode, replay } from "../../vendor/pinwhy-core/lib/core.js";
+import { patchNode, replay } from "../../src/vendor/pinwhy-core/lib/core.js";
 import {
   buildChallengeFileIndex,
   judgeGrepFiles,

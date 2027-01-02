@@ -8,7 +8,7 @@
  *   供 `live_memory`、`snapshot_renderer`、`team`（Pass 2）、`critic` 与 `conclude` 共享完全一致的过滤语义，
  *   杜绝 4 套消费者各自手写 `replay()` 导致的口径分裂。
  */
-import { replay, type PinwhyNode } from "../../../vendor/pinwhy-core/lib/core.js";
+import { replay, type PinwhyNode } from "../../../src/vendor/pinwhy-core/lib/core.js";
 import { isFrameworkMetaNoise } from "./evidence_gate.js";
 
 export const BOOTSTRAP_TITLE_RE = /^Environment bootstrap\b/i;

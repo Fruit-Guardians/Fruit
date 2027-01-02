@@ -10,7 +10,7 @@ import {
   patchNode,
   replay,
   type PinwhyNode,
-} from "../../../vendor/pinwhy-core/lib/core.js";
+} from "../../../src/vendor/pinwhy-core/lib/core.js";
 import { attemptLogPath } from "./attempt_coverage.js";
 import {
   computeCapabilityProfile,

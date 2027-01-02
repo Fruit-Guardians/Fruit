@@ -1,7 +1,7 @@
 /** 仅供展示的目录对账。身份不足时只报告数量差，不补造终态、时长或图谱结论。 */
 import fs from "node:fs";
 import path from "node:path";
-import { replay } from "../../../vendor/pinwhy-core/lib/core.js";
+import { replay } from "../../../src/vendor/pinwhy-core/lib/core.js";
 import type { RunEventRecord, RunSummaryMeta } from "../observability/report.js";
 
 interface Balance {
