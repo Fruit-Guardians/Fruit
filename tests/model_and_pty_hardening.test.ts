@@ -13,19 +13,19 @@ import test from "node:test";
 import {
   AdaptiveMaxTokensController,
   parseUpstreamMaxTokensError,
-} from "../src/kernel/adaptive_tokens.js";
-import { isHarnessInternalRef } from "../src/kernel/collab_mailbox.js";
-import { sanitizeBoardWrite } from "../src/kernel/evidence_gate.js";
-import { buildChallengeFileIndex, exportWorkerTraceArtifact, judgeReadFileRef } from "../src/kernel/evidence_index.js";
-import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm_proxy.js";
+} from "../src/kernel/llm/adaptive_tokens.js";
+import { isHarnessInternalRef } from "../src/kernel/collab/collab_mailbox.js";
+import { sanitizeBoardWrite } from "../src/kernel/state/evidence_gate.js";
+import { buildChallengeFileIndex, exportWorkerTraceArtifact, judgeReadFileRef } from "../src/kernel/state/evidence_index.js";
+import { applyObservationMasking, LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
 import {
   adaptChatPayloadForModel,
   resolveModelReasoningProfile,
   resolveThinkingLevel,
   writeIsolatedModelsJson,
-} from "../src/kernel/model_profile.js";
-import { resolveEffectiveContextWindow } from "../src/kernel/proxy_helpers.js";
-import { executePtyAction, killPtyServer, tmuxSocketName } from "../src/kernel/pty_tool.js";
+} from "../src/kernel/llm/model_profile.js";
+import { resolveEffectiveContextWindow } from "../src/kernel/llm/proxy_helpers.js";
+import { executePtyAction, killPtyServer, tmuxSocketName } from "../src/kernel/runtime/pty_tool.js";
 import { makeTempDir } from "./helpers.js";
 
 test("resolveModelReasoningProfile supports multi-family reasoning models and env overrides without polluting non-thinking coder models", () => {

@@ -1,6 +1,6 @@
 # PM-004：模型口头预告下一步导致早停 & Doom-Loop 计数器不衰减
 
-- **涉及模块**：[scheduler.ts](../../src/kernel/scheduler.ts)、[stream_guards.ts](../../src/kernel/stream_guards.ts)、[doom-loop-breaker.ts](../../src/pi-extensions/doom-loop-breaker.ts)
+- **涉及模块**：[scheduler.ts](../../src/kernel/runtime/scheduler.ts)、[stream_guards.ts](../../src/kernel/llm/stream_guards.ts)、[doom-loop-breaker.ts](../../src/pi-extensions/doom-loop-breaker.ts)
 - **回归测试**：[scheduler_and_strategy.test.ts](../../tests/scheduler_and_strategy.test.ts)、[runtime_and_extensions.test.ts](../../tests/runtime_and_extensions.test.ts)
 
 ## 现象

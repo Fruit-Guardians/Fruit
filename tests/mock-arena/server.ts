@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Challenge } from "../../src/kernel/types.js";
+import type { Challenge } from "../../src/kernel/core/types.js";
 
 export interface MockChallengeDef extends Challenge {
   valid_flags: string[];

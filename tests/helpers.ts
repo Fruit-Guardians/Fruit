@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ProfileConfig } from "../src/kernel/types.js";
+import type { ProfileConfig } from "../src/kernel/core/types.js";
 
 export function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));

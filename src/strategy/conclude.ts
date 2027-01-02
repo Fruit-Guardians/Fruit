@@ -1,15 +1,15 @@
-import { scanJsonlFile } from "../kernel/jsonl_stream.js";
-import { buildColdSummaryRequestParams } from "../kernel/model_profile.js";
-import type { PiRpcWorker } from "../kernel/pi_runner.js";
+import { scanJsonlFile } from "../kernel/core/jsonl_stream.js";
+import { buildColdSummaryRequestParams } from "../kernel/llm/model_profile.js";
+import type { PiRpcWorker } from "../kernel/runtime/pi_runner.js";
 import {
   formatActivePinwhyIndexForConclude,
   isDuplicateMemoryTitle,
   projectActivePinwhy,
-} from "../kernel/pinwhy_projection.js";
-import type { ChallengeStateStore } from "../kernel/state_store.js";
-import type { ConcludeReport } from "../kernel/types.js";
-import { readTailText } from "../kernel/utils.js";
-import { isFrameworkMetaNoise, type ScopeCheckContext } from "../kernel/verifier_gate.js";
+} from "../kernel/state/pinwhy_projection.js";
+import type { ChallengeStateStore } from "../kernel/state/state_store.js";
+import type { ConcludeReport } from "../kernel/core/types.js";
+import { readTailText } from "../kernel/core/utils.js";
+import { isFrameworkMetaNoise, type ScopeCheckContext } from "../kernel/state/verifier_gate.js";
 
 const CONCLUDE_INSTRUCTION = `STOP calling any tools. Do NOT run commands.
 Based strictly on what you directly observed in this session, output ONLY a single valid JSON object (no extra prose) matching this exact schema:

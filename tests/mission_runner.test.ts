@@ -14,8 +14,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { resolveWorkerRuntimeSpec } from "../src/kernel/pi_runner.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { resolveWorkerRuntimeSpec } from "../src/kernel/runtime/pi_runner.js";
 import { parseCliArgs } from "../src/runners/cli.js";
 import {
   extractExplicitHosts,

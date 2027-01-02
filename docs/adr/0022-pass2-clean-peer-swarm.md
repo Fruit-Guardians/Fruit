@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2027-01-02
-- **代码锚点**：`src/strategy/pass2_swarm.ts`、`src/kernel/task_session.ts`、`src/kernel/collab_tasks.ts`、`src/pi-extensions/team-member.ts`、`src/strategy/index.ts`
+- **代码锚点**：`src/strategy/pass2_swarm.ts`、`src/kernel/runtime/task_session.ts`、`src/kernel/collab/collab_tasks.ts`、`src/pi-extensions/team-member.ts`、`src/strategy/index.ts`
 - **验证测试**：`tests/pass2_swarm.test.ts`
 
 ## 背景（Context）

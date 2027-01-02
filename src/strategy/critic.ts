@@ -9,11 +9,11 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { buildChallengeFileIndex } from "../kernel/evidence_index.js";
-import { projectActivePinwhy } from "../kernel/pinwhy_projection.js";
-import { canonicalizePriorEpochText } from "../kernel/snapshot_renderer.js";
-import type { ChallengeStateStore } from "../kernel/state_store.js";
-import type { Challenge, CriticRunInput, CriticRunResult, CriticVerdict, PreflightResult } from "../kernel/types.js";
+import { buildChallengeFileIndex } from "../kernel/state/evidence_index.js";
+import { projectActivePinwhy } from "../kernel/state/pinwhy_projection.js";
+import { canonicalizePriorEpochText } from "../kernel/state/snapshot_renderer.js";
+import type { ChallengeStateStore } from "../kernel/state/state_store.js";
+import type { Challenge, CriticRunInput, CriticRunResult, CriticVerdict, PreflightResult } from "../kernel/core/types.js";
 import { executeJudgeReadOnlyTool, JUDGE_READONLY_TOOLS, type JudgeToolCall } from "./reasoner.js";
 
 const MAX_CRITIC_TOOL_ROUNDS = 3;

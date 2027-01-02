@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2027-01-02
-- **代码锚点**：`config/tools.yaml`、`src/kernel/mission_accounting.ts`、`src/kernel/scope_cross_run.ts`、`src/strategy/pacing.ts`、`src/strategy/mission_prompt.ts`、`src/strategy/preflight/capabilities.ts`、`src/strategy/preflight/index.ts`、`src/runners/mission/runner.ts`
+- **代码锚点**：`config/tools.yaml`、`src/kernel/accounting/mission_accounting.ts`、`src/kernel/security/scope_cross_run.ts`、`src/strategy/pacing.ts`、`src/strategy/mission_prompt.ts`、`src/strategy/preflight/capabilities.ts`、`src/strategy/preflight/index.ts`、`src/runners/mission/runner.ts`
 - **验证测试**：`tests/phase0_baseline_contract.test.ts`、`tests/state_and_graph.test.ts`、`tests/security_boundaries.test.ts`、`tests/scheduler_and_strategy.test.ts`
 
 ## 背景（Context）

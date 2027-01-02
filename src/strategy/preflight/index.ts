@@ -13,10 +13,10 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import tls from "node:tls";
-import { inferDomain } from "../../kernel/mission_accounting.js";
-import { isInternalOrPrivateHost } from "../../kernel/scope_policy.js";
-import type { ChallengeStateStore } from "../../kernel/state_store.js";
-import type { Challenge, ChallengeDomain, PreflightResult, StartResult } from "../../kernel/types.js";
+import { inferDomain } from "../../kernel/accounting/mission_accounting.js";
+import { isInternalOrPrivateHost } from "../../kernel/security/scope_policy.js";
+import type { ChallengeStateStore } from "../../kernel/state/state_store.js";
+import type { Challenge, ChallengeDomain, PreflightResult, StartResult } from "../../kernel/core/types.js";
 import {
   inspectLocalFile,
   safeDownload,

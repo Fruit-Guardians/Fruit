@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { LlmUsageRecord } from "../src/kernel/types.js";
+import type { LlmUsageRecord } from "../src/kernel/core/types.js";
 
 export interface EvolutionStats {
   runDir: string;

@@ -1,6 +1,6 @@
 # PM-002：Reasoner 污染活跃 Worker 上下文计数 & Keepalive-only SSE 假死
 
-- **涉及模块**：[llm_proxy.ts](../../src/kernel/llm_proxy.ts)、[sse_bridge.ts](../../src/kernel/sse_bridge.ts)
+- **涉及模块**：[llm_proxy.ts](../../src/kernel/llm/llm_proxy.ts)、[sse_bridge.ts](../../src/kernel/llm/sse_bridge.ts)
 - **回归测试**：[proxy_and_client.test.ts](../../tests/proxy_and_client.test.ts)、[stream_guards.test.ts](../../tests/stream_guards.test.ts)
 
 ## 现象

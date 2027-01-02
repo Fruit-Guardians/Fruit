@@ -5,9 +5,9 @@
  *   让真实安全任务开箱即可在 Studio 中浏览轨迹、Pinwhy 认知图谱、资产拓扑与遥测指标。
  */
 import path from "node:path";
-import type { ChallengeStateStore } from "../../kernel/state_store.js";
-import { formatDuration, formatTokens } from "../../kernel/ui.js";
-import { atomicWriteFileSync } from "../../kernel/utils.js";
+import type { ChallengeStateStore } from "../../kernel/state/state_store.js";
+import { formatDuration, formatTokens } from "../../kernel/observability/ui.js";
+import { atomicWriteFileSync } from "../../kernel/core/utils.js";
 import type { MissionRunResult, MissionSpec, RecordedFinding } from "./types.js";
 
 const SEVERITY_ORDER: Record<RecordedFinding["severity"], number> = {

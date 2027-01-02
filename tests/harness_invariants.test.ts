@@ -6,10 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { replay as replayPinwhy } from "../vendor/pinwhy-core/lib/core.js";
-import { createWorkerIpcCallbacks } from "../src/kernel/challenge_ipc.js";
-import { computeChallengeProgress, mergeCumulativeChallengeSummary } from "../src/kernel/mission_accounting.js";
-import { extractIntentContextSpec } from "../src/kernel/wave_context.js";
-import { createDelegateHandler, readSafeFocusAttachments } from "../src/kernel/delegation.js";
+import { createWorkerIpcCallbacks } from "../src/kernel/collab/challenge_ipc.js";
+import { computeChallengeProgress, mergeCumulativeChallengeSummary } from "../src/kernel/accounting/mission_accounting.js";
+import { extractIntentContextSpec } from "../src/kernel/runtime/wave_context.js";
+import { createDelegateHandler, readSafeFocusAttachments } from "../src/kernel/collab/delegation.js";
 import {
   buildChallengeFileIndex,
   exportLiveWorkerTailArtifact,
@@ -18,30 +18,30 @@ import {
   judgeReadFile,
   judgeReadFileRef,
   writeLeadHandoffArtifact,
-} from "../src/kernel/evidence_index.js";
-import { buildTeammateInitialPrompt, CollabRuntime } from "../src/kernel/collab_runtime.js";
-import { applyObservationMasking, LocalLlmProxy, resolveObservationMaskWatermark } from "../src/kernel/llm_proxy.js";
-import { PiRpcWorker, resolveThinkingLevel, writeIsolatedModelsJson } from "../src/kernel/pi_runner.js";
+} from "../src/kernel/state/evidence_index.js";
+import { buildTeammateInitialPrompt, CollabRuntime } from "../src/kernel/collab/collab_runtime.js";
+import { applyObservationMasking, LocalLlmProxy, resolveObservationMaskWatermark } from "../src/kernel/llm/llm_proxy.js";
+import { PiRpcWorker, resolveThinkingLevel, writeIsolatedModelsJson } from "../src/kernel/runtime/pi_runner.js";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   resolveEffectiveContextResetTokens,
   resolveEffectiveContextWindow,
   resolveEffectiveMaxTokens,
-} from "../src/kernel/proxy_helpers.js";
+} from "../src/kernel/llm/proxy_helpers.js";
 import { loadProfile } from "../src/runners/cli.js";
-import { checkCommandScope, isHarnessInternalPath, isPeerWorkerWritePath } from "../src/kernel/scope_policy.js";
+import { checkCommandScope, isHarnessInternalPath, isPeerWorkerWritePath } from "../src/kernel/security/scope_policy.js";
 import {
   appendRunEvent,
   buildRunDiagnostics,
   reconcileAttemptTimingFromEvents,
   reconstructSummariesFromRunDir,
   writeRunSummary,
-} from "../src/kernel/report.js";
-import { DualTrackScheduler } from "../src/kernel/scheduler.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import { TSecClient } from "../src/kernel/tsec_client.js";
-import type { Challenge, ChallengeRunSummary } from "../src/kernel/types.js";
-import { KernelWatchdog } from "../src/kernel/watchdog.js";
+} from "../src/kernel/observability/report.js";
+import { DualTrackScheduler } from "../src/kernel/runtime/scheduler.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import { TSecClient } from "../src/arenas/tsecbench.js";
+import type { Challenge, ChallengeRunSummary } from "../src/kernel/core/types.js";
+import { KernelWatchdog } from "../src/kernel/runtime/watchdog.js";
 import { DoomLoopTracker } from "../src/pi-extensions/doom-loop-breaker.js";
 import { extractHttpObservations, isOffScopePublicEndpointHost } from "../src/pi-extensions/flag-sniffer.js";
 import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES, shapeToolOutput } from "../src/pi-extensions/output-and-pacing.js";

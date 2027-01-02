@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-27
-- **代码锚点**：`src/kernel/state_store.ts`、`src/kernel/evidence_gate.ts`、`src/kernel/snapshot_renderer.ts`、`src/kernel/mission_accounting.ts`
+- **代码锚点**：`src/kernel/state/state_store.ts`、`src/kernel/state/evidence_gate.ts`、`src/kernel/state/snapshot_renderer.ts`、`src/kernel/accounting/mission_accounting.ts`
 - **验证测试**：`tests/harness_invariants.test.ts`（`P1-2`、`P1-3`、`P1-5`、`P1-8`、`P1-9`）、`tests/state_and_graph.test.ts`、`tests/mission_runner.test.ts`
 
 ## 背景（Context）

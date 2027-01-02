@@ -7,14 +7,14 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { attemptLogPath, readAttemptLog } from "../kernel/attempt_coverage.js";
-import { CollabMailbox, formatTeamInboxBlock, type CollabMessageKind } from "../kernel/collab_mailbox.js";
-import { SharedTaskBoard } from "../kernel/collab_tasks.js";
-import { renderPass2ColdLists } from "../kernel/pass2_cold_lists.js";
-import { derivePass2PerspectiveLock } from "../kernel/perspective_lock.js";
-import type { PiRpcWorker } from "../kernel/pi_runner.js";
-import type { Pass2PerspectiveLock, Pass2SwarmContext, Pass2SwarmResult } from "../kernel/types.js";
-import { atomicWriteFileSync, isFlagGoalComplete } from "../kernel/utils.js";
+import { attemptLogPath, readAttemptLog } from "../kernel/state/attempt_coverage.js";
+import { CollabMailbox, formatTeamInboxBlock, type CollabMessageKind } from "../kernel/collab/collab_mailbox.js";
+import { SharedTaskBoard } from "../kernel/collab/collab_tasks.js";
+import { renderPass2ColdLists } from "../kernel/state/pass2_cold_lists.js";
+import { derivePass2PerspectiveLock } from "../kernel/state/perspective_lock.js";
+import type { PiRpcWorker } from "../kernel/runtime/pi_runner.js";
+import type { Pass2PerspectiveLock, Pass2SwarmContext, Pass2SwarmResult } from "../kernel/core/types.js";
+import { atomicWriteFileSync, isFlagGoalComplete } from "../kernel/core/utils.js";
 import { formatCriticTeamSyncNotice, MAX_CRITIC_BRIEF_CHARS } from "./critic.js";
 
 export const MAX_PASS2_PEERS = 4;

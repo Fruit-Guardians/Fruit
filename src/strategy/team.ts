@@ -12,28 +12,28 @@ import {
   formatRelayTeamRosterBlock,
   type CollabMemberSnapshot,
   type StalledMemberInfo,
-} from "../kernel/collab_context.js";
-import type { WaitEventsResponse } from "../kernel/collab_ipc.js";
-import { CollabRuntime } from "../kernel/collab_runtime.js";
-import type { CollabTaskRecord } from "../kernel/collab_tasks.js";
+} from "../kernel/collab/collab_context.js";
+import type { WaitEventsResponse } from "../kernel/collab/collab_ipc.js";
+import { CollabRuntime } from "../kernel/collab/collab_runtime.js";
+import type { CollabTaskRecord } from "../kernel/collab/collab_tasks.js";
 import {
   buildChallengeFileIndex,
   collectObjectivePassArtifacts,
   exportWorkerTraceArtifact,
   writeLeadHandoffArtifact,
-} from "../kernel/evidence_index.js";
-import { ingestCriticExhaustedToPinwhy } from "../kernel/live_memory.js";
-import { projectActivePinwhy } from "../kernel/pinwhy_projection.js";
-import { listSharedPtySessions } from "../kernel/pty_tool.js";
-import { canonicalizePriorEpochText } from "../kernel/snapshot_renderer.js";
-import type { ChallengeStateStore } from "../kernel/state_store.js";
+} from "../kernel/state/evidence_index.js";
+import { ingestCriticExhaustedToPinwhy } from "../kernel/state/live_memory.js";
+import { projectActivePinwhy } from "../kernel/state/pinwhy_projection.js";
+import { listSharedPtySessions } from "../kernel/runtime/pty_tool.js";
+import { canonicalizePriorEpochText } from "../kernel/state/snapshot_renderer.js";
+import type { ChallengeStateStore } from "../kernel/state/state_store.js";
 import {
   extractFruitGuardReason,
   isAnnouncedNextStep,
   isFruitGuardAbortMessage,
-} from "../kernel/stream_guards.js";
-import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult } from "../kernel/types.js";
-import { atomicWriteFileSync, isFlagGoalComplete } from "../kernel/utils.js";
+} from "../kernel/llm/stream_guards.js";
+import type { Challenge, PreflightResult, TeamSessionContext, TeamSessionResult } from "../kernel/core/types.js";
+import { atomicWriteFileSync, isFlagGoalComplete } from "../kernel/core/utils.js";
 import { formatCriticTeamSyncNotice } from "./critic.js";
 import { buildTeamLeadSystemPrompt } from "./pacing.js";
 

@@ -15,15 +15,15 @@ import test from "node:test";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
-import { isFrameworkMetaNoise, sanitizeBoardWrite } from "../src/kernel/evidence_gate.js";
-import { buildWorkerCommandEnv, OfflineEgressProxy } from "../src/kernel/offline_guard.js";
+import { isFrameworkMetaNoise, sanitizeBoardWrite } from "../src/kernel/state/evidence_gate.js";
+import { buildWorkerCommandEnv, OfflineEgressProxy } from "../src/kernel/security/offline_guard.js";
 import {
   buildWorkerIsolationLaunch,
   checkProcessKillCommand,
   extractDockerContainerNames,
   findWorkerOrphanPids,
   reapWorkerOrphanProcesses,
-} from "../src/kernel/process_isolation.js";
+} from "../src/kernel/security/process_isolation.js";
 import {
   checkCommandScope,
   hasCrossRunIsolationViolation,
@@ -34,16 +34,16 @@ import {
   isInternalOrPrivateHost,
   isKernelWriteProtectedPath,
   isPeerWorkerWritePath,
-} from "../src/kernel/scope_policy.js";
+} from "../src/kernel/security/scope_policy.js";
 import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import { analyzeShellSleepCommand, shapeToolOutput, SleepPollingTracker } from "../src/pi-extensions/output-and-pacing.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
 import { runSparseCritic } from "../src/strategy/critic.js";
 import { runReasoner } from "../src/strategy/reasoner.js";
 import {
   checkCommandScope as checkCommandScopeViaFacade,
   sanitizeBoardWrite as sanitizeBoardWriteViaFacade,
-} from "../src/kernel/verifier_gate.js";
+} from "../src/kernel/state/verifier_gate.js";
 import { parseCliArgs } from "../src/runners/cli.js";
 import { buildStaticSystemPrompt, buildTeamLeadSystemPrompt } from "../src/strategy/pacing.js";
 import { makeTempDir } from "./helpers.js";

@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（2027-01-02 增补原生 OS 执行沙箱与 6 维契约）
 - **日期**：2026-12-27（更新：2027-01-02）
-- **代码锚点**：`src/kernel/os_sandbox.ts`、`src/kernel/scope_policy.ts`、`src/kernel/scope_cross_run.ts`、`src/kernel/offline_guard.ts`、`src/kernel/process_isolation.ts`、`src/kernel/resource_limits.ts`、`src/kernel/pi_runner.ts`、`src/kernel/bg_jobs.ts`、`src/kernel/pty_tool.ts`、`src/pi-extensions/`
+- **代码锚点**：`src/kernel/security/os_sandbox.ts`、`src/kernel/security/scope_policy.ts`、`src/kernel/security/scope_cross_run.ts`、`src/kernel/security/offline_guard.ts`、`src/kernel/security/process_isolation.ts`、`src/kernel/security/resource_limits.ts`、`src/kernel/runtime/pi_runner.ts`、`src/kernel/runtime/bg_jobs.ts`、`src/kernel/runtime/pty_tool.ts`、`src/pi-extensions/`
 - **验证测试**：`tests/os_sandbox.test.ts`、`tests/security_boundaries.test.ts`、`tests/runtime_and_extensions.test.ts`（真实 Pi RPC 管道顺序与洁净室）、`tests/harness_invariants.test.ts`（`P1-6`、`P1-7`、`P1-12`）
 
 ## 背景（Context）

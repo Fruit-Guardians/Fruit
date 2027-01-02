@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { PacingAndSyncResponse } from "../kernel/types.js";
+import type { PacingAndSyncResponse } from "../kernel/core/types.js";
 import {
   callInternal,
   extractTextContent,

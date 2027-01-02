@@ -4,23 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { evaluateWaveDecision } from "../src/kernel/attempt_control.js";
-import { computeChallengeProgress, inferDomain } from "../src/kernel/mission_accounting.js";
-import { detectImageMimeType } from "../src/kernel/vision.js";
+import { evaluateWaveDecision } from "../src/kernel/runtime/attempt_control.js";
+import { computeChallengeProgress, inferDomain } from "../src/kernel/accounting/mission_accounting.js";
+import { detectImageMimeType } from "../src/kernel/llm/vision.js";
 import { parseCliArgs } from "../src/runners/cli.js";
 import {
   executePtyAction,
   killSharedPtyServer,
   listSharedPtySessions,
   sharedTmuxSocketName,
-} from "../src/kernel/pty_tool.js";
+} from "../src/kernel/runtime/pty_tool.js";
 import {
   appendRunEvent,
   formatChallengeInspectReport,
   reconstructSummariesFromRunDir,
   writeRunSummary,
-} from "../src/kernel/report.js";
-import { ChallengeStateStore, partitionHotColdNodes } from "../src/kernel/state_store.js";
+} from "../src/kernel/observability/report.js";
+import { ChallengeStateStore, partitionHotColdNodes } from "../src/kernel/state/state_store.js";
 import {
   compactEventMessage,
   displayWidth,
@@ -36,15 +36,15 @@ import {
   shortDomainTag,
   shortWorkerLabel,
   TerminalUI,
-} from "../src/kernel/ui.js";
+} from "../src/kernel/observability/ui.js";
 import {
   checkCommandScope,
   isForbiddenTarget,
   isFrameworkMetaNoise,
   sanitizeBoardWrite,
-} from "../src/kernel/verifier_gate.js";
+} from "../src/kernel/state/verifier_gate.js";
 import { ingestConcludeReport, parseConcludeJson, runWarmConclude } from "../src/strategy/conclude.js";
-import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
+import type { PiRpcWorker } from "../src/kernel/runtime/pi_runner.js";
 import {
   formatDomainToolsForBriefing,
   loadToolManifest,

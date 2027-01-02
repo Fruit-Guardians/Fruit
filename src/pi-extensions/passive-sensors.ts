@@ -4,7 +4,7 @@
  * 2. 本地 PoC/Exploit 脚本写入自动索引（`recordPoc`）。
  * 注意：刻意不再从不可信工具回显中嗅探 `default via <ip>` 写黑名单，防止远端靶机内网路由或恶意 HTTP 响应投毒 `forbidden_hosts`。
  */
-import type { WorkerConfigFile } from "../kernel/types.js";
+import type { WorkerConfigFile } from "../kernel/core/types.js";
 import { callInternal } from "./common.js";
 
 const HTTP_ANY_STATUS_RE = /HTTP\/\d(?:\.\d)?\s+(\d{3})\b/i;

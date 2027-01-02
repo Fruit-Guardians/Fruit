@@ -1,6 +1,6 @@
 # PM-003：跨 Epoch IP 改写前缀误伤 & Cold-Graph 根节点误加热冷节点
 
-- **涉及模块**：[state_store.ts](../../src/kernel/state_store.ts)、[snapshot_renderer.ts](../../src/kernel/snapshot_renderer.ts)
+- **涉及模块**：[state_store.ts](../../src/kernel/state/state_store.ts)、[snapshot_renderer.ts](../../src/kernel/state/snapshot_renderer.ts)
 - **回归测试**：[state_and_graph.test.ts](../../tests/state_and_graph.test.ts)
 
 ## 现象

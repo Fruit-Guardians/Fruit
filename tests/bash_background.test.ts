@@ -14,8 +14,8 @@ import {
   BackgroundJobManager,
   resolveBgJobTtlSec,
   resolveDefaultFgTimeoutSec,
-} from "../src/kernel/bg_jobs.js";
-import { buildWorkerIsolationLaunch } from "../src/kernel/process_isolation.js";
+} from "../src/kernel/runtime/bg_jobs.js";
+import { buildWorkerIsolationLaunch } from "../src/kernel/security/process_isolation.js";
 import {
   buildCgroupScopedLaunch,
   formatExit137MemoryHint,
@@ -24,10 +24,10 @@ import {
   resolveWorkerMaxMemoryMb,
   startProcessGroupRssGuard,
   wrapCommandWithOomScoreAdj,
-} from "../src/kernel/resource_limits.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { PiRpcWorker } from "../src/kernel/pi_runner.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
+} from "../src/kernel/security/resource_limits.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { PiRpcWorker } from "../src/kernel/runtime/pi_runner.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
 import { splitTrustedL0Footer } from "../src/pi-extensions/common.js";
 import { makeTempDir } from "./helpers.js";
 import { MockLlmServer } from "./mock-arena/server.js";

@@ -6,31 +6,31 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { replay } from "../vendor/pinwhy-core/lib/core.js";
-import { buildTeammateInitialPrompt } from "../src/kernel/collab_context.js";
-import { SharedTaskBoard } from "../src/kernel/collab_tasks.js";
+import { buildTeammateInitialPrompt } from "../src/kernel/collab/collab_context.js";
+import { SharedTaskBoard } from "../src/kernel/collab/collab_tasks.js";
 import {
   buildCompactionRehydrationBlock,
   SECURITY_COMPACTION_INSTRUCTIONS,
-} from "../src/kernel/compaction_policy.js";
+} from "../src/kernel/runtime/compaction_policy.js";
 import {
   ingestCriticExhaustedToPinwhy,
   ingestTaskTerminalToPinwhy,
   ingestTeammateReportToPinwhy,
   renderLiveWorkingMemoryBlock,
-} from "../src/kernel/live_memory.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { InPlaceEscalationController } from "../src/kernel/model_escalation.js";
+} from "../src/kernel/state/live_memory.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { InPlaceEscalationController } from "../src/kernel/llm/model_escalation.js";
 import {
   buildColdSummaryRequestParams,
   prepareColdSummaryProxyBody,
   resolveModelReasoningProfile,
-} from "../src/kernel/model_profile.js";
-import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
-import { isDuplicateMemoryTitle, projectActivePinwhy } from "../src/kernel/pinwhy_projection.js";
-import { hasCrossRunIsolationViolation } from "../src/kernel/scope_cross_run.js";
-import { buildRewindContinuationPrompt } from "../src/kernel/session_tree.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import type { Challenge, PreflightResult } from "../src/kernel/types.js";
+} from "../src/kernel/llm/model_profile.js";
+import type { PiRpcWorker } from "../src/kernel/runtime/pi_runner.js";
+import { isDuplicateMemoryTitle, projectActivePinwhy } from "../src/kernel/state/pinwhy_projection.js";
+import { hasCrossRunIsolationViolation } from "../src/kernel/security/scope_cross_run.js";
+import { buildRewindContinuationPrompt } from "../src/kernel/runtime/session_tree.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import type { Challenge, PreflightResult } from "../src/kernel/core/types.js";
 import {
   buildConcludeInstruction,
   ingestConcludeReport,

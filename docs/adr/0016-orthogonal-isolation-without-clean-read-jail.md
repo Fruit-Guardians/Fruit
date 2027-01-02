@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（修订 [ADR-0005](0005-three-layer-scope-policy-and-clean-room.md) 与 [ADR-0008](0008-collab-v2-full-capability-lead-warm-pool-and-native-fork.md) 中 `clean` 模式的磁盘只读拦截规则）
 - **日期**：2027-01-02
-- **代码锚点**：`src/kernel/scope_policy.ts`、`src/kernel/collab_mailbox.ts`、`src/kernel/collab_context.ts`、`src/kernel/delegation.ts`、`src/kernel/vision.ts`、`src/pi-extensions/env-and-scope-guard.ts`
+- **代码锚点**：`src/kernel/security/scope_policy.ts`、`src/kernel/collab/collab_mailbox.ts`、`src/kernel/collab/collab_context.ts`、`src/kernel/collab/delegation.ts`、`src/kernel/llm/vision.ts`、`src/pi-extensions/env-and-scope-guard.ts`
 - **验证测试**：`tests/collab_v2.test.ts`、`tests/harness_invariants.test.ts`、`tests/security_boundaries.test.ts`
 
 ## 背景（Context）

@@ -8,13 +8,13 @@ import path from "node:path";
 import test from "node:test";
 import tls from "node:tls";
 import { generateEvolutionBrief } from "../scripts/evolve_from_trace.js";
-import { classifySlotError } from "../src/kernel/attempt_control.js";
-import { LocalLlmProxy } from "../src/kernel/llm_proxy.js";
-import { DualTrackScheduler } from "../src/kernel/scheduler.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import { TSecClient } from "../src/kernel/tsec_client.js";
-import type { Challenge } from "../src/kernel/types.js";
-import { KernelWatchdog } from "../src/kernel/watchdog.js";
+import { classifySlotError } from "../src/kernel/runtime/attempt_control.js";
+import { LocalLlmProxy } from "../src/kernel/llm/llm_proxy.js";
+import { DualTrackScheduler } from "../src/kernel/runtime/scheduler.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import { TSecClient } from "../src/arenas/tsecbench.js";
+import type { Challenge } from "../src/kernel/core/types.js";
+import { KernelWatchdog } from "../src/kernel/runtime/watchdog.js";
 import {
   createDefaultStrategyHooks,
   loadDomainSop,

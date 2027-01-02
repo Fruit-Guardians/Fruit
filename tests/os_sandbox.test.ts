@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildWorkerCommandEnv } from "../src/kernel/offline_guard.js";
+import { buildWorkerCommandEnv } from "../src/kernel/security/offline_guard.js";
 import {
   buildBwrapLaunch,
   buildSeatbeltLaunch,
@@ -13,8 +13,8 @@ import {
   probeOsSandbox,
   resetOsSandboxProbeCacheForTests,
   shouldEnableOsNetIsolation,
-} from "../src/kernel/os_sandbox.js";
-import { checkCommandScope, hasCrossRunIsolationViolation } from "../src/kernel/scope_policy.js";
+} from "../src/kernel/security/os_sandbox.js";
+import { checkCommandScope, hasCrossRunIsolationViolation } from "../src/kernel/security/scope_policy.js";
 import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES, shapeToolOutput, SleepPollingTracker } from "../src/pi-extensions/output-and-pacing.js";
 
 function setupMockChallengeTree(): {

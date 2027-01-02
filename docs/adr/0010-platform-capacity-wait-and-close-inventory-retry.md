@@ -2,7 +2,7 @@
 
 - **状态**：Accepted
 - **日期**：2026-12-29
-- **代码锚点**：`src/kernel/attempt_control.ts`、`src/kernel/scheduler.ts`、`src/kernel/tsec_client.ts`
+- **代码锚点**：`src/kernel/runtime/attempt_control.ts`、`src/kernel/runtime/scheduler.ts`、`src/arenas/tsecbench.ts`
 - **验证测试**：`tests/scheduler_and_strategy.test.ts`、`tests/collab_accounting.test.ts`
 - **背景**：[PM-008](../postmortems/008-platform-capacity-409-and-inventory-retry.md)
 

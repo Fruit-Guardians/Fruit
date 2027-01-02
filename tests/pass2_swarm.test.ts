@@ -5,11 +5,11 @@ import http from "node:http";
 import path from "node:path";
 import envAndScopeGuard from "../src/pi-extensions/env-and-scope-guard.js";
 import { buildPass2PeerPrompt, Pass2SwarmRuntime, resolvePass2PeerCount, MAX_PASS2_PEERS } from "../src/strategy/pass2_swarm.js";
-import { SharedTaskBoard } from "../src/kernel/collab_tasks.js";
-import { isBlackboxFuzzCommand } from "../src/kernel/perspective_lock.js";
-import { ChallengeStateStore } from "../src/kernel/state_store.js";
-import type { Challenge, CriticRunResult, Pass2SwarmContext } from "../src/kernel/types.js";
-import type { PiRpcWorker } from "../src/kernel/pi_runner.js";
+import { SharedTaskBoard } from "../src/kernel/collab/collab_tasks.js";
+import { isBlackboxFuzzCommand } from "../src/kernel/state/perspective_lock.js";
+import { ChallengeStateStore } from "../src/kernel/state/state_store.js";
+import type { Challenge, CriticRunResult, Pass2SwarmContext } from "../src/kernel/core/types.js";
+import type { PiRpcWorker } from "../src/kernel/runtime/pi_runner.js";
 import { makeTempDir } from "./helpers.js";
 
 function makeChallenge(): Challenge {

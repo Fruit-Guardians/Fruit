@@ -2,7 +2,7 @@
 
 - **状态**：Accepted（经真机 A/B 实证校准）
 - **日期**：2027-01-02
-- **代码锚点**：`src/kernel/pinwhy_projection.ts`、`src/kernel/live_memory.ts`、`src/kernel/dead_end_revival.ts`、`src/kernel/evidence_gate.ts`、`src/kernel/state_store.ts`、`src/kernel/snapshot_renderer.ts`、`src/kernel/scope_cross_run.ts`、`src/kernel/collab_tasks.ts`、`src/kernel/collab_runtime.ts`、`src/kernel/compaction_policy.ts`、`src/kernel/collab_context.ts`、`src/kernel/session_tree.ts`、`src/kernel/model_escalation.ts`、`src/kernel/model_profile.ts`、`src/kernel/sse_bridge.ts`、`src/kernel/llm_proxy.ts`、`src/kernel/task_session.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/strategy/conclude.ts`、`src/strategy/preflight/index.ts`、`src/strategy/critic.ts`、`src/strategy/team.ts`、`studio/server/reader.ts`
+- **代码锚点**：`src/kernel/state/pinwhy_projection.ts`、`src/kernel/state/live_memory.ts`、`src/kernel/state/dead_end_revival.ts`、`src/kernel/state/evidence_gate.ts`、`src/kernel/state/state_store.ts`、`src/kernel/state/snapshot_renderer.ts`、`src/kernel/security/scope_cross_run.ts`、`src/kernel/collab/collab_tasks.ts`、`src/kernel/collab/collab_runtime.ts`、`src/kernel/runtime/compaction_policy.ts`、`src/kernel/collab/collab_context.ts`、`src/kernel/runtime/session_tree.ts`、`src/kernel/llm/model_escalation.ts`、`src/kernel/llm/model_profile.ts`、`src/kernel/llm/sse_bridge.ts`、`src/kernel/llm/llm_proxy.ts`、`src/kernel/runtime/task_session.ts`、`src/pi-extensions/env-and-scope-guard.ts`、`src/strategy/conclude.ts`、`src/strategy/preflight/index.ts`、`src/strategy/critic.ts`、`src/strategy/team.ts`、`studio/server/reader.ts`
 - **验证测试**：`tests/live_memory_and_thinking.test.ts`（含活工作记忆、祖先目录安全边界、零输出截断不涨顶、冷压缩/冷总结协议对齐与 `warmConclude` 超时取消、双轮稀疏 Critic、信任边界、Delta Conclude 演化闭环与 Studio 事件格式对齐测试）
 
 ## 背景（Context）
@@ -23,7 +23,7 @@
 
 ## 决策（Decision）
 
-1. **四层正交记忆契约与单一活跃投影（`src/kernel/pinwhy_projection.ts` + `src/kernel/live_memory.ts`）**
+1. **四层正交记忆契约与单一活跃投影（`src/kernel/state/pinwhy_projection.ts` + `src/kernel/state/live_memory.ts`）**
    - **信任边界加固**：
      - 停止 `upsertCredential` / `upsertInternalHost` / `upsertPivot` 在后台自动触发 `reopenBlockedDeadEnds` 静默篡改死路状态（带 `excluded_scope` 的死路交由模型/Critic 自主判断，显式复活方法保留兼容）；
      - `isNoiseCredential` / `upsertPivot` 拦截被拒假 Flag、`UNKNOWN`/`UNREAD` 占位、代码魔数常量注释及本地 Docker 测试壳；`recordBootstrapFact` 同挑战幂等防跨 Pass 重复写入；
